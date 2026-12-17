@@ -42,8 +42,6 @@ function formatClock(ms: number): string {
 interface AssistantCardProps {
   ev: TimelineEvent;
   identity: AgentIdentity;
-  isRawOpen: boolean;
-  onToggleRaw: () => void;
   onExpandFolio: () => void;
   onQuote: (text: string) => void;
 }
@@ -128,30 +126,8 @@ function AssistantMessageCard(props: AssistantCardProps) {
           >
             Quote ↳
           </button>
-          <button type="button" className="micro-action-btn" onClick={props.onExpandFolio}>
-            Focus ⤢
-          </button>
-          {(ev.rawCli || ev.contextSlices) && (
-            <button type="button" className="micro-action-btn" onClick={props.onToggleRaw}>
-              {props.isRawOpen ? "Hide RAW" : "RAW"}
-            </button>
-          )}
         </div>
       </div>
-
-      {props.isRawOpen && (
-        <div className="raw-drawer">
-          {ev.contextSlices && (
-            <div style={{ marginBottom: 8 }}>
-              <b>Context Budget Slices:</b>{" "}
-              {ev.contextSlices
-                .map((s) => `${s.label}=${s.approxTokens}t${s.cachedPrefix ? "(cached)" : ""}`)
-                .join(" · ")}
-            </div>
-          )}
-          {ev.rawCli || "(no raw output captured)"}
-        </div>
-      )}
     </div>
   );
 }
@@ -176,9 +152,7 @@ interface Props {
 export function LeftWing(props: Props) {
   const [input, setInput] = useState("");
   const [offRecord, setOffRecord] = useState(false);
-  const [showRawFor, setShowRawFor] = useState<string | null>(null);
   const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
-  const [folioRawOpen, setFolioRawOpen] = useState(false);
   const [folioCopied, setFolioCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -206,7 +180,6 @@ export function LeftWing(props: Props) {
       if (e.key === "Escape") {
         e.stopPropagation();
         setFocusedEventId(null);
-        setFolioRawOpen(false);
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -396,12 +369,7 @@ export function LeftWing(props: Props) {
                     <AssistantMessageCard
                       ev={ev}
                       identity={props.identity}
-                      isRawOpen={showRawFor === ev.id}
-                      onToggleRaw={() => setShowRawFor(showRawFor === ev.id ? null : ev.id)}
-                      onExpandFolio={() => {
-                        setFolioRawOpen(false);
-                        setFocusedEventId(ev.id);
-                      }}
+                      onExpandFolio={() => setFocusedEventId(ev.id)}
                       onQuote={handleQuote}
                     />
                   </React.Fragment>
@@ -612,10 +580,7 @@ export function LeftWing(props: Props) {
               className="folio-backdrop"
               role="dialog"
               aria-label="Focused Reading Folio"
-              onClick={() => {
-                setFocusedEventId(null);
-                setFolioRawOpen(false);
-              }}
+              onClick={() => setFocusedEventId(null)}
             >
               <div className="folio-sheet" onClick={(e) => e.stopPropagation()}>
                 <div className="folio-sheet-header">
@@ -655,24 +620,11 @@ export function LeftWing(props: Props) {
                     >
                       Quote ↳
                     </button>
-                    {(focusedEvent.rawCli || focusedEvent.contextSlices) && (
-                      <button
-                        type="button"
-                        className="neev-btn neev-btn-ghost"
-                        style={{ padding: "3px 8px", fontSize: 11 }}
-                        onClick={() => setFolioRawOpen((v) => !v)}
-                      >
-                        {folioRawOpen ? "Hide RAW" : "RAW"}
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="neev-btn"
                       style={{ padding: "3px 9px", fontSize: 11 }}
-                      onClick={() => {
-                        setFocusedEventId(null);
-                        setFolioRawOpen(false);
-                      }}
+                      onClick={() => setFocusedEventId(null)}
                     >
                       Esc ✕
                     </button>
@@ -681,19 +633,6 @@ export function LeftWing(props: Props) {
 
                 <div className="folio-sheet-body">
                   <MarkdownView content={focusedEvent.content} />
-                  {folioRawOpen && (
-                    <div className="raw-drawer" style={{ marginTop: 14 }}>
-                      {focusedEvent.contextSlices && (
-                        <div style={{ marginBottom: 8 }}>
-                          <b>Context Budget Slices:</b>{" "}
-                          {focusedEvent.contextSlices
-                            .map((s) => `${s.label}=${s.approxTokens}t${s.cachedPrefix ? "(cached)" : ""}`)
-                            .join(" · ")}
-                        </div>
-                      )}
-                      {focusedEvent.rawCli || "(no raw output captured)"}
-                    </div>
-                  )}
                 </div>
 
                 <div className="folio-sheet-footer tabular">
