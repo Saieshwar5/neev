@@ -10,6 +10,7 @@ import {
   RunnerIdSchema,
   type ActiveTurnState,
   type AgentIdentity,
+  type ConnectorPackId,
   type EventOrigin,
   type NeevConfig,
   type NodeCapability,
@@ -18,10 +19,12 @@ import {
 import { createStubBrowserDevice, type BrowserDevice } from "@neev/browser";
 import { assembleContext } from "./context.ts";
 import { ConnectorHub } from "./connectors/hub.ts";
+import { LiveConnectorEngine } from "./connectors/live-engine.ts";
 import { CredentialStore } from "./credentials.ts";
 import { EventBroker } from "./events-bus.ts";
 import { ActionGate } from "./gate.ts";
 import { JobManager } from "./jobs.ts";
+import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
 import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
 import { runSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
 import {
@@ -99,8 +102,10 @@ export class NeevDaemon {
   readonly creds: CredentialStore;
   readonly broker: EventBroker;
   readonly connectors: ConnectorHub;
+  readonly liveEngine: LiveConnectorEngine;
   readonly gate: ActionGate;
   readonly tools: ToolRegistry;
+  readonly mcp: NeevMcpGateway;
   readonly jobs: JobManager;
   readonly runners: RunnerRegistry;
   readonly nodeTransport: InProcessNodeTransport;
@@ -135,6 +140,7 @@ export class NeevDaemon {
     this.creds = new CredentialStore(this.paths.secretsPath);
     this.broker = new EventBroker();
     this.connectors = new ConnectorHub(this.store, this.broker);
+    this.liveEngine = new LiveConnectorEngine(this.store, this.broker, this.connectors);
     this.gate = new ActionGate(this.store, this.broker);
     this.runners = new RunnerRegistry(this.store, this.creds);
     this.nodeTransport = new InProcessNodeTransport(this.paths.filesDir);
@@ -145,6 +151,16 @@ export class NeevDaemon {
       broker: this.broker,
       nodeTransport: this.nodeTransport,
       connectors: this.connectors,
+    });
+    const mcpStdioPath = resolve(dirname(fileURLToPath(import.meta.url)), "mcp/neev-mcp-stdio.ts");
+    this.mcp = new NeevMcpGateway({
+      tools: this.tools,
+      connectors: this.connectors,
+      liveEngine: this.liveEngine,
+      store: this.store,
+      broker: this.broker,
+      stdioScriptPath: mcpStdioPath,
+      getBaseUrl: () => this.listenUrl,
     });
     this.jobs = new JobManager({
       store: this.store,
@@ -176,6 +192,7 @@ export class NeevDaemon {
     return {
       PATH: `${this.binDir}${delimiter}${process.env.PATH ?? ""}`,
       NEEV_API_URL: this.listenUrl,
+      NEEV_MCP_URL: `${this.listenUrl}/mcp`,
       NEEV_ORIGIN: origin,
       ...(turnId ? { NEEV_TURN_ID: turnId } : {}),
       ...(jobId ? { NEEV_JOB_ID: jobId } : {}),
@@ -530,6 +547,8 @@ export class NeevDaemon {
           githubData: this.connectors.getGitHubData(),
           mailData: this.connectors.getMailData(),
           calendarData: this.connectors.getCalendarData(),
+          mcp: this.mcp.getStatusSnapshot(),
+          liveEvents: this.store.listConnectorEvents(30),
         });
         return;
       }
@@ -954,6 +973,8 @@ export class NeevDaemon {
           githubData: this.connectors.getGitHubData(),
           mailData: this.connectors.getMailData(),
           calendarData: this.connectors.getCalendarData(),
+          mcp: this.mcp.getStatusSnapshot(),
+          liveEvents: this.store.listConnectorEvents(30),
         });
         return;
       }
@@ -1162,6 +1183,104 @@ export class NeevDaemon {
         return;
       }
 
+      // ─── MCP Server v2 (Streamable HTTP + Live SSE Subscriptions) ───
+      if (p === "/mcp" && method === "GET") {
+        const subParam = url.searchParams.get("subscribe") ?? "";
+        const uris = subParam ? subParam.split(",").map((s) => s.trim()).filter(Boolean) : [];
+        this.mcp.attachSseSession(res, uris);
+        return;
+      }
+
+      if (p === "/mcp" && method === "POST") {
+        const rawBody = await readJsonBody(req);
+        const originHdr = req.headers["x-neev-origin"] === "autonomous" ? "autonomous" : "interactive";
+        const turnIdHdr = typeof req.headers["x-neev-turn-id"] === "string" ? req.headers["x-neev-turn-id"] : null;
+        if (Array.isArray(rawBody)) {
+          const out = (
+            await Promise.all(
+              (rawBody as JsonRpcRequest[]).map((r) =>
+                this.mcp.handleJsonRpc(r, { origin: originHdr, turnId: turnIdHdr }),
+              ),
+            )
+          ).filter(Boolean);
+          sendJson(res, 200, out);
+          return;
+        }
+        const reply = await this.mcp.handleJsonRpc(rawBody as unknown as JsonRpcRequest, {
+          origin: originHdr,
+          turnId: turnIdHdr,
+        });
+        if (!reply) {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        sendJson(res, 200, reply);
+        return;
+      }
+
+      if (p === "/api/mcp/status" && method === "GET") {
+        sendJson(res, 200, {
+          mcp: this.mcp.getStatusSnapshot(),
+          liveEvents: this.store.listConnectorEvents(40),
+        });
+        return;
+      }
+
+      const mcpPackMatch = /^\/api\/mcp\/packs\/([^/]+)$/.exec(p);
+      if (mcpPackMatch && method === "POST") {
+        const packId = decodeURIComponent(mcpPackMatch[1]!) as ConnectorPackId;
+        const body = await readJsonBody(req);
+        const enabled = body.enabled !== false;
+        this.connectors.setPackEnabled(packId, enabled);
+        sendJson(res, 200, { ok: true, mcp: this.mcp.getStatusSnapshot() });
+        return;
+      }
+
+      if (p === "/api/mcp/poll" && method === "POST") {
+        const out = await this.liveEngine.pollOnce();
+        sendJson(res, 200, {
+          ok: true,
+          checked: out.checked,
+          emittedCount: out.emitted.length,
+          emitted: out.emitted,
+          mcp: this.mcp.getStatusSnapshot(),
+          liveEvents: this.store.listConnectorEvents(40),
+        });
+        return;
+      }
+
+      if (p === "/api/mcp/resource" && method === "GET") {
+        const uri = url.searchParams.get("uri") ?? "";
+        if (!uri) {
+          sendJson(res, 400, { error: "uri query param required" });
+          return;
+        }
+        const content = await this.mcp.readResource(uri);
+        sendJson(res, 200, { ok: true, content });
+        return;
+      }
+
+      if (p === "/api/connectors/google/expand-scopes" && method === "POST") {
+        const body = await readJsonBody(req);
+        const services = Array.isArray(body.services) ? body.services.map(String).filter(Boolean) : undefined;
+        const out = await this.connectors.triggerExpandedGoogleLogin(services);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      const webhookMatch = /^\/api\/webhooks\/(github|google)$/.exec(p);
+      if (webhookMatch && method === "POST") {
+        const source = webhookMatch[1] as "github" | "google";
+        const body = await readJsonBody(req);
+        const eventHdr = String(
+          req.headers["x-github-event"] ?? req.headers["x-goog-resource-state"] ?? body.event ?? "push",
+        );
+        const ev = await this.liveEngine.ingestWebhook(source, eventHdr, body);
+        sendJson(res, 202, { ok: true, event: ev });
+        return;
+      }
+
       if (!p.startsWith("/api/") && this.serveStatic(res, p)) {
         return;
       }
@@ -1198,6 +1317,7 @@ export class NeevDaemon {
           }
         }
       });
+      this.liveEngine.start(45_000);
       this.connectorPollTimer = setInterval(() => {
         if (this.stopping) return;
         for (const c of this.connectors.lastStatuses) {
@@ -1215,6 +1335,9 @@ export class NeevDaemon {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.liveEngine.stop();
+    this.connectors.close();
+    this.mcp.close();
     if (this.connectorPollTimer) {
       clearInterval(this.connectorPollTimer);
       this.connectorPollTimer = null;

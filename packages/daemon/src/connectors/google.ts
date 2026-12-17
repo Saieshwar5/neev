@@ -52,7 +52,7 @@ export function resolveGwsBinary(): string | null {
   return null;
 }
 
-function parseJsonFromGws(stdout: string): unknown {
+export function parseJsonFromGws(stdout: string): unknown {
   const start = stdout.indexOf("{");
   const arrStart = stdout.indexOf("[");
   const idx =

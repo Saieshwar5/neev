@@ -1,88 +1,105 @@
 /**
- * Local JSON-RPC 2.0 MCP Stdio Server for Neev Tools & Memory.
+ * Neev Local MCP Server v2 — Stdio Bridge with Live Resource Push Notifications.
  *
- * Any MCP-capable runner (`claude`, `agy`, `codex`, Cursor, etc.) can connect to
- * this stdio server and call the exact same gated, undo-backed tools in `neevd`.
+ * Any MCP-capable runner or IDE (`claude`, `agy`, `codex`, Cursor, Claude Desktop)
+ * can spawn this stdio server to:
+ *   - Call ALL gated, undo-backed Google Suite, GitHub & Neev core tools
+ *   - Read live `neev://...` resources (Gmail, Calendar, Drive, Tasks, GitHub, Live Events)
+ *   - Subscribe (`resources/subscribe`) and receive real-time JSON-RPC
+ *     `notifications/resources/updated` & `notifications/tools/list_changed` on stdout!
  */
 import readline from "node:readline";
 
-const BASE_URL = process.env.NEEV_API_URL || "http://127.0.0.1:4747";
+const BASE_URL = (process.env.NEEV_API_URL || "http://127.0.0.1:4747").replace(/\/+$/, "");
+const subscribedUris = new Set<string>();
+let sseConnected = false;
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
-async function handleRequest(req: { id?: unknown; method: string; params?: Record<string, unknown> }): Promise<void> {
-  const id = req.id;
+async function startLiveNotificationBridge(): Promise<void> {
+  if (sseConnected) return;
+  sseConnected = true;
   try {
-    if (req.method === "initialize") {
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "neev-local-mcp", version: "0.1.0" },
-        },
-      });
+    const res = await fetch(`${BASE_URL}/mcp`, {
+      headers: { Accept: "text/event-stream" },
+    });
+    if (!res.ok || !res.body) {
+      sseConnected = false;
       return;
     }
-
-    if (req.method === "notifications/initialized") return;
-
-    if (req.method === "tools/list") {
-      const res = await fetch(`${BASE_URL}/api/tools`);
-      const body = (await res.json()) as {
-        tools: { name: string; description: string; jsonSchema: Record<string, unknown> }[];
-      };
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          tools: body.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            inputSchema: t.jsonSchema,
-          })),
-        },
-      });
-      return;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        let eventName = "message";
+        let dataLine = "";
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) eventName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+        }
+        if (eventName !== "message" || !dataLine) continue;
+        try {
+          const msg = JSON.parse(dataLine) as { method?: string; params?: { uri?: string } };
+          if (msg.method === "notifications/resources/updated") {
+            const uri = msg.params?.uri;
+            if (uri && (subscribedUris.size === 0 || subscribedUris.has(uri))) {
+              send(msg as Record<string, unknown>);
+            }
+          } else if (msg.method === "notifications/tools/list_changed") {
+            send(msg as Record<string, unknown>);
+          }
+        } catch {
+          // ignore non-json SSE comment
+        }
+      }
     }
+  } catch {
+    // reconnect lazily on next subscription
+  } finally {
+    sseConnected = false;
+  }
+}
 
-    if (req.method === "tools/call") {
-      const name = String(req.params?.name ?? "");
-      const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
-      const res = await fetch(`${BASE_URL}/api/tools/invoke`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          args,
-          origin: process.env.NEEV_ORIGIN || "interactive",
-          turnId: process.env.NEEV_TURN_ID || null,
-          waitForApproval: true,
-        }),
-      });
-      const out = (await res.json()) as { ok?: boolean };
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
-          isError: !out.ok,
-        },
-      });
-      return;
-    }
+async function handleRequest(req: { id?: unknown; method: string; params?: Record<string, unknown> }): Promise<void> {
+  if (req.method === "resources/subscribe") {
+    const uri = String(req.params?.uri ?? "");
+    if (uri) subscribedUris.add(uri);
+    void startLiveNotificationBridge();
+  } else if (req.method === "resources/unsubscribe") {
+    const uri = String(req.params?.uri ?? "");
+    if (uri) subscribedUris.delete(uri);
+  } else if (req.method === "initialize") {
+    void startLiveNotificationBridge();
+  }
 
-    if (id !== undefined) {
-      send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${req.method}` } });
+  try {
+    const res = await fetch(`${BASE_URL}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Neev-Origin": process.env.NEEV_ORIGIN || "interactive",
+        ...(process.env.NEEV_TURN_ID ? { "X-Neev-Turn-Id": process.env.NEEV_TURN_ID } : {}),
+      },
+      body: JSON.stringify(req),
+    });
+    if (res.status === 204) return;
+    const body = (await res.json()) as Record<string, unknown> | null;
+    if (body && req.id !== undefined) {
+      send(body);
     }
   } catch (err) {
-    if (id !== undefined) {
+    if (req.id !== undefined) {
       send({
         jsonrpc: "2.0",
-        id,
+        id: req.id,
         error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
       });
     }

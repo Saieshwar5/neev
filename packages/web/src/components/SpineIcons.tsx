@@ -107,3 +107,14 @@ export function GitIcon() {
     </svg>
   );
 }
+
+export function McpIcon() {
+  return (
+    <svg {...baseProps}>
+      <circle cx="5" cy="10" r="2.2" />
+      <circle cx="15" cy="5" r="2.2" />
+      <circle cx="15" cy="15" r="2.2" />
+      <path d="M7 9l6-3M7 11l6 3" />
+    </svg>
+  );
+}

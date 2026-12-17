@@ -9,6 +9,7 @@ import type { ServerNotice } from "@neev/core";
 
 export class EventBroker {
   private clients = new Set<ServerResponse>();
+  private listeners = new Set<(notice: ServerNotice) => void>();
   private heartbeat: ReturnType<typeof setInterval>;
 
   constructor() {
@@ -46,6 +47,13 @@ export class EventBroker {
     }
   }
 
+  onNotice(listener: (notice: ServerNotice) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
   publish(notice: ServerNotice): void {
     const payload = `data: ${JSON.stringify(notice)}\n\n`;
     for (const res of this.clients) {
@@ -53,6 +61,13 @@ export class EventBroker {
         res.write(payload);
       } catch {
         this.clients.delete(res);
+      }
+    }
+    for (const fn of this.listeners) {
+      try {
+        fn(notice);
+      } catch {
+        // isolate listener errors
       }
     }
   }
@@ -71,5 +86,6 @@ export class EventBroker {
       }
     }
     this.clients.clear();
+    this.listeners.clear();
   }
 }

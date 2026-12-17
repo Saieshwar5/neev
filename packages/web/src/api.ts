@@ -6,14 +6,17 @@ import type {
   AsyncJob,
   CalendarData,
   ConnectorId,
+  ConnectorPackId,
   ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
   GitHubData,
   KnowHowEntry,
+  LiveConnectorEvent,
   MailData,
   MailDetail,
   MailFolder,
+  McpStatusSnapshot,
   MemoryFact,
   MemoryPermanence,
   NeevConfig,
@@ -64,6 +67,8 @@ export interface BootstrapPayload {
   githubData: GitHubData;
   mailData: MailData;
   calendarData: CalendarData;
+  mcp: McpStatusSnapshot;
+  liveEvents: LiveConnectorEvent[];
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -245,6 +250,30 @@ export const api = {
     req<{ ok: boolean }>(
       `/api/connectors/calendar/event/${encodeURIComponent(eventId)}?calendarId=${encodeURIComponent(calendarId)}`,
       { method: "DELETE" },
+    ),
+
+  // Stage 3A-MCP: Unified MCP Server v2 + Live Connector Engine
+  toggleMcpPack: (packId: ConnectorPackId, enabled: boolean) =>
+    req<{ ok: boolean; mcp: McpStatusSnapshot }>(`/api/mcp/packs/${encodeURIComponent(packId)}`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  pollLiveConnectors: () =>
+    req<{
+      ok: boolean;
+      checked: string[];
+      emittedCount: number;
+      mcp: McpStatusSnapshot;
+      liveEvents: LiveConnectorEvent[];
+    }>("/api/mcp/poll", { method: "POST" }),
+  readMcpResource: (uri: string) =>
+    req<{ ok: boolean; content: { uri: string; mimeType: string; text: string } }>(
+      `/api/mcp/resource?uri=${encodeURIComponent(uri)}`,
+    ),
+  expandGoogleScopes: (services?: string[]) =>
+    req<{ started: boolean; authUrl?: string; message: string; command?: string }>(
+      "/api/connectors/google/expand-scopes",
+      { method: "POST", body: JSON.stringify({ services }) },
     ),
 };
 

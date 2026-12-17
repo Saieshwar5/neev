@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { LiveConnectorEvent } from "./connectors.ts";
 
 export const RunnerIdSchema = z.enum(["agy", "codex", "claude", "pi", "replay"]);
 export type RunnerId = z.infer<typeof RunnerIdSchema>;
@@ -269,7 +270,9 @@ export type ServerNotice =
   | { type: "deliverables_changed" }
   | { type: "jobs_changed"; jobId?: string }
   | { type: "memory_changed" }
-  | { type: "connectors_changed"; connectorId?: string };
+  | { type: "connectors_changed"; connectorId?: string }
+  | { type: "connector_event"; event: LiveConnectorEvent }
+  | { type: "mcp_changed" };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";

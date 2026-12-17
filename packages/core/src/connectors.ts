@@ -165,3 +165,97 @@ export interface CalendarData {
   rangeEnd?: string;
   syncedAt: number | null;
 }
+
+export type ConnectorPackId =
+  | "google-mail"
+  | "google-calendar"
+  | "google-drive"
+  | "google-docs"
+  | "google-tasks-people"
+  | "github";
+
+export interface DriveFileItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  modifiedTime: string;
+  webViewLink: string;
+  sizeBytes?: number;
+  owners?: string[];
+}
+
+export interface GoogleTaskItem {
+  id: string;
+  listId: string;
+  listTitle: string;
+  title: string;
+  notes?: string;
+  status: string;
+  due?: string | null;
+  updated?: string;
+}
+
+export interface GoogleContactItem {
+  resourceName: string;
+  name: string;
+  email: string;
+  phone?: string;
+  organization?: string;
+}
+
+export interface GitHubWorkflowRun {
+  id: number;
+  repo: string;
+  name: string;
+  branch: string;
+  status: string;
+  conclusion: string | null;
+  url: string;
+  updatedAt: string;
+}
+
+export interface LiveConnectorEvent {
+  id: string;
+  source: "gmail" | "calendar" | "drive" | "github" | "tasks" | "system";
+  kind: string;
+  resourceUri: string;
+  title: string;
+  summary: string;
+  payload?: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface McpResourceDescriptor {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+  liveSupported: boolean;
+}
+
+export interface McpPackSummary {
+  id: ConnectorPackId;
+  label: string;
+  provider: "google" | "github";
+  products: string[];
+  enabled: boolean;
+  connected: boolean;
+  scopeGranted: boolean;
+  liveMode: string;
+  toolCount: number;
+  lastPolledAt: number | null;
+  note?: string;
+}
+
+export interface McpStatusSnapshot {
+  httpEndpoint: string;
+  stdioCommand: string;
+  stdioArgs: string[];
+  googleScopes: string[];
+  googleWorkspaceOrgDetected: boolean;
+  packs: McpPackSummary[];
+  resources: McpResourceDescriptor[];
+  liveEngineRunning: boolean;
+  liveEventsCount: number;
+  activeHttpSubscribers: number;
+}

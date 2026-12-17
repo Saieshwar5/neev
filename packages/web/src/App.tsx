@@ -6,7 +6,7 @@ import { LeftShutter } from "./components/LeftShutter.tsx";
 import { LeftWing } from "./components/LeftWing.tsx";
 import { RightShutter, type LayoutMode } from "./components/RightShutter.tsx";
 import { RightWing, type RightAppId } from "./components/RightWing.tsx";
-import { AppsIcon, CalIcon, CliIcon, GitIcon, HomeIcon, MailIcon, MaxLeftIcon, MaxRightIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
+import { AppsIcon, CalIcon, CliIcon, GitIcon, HomeIcon, MailIcon, MaxLeftIcon, MaxRightIcon, McpIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
 
 export function App() {
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -112,6 +112,15 @@ export function App() {
             activeTurn: { ...prev.activeTurn, steersQueued: prev.activeTurn.steersQueued + 1 },
           };
         });
+      } else if (notice.type === "connector_event") {
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                liveEvents: [notice.event, ...prev.liveEvents.filter((e) => e.id !== notice.event.id)].slice(0, 40),
+              }
+            : prev,
+        );
       } else if (
         notice.type === "turn_finished" ||
         notice.type === "timeline_changed" ||
@@ -124,7 +133,8 @@ export function App() {
         notice.type === "deliverables_changed" ||
         notice.type === "jobs_changed" ||
         notice.type === "memory_changed" ||
-        notice.type === "connectors_changed"
+        notice.type === "connectors_changed" ||
+        notice.type === "mcp_changed"
       ) {
         void reload();
       }
@@ -215,6 +225,7 @@ export function App() {
     { id: "mail", icon: <MailIcon />, label: "MAIL" },
     { id: "calendar", icon: <CalIcon />, label: "CAL" },
     { id: "github", icon: <GitIcon />, label: "GIT" },
+    { id: "mcp", icon: <McpIcon />, label: "MCP" },
     { id: "runners", icon: <CliIcon />, label: "CLI" },
     { id: "browser", icon: <WebIcon />, label: "WEB" },
     { id: "apps", icon: <AppsIcon />, label: "APPS" },
@@ -451,6 +462,8 @@ export function App() {
           githubData={data.githubData}
           mailData={data.mailData}
           calendarData={data.calendarData}
+          mcp={data.mcp}
+          liveEvents={data.liveEvents}
           spend={data.spend}
           node={data.node}
           neevHome={data.neevHome}

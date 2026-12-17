@@ -10,6 +10,7 @@ import {
   type DeliverableItem,
   type EventOrigin,
   type EventRole,
+  type LiveConnectorEvent,
   type MemoryFact,
   type MemoryPermanence,
   type RunnerId,
@@ -258,6 +259,19 @@ export class NeevStore {
         undone INTEGER NOT NULL DEFAULT 0,
         notes TEXT NOT NULL DEFAULT ''
       );
+
+      CREATE TABLE IF NOT EXISTS connector_events (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        resource_uri TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        payload_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_connector_events_created ON connector_events(created_at DESC);
     `);
   }
 
@@ -1036,5 +1050,49 @@ export class NeevStore {
     const info = this.db.prepare("DELETE FROM memories WHERE sleep_run_id = ?").run(sleepRunId);
     this.db.prepare("UPDATE sleep_runs SET undone = 1 WHERE id = ?").run(sleepRunId);
     return Number(info.changes ?? 0);
+  }
+
+  appendConnectorEvent(input: Omit<LiveConnectorEvent, "id" | "createdAt"> & { createdAt?: number }): LiveConnectorEvent {
+    const id = `cev_${randomBytes(5).toString("hex")}`;
+    const createdAt = input.createdAt ?? Date.now();
+    this.db
+      .prepare(
+        "INSERT INTO connector_events (id, source, kind, resource_uri, title, summary, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        id,
+        input.source,
+        input.kind,
+        input.resourceUri,
+        input.title,
+        input.summary,
+        input.payload ? JSON.stringify(input.payload) : null,
+        createdAt,
+      );
+    // Keep table compact (latest 500 live events)
+    this.db
+      .prepare("DELETE FROM connector_events WHERE id NOT IN (SELECT id FROM connector_events ORDER BY created_at DESC LIMIT 500)")
+      .run();
+    return { id, ...input, createdAt };
+  }
+
+  listConnectorEvents(limit = 50, source?: string): LiveConnectorEvent[] {
+    const rows = source
+      ? (this.db
+          .prepare("SELECT * FROM connector_events WHERE source = ? ORDER BY created_at DESC LIMIT ?")
+          .all(source, limit) as Record<string, unknown>[])
+      : (this.db
+          .prepare("SELECT * FROM connector_events ORDER BY created_at DESC LIMIT ?")
+          .all(limit) as Record<string, unknown>[]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      source: String(r.source) as LiveConnectorEvent["source"],
+      kind: String(r.kind),
+      resourceUri: String(r.resource_uri),
+      title: String(r.title),
+      summary: String(r.summary),
+      payload: r.payload_json ? (JSON.parse(String(r.payload_json)) as Record<string, unknown>) : undefined,
+      createdAt: Number(r.created_at),
+    }));
   }
 }

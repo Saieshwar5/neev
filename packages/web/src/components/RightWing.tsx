@@ -7,7 +7,9 @@ import type {
   DailySpendSummary,
   DeliverableItem,
   GitHubData,
+  LiveConnectorEvent,
   MailData,
+  McpStatusSnapshot,
   NeevConfig,
   NodeDescriptor,
   RunnerHealth,
@@ -20,9 +22,10 @@ import { api } from "../api.ts";
 import { CalendarApp } from "./apps/CalendarApp.tsx";
 import { GitHubApp } from "./apps/GitHubApp.tsx";
 import { MailApp } from "./apps/MailApp.tsx";
+import { McpHubApp } from "./apps/McpHubApp.tsx";
 import type { LayoutMode } from "./RightShutter.tsx";
 
-export type RightAppId = "home" | "mail" | "calendar" | "github" | "runners" | "browser" | "apps";
+export type RightAppId = "home" | "mail" | "calendar" | "github" | "mcp" | "runners" | "browser" | "apps";
 
 interface Props {
   activeApp: RightAppId;
@@ -38,6 +41,8 @@ interface Props {
   githubData: GitHubData;
   mailData: MailData;
   calendarData: CalendarData;
+  mcp: McpStatusSnapshot;
+  liveEvents: LiveConnectorEvent[];
   spend: DailySpendSummary;
   node: NodeDescriptor;
   neevHome: string;
@@ -101,6 +106,18 @@ export function RightWing(props: Props) {
       <CalendarApp
         status={props.connectors.find((c) => c.id === "calendar")}
         data={props.calendarData}
+        onDraftToChat={props.onDraftToChat}
+        onRefresh={props.onRefresh}
+      />
+    );
+  }
+
+  if (props.activeApp === "mcp") {
+    return (
+      <McpHubApp
+        mcp={props.mcp}
+        liveEvents={props.liveEvents}
+        toolCount={props.toolCount}
         onDraftToChat={props.onDraftToChat}
         onRefresh={props.onRefresh}
       />
