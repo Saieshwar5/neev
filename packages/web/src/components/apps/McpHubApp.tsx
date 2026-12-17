@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import type {
   ConnectorPackId,
   LiveConnectorEvent,
+  McpRegistryEntry,
   McpStatusSnapshot,
   UpstreamMcpAuthSource,
   UpstreamMcpPolicy,
@@ -32,9 +33,17 @@ export function McpHubApp(props: Props) {
   const [polling, setPolling] = useState(false);
   const [expandingAuth, setExpandingAuth] = useState(false);
   const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [authLabel, setAuthLabel] = useState<string>("Sign-In");
   const [notice, setNotice] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedToolsId, setExpandedToolsId] = useState<string | null>(null);
+  const [tokenInputForId, setTokenInputForId] = useState<string | null>(null);
+  const [tokenDraft, setTokenDraft] = useState("");
+
+  // Live Free Official MCP Registry search
+  const [registryQuery, setRegistryQuery] = useState("");
+  const [registryResults, setRegistryResults] = useState<McpRegistryEntry[]>([]);
+  const [searchingRegistry, setSearchingRegistry] = useState(false);
 
   // Custom Upstream MCP form
   const [customOpen, setCustomOpen] = useState(false);
@@ -43,7 +52,7 @@ export function McpHubApp(props: Props) {
   const [customUrl, setCustomUrl] = useState("");
   const [customCmd, setCustomCmd] = useState("");
   const [customArgs, setCustomArgs] = useState("");
-  const [customAuth, setCustomAuth] = useState<UpstreamMcpAuthSource>("vault");
+  const [customAuth, setCustomAuth] = useState<UpstreamMcpAuthSource>("mcp-oauth");
   const [customVaultKey, setCustomVaultKey] = useState("");
   const [customPolicy, setCustomPolicy] = useState<UpstreamMcpPolicy>("gated");
 
@@ -60,6 +69,7 @@ export function McpHubApp(props: Props) {
 
   async function handleExpandGoogle() {
     setExpandingAuth(true);
+    setAuthLabel("Google");
     setNotice("Starting expanded Google OAuth (Drive, Docs, Sheets, Slides, Tasks, Contacts, Forms, Meet, Gmail, Calendar)…");
     try {
       const res = await api.expandGoogleScopes();
@@ -72,6 +82,67 @@ export function McpHubApp(props: Props) {
       setNotice(e instanceof Error ? e.message : String(e));
     } finally {
       setExpandingAuth(false);
+    }
+  }
+
+  async function triggerMcpOAuth(serverId: string, serverName: string) {
+    setBusyId(serverId);
+    setAuthLabel(serverName);
+    setNotice(`Discovering OAuth 2.1 endpoints for ${serverName}…`);
+    try {
+      const res = await api.startUpstreamOAuth(serverId);
+      setNotice(res.message);
+      setAuthUrl(res.authUrl);
+      window.open(res.authUrl, "_blank", "noopener,noreferrer");
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
+      setTokenInputForId(serverId);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleSearchRegistry(e?: React.FormEvent) {
+    e?.preventDefault();
+    setSearchingRegistry(true);
+    setNotice(null);
+    try {
+      const res = await api.searchMcpRegistry(registryQuery.trim(), 18);
+      setRegistryResults(res.entries);
+      if (res.entries.length === 0) {
+        setNotice(`No remote HTTP MCP servers found in the Official MCP Registry for "${registryQuery}".`);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSearchingRegistry(false);
+    }
+  }
+
+  async function handleConnectRegistryEntry(entry: McpRegistryEntry) {
+    setBusyId(entry.id);
+    setNotice(null);
+    try {
+      const res = await api.addUpstreamMcp({
+        id: entry.id,
+        name: entry.title,
+        transport: "http",
+        url: entry.remoteUrl,
+        authSource: "mcp-oauth",
+        policy: "gated",
+      });
+      if (res.server.connected) {
+        setNotice(`Connected ${res.server.name} (${res.server.toolCount} tools behind Neev ActionGate).`);
+      } else if (res.server.needsAuth) {
+        await triggerMcpOAuth(res.server.id, res.server.name);
+      } else {
+        setNotice(`${res.server.name} added: ${res.server.error ?? "check status"}`);
+      }
+      props.onRefresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
     }
   }
 
@@ -100,6 +171,10 @@ export function McpHubApp(props: Props) {
         setNotice(
           `Connected ${res.server.name} (${res.server.toolCount} tools discovered in ${res.server.latencyMs ?? 0}ms · ${res.server.gatedToolCount} gated by ActionGate).`,
         );
+      } else if (res.server.needsAuth && res.server.oauthSupported) {
+        props.onRefresh();
+        await triggerMcpOAuth(res.server.id, res.server.name);
+        return;
       } else {
         setNotice(`${res.server.name} added, but connection reported: ${res.server.error ?? "check auth/network"}`);
       }
@@ -264,7 +339,7 @@ export function McpHubApp(props: Props) {
                 className="neev-btn neev-btn-accent"
                 style={{ textDecoration: "none" }}
               >
-                Open Google Sign-In Page ↗
+                Open {authLabel} Sign-In Page ↗
               </a>
               <button type="button" className="neev-btn" onClick={() => copySnippet("oauth", authUrl)}>
                 {copiedId === "oauth" ? "Copied ✓" : "Copy OAuth Link"}
@@ -355,10 +430,11 @@ export function McpHubApp(props: Props) {
                   value={customAuth}
                   onChange={(e) => setCustomAuth(e.target.value as UpstreamMcpAuthSource)}
                 >
-                  <option value="none">No Auth</option>
+                  <option value="mcp-oauth">Browser OAuth 2.1 (Auto)</option>
+                  <option value="none">No Auth (Public/Local)</option>
                   <option value="gh-token">GitHub Keyring (gh)</option>
                   <option value="google-token">Google OAuth (gws)</option>
-                  <option value="vault">Neev Vault Token</option>
+                  <option value="vault">Neev Vault API Key</option>
                 </select>
                 {customAuth === "vault" ? (
                   <input
@@ -403,9 +479,9 @@ export function McpHubApp(props: Props) {
                   <div
                     key={srv.id}
                     className="neev-card-quiet"
-                    style={{ padding: "12px 14px", opacity: srv.enabled ? 1 : 0.6 }}
+                    style={{ padding: "12px 14px", opacity: srv.enabled ? 1 : 0.6, display: "flex", flexDirection: "column", gap: 8 }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <StatusDot tone={srv.connected ? "emerald" : "crimson"} />
@@ -423,61 +499,119 @@ export function McpHubApp(props: Props) {
                         <div className="tabular" style={{ fontSize: 11, color: "var(--ink-secondary)", marginTop: 4 }}>
                           {srv.connected
                             ? `${srv.toolCount} tools (${srv.readOnlyToolCount} read · ${srv.gatedToolCount} Action-Gated) · ${srv.latencyMs ?? 0}ms`
-                            : `Disconnected: ${srv.error ?? "click Sync to retry"}`}
+                            : `Disconnected: ${srv.error ?? "click Sign in to authorize"}`}
                         </div>
                       </div>
+                      <button
+                        className="micro-action-btn"
+                        style={{ color: "var(--danger-crimson)", flexShrink: 0 }}
+                        onClick={async () => {
+                          await api.removeUpstreamMcp(srv.id);
+                          props.onRefresh();
+                        }}
+                        title="Remove server"
+                      >
+                        ✕
+                      </button>
+                    </div>
 
-                      <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap", flexShrink: 0 }}>
-                        <select
-                          className="neev-select"
-                          style={{ padding: "3px 6px", fontSize: 11, width: "auto" }}
-                          value={srv.policy}
-                          onChange={async (e) => {
-                            await api.updateUpstreamMcp(srv.id, { policy: e.target.value as UpstreamMcpPolicy });
-                            props.onRefresh();
-                          }}
-                          title="Firewall Policy"
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                      {!srv.connected && srv.transport === "http" && (
+                        <button
+                          className="neev-btn neev-btn-accent"
+                          style={{ padding: "3px 10px", fontSize: 11 }}
+                          disabled={busyId === srv.id}
+                          onClick={() => triggerMcpOAuth(srv.id, srv.name)}
                         >
-                          <option value="gated">Action-Gated</option>
-                          <option value="readonly">Read-Only</option>
-                          <option value="trusted">Trusted</option>
-                        </select>
+                          {busyId === srv.id ? "Opening…" : `Sign in with ${srv.name.split(" ")[0]} ↗`}
+                        </button>
+                      )}
+                      {!srv.connected && srv.transport === "http" && (
                         <button
                           className="micro-action-btn"
                           style={{ border: "1px solid var(--border-subtle)" }}
-                          disabled={busyId === srv.id}
-                          onClick={async () => {
-                            setBusyId(srv.id);
-                            await api.syncUpstreamMcp(srv.id);
-                            setBusyId(null);
-                            props.onRefresh();
+                          onClick={() => {
+                            setTokenInputForId(tokenInputForId === srv.id ? null : srv.id);
+                            setTokenDraft("");
                           }}
                         >
-                          {busyId === srv.id ? "Syncing…" : "Sync"}
+                          Paste Key
                         </button>
-                        <button
-                          className={`neev-btn ${srv.enabled ? "neev-btn-accent" : ""}`}
-                          style={{ padding: "3px 8px", fontSize: 11 }}
-                          onClick={async () => {
-                            await api.updateUpstreamMcp(srv.id, { enabled: !srv.enabled });
-                            props.onRefresh();
-                          }}
-                        >
-                          {srv.enabled ? "ON" : "OFF"}
-                        </button>
-                        <button
-                          className="micro-action-btn"
-                          style={{ color: "var(--danger-crimson)" }}
-                          onClick={async () => {
-                            await api.removeUpstreamMcp(srv.id);
-                            props.onRefresh();
-                          }}
-                          title="Remove server"
-                        >
-                          ✕
-                        </button>
-                      </div>
+                      )}
+                      <select
+                        className="neev-select"
+                        style={{ padding: "3px 6px", fontSize: 11, width: "auto" }}
+                        value={srv.policy}
+                        onChange={async (e) => {
+                          await api.updateUpstreamMcp(srv.id, { policy: e.target.value as UpstreamMcpPolicy });
+                          props.onRefresh();
+                        }}
+                        title="Firewall Policy"
+                      >
+                        <option value="gated">Action-Gated</option>
+                        <option value="readonly">Read-Only</option>
+                        <option value="trusted">Trusted</option>
+                      </select>
+                      <button
+                        className="micro-action-btn"
+                        style={{ border: "1px solid var(--border-subtle)" }}
+                        disabled={busyId === srv.id}
+                        onClick={async () => {
+                          setBusyId(srv.id);
+                          await api.syncUpstreamMcp(srv.id);
+                          setBusyId(null);
+                          props.onRefresh();
+                        }}
+                      >
+                        {busyId === srv.id ? "Syncing…" : "Sync"}
+                      </button>
+                      <button
+                        className={`neev-btn ${srv.enabled ? "neev-btn-accent" : ""}`}
+                        style={{ padding: "3px 8px", fontSize: 11 }}
+                        onClick={async () => {
+                          await api.updateUpstreamMcp(srv.id, { enabled: !srv.enabled });
+                          props.onRefresh();
+                        }}
+                      >
+                        {srv.enabled ? "ON" : "OFF"}
+                      </button>
                     </div>
+
+                    {tokenInputForId === srv.id && (
+                      <form
+                        style={{ display: "flex", gap: 6, marginTop: 8 }}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!tokenDraft.trim()) return;
+                          setBusyId(srv.id);
+                          try {
+                            const out = await api.saveUpstreamToken(srv.id, tokenDraft.trim());
+                            setTokenInputForId(null);
+                            setTokenDraft("");
+                            setNotice(
+                              out.server.connected
+                                ? `Saved API key in Vault & connected ${out.server.name} (${out.server.toolCount} tools).`
+                                : `Saved key, but ${out.server.name} reported: ${out.server.error ?? "check token"}`,
+                            );
+                            props.onRefresh();
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
+                      >
+                        <input
+                          className="neev-input"
+                          type="password"
+                          style={{ padding: "4px 8px", fontSize: 12 }}
+                          placeholder={`Paste Bearer API key for ${srv.name} (stored 0600 in Vault)…`}
+                          value={tokenDraft}
+                          onChange={(e) => setTokenDraft(e.target.value)}
+                        />
+                        <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "4px 10px", fontSize: 11.5 }}>
+                          Save &amp; Connect
+                        </button>
+                      </form>
+                    )}
 
                     {srv.tools.length > 0 && (
                       <div style={{ marginTop: 8 }}>
@@ -540,6 +674,63 @@ export function McpHubApp(props: Props) {
               })}
             </div>
           )}
+
+          {/* FREE OPEN-SOURCE MCP REGISTRY LIVE SEARCH (1,000+ CONNECTORS) */}
+          <div className="neev-card-quiet" style={{ padding: "12px 14px" }}>
+            <SectionLabel>Free Open-Source Connector Store (Official MCP Registry · registry.modelcontextprotocol.io)</SectionLabel>
+            <form style={{ display: "flex", gap: 6, marginTop: 6 }} onSubmit={handleSearchRegistry}>
+              <input
+                className="neev-input"
+                style={{ padding: "6px 10px", fontSize: 12.5 }}
+                placeholder="Search 1,000+ free official MCP connectors (e.g., slack, hubspot, shopify, cloudflare, aws)…"
+                value={registryQuery}
+                onChange={(e) => setRegistryQuery(e.target.value)}
+              />
+              <button type="submit" className="neev-btn neev-btn-accent" disabled={searchingRegistry} style={{ flexShrink: 0 }}>
+                {searchingRegistry ? "Searching…" : "Search Registry"}
+              </button>
+            </form>
+            {registryResults.length > 0 && (
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 8, marginTop: 10 }}>
+                {registryResults.map((entry) => (
+                  <div
+                    key={entry.name}
+                    style={{
+                      padding: "9px 11px",
+                      borderRadius: 6,
+                      border: "1px solid var(--border-subtle)",
+                      background: "var(--surface-raised)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 800, fontSize: 12.5, overflowWrap: "anywhere" }}>{entry.title}</div>
+                        <div className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)", overflowWrap: "anywhere" }}>
+                          {entry.remoteUrl}
+                        </div>
+                      </div>
+                      <button
+                        className="neev-btn neev-btn-accent"
+                        style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
+                        disabled={busyId === entry.id}
+                        onClick={() => handleConnectRegistryEntry(entry)}
+                      >
+                        {busyId === entry.id ? "…" : "+ Connect"}
+                      </button>
+                    </div>
+                    {entry.description && (
+                      <div style={{ fontSize: 11, color: "var(--ink-secondary)", lineHeight: 1.35 }}>
+                        {entry.description.slice(0, 120)}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* 1-CLICK OFFICIAL COMPANY MCP PRESETS CATALOG */}
           <div>

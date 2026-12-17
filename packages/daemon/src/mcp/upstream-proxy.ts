@@ -16,6 +16,7 @@ import {
   redactSecrets,
   type ActionKind,
   type EventOrigin,
+  type McpRegistryEntry,
   type OfficialMcpPreset,
   type UpstreamMcpAuthSource,
   type UpstreamMcpPolicy,
@@ -30,6 +31,7 @@ import type { ActionGate } from "../gate.ts";
 import { resolveWorkingBinary } from "../runners/resolve-bin.ts";
 import type { NeevStore } from "../store.ts";
 import type { ToolInvokeResult } from "../tools/registry.ts";
+import { McpOAuthManager } from "./mcp-oauth.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -90,52 +92,147 @@ export const OFFICIAL_MCP_PRESETS: OfficialMcpPreset[] = [
     docsNote: "Requires Calendar MCP enabled in your Google Cloud Console project.",
   },
   {
+    id: "notion-official",
+    name: "Notion Official MCP",
+    provider: "Notion",
+    description: "Official Notion remote MCP — search pages, databases, specs & company wikis via 1-click Sign in with Notion.",
+    transport: "http",
+    url: "https://mcp.notion.com/mcp",
+    authSource: "mcp-oauth",
+    defaultPolicy: "gated",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Notion) — zero API keys needed!",
+  },
+  {
+    id: "linear-official",
+    name: "Linear Official MCP",
+    provider: "Linear",
+    description: "Official Linear remote MCP — issues, sprints, cycles & roadmaps via 1-click Sign in with Linear.",
+    transport: "http",
+    url: "https://mcp.linear.app/mcp",
+    authSource: "mcp-oauth",
+    defaultPolicy: "gated",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Linear) — zero API keys needed!",
+  },
+  {
     id: "stripe-official",
     name: "Stripe Official MCP",
     provider: "Stripe",
     description: "Official Stripe remote MCP for customers, invoices, subscriptions & payments (every money action gated).",
     transport: "http",
     url: "https://mcp.stripe.com",
-    authSource: "vault",
-    vaultKey: "STRIPE_MCP_TOKEN",
+    authSource: "mcp-oauth",
     defaultPolicy: "gated",
-    docsNote: "Add STRIPE_MCP_TOKEN in Neev Vault (Left Shutter → Vault).",
-  },
-  {
-    id: "notion-official",
-    name: "Notion Official MCP",
-    provider: "Notion",
-    description: "Official Notion remote MCP for searching pages, databases, specs, and company wikis.",
-    transport: "http",
-    url: "https://mcp.notion.com/mcp",
-    authSource: "vault",
-    vaultKey: "NOTION_MCP_TOKEN",
-    defaultPolicy: "gated",
-    docsNote: "Add NOTION_MCP_TOKEN in Neev Vault.",
-  },
-  {
-    id: "linear-official",
-    name: "Linear Official MCP",
-    provider: "Linear",
-    description: "Official Linear remote MCP for issues, sprints, cycles, and product roadmaps.",
-    transport: "http",
-    url: "https://mcp.linear.app/mcp",
-    authSource: "vault",
-    vaultKey: "LINEAR_MCP_TOKEN",
-    defaultPolicy: "gated",
-    docsNote: "Add LINEAR_MCP_TOKEN in Neev Vault.",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Stripe) or paste API key.",
   },
   {
     id: "supabase-official",
     name: "Supabase Official MCP",
     provider: "Supabase",
-    description: "Official Supabase remote MCP for Postgres queries, migrations, edge functions, and auth.",
+    description: "Official Supabase remote MCP for Postgres queries, migrations, edge functions & auth.",
     transport: "http",
     url: "https://mcp.supabase.com/mcp",
-    authSource: "vault",
-    vaultKey: "SUPABASE_MCP_TOKEN",
+    authSource: "mcp-oauth",
     defaultPolicy: "gated",
-    docsNote: "Add SUPABASE_MCP_TOKEN in Neev Vault.",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Supabase).",
+  },
+  {
+    id: "figma-official",
+    name: "Figma Official MCP",
+    provider: "Figma",
+    description: "Official Figma remote MCP — inspect design frames, tokens, components & Dev Mode specs directly.",
+    transport: "http",
+    url: "https://mcp.figma.com/mcp",
+    authSource: "mcp-oauth",
+    defaultPolicy: "readonly",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Figma).",
+  },
+  {
+    id: "vercel-official",
+    name: "Vercel Official MCP",
+    provider: "Vercel",
+    description: "Official Vercel remote MCP — deployments, build logs, domains & project env management.",
+    transport: "http",
+    url: "https://mcp.vercel.com",
+    authSource: "mcp-oauth",
+    defaultPolicy: "gated",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Vercel).",
+  },
+  {
+    id: "cloudflare-official",
+    name: "Cloudflare Official MCP",
+    provider: "Cloudflare",
+    description: "Official Cloudflare remote MCP — Workers, D1, R2, KV, DNS & logs.",
+    transport: "http",
+    url: "https://docs.mcp.cloudflare.com/mcp",
+    authSource: "none",
+    defaultPolicy: "readonly",
+    docsNote: "Free public Cloudflare Docs MCP (or use https://observability.mcp.cloudflare.com/mcp with OAuth).",
+  },
+  {
+    id: "sentry-official",
+    name: "Sentry Official MCP",
+    provider: "Sentry",
+    description: "Official Sentry remote MCP — live crash traces, stack errors & release issues.",
+    transport: "http",
+    url: "https://mcp.sentry.dev/mcp",
+    authSource: "mcp-oauth",
+    defaultPolicy: "readonly",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Sentry).",
+  },
+  {
+    id: "atlassian-official",
+    name: "Atlassian (Jira & Confluence)",
+    provider: "Atlassian",
+    description: "Official Atlassian remote MCP — search & update Jira tickets and Confluence pages.",
+    transport: "http",
+    url: "https://mcp.atlassian.com/v1/sse",
+    authSource: "mcp-oauth",
+    defaultPolicy: "gated",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Atlassian).",
+  },
+  {
+    id: "asana-official",
+    name: "Asana Official MCP",
+    provider: "Asana",
+    description: "Official Asana remote MCP — tasks, projects, timelines & status updates.",
+    transport: "http",
+    url: "https://mcp.asana.com/sse",
+    authSource: "mcp-oauth",
+    defaultPolicy: "gated",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Asana).",
+  },
+  {
+    id: "posthog-official",
+    name: "PostHog Analytics MCP",
+    provider: "PostHog",
+    description: "Official PostHog remote MCP — funnels, product analytics, feature flags & session insights.",
+    transport: "http",
+    url: "https://mcp.posthog.com/mcp",
+    authSource: "mcp-oauth",
+    defaultPolicy: "readonly",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with PostHog).",
+  },
+  {
+    id: "intercom-official",
+    name: "Intercom Official MCP",
+    provider: "Intercom",
+    description: "Official Intercom remote MCP — customer support tickets, conversations & user profiles.",
+    transport: "http",
+    url: "https://mcp.intercom.com/mcp",
+    authSource: "mcp-oauth",
+    defaultPolicy: "gated",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with Intercom).",
+  },
+  {
+    id: "paypal-official",
+    name: "PayPal Official MCP",
+    provider: "PayPal",
+    description: "Official PayPal remote MCP — invoices, orders, disputes & transaction history (money actions gated).",
+    transport: "http",
+    url: "https://mcp.paypal.com/mcp",
+    authSource: "mcp-oauth",
+    defaultPolicy: "gated",
+    docsNote: "1-click browser OAuth 2.1 (Sign in with PayPal).",
   },
 ];
 
@@ -191,6 +288,8 @@ export function classifyUpstreamTool(raw: RawUpstreamTool): {
 
 interface RuntimeServerState {
   connected: boolean;
+  needsAuth: boolean;
+  oauthSupported: boolean;
   sessionId: string | null;
   tools: UpstreamMcpToolInfo[];
   latencyMs: number | null;
@@ -202,6 +301,7 @@ interface RuntimeServerState {
 }
 
 export class UpstreamMcpProxy {
+  readonly oauth: McpOAuthManager;
   private store: NeevStore;
   private creds: CredentialStore;
   private gate: ActionGate;
@@ -216,6 +316,7 @@ export class UpstreamMcpProxy {
     this.creds = deps.creds;
     this.gate = deps.gate;
     this.broker = deps.broker;
+    this.oauth = new McpOAuthManager(deps.creds);
   }
 
   close(): void {
@@ -261,6 +362,8 @@ export class UpstreamMcpProxy {
       return {
         ...cfg,
         connected: Boolean(st?.connected),
+        needsAuth: Boolean(st?.needsAuth),
+        oauthSupported: Boolean(st?.oauthSupported || cfg.authSource === "mcp-oauth"),
         toolCount: effectiveTools.length,
         readOnlyToolCount,
         gatedToolCount,
@@ -411,9 +514,99 @@ export class UpstreamMcpProxy {
   }
 
   // ─── ZERO-PASSWORD IN-MEMORY AUTH RESOLUTION ──────────────────────────
+  async startOAuthLogin(serverId: string, callbackBaseUrl: string): Promise<{ authUrl: string; message: string }> {
+    const cfg = this.listConfigs().find((c) => c.id === serverId);
+    if (!cfg || !cfg.url) {
+      throw new Error(`Upstream HTTP MCP "${serverId}" not found or missing URL.`);
+    }
+    return await this.oauth.startLogin({
+      serverId: cfg.id,
+      serverName: cfg.name,
+      mcpUrl: cfg.url,
+      callbackBaseUrl,
+    });
+  }
+
+  async completeOAuthAndSync(serverId: string): Promise<UpstreamMcpServerStatus> {
+    const list = this.listConfigs();
+    const idx = list.findIndex((c) => c.id === serverId);
+    if (idx >= 0 && list[idx]!.authSource !== "mcp-oauth") {
+      list[idx] = { ...list[idx]!, authSource: "mcp-oauth", enabled: true };
+      this.saveConfigs(list);
+    }
+    return await this.syncServer(serverId);
+  }
+
+  async saveManualToken(serverId: string, token: string): Promise<UpstreamMcpServerStatus> {
+    const list = this.listConfigs();
+    const idx = list.findIndex((c) => c.id === serverId);
+    if (idx < 0) throw new Error(`Unknown upstream MCP server: ${serverId}`);
+    const cfg = list[idx]!;
+    const vaultKey = cfg.vaultKey || `MCP_TOKEN_${cfg.id.toUpperCase().replace(/[^A-Z0-9_]/g, "_")}`;
+    this.creds.set(vaultKey, token.trim());
+    list[idx] = { ...cfg, authSource: "vault", vaultKey, enabled: true };
+    this.saveConfigs(list);
+    return await this.syncServer(serverId);
+  }
+
+  async searchOfficialRegistry(query = "", limit = 24): Promise<McpRegistryEntry[]> {
+    const qs = new URLSearchParams({ limit: String(Math.min(50, Math.max(5, limit * 2))) });
+    if (query.trim()) qs.set("search", query.trim());
+    const res = await fetch(`https://registry.modelcontextprotocol.io/v0/servers?${qs.toString()}`, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw new Error(`MCP Registry returned HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      servers?: {
+        server?: {
+          name?: string;
+          title?: string;
+          description?: string;
+          version?: string;
+          websiteUrl?: string;
+          remotes?: { type?: string; url?: string }[];
+        };
+        _meta?: { "io.modelcontextprotocol.registry/official"?: { isLatest?: boolean; status?: string } };
+      }[];
+    };
+
+    const byName = new Map<string, McpRegistryEntry>();
+    for (const row of data.servers ?? []) {
+      const srv = row.server;
+      if (!srv?.name) continue;
+      const meta = row._meta?.["io.modelcontextprotocol.registry/official"];
+      if (meta?.status && meta.status !== "active") continue;
+      const remote = (srv.remotes ?? []).find((r) => r.url && (r.type === "streamable-http" || r.type === "sse"));
+      if (!remote?.url) continue;
+      if (byName.has(srv.name) && meta?.isLatest === false) continue;
+      byName.set(srv.name, {
+        id: srv.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 28),
+        name: srv.name,
+        title: srv.title || srv.name,
+        description: srv.description || "",
+        version: srv.version || "latest",
+        remoteUrl: remote.url,
+        websiteUrl: srv.websiteUrl,
+      });
+      if (byName.size >= limit) break;
+    }
+    return [...byName.values()];
+  }
+
   private async resolveAuthHeader(cfg: UpstreamMcpServerConfig): Promise<Record<string, string>> {
     const extra = { ...(cfg.headers ?? {}) };
     if (cfg.authSource === "none") return extra;
+
+    if (cfg.authSource === "mcp-oauth") {
+      const tok = await this.oauth.getValidAccessToken(cfg.id);
+      if (!tok) {
+        const err = new Error(`Sign in with ${cfg.name} to authorize access.`);
+        (err as Error & { code?: string }).code = "NEEDS_MCP_OAUTH";
+        throw err;
+      }
+      return { ...extra, Authorization: `Bearer ${tok}` };
+    }
 
     if (cfg.authSource === "gh-token") {
       if (this.ghTokenCache && Date.now() < this.ghTokenCache.expiresAt) {
@@ -475,7 +668,7 @@ export class UpstreamMcpProxy {
 
     if (cfg.authSource === "vault") {
       const key = cfg.vaultKey || `${cfg.id.toUpperCase()}_TOKEN`;
-      const secret = this.creds.get(key);
+      const secret = this.creds.getSecret(key);
       if (!secret) {
         throw new Error(`Missing vault secret "${key}" — add it in Left Shutter → Vault.`);
       }
@@ -526,6 +719,12 @@ export class UpstreamMcpProxy {
     const ct = (res.headers.get("content-type") ?? "").toLowerCase();
     const rawText = await res.text();
     if (!res.ok) {
+      if (res.status === 401) {
+        st.needsAuth = true;
+        if (res.headers.get("www-authenticate")) {
+          st.oauthSupported = true;
+        }
+      }
       throw new Error(`HTTP ${res.status} from ${cfg.name}: ${redactSecrets(rawText.slice(0, 200))}`);
     }
 
@@ -638,6 +837,8 @@ export class UpstreamMcpProxy {
 
     const st: RuntimeServerState = this.runtime.get(id) ?? {
       connected: false,
+      needsAuth: false,
+      oauthSupported: cfg.authSource === "mcp-oauth",
       sessionId: null,
       tools: [],
       latencyMs: null,
@@ -647,6 +848,7 @@ export class UpstreamMcpProxy {
 
     const t0 = Date.now();
     try {
+      st.needsAuth = false;
       const initParams = {
         protocolVersion: "2024-11-05",
         capabilities: {},
@@ -682,12 +884,19 @@ export class UpstreamMcpProxy {
         };
       });
       st.connected = true;
+      st.needsAuth = false;
       st.error = undefined;
       st.latencyMs = Date.now() - t0;
       st.lastSyncedAt = Date.now();
     } catch (err) {
       st.connected = false;
-      st.error = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
+      const errCode = (err as { code?: string })?.code;
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
+      if (errCode === "NEEDS_MCP_OAUTH" || msg.includes("HTTP 401")) {
+        st.needsAuth = true;
+        st.oauthSupported = true;
+      }
+      st.error = msg;
       st.latencyMs = Date.now() - t0;
       st.lastSyncedAt = Date.now();
     }

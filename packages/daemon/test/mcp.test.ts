@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -291,6 +292,155 @@ test("Option 3 Upstream Official MCP Proxy: discovers HTTP MCP tools, enforces A
   } finally {
     await daemon.stop();
     await new Promise<void>((r) => mockUpstream.close(() => r()));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Universal MCP OAuth 2.1: auto-discovery (RFC 9728/8414), Dynamic Client Registration (RFC 7591), PKCE S256 & callback auto-sync", async () => {
+  let registeredClientId = "";
+  let expectedChallenge = "";
+  const issuedToken = "mcp_oauth_live_tok_999";
+
+  const oauthMcpServer = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const origin = `http://${req.headers.host}`;
+      if (u.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            resource: `${origin}/mcp`,
+            authorization_servers: [origin],
+            scopes_supported: ["read", "write"],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === "/.well-known/oauth-authorization-server") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            issuer: origin,
+            authorization_endpoint: `${origin}/authorize`,
+            token_endpoint: `${origin}/token`,
+            registration_endpoint: `${origin}/register`,
+            token_endpoint_auth_methods_supported: ["none"],
+            code_challenge_methods_supported: ["S256"],
+          }),
+        );
+        return;
+      }
+      if (u.pathname === "/register" && req.method === "POST") {
+        registeredClientId = "dyn_client_neev_123";
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ client_id: registeredClientId }));
+        return;
+      }
+      if (u.pathname === "/token" && req.method === "POST") {
+        const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        const verifier = params.get("code_verifier") ?? "";
+        const computed = createHash("sha256").update(verifier).digest("base64url");
+        if (params.get("client_id") !== registeredClientId || computed !== expectedChallenge) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_grant" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ access_token: issuedToken, refresh_token: "ref_tok_1", expires_in: 3600 }));
+        return;
+      }
+      if (u.pathname === "/mcp") {
+        if (req.headers.authorization !== `Bearer ${issuedToken}`) {
+          res.writeHead(401, {
+            "WWW-Authenticate": `Bearer realm="OAuth", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+          });
+          res.end("Unauthorized");
+          return;
+        }
+        const msg = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { id?: number; method?: string };
+        if (msg.method === "initialize") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} } } }));
+          return;
+        }
+        if (msg.method === "notifications/initialized") {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (msg.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                tools: [{ name: "search_pages", description: "Search workspace pages", annotations: { readOnlyHint: true } }],
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise<void>((r) => oauthMcpServer.listen(0, "127.0.0.1", () => r()));
+  const oAddr = oauthMcpServer.address();
+  const mcpUrl = `http://127.0.0.1:${typeof oAddr === "object" && oAddr ? oAddr.port : 0}/mcp`;
+
+  const home = mkdtempSync(join(tmpdir(), "neev-oauth21-test-"));
+  const daemon = new NeevDaemon({ neevHome: home, replayMode: true });
+  const { url } = await daemon.start({ host: "127.0.0.1", port: 0 });
+
+  try {
+    // 1. Add OAuth-protected MCP server -> reports needsAuth: true
+    const addRes = await fetch(`${url}/api/mcp/upstream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: "mock_notion",
+        name: "Mock Notion",
+        transport: "http",
+        url: mcpUrl,
+        authSource: "mcp-oauth",
+        policy: "gated",
+      }),
+    });
+    const added = (await addRes.json()) as { server: { connected: boolean; needsAuth: boolean } };
+    assert.equal(added.server.connected, false);
+    assert.equal(added.server.needsAuth, true);
+
+    // 2. Start OAuth 2.1 login -> runs RFC 9728 + RFC 8414 + RFC 7591 DCR + PKCE S256
+    const startRes = await fetch(`${url}/api/mcp/upstream/mock_notion/oauth/start`, { method: "POST" });
+    assert.equal(startRes.status, 200);
+    const started = (await startRes.json()) as { ok: boolean; authUrl: string };
+    assert.equal(started.ok, true);
+    const authU = new URL(started.authUrl);
+    assert.equal(authU.searchParams.get("client_id"), "dyn_client_neev_123");
+    assert.equal(authU.searchParams.get("code_challenge_method"), "S256");
+    expectedChallenge = authU.searchParams.get("code_challenge") ?? "";
+    const state = authU.searchParams.get("state") ?? "";
+    assert.ok(expectedChallenge.length > 20);
+
+    // 3. Simulate browser redirect to /api/mcp/oauth/callback -> exchanges PKCE code & auto-syncs tools!
+    const cbRes = await fetch(`${url}/api/mcp/oauth/callback?code=auth_code_xyz&state=${encodeURIComponent(state)}`);
+    assert.equal(cbRes.status, 200);
+    const html = await cbRes.text();
+    assert.ok(html.includes("Mock Notion Connected!"), "Callback rendered success page");
+
+    // 4. Verify Mock Notion is now connected & tool `mock_notion__search_pages` is federated!
+    const statusRes = await fetch(`${url}/api/mcp/upstream`);
+    const statusJson = (await statusRes.json()) as { servers: { id: string; connected: boolean; toolCount: number }[] };
+    const srv = statusJson.servers.find((s) => s.id === "mock_notion");
+    assert.equal(srv?.connected, true);
+    assert.equal(srv?.toolCount, 1);
+  } finally {
+    await daemon.stop();
+    await new Promise<void>((r) => oauthMcpServer.close(() => r()));
     rmSync(home, { recursive: true, force: true });
   }
 });

@@ -16,6 +16,7 @@ import type {
   MailData,
   MailDetail,
   MailFolder,
+  McpRegistryEntry,
   McpStatusSnapshot,
   MemoryFact,
   MemoryPermanence,
@@ -312,6 +313,20 @@ export const api = {
     req<{ ok: boolean; mcp: McpStatusSnapshot }>(`/api/mcp/upstream/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  startUpstreamOAuth: (id: string) =>
+    req<{ ok: boolean; authUrl: string; message: string }>(
+      `/api/mcp/upstream/${encodeURIComponent(id)}/oauth/start`,
+      { method: "POST" },
+    ),
+  saveUpstreamToken: (id: string, token: string) =>
+    req<{ ok: boolean; server: UpstreamMcpServerStatus; mcp: McpStatusSnapshot }>(
+      `/api/mcp/upstream/${encodeURIComponent(id)}/token`,
+      { method: "POST", body: JSON.stringify({ token }) },
+    ),
+  searchMcpRegistry: (q: string, limit = 18) =>
+    req<{ ok: boolean; entries: McpRegistryEntry[] }>(
+      `/api/mcp/registry?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

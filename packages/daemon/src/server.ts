@@ -1277,10 +1277,11 @@ export class NeevDaemon {
           authSource:
             body.authSource === "gh-token" ||
             body.authSource === "google-token" ||
+            body.authSource === "mcp-oauth" ||
             body.authSource === "vault" ||
             body.authSource === "none"
               ? body.authSource
-              : (preset?.authSource ?? "none"),
+              : (preset?.authSource ?? "mcp-oauth"),
           vaultKey: typeof body.vaultKey === "string" ? body.vaultKey : preset?.vaultKey,
           policy:
             body.policy === "readonly" || body.policy === "trusted" || body.policy === "gated"
@@ -1290,6 +1291,72 @@ export class NeevDaemon {
           maxTools: typeof body.maxTools === "number" ? body.maxTools : 40,
         });
         sendJson(res, 201, { ok: true, server: serverStatus, mcp: this.mcp.getStatusSnapshot() });
+        return;
+      }
+
+      const upstreamOAuthStart = /^\/api\/mcp\/upstream\/([^/]+)\/oauth\/start$/.exec(p);
+      if (upstreamOAuthStart && method === "POST") {
+        const id = decodeURIComponent(upstreamOAuthStart[1]!);
+        const out = await this.upstreamMcp.startOAuthLogin(id, this.listenUrl);
+        sendJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      if (p === "/api/mcp/oauth/callback" && method === "GET") {
+        const code = url.searchParams.get("code") ?? "";
+        const state = url.searchParams.get("state") ?? "";
+        const oauthErr = url.searchParams.get("error_description") ?? url.searchParams.get("error") ?? "";
+        const renderHtml = (ok: boolean, title: string, detail: string) => {
+          res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Neev MCP OAuth</title>
+            <style>body{font-family:system-ui,-apple-system,sans-serif;background:#F5EFE6;color:#1A1614;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
+            .card{max-width:460px;background:#FFFDF9;border:2px solid #1A1614;box-shadow:5px 5px 0 #1A1614;border-radius:10px;padding:24px}
+            .tag{font-size:11px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:${ok ? "#157347" : "#C1121F"};margin-bottom:8px}
+            h1{margin:0 0 8px;font-size:20px}p{margin:0 0 16px;font-size:14px;line-height:1.5;color:#4A423C}
+            a{display:inline-block;padding:8px 14px;background:#E85D04;color:#fff;font-weight:700;text-decoration:none;border:1.5px solid #1A1614;border-radius:6px}</style>
+            </head><body><div class="card"><div class="tag">${ok ? "● Connected to Neev" : "● Authorization Failed"}</div>
+            <h1>${title}</h1><p>${detail}</p><a href="${this.listenUrl}/">Return to Neev</a></div>
+            ${ok ? "<script>setTimeout(()=>window.close(), 1800)</script>" : ""}</body></html>`);
+        };
+        if (oauthErr) {
+          renderHtml(false, "Sign-In Cancelled", oauthErr);
+          return;
+        }
+        const out = await this.upstreamMcp.oauth.handleCallback(code, state);
+        if (!out.ok || !out.serverId) {
+          renderHtml(false, "Could not complete OAuth", out.error ?? "Invalid callback");
+          return;
+        }
+        const synced = await this.upstreamMcp.completeOAuthAndSync(out.serverId);
+        renderHtml(
+          true,
+          `${out.serverName ?? out.serverId} Connected!`,
+          synced.connected
+            ? `Discovered ${synced.toolCount} official tools (${synced.gatedToolCount} protected by Neev's ActionGate). This tab will close automatically.`
+            : `Token saved! ${synced.error ?? "Syncing tools in Neev…"}`,
+        );
+        return;
+      }
+
+      const upstreamTokenMatch = /^\/api\/mcp\/upstream\/([^/]+)\/token$/.exec(p);
+      if (upstreamTokenMatch && method === "POST") {
+        const id = decodeURIComponent(upstreamTokenMatch[1]!);
+        const body = await readJsonBody(req);
+        const token = String(body.token ?? "").trim();
+        if (!token) {
+          sendJson(res, 400, { error: "Token is required." });
+          return;
+        }
+        const serverStatus = await this.upstreamMcp.saveManualToken(id, token);
+        sendJson(res, 200, { ok: true, server: serverStatus, mcp: this.mcp.getStatusSnapshot() });
+        return;
+      }
+
+      if (p === "/api/mcp/registry" && method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        const limit = Number(url.searchParams.get("limit") ?? 20);
+        const entries = await this.upstreamMcp.searchOfficialRegistry(q, limit);
+        sendJson(res, 200, { ok: true, entries });
         return;
       }
 

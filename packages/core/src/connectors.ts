@@ -248,7 +248,7 @@ export interface McpPackSummary {
 }
 
 export type UpstreamMcpTransport = "http" | "stdio";
-export type UpstreamMcpAuthSource = "none" | "gh-token" | "google-token" | "vault";
+export type UpstreamMcpAuthSource = "none" | "mcp-oauth" | "gh-token" | "google-token" | "vault";
 export type UpstreamMcpPolicy = "gated" | "readonly" | "trusted";
 
 export interface UpstreamMcpToolInfo {
@@ -279,6 +279,8 @@ export interface UpstreamMcpServerConfig {
 
 export interface UpstreamMcpServerStatus extends UpstreamMcpServerConfig {
   connected: boolean;
+  needsAuth?: boolean;
+  oauthSupported?: boolean;
   toolCount: number;
   readOnlyToolCount: number;
   gatedToolCount: number;
@@ -286,6 +288,16 @@ export interface UpstreamMcpServerStatus extends UpstreamMcpServerConfig {
   latencyMs: number | null;
   lastSyncedAt: number | null;
   error?: string;
+}
+
+export interface McpRegistryEntry {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  version: string;
+  remoteUrl: string;
+  websiteUrl?: string;
 }
 
 export interface OfficialMcpPreset {
