@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import type { ActiveTurnState, AgentIdentity, NeevConfig, RunnerHealth, RunnerId, TimelineEvent } from "@neev/core";
 import { PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api } from "../api.ts";
+import { MarkdownView } from "./MarkdownView.tsx";
 
 interface Props {
   identity: AgentIdentity;
@@ -179,7 +180,11 @@ export function LeftWing(props: Props) {
                     </div>
                   </div>
 
-                  <div className="msg-body">{ev.content}</div>
+                  {ev.role === "assistant" ? (
+                    <MarkdownView content={ev.content} />
+                  ) : (
+                    <div className="msg-body">{ev.content}</div>
+                  )}
 
                   {isRawOpen && (
                     <div className="raw-drawer">
@@ -220,7 +225,11 @@ export function LeftWing(props: Props) {
                     Stop
                   </button>
                 </div>
-                <div className="msg-body">{props.activeTurn.text || "Thinking…"}</div>
+                {props.activeTurn.text ? (
+                  <MarkdownView content={props.activeTurn.text} />
+                ) : (
+                  <div className="msg-body" style={{ color: "var(--ink-muted)" }}>Thinking…</div>
+                )}
               </div>
             )}
 
@@ -363,7 +372,7 @@ export function LeftWing(props: Props) {
                   <span>{ev.role.toUpperCase()}</span>
                   <span className="tabular">{new Date(ev.createdAt).toLocaleTimeString()}</span>
                 </div>
-                <div className="msg-body">{ev.content}</div>
+                <MarkdownView content={ev.content} />
               </div>
             ))
           )}
