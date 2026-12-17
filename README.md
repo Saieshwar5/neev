@@ -24,11 +24,11 @@
 ## Repository Map
 
 ### Specifications & Design Docs (`docs/`)
-* **[01 — Master Specification (v3.4)](docs/01-master-specification.md)** — Complete product thesis, architecture, hybrid runner layer, non-blocking async job engine, sleep-consolidated memory, shared raw-CDP browser, Right-Side `neevBridge` SDK, and 4-milestone `v0.1` build plan.
+* **[01 — Master Specification (v3.5)](docs/01-master-specification.md)** — Complete product thesis, Brain + Local Node (`neev-node`) architecture, hybrid runner layer, non-blocking async job engine, sleep-consolidated memory, shared raw-CDP browser, Right-Side `neevBridge` SDK, and 4-milestone `v0.1` build plan.
 * **[02 — Left Wing Design (`CHAT` vs. `ACTIVITY` + Customization Shutter)](docs/02-left-wing-chat-and-activity.md)** — Deep dive on the dual Left views, auto-organized Topic Sidebar, live worker controls, and UX refinements.
 * **[03 — Right Wing Design (Custom App Platform + Maximize to Floating Agent)](docs/03-right-wing-app-platform.md)** — How custom AI-built working apps (Mail, CRM, Ledger), Mini Browser, and CAD run safely via `neevBridge` + Git rollback, plus Symmetric Maximize.
 * **[04 — Reference Research: OpenClaw vs. Hermes Agent UI Teardown](docs/04-design-evolution-and-research.md)** — Real screenshots and UX lessons from OpenClaw and Nous Research's Hermes Agent.
-* **[06 — Reference Reuse & Adopted Engineering Patterns](docs/06-reference-reuse-architecture.md)** — The 20 battle-tested engineering patterns adopted from `ocean-v1`, `perpetual-v1`, and `perpetual` (shared raw-CDP Chromium, Know-How notebooks, high-trust nightly profile, `NoteQueue` steering, `LoopWatch`, unified `Gate`, OS-keyring Vault, `bwrap` sandbox, SQLite leases, App Quartet, and more).
+* **[06 — Reference Reuse, Brain + Local Node & Adopted Patterns (v3.5)](docs/06-reference-reuse-architecture.md)** — The **Brain (`neevd`) + Local Machine Node (`neev-node`)** hybrid topology plus all **40 locked engineering & product patterns** across v0.1 and v0.2.
 
 ### Visual Renders (`designs/renders/`)
 * [`01-neev-left-activity-and-courtyard.jpg`](designs/renders/01-neev-left-activity-and-courtyard.jpg) — Dual-Wing Activity View + Founder Courtyard (Limestone Day)
@@ -47,6 +47,6 @@ Open any file directly in your browser to interact with the UI concepts:
 
 ## Roadmap
 
-1. **v0.1 (Linux Desktop + Headless Server Web MVP):** Headless TypeScript Daemon (`neevd`) + React/Vite Modernist Indian UI + Linux Electron Wrapper + BYOS CLIs (`claude`, `agy`, `codex`) & `pi`/OpenRouter + Non-Blocking SQLite Async Jobs + Infinite Auto-Topic Timeline + Sleep-Consolidated Memory MCP & Know-How Notebooks + Shared Raw-CDP Real Chromium Browser (Desktop & Server Web!) + 24/7 Proactive Engine + Right `Home`, App Quartet & AI-Built Custom Apps.
-2. **v0.2 (Semantic Vectors, Worktrees & Voice):** `sqlite-vec` semantic vectors + RRF, auto git worktrees for parallel coding jobs, IMAP inbox watcher, and local Whisper voice input.
+1. **v0.1 (Local-First Desktop + Tailscale Remote MVP):** Headless TypeScript Brain (`neevd`) + in-process Local Node (`neev-node`) + React/Vite Modernist Indian UI + Linux Electron Wrapper + BYOS CLIs (`claude`, `agy`, `codex`) & `pi`/OpenRouter (3-slot tiering + Second Opinion) + Non-Blocking SQLite Async Jobs + Sleep-Consolidated Memory MCP & Know-How Notebooks + Shared Raw-CDP Real Chromium Browser + 24/7 Proactive Engine (Prepare Mode, Shadow Mode, Red Button) + Right `Home`, Artifact Viewer, App Quartet & reactive Custom Apps (`neevBridge.db` + Shadow Preview).
+2. **v0.2 (Cloud Brain + Remote `neev-node` + Vectors):** Split `neevd` (Cloud 24/7) ↔ `neev-node` (Local residential Browser, GPU/CAD WebRTC streaming, BYOS CLIs, Wake-on-Return TTL, 60s QR pairing, local `policy.json`), `sqlite-vec` semantic vectors + RRF, auto git worktrees, IMAP inbox watcher, and local Whisper voice input.
 3. **v0.3–v1.0 (Maker Viewports & Mobile):** First-class 3D/CAD & Code viewports, Mobile Companion App synced to your Linux server daemon, and shareable community Custom Apps & Skills.

@@ -1,7 +1,7 @@
-# 06 — Reference Reuse & Adopted Engineering Patterns (v3.4)
+# 06 — Reference Reuse, Brain + Local Node & Adopted Patterns (v3.5)
 
-> **Status:** Locked into Neev Master Architecture (v3.4)  
-> **Sources Analyzed:** `Saieshwar5/ocean-v1` (primary browser, memory, automation & safety reference), `Saieshwar5/perpetual-v1` (sandbox, UI quartet, cache-friendly context & replay reference), and `Saieshwar5/perpetual` (Go controller durable SQLite jobs, leases & event-invalidation architecture).
+> **Status:** Locked into Neev Master Architecture (v3.5)  
+> **Sources Analyzed:** `Saieshwar5/ocean-v1` (primary browser, memory, automation & safety reference), `Saieshwar5/perpetual-v1` (sandbox, UI quartet, cache-friendly context & replay reference), and `Saieshwar5/perpetual` (Go controller durable SQLite jobs, leases & event-invalidation architecture), plus the **Brain (`neevd`) + Local Machine Node (`neev-node`)** hybrid topology.
 
 Rather than inventing fragile new machinery from scratch, **Neev** adopts **20 battle-tested engineering patterns** directly proven across your previous repositories. Every pattern below solves a real production failure mode already observed and measured in live sessions.
 
@@ -172,11 +172,76 @@ Rather than inventing fragile new machinery from scratch, **Neev** adopts **20 b
 
 ---
 
+## Final Target Topology: 1 Authoritative Brain (`neevd`) + Pluggable Local Machine Node (`neev-node`)
+
+To eliminate datacenter IP bot detection (Cloudflare, Google Sign-In, LinkedIn, Indian banking/e-commerce portals) **without** sacrificing 24/7 cloud availability or remote control of graphics-heavy local software (3D CAD, Blender, WebGL studios), Neev separates **Brain** from **Local Capabilities** behind one async `NodeTransport` seam:
+
+```text
+          ┌────────────────────────────────────────────────────┐
+          │       AUTHORITATIVE BRAIN (neevd · 24/7 Always-On) │
+          │  • Canonical SQLite Timeline, Memory, Auto-Topics  │
+          │  • Cron, Webhooks, Heartbeat, Habit Detection      │
+          │  • API / MCP Tools (Gmail, Stripe, Shopify, GitHub)│
+          │  • Cloud API Runner (pi / OpenRouter) & Web UI     │
+          └─────────────────────────▲──────────────────────────┘
+                                    │
+            In-Process (v0.1 Local) │ Outbound Encrypted WSS / Tailscale (v0.2 Cloud)
+                                    │
+          ┌─────────────────────────▼──────────────────────────┐
+          │       LOCAL MACHINE NODE (neev-node · Your Machine)│
+          │  • Real Chromium Browser (Residential IP + Vault)  │
+          │  • GPU / Heavy Apps (CAD, Blender, WebGL → Stream) │
+          │  • Local Files, Git Repos & `bwrap` Sandbox        │
+          │  • Local BYOS CLIs (`claude`, `agy`, `codex`)      │
+          │  + Desktop App UI + Git/WAL Local Mirror           │
+          └────────────────────────────────────────────────────┘
+```
+
+* **Zero Multi-Master Sync Bugs:** There is always **one** active authoritative Brain owning writes and cron schedules (never two competing schedulers). When running in Cloud mode, the Desktop App executes heavy/sensitive workloads locally via `neev-node`, keeps `~/neev/` Git-synced, and maintains a warm read-only SQLite WAL mirror.
+* **Zero Rewrite Between v0.1 and v0.2:** In **v0.1**, `neevd` and `neev-node` run together in one local process on your laptop (accessible remotely via `tailscale serve --bg 4747`). In **v0.2+**, moving `neevd` to a Cloud VPS only swaps `NodeTransport` from in-process to outbound encrypted WSS/Tailscale.
+
+---
+
+## Additional 20 Adopted System & Product Upgrades (v3.5)
+
+### Built Directly Into v0.1 (16 High-Leverage, Low-Bloat Additions)
+
+| # | Pattern | Milestone | What It Delivers |
+| :--- | :--- | :--- | :--- |
+| **21** | **Capability-Tagged `NodeTransport` Seam** | M1 | Async interface tagging capabilities (`anywhere` vs `local-node-only`: `browser`, `gpu`, `cad`, `byos-*`, `home-ip`) so multi-node & Cloud Brain drop in with zero rewrite. |
+| **22** | **3-Slot Automatic Model Tiering (`fast` / `balanced` / `deep`)** | M1 | Routes background chores (topic naming, compaction, webhook triage) to ultra-cheap fast models while saving flagship subscriptions for real thinking. |
+| **23** | **`neevd --safe-mode` Recovery Boot Flag** | M1 | Boots Chat + Memory + Logs with all autonomous Cron/Webhooks/Watchers and Custom Apps paused for 10-second recovery from any bad config. |
+| **24** | **Strict `<untrusted_data>` Prompt-Injection Quarantine** | M1 | Wraps all external content (emails, web pages, PDFs, webhooks) in an explicit untrusted envelope that can never invoke tools, widen permissions, or mutate memory. |
+| **25** | **Global "Red Button" Autonomous Kill Switch** | M1 | Single atomic DB flag + UI toggle/hotkey freezing all autonomous triggers & background workers immediately while keeping interactive `CHAT` 100% live. |
+| **26** | **Per-Job Hard Budgets (Steps + Wall-Clock + Spend)** | M2 | Default caps (e.g., 30 steps · 15m · \$0.50) on every Async Job/Subagent pausing cleanly with a `Continue +20 steps` button instead of runaway spend. |
+| **27** | **1-Click Cross-Runner "Second Opinion"** | M2 | Optional button on high-stakes strategy/legal/architecture replies spawning an ephemeral subagent on a *different* model/CLI to show only where they disagree. |
+| **28** | **Universal "Deliverables" Index** | M2 | Auto-indexes every file Neev creates, downloads, or exports into a filterable Deliverables shelf searchable in `⌘K` and previewable directly on the Right. |
+| **29** | **Unified Outbound Audit Log ("What Left My Machine?")** | M2 | Single immutable SQLite log recording every outbound side effect across browser, email, webhooks, file uploads, and API mutations. |
+| **30** | **Superhuman-Style Keyboard Triage in `ACTIVITY`** | M2 | Fast keyboard triage (`J`/`K` navigate, `A` approve, `D` dismiss, `E` edit/steer) to clear overnight autonomous queues in 10 seconds. |
+| **31** | **Live Reactive `window.neevBridge.subscribe`** | M3 | Push-based reactive updates powered by `neevd`'s invalidation stream so Custom Right Apps update in <50ms whenever Chat/Agent mutates data. |
+| **32** | **Agent-Queryable Per-App SQLite Store (`neevBridge.db`)** | M3 | Namespaced SQLite tables per Custom Right App (`app_<id>`) queryable by both the Right App AND your AI agent in Chat. |
+| **33** | **Zero-Downtime "Shadow Preview" for Custom App Edits** | M3 | Compiles AI edits to a working Custom App in a shadow slot, checks for zero console errors, shows `live ↔ preview` toggle, and swaps atomically with Git rollback. |
+| **34** | **Built-In Universal Artifact Viewer in Right Wing** | M3 | Native Modernist-Indian preview for PDFs, CSV/Excel tables, Markdown, code diffs, images, and JSON right inside the Right Wing (`.stl`/`.glb` in v0.2/v0.3). |
+| **35** | **"Shadow / Dry-Run Mode" for New Automations** | M4 | Toggle on new Cron/Webhook rules to run full reasoning & drafts while logging exact intended side effects without executing until promoted live. |
+| **36** | **Automated Encrypted Off-Box Backups (`sqlite3 .backup` + `age`)** | M4 | Nightly consistent encrypted snapshot of `index.sqlite`, Markdown memory, Know-How, Custom Apps, and Routines synced to private Git/S3/R2 for 1-command restore. |
+
+### Staged Cleanly for v0.2 (Cloud Brain + Remote `neev-node` Rollout)
+
+| # | Pattern | Why v0.2 (Powered by M1's `NodeTransport` Seam) |
+| :--- | :--- | :--- |
+| **37** | **Adaptive Bandwidth Streamer (Change-Only Frames ↔ 60fps WebRTC)** | Streams 2–5 fps WebP/JPEG keyframes while watching and shifts seamlessly to low-latency WebRTC H.264/AV1 when you click Take Over or orbit remote 3D CAD/Blender. |
+| **38** | **"Wake-on-Return" TTL Queue for Offline Local Jobs** | Stamps `local-node-only` jobs with a `valid_for` TTL so missed jobs run on laptop wake if still fresh, or expire cleanly with an `ACTIVITY` summary. |
+| **39** | **Zero-Config Node Pairing (60s Signed Claim Token / QR + Ed25519/mTLS)** | `neev node pair` links any laptop, home mini-PC, or GPU box to Cloud `neevd` over outbound WSS with zero firewall/nginx setup. |
+| **40** | **Local Node Defense-in-Depth Policy (`~/.config/neev-node/policy.json`)** | Ensures even a compromised Cloud VPS can never bypass your laptop's own allowed folders, blocked banking domains, or mandatory local confirmation for `money`/`delete`/shell. |
+
+---
+
 ## Milestone Integration Map
 
 | Milestone | Adopted Patterns Built In |
 | :--- | :--- |
-| **M1 — Foundation, UI Shell & Hybrid Runners** | `#9 NoteQueue` mid-turn steering, `#10 LoopWatch` runaway detector, `#12 Replay` harness, `#16 bwrap` sandbox + write-only credentials, `#18` thin invalidation stream + SQLite truth, `#20` cache-breakpoint context layout & measured feedback. |
-| **M2 — Async Jobs, Memory & Auto-Topics** | `#5 Know-How` notebooks, `#6` high-trust-only nightly profile, `#7` fixed profile sections (`Your Voice` + `Details for Forms`), `#8` pinned `turn note`, `#13` unified `Gate` + 20-action burst cap, `#17` SQLite durable jobs, leases & crash recovery. |
-| **M3 — Right App Platform (`Home`, Shared Browser & Apps)** | `#1` dual-engine raw-CDP `chromium` default (Desktop + Server Web!), `#2` auto-diff snapshots + Smart Ladder, `#3` role/name `.routine` files, `#4` unified Browser Control + subdomain rules + Bézier hands, `#15` OS-keyring Password Vault, `#19` App Quartet primitives + sandboxed Custom Apps. |
-| **M4 — 24/7 Proactive Engine & Packaging** | `#11` zero-LLM deterministic Habit Detection, `#14` scoped standing grants + **Prepare Mode** for autonomous schedules, plus circuit breakers & Linux packaging. |
+| **M1 — Foundation, UI Shell & Hybrid Runners** | `#9 NoteQueue` steering, `#10 LoopWatch` detector, `#12 Replay` harness, `#16 bwrap` + write-only secrets, `#18` thin invalidation stream + SQLite truth, `#20` cache-breakpoint layout, `#21` capability-tagged `NodeTransport` seam, `#22` 3-slot model tiering, `#23 --safe-mode`, `#24 <untrusted_data>` quarantine, `#25` Red Button autonomous kill switch. |
+| **M2 — Async Jobs, Memory & Auto-Topics** | `#5 Know-How` notebooks, `#6` high-trust nightly profile, `#7` fixed profile (`Your Voice`, `Details for Forms`), `#8` pinned `turn note`, `#13` unified `Gate` + 20-action burst cap, `#17` SQLite durable jobs/leases, `#26` per-job budgets, `#27` Cross-Runner Second Opinion, `#28` Deliverables index, `#29` Outbound Audit Log, `#30` `ACTIVITY` keyboard triage. |
+| **M3 — Right App Platform (`Home`, Shared Browser & Apps)** | `#1` dual-engine raw-CDP `chromium` default, `#2` auto-diff snapshots + Smart Ladder, `#3` role/name `.routine` files, `#4` unified Browser Control + subdomain rules + Bézier hands, `#15` OS-keyring Vault, `#19` App Quartet + sandboxed Custom Apps, `#31 neevBridge.subscribe`, `#32 neevBridge.db`, `#33` Shadow Preview edits, `#34` Universal Artifact Viewer. |
+| **M4 — 24/7 Proactive Engine & Packaging** | `#11` zero-LLM Habit Detection, `#14` scoped standing grants + **Prepare Mode**, `#35` Shadow/Dry-Run automation mode, `#36` automated encrypted `age` backups, circuit breakers & Tailscale-ready packaging. |
+| **v0.2 — Cloud Brain + Remote `neev-node` & Vectors** | `#37` Adaptive WebRTC/frame streamer (remote Browser + native CAD/GPU), `#38` Wake-on-Return TTL queue, `#39` 60s QR/token node pairing, `#40` local `neev-node/policy.json` defense-in-depth, `sqlite-vec` vectors, Git worktrees, IMAP watcher & Whisper voice. |

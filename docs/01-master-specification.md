@@ -1,8 +1,8 @@
-# Neev (नींव) — Master Specification & Technical Architecture (v3.4)
+# Neev (नींव) — Master Specification & Technical Architecture (v3.5)
 
-> **Status:** Final Locked Master Spec v3.4 — Ready for Milestone 1 Implementation (incorporates 20 battle-tested patterns from `ocean-v1`, `perpetual-v1`, and `perpetual`; see [06 — Reference Reuse Architecture](06-reference-reuse-architecture.md))  
-> **Core Concept:** **"T3 Code for General Work & Running a Solo Company"** — a personal, customizable, 24/7 BYOS (Bring Your Own Subscription) + `pi` API control plane with a single harness-agnostic memory, non-blocking async job engine, shared raw-CDP Chromium browser, and a living Right-Side software/app platform.  
-> **Rollout:** Linux Desktop + Headless Server Web MVP (`v0.1`) → Semantic Vectors, Worktrees & IMAP Watcher (`v0.2`) → Maker Viewports & Mobile App (`v0.3–v1.0`)
+> **Status:** Final Locked Master Spec v3.5 — Ready for Milestone 1 Implementation (incorporates 40 battle-tested architectural & product patterns + **Brain `neevd` + Local Machine Node `neev-node`** topology; see [06 — Reference Reuse & Brain+Node Architecture](06-reference-reuse-architecture.md))  
+> **Core Concept:** **"T3 Code for General Work & Running a Solo Company"** — a personal, customizable, 24/7 BYOS (Bring Your Own Subscription) + `pi` API control plane with a single harness-agnostic memory, non-blocking async job engine, local residential raw-CDP browser & GPU capability node, and a living Right-Side software/app platform.  
+> **Rollout:** Local-First Linux Desktop + Tailscale Remote MVP (`v0.1`) → Cloud Brain + Remote `neev-node` (Browser/CAD/GPU/BYOS) + Semantic Vectors + Worktrees (`v0.2`) → Maker Viewports & Mobile App (`v0.3–v1.0`)
 
 ---
 
@@ -239,7 +239,8 @@ Stored cleanly inside `~/neev/` (100% local-first, 1-click Git sync / export bac
 | **M3 — Right App Platform (`Home`, Shared Browser, Custom Apps & MCP)** | • `Home` Courtyard backed by structured SQLite tables (pulse, approvals, proposals, live triggers)<br>• Shared Raw-CDP Real Chromium Engine (`packages/browser`: live frame streaming + human click/key takeover in both Desktop & Server Web, Google Sign-In support, auto-diff viewport snapshots, Smart Ladder `network`/`fetch`/`extract`, cubic-Bézier hands, unified **Browser Control** with subdomain-walking rules, plain-text role/name `.routine` files, and zero-LLM OS-keyring Password Vault)<br>• Standard MCP Connector Hub + Tier-1 Declarative **App Quartet** (`rows`, `fields`, `form`, `confirm`) + Tier-2 `<iframe sandbox="allow-scripts">` Custom Right App Sandbox (`manifest.json` + `App.tsx`, `postMessage` `neevBridge`, esbuild async build job, LRU Keep-Alive, Error Boundary + Git Rollback) + Pin any URL | Browse live websites (including Google Sign-In) alongside your agent from Desktop or VPS Web, save reusable `.routine` workflows, plug in Gmail/Stripe/GitHub MCPs, and ask your agent to render instant Quartet views or build a custom working **Mail App** on the Right Side. |
 | **M4 — 24/7 Proactive Engine & Packaging** | • Deterministic Zero-LLM Habit Detection + Heartbeat Reflection Loop (Proactive `Proposals` & self-proposed schedules)<br>• Cron Scheduler + HTTP Webhooks + Filesystem Watchers (`chokidar`) + Scoped Standing Grants & **"Prepare Mode"** + **3 Circuit Breakers** (loop auto-pause, daily autonomous spend cap, Quiet Hours)<br>• High-signal native Linux desktop notifications + 1-click Git Sync / Export Backup + Linux desktop packaging & Cloud VPS run script | Leave it running 24/7 on your Linux laptop or cloud VPS — waking up safely to consolidated memory, morning briefings, habit-detected schedule suggestions, Prepare Mode drafts, and live webhook reactions. |
 
-### Intentionally Deferred to v0.2 (Keeping v0.1 Clean & Fast)
+### Intentionally Deferred to v0.2 (Keeping v0.1 Clean & Fast — Interfaces Built in v0.1)
+* **Cloud Brain + Remote `neev-node` Split** *(outbound encrypted WSS/Tailscale pairing, Adaptive WebRTC H.264/AV1 streamer for remote Browser & native CAD/GPU apps, Wake-on-Return TTL queue, and local `~/.config/neev-node/policy.json` defense-in-depth — `NodeTransport` seam built in M1 so v0.2 drops in with zero rewrite!)*
 * Real-time IMAP Email Watcher *(use Cron/MCP polling in v0.1)*
 * Automatic Git Worktrees for parallel write jobs *(1 write job + N parallel read/browser jobs in v0.1)*
 * `sqlite-vec` Semantic Vector Embeddings + RRF *(FTS5 + `[[wikilink]]` graph in v0.1)*
