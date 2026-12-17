@@ -29,6 +29,7 @@
 * **[03 — Right Wing Design (Custom App Platform + Maximize to Floating Agent)](docs/03-right-wing-app-platform.md)** — How custom AI-built working apps (Mail, CRM, Ledger), Mini Browser, and CAD run safely via `neevBridge` + Git rollback, plus Symmetric Maximize.
 * **[04 — Reference Research: OpenClaw vs. Hermes Agent UI Teardown](docs/04-design-evolution-and-research.md)** — Real screenshots and UX lessons from OpenClaw and Nous Research's Hermes Agent.
 * **[06 — Reference Reuse, Brain + Local Node & Adopted Patterns (v3.5)](docs/06-reference-reuse-architecture.md)** — The **Brain (`neevd`) + Local Machine Node (`neev-node`)** hybrid topology plus all **40 locked engineering & product patterns** across v0.1 and v0.2.
+* **[07 — Right-Wing Custom App Runtime & Self-Updating Apps](docs/07-right-wing-custom-app-runtime.md)** — Exact end-to-end architecture of AI-built Right Apps (`manifest.json` + optional `sync.ts` + `App.tsx`), React/`esbuild`/`@neev/ui-kit`, zero-LLM-token background sync (API/IMAP, No-API Browser Routines, Pure Local SQLite), `window.neevBridge`, Shadow Preview, and open-source MCP Apps compatibility.
 
 ### Visual Renders (`designs/renders/`)
 * [`01-neev-left-activity-and-courtyard.jpg`](designs/renders/01-neev-left-activity-and-courtyard.jpg) — Dual-Wing Activity View + Founder Courtyard (Limestone Day)
