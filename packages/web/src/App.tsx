@@ -1,0 +1,464 @@
+import React, { useCallback, useEffect, useState } from "react";
+import type { ActiveTurnState, ServerNotice, TimelineEvent } from "@neev/core";
+import { PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
+import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
+import { LeftShutter } from "./components/LeftShutter.tsx";
+import { LeftWing } from "./components/LeftWing.tsx";
+import { RightShutter, type LayoutMode } from "./components/RightShutter.tsx";
+import { RightWing, type RightAppId } from "./components/RightWing.tsx";
+
+export function App() {
+  const [data, setData] = useState<BootstrapPayload | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [layout, setLayout] = useState<LayoutMode>("split");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [leftTab, setLeftTab] = useState<"chat" | "activity">("chat");
+  const [rightApp, setRightApp] = useState<RightAppId>("home");
+  const [leftShutterOpen, setLeftShutterOpen] = useState(false);
+  const [rightShutterOpen, setRightShutterOpen] = useState(false);
+  const [floatingOpen, setFloatingOpen] = useState(false);
+  const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
+
+  const reload = useCallback(async (topicOverride?: string | null) => {
+    try {
+      const boot = await api.bootstrap();
+      const topic = topicOverride !== undefined ? topicOverride : selectedTopicId;
+      if (topic) {
+        const filtered = await api.events("interactive", topic);
+        boot.chatEvents = filtered.events;
+      }
+      setData(boot);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    }
+  }, [selectedTopicId]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  // Apply Modernist Indian materiality + personal pigment to <html>
+  useEffect(() => {
+    if (!data) return;
+    document.documentElement.setAttribute("data-theme", data.config.theme);
+    document.documentElement.setAttribute("data-pigment", data.identity.pigment);
+  }, [data?.config.theme, data?.identity.pigment]);
+
+  // Live SSE thin invalidation + token streaming
+  useEffect(() => {
+    return subscribeStream((notice: ServerNotice) => {
+      if (notice.type === "turn_started") {
+        setData((prev) => (prev ? { ...prev, activeTurn: notice.turn } : prev));
+      } else if (notice.type === "turn_delta") {
+        setData((prev) => {
+          if (!prev?.activeTurn || prev.activeTurn.turnId !== notice.turnId) return prev;
+          const updated: ActiveTurnState = {
+            ...prev.activeTurn,
+            text: prev.activeTurn.text + notice.delta,
+          };
+          return { ...prev, activeTurn: updated };
+        });
+      } else if (notice.type === "turn_steered") {
+        setData((prev) => {
+          if (!prev?.activeTurn || prev.activeTurn.turnId !== notice.turnId) return prev;
+          return {
+            ...prev,
+            activeTurn: { ...prev.activeTurn, steersQueued: prev.activeTurn.steersQueued + 1 },
+          };
+        });
+      } else if (
+        notice.type === "turn_finished" ||
+        notice.type === "timeline_changed" ||
+        notice.type === "config_changed" ||
+        notice.type === "identity_changed" ||
+        notice.type === "doctor_updated" ||
+        notice.type === "kill_switch_changed"
+      ) {
+        void reload();
+      }
+    });
+  }, [reload]);
+
+  // Keyboard shortcuts (Alt+1, Alt+2, Alt+M, Alt+L, Alt+Space, Ctrl/Cmd+K, Esc)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLeftShutterOpen(false);
+        setRightShutterOpen(false);
+        setSearchOpen(false);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+        return;
+      }
+      if (!e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (k === "1") {
+        e.preventDefault();
+        setLeftShutterOpen((v) => !v);
+        setRightShutterOpen(false);
+      } else if (k === "2") {
+        e.preventDefault();
+        setRightShutterOpen((v) => !v);
+        setLeftShutterOpen(false);
+      } else if (k === "m") {
+        e.preventDefault();
+        setLayout((cur) => (cur === "max-right" ? "split" : "max-right"));
+      } else if (k === "l") {
+        e.preventDefault();
+        setLayout((cur) => (cur === "max-left" ? "split" : "max-left"));
+      } else if (e.code === "Space") {
+        e.preventDefault();
+        setLayout("max-right");
+        setFloatingOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    if (!searchOpen || !searchQuery.trim()) {
+      setSearchResults([]);
+      return;
+    }
+    const t = setTimeout(() => {
+      void api.search(searchQuery).then((r) => setSearchResults(r.results)).catch(() => {});
+    }, 150);
+    return () => clearTimeout(t);
+  }, [searchOpen, searchQuery]);
+
+  if (loadError) {
+    return (
+      <div style={{ padding: 32 }}>
+        <h2>Cannot connect to neevd (127.0.0.1:4747)</h2>
+        <p className="tabular">{loadError}</p>
+        <button className="neev-btn neev-btn-accent" onClick={() => reload()}>Retry</button>
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100vh", fontWeight: 800 }}>
+        Booting Neev (नींव)…
+      </div>
+    );
+  }
+
+  const activeTopicTitle = selectedTopicId
+    ? data.topics.find((t) => t.id === selectedTopicId)?.title ?? null
+    : null;
+
+  const spineItems: { id: RightAppId; icon: string; label: string }[] = [
+    { id: "home", icon: "⌂", label: "HOME" },
+    { id: "runners", icon: "⚡", label: "CLI" },
+    { id: "browser", icon: "◎", label: "WEB" },
+    { id: "apps", icon: "◫", label: "APPS" },
+  ];
+
+  return (
+    <div className={`neev-shell mode-${layout} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      {/* 1. FAR-LEFT AUTO-TOPIC SIDEBAR */}
+      <aside className="col-far-left">
+        <div style={{ padding: "12px 10px 8px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          {!sidebarCollapsed && (
+            <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 800, fontSize: 13 }}>
+              <span style={{ color: "var(--agent-accent)" }}>■</span>
+              <span>NEEV</span>
+            </div>
+          )}
+          <button
+            className="neev-btn neev-btn-ghost"
+            style={{ padding: "3px 7px", fontSize: 11 }}
+            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+            title="Collapse/Expand sidebar"
+          >
+            {sidebarCollapsed ? "»" : "«"}
+          </button>
+        </div>
+
+        <div style={{ padding: "0 8px 8px" }}>
+          <button
+            className="neev-btn"
+            style={{ width: "100%", justifyContent: sidebarCollapsed ? "center" : "space-between", padding: "5px 8px", fontSize: 11 }}
+            onClick={() => setSearchOpen(true)}
+            title="Search Infinite Timeline (Ctrl+K)"
+          >
+            <span>⌕{sidebarCollapsed ? "" : " Search"}</span>
+            {!sidebarCollapsed && <span className="tabular" style={{ opacity: 0.6 }}>⌘K</span>}
+          </button>
+        </div>
+
+        <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
+          {!sidebarCollapsed && <SectionLabel>Auto Topics</SectionLabel>}
+          <button
+            className={`topic-item ${selectedTopicId === null ? "active" : ""}`}
+            onClick={() => {
+              setSelectedTopicId(null);
+              void reload(null);
+            }}
+          >
+            <span style={{ fontSize: 12, fontWeight: 700 }}>{sidebarCollapsed ? "∞" : "∞ Full Timeline"}</span>
+          </button>
+
+          {data.topics.map((t) => (
+            <button
+              key={t.id}
+              className={`topic-item ${selectedTopicId === t.id ? "active" : ""}`}
+              onClick={() => {
+                setSelectedTopicId(t.id);
+                setLeftTab("chat");
+                void reload(t.id);
+              }}
+              title={t.title}
+            >
+              <span style={{ fontSize: 12, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {sidebarCollapsed ? t.title.slice(0, 2).toUpperCase() : t.title}
+              </span>
+              {!sidebarCollapsed && (
+                <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                  {t.eventCount} msgs
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ padding: "8px", borderTop: "1.5px solid var(--border-subtle)" }}>
+          <div className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)", textAlign: sidebarCollapsed ? "center" : "left" }}>
+            {sidebarCollapsed ? `$${data.spend.apiSpendUsd.toFixed(0)}` : `${data.spend.cliTurns} CLI · $${data.spend.apiSpendUsd.toFixed(2)} API`}
+          </div>
+        </div>
+      </aside>
+
+      {/* 2. LEFT AGENT WING */}
+      <section className="col-left-wing">
+        <button
+          className="shutter-tab"
+          onClick={() => {
+            setLeftShutterOpen((v) => !v);
+            setRightShutterOpen(false);
+          }}
+        >
+          <PigmentAvatar letter={data.identity.avatar} size={16} pulsing={data.activeTurn?.status === "running"} />
+          <span>{data.identity.name}</span>
+          <span className="tabular" style={{ opacity: 0.65 }}>· Alt+1 ▾</span>
+        </button>
+
+        {leftShutterOpen && (
+          <LeftShutter
+            identity={data.identity}
+            config={data.config}
+            runners={data.runners}
+            spend={data.spend}
+            credentials={data.credentials}
+            node={data.node}
+            safeMode={data.safeMode}
+            onClose={() => setLeftShutterOpen(false)}
+            onRefresh={() => void reload()}
+          />
+        )}
+
+        <LeftWing
+          identity={data.identity}
+          config={data.config}
+          runners={data.runners}
+          chatEvents={data.chatEvents}
+          activityEvents={data.activityEvents}
+          activeTurn={data.activeTurn}
+          activeTopicTitle={activeTopicTitle}
+          onClearTopic={() => {
+            setSelectedTopicId(null);
+            void reload(null);
+          }}
+          leftTab={leftTab}
+          onLeftTabChange={setLeftTab}
+          outboundAudit={data.outboundAudit}
+          onRefresh={() => void reload()}
+        />
+      </section>
+
+      {/* 3. CENTER SPINE */}
+      <nav className="col-center-spine" aria-label="Right Wing App Spine">
+        {spineItems.map((item) => (
+          <button
+            key={item.id}
+            className={`spine-btn ${rightApp === item.id && layout !== "max-left" ? "active" : ""}`}
+            onClick={() => {
+              setRightApp(item.id);
+              if (layout === "max-left") setLayout("split");
+            }}
+            title={item.label}
+          >
+            <span style={{ fontSize: 16, lineHeight: 1 }}>{item.icon}</span>
+            <span>{item.label}</span>
+          </button>
+        ))}
+
+        <div style={{ flex: 1 }} />
+
+        <button
+          className="spine-btn"
+          onClick={() => setLayout(layout === "max-left" ? "split" : "max-left")}
+          title="Maximize Left Agent (Alt+L)"
+        >
+          <span style={{ fontSize: 14 }}>{layout === "max-left" ? "◧" : "◨"}</span>
+          <span>LEFT</span>
+        </button>
+        <button
+          className="spine-btn"
+          onClick={() => setLayout(layout === "max-right" ? "split" : "max-right")}
+          title="Maximize Right App (Alt+M)"
+        >
+          <span style={{ fontSize: 14 }}>{layout === "max-right" ? "◧" : "⤢"}</span>
+          <span>MAX</span>
+        </button>
+      </nav>
+
+      {/* 4. RIGHT APP VIEWPORT */}
+      <main className="col-right-wing">
+        <button
+          className="shutter-tab"
+          onClick={() => {
+            setRightShutterOpen((v) => !v);
+            setLeftShutterOpen(false);
+          }}
+        >
+          <StatusDot tone="emerald" />
+          <span>{rightApp.toUpperCase()} · {data.config.theme === "limestone" ? "Limestone" : "Basalt"}</span>
+          <span className="tabular" style={{ opacity: 0.65 }}>· Alt+2 ▾</span>
+        </button>
+
+        {rightShutterOpen && (
+          <RightShutter
+            config={data.config}
+            layout={layout}
+            onLayoutChange={setLayout}
+            onClose={() => setRightShutterOpen(false)}
+            onRefresh={() => void reload()}
+          />
+        )}
+
+        <RightWing
+          activeApp={rightApp}
+          identity={data.identity}
+          config={data.config}
+          runners={data.runners}
+          spend={data.spend}
+          node={data.node}
+          neevHome={data.neevHome}
+          safeMode={data.safeMode}
+          layout={layout}
+          onLayoutChange={setLayout}
+          onRefresh={() => void reload()}
+        />
+      </main>
+
+      {/* FLOATING AGENT PILL + POPOVER WHEN RIGHT APP IS MAXIMIZED */}
+      {layout === "max-right" && (
+        <>
+          <button
+            className="floating-agent-pill"
+            onClick={() => setFloatingOpen((v) => !v)}
+            title="Toggle Floating Agent (Alt+Space)"
+          >
+            <PigmentAvatar letter={data.identity.avatar} size={24} pulsing={data.activeTurn?.status === "running"} />
+            <span>{data.identity.name}</span>
+            <span className="tabular" style={{ fontSize: 10, opacity: 0.7 }}>Alt+Space</span>
+          </button>
+
+          {floatingOpen && (
+            <div className="floating-agent-popover" role="dialog" aria-label="Floating Agent">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "8px 12px",
+                  background: "var(--bg-surface)",
+                  borderBottom: "1.5px solid var(--border-strong)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, fontSize: 13 }}>
+                  <PigmentAvatar letter={data.identity.avatar} size={20} />
+                  <span>{data.identity.name}</span>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="neev-btn"
+                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    onClick={() => {
+                      setFloatingOpen(false);
+                      setLayout("split");
+                    }}
+                  >
+                    ◧ Restore Split
+                  </button>
+                  <button className="neev-btn neev-btn-ghost" style={{ padding: "3px 7px" }} onClick={() => setFloatingOpen(false)}>
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <div style={{ flex: 1, minHeight: 0 }}>
+                <LeftWing
+                  identity={data.identity}
+                  config={data.config}
+                  runners={data.runners}
+                  chatEvents={data.chatEvents}
+                  activityEvents={data.activityEvents}
+                  activeTurn={data.activeTurn}
+                  activeTopicTitle={activeTopicTitle}
+                  onClearTopic={() => {
+                    setSelectedTopicId(null);
+                    void reload(null);
+                  }}
+                  leftTab={leftTab}
+                  onLeftTabChange={setLeftTab}
+                  outboundAudit={data.outboundAudit}
+                  compact
+                  onRefresh={() => void reload()}
+                />
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* CMD+K FTS5 SEARCH MODAL */}
+      {searchOpen && (
+        <div className="modal-backdrop" onClick={() => setSearchOpen(false)}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+            <SectionLabel>Search Infinite Timeline (SQLite FTS5)</SectionLabel>
+            <input
+              autoFocus
+              className="neev-input"
+              placeholder="Search past turns, decisions, topics…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            <div style={{ marginTop: 10, maxHeight: 300, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+              {searchResults.map((r) => (
+                <div key={r.id} className="neev-card" style={{ padding: "8px 10px" }}>
+                  <div className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                    {r.role} · {r.runnerId ?? "neev"} · {new Date(r.createdAt).toLocaleString()}
+                  </div>
+                  <div style={{ fontSize: 12.5, marginTop: 3 }}>{r.content.slice(0, 220)}</div>
+                </div>
+              ))}
+              {searchQuery.trim() && searchResults.length === 0 && (
+                <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: 8 }}>No matches found.</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

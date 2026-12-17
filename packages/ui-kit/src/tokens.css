@@ -1,0 +1,199 @@
+/* Neev Modernist Indian Design System (7/10 Balanced Bold — Zero Kitsch)
+ * Inspired by Charles Correa architectural color-blocking, raw Limestone & Volcanic Basalt materiality,
+ * crisp 1.5px architectural ink lines, stepped solid offset shadows, and fearless functional pigments.
+ */
+
+:root,
+html[data-theme="limestone"] {
+  color-scheme: light;
+  --bg-ground: #F4EFE6;
+  --bg-rail: #EAE2D3;
+  --bg-surface: #FAF7F1;
+  --bg-elevated: #FFFDF9;
+  --bg-inset: #E5DCCB;
+
+  --ink-primary: #1A1715;
+  --ink-secondary: #4E463E;
+  --ink-muted: #766B5E;
+  --ink-inverse: #FAF7F1;
+
+  --border-strong: #1A1715;
+  --border-subtle: #C9BFA9;
+
+  --shadow-step: 3px 3px 0px #1A1715;
+  --shadow-step-sm: 2px 2px 0px #1A1715;
+  --shadow-shutter: 0px 8px 0px rgba(26, 23, 21, 0.14);
+
+  /* Functional Pigments */
+  --pigment-terracotta: #C84B24;
+  --pigment-cobalt: #1D4E89;
+  --pigment-emerald: #1E7A56;
+  --pigment-turmeric: #C98A1A;
+  --pigment-vermilion: #D9381E;
+  --pigment-indigo: #3B2E7E;
+
+  --agent-accent: var(--pigment-terracotta);
+  --agent-accent-soft: rgba(200, 75, 36, 0.12);
+
+  --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+}
+
+html[data-theme="basalt"] {
+  color-scheme: dark;
+  --bg-ground: #141210;
+  --bg-rail: #1B1815;
+  --bg-surface: #211D19;
+  --bg-elevated: #2D2722;
+  --bg-inset: #100E0C;
+
+  --ink-primary: #F4EFE6;
+  --ink-secondary: #C5BBAE;
+  --ink-muted: #998E80;
+  --ink-inverse: #141210;
+
+  --border-strong: #61564A;
+  --border-subtle: #38312A;
+
+  --shadow-step: 3px 3px 0px #070605;
+  --shadow-step-sm: 2px 2px 0px #070605;
+  --shadow-shutter: 0px 10px 0px rgba(0, 0, 0, 0.45);
+
+  --pigment-terracotta: #E0623A;
+  --pigment-cobalt: #4D88D6;
+  --pigment-emerald: #34A879;
+  --pigment-turmeric: #E6AD38;
+  --pigment-vermilion: #F05036;
+  --pigment-indigo: #7B6CE0;
+}
+
+[data-pigment="terracotta"] { --agent-accent: var(--pigment-terracotta); --agent-accent-soft: color-mix(in srgb, var(--pigment-terracotta) 14%, transparent); }
+[data-pigment="cobalt"]     { --agent-accent: var(--pigment-cobalt);     --agent-accent-soft: color-mix(in srgb, var(--pigment-cobalt) 14%, transparent); }
+[data-pigment="emerald"]    { --agent-accent: var(--pigment-emerald);    --agent-accent-soft: color-mix(in srgb, var(--pigment-emerald) 14%, transparent); }
+[data-pigment="turmeric"]   { --agent-accent: var(--pigment-turmeric);   --agent-accent-soft: color-mix(in srgb, var(--pigment-turmeric) 16%, transparent); }
+[data-pigment="vermilion"]  { --agent-accent: var(--pigment-vermilion);  --agent-accent-soft: color-mix(in srgb, var(--pigment-vermilion) 14%, transparent); }
+[data-pigment="indigo"]     { --agent-accent: var(--pigment-indigo);     --agent-accent-soft: color-mix(in srgb, var(--pigment-indigo) 14%, transparent); }
+
+* {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-ground);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.neev-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-step-sm);
+  cursor: pointer;
+  transition: transform 90ms ease, box-shadow 90ms ease, background 120ms ease;
+}
+
+.neev-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: var(--shadow-step);
+}
+
+.neev-btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: none;
+}
+
+.neev-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.neev-btn-accent {
+  background: var(--agent-accent);
+  color: #FAF7F1;
+  border-color: var(--border-strong);
+}
+
+.neev-btn-danger {
+  background: var(--pigment-vermilion);
+  color: #FAF7F1;
+  border-color: var(--border-strong);
+}
+
+.neev-btn-ghost {
+  background: transparent;
+  border-color: var(--border-subtle);
+  box-shadow: none;
+}
+
+.neev-btn-ghost:hover:not(:disabled) {
+  background: var(--bg-rail);
+  border-color: var(--border-strong);
+  box-shadow: none;
+  transform: none;
+}
+
+.neev-card {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 3px;
+  box-shadow: var(--shadow-step-sm);
+}
+
+.neev-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 2px;
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.neev-input,
+.neev-select,
+.neev-textarea {
+  width: 100%;
+  padding: 7px 10px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--ink-primary);
+  background: var(--bg-elevated);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 3px;
+  outline: none;
+}
+
+.neev-input:focus,
+.neev-select:focus,
+.neev-textarea:focus {
+  box-shadow: 0 0 0 2px var(--agent-accent-soft);
+  border-color: var(--agent-accent);
+}

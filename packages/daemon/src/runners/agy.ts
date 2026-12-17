@@ -1,0 +1,219 @@
+import { execFileSync, spawn } from "node:child_process";
+import type { RunnerHealth } from "@neev/core";
+import { killProcessGroup } from "../sandbox.ts";
+import { resolveWorkingBinary } from "./resolve-bin.ts";
+import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
+
+const FALLBACK_AGY_MODELS = [
+  { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
+  { id: "gemini-4-carbon-low", label: "Gemini 4 Carbon (Low · Fast)" },
+  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+  { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
+  { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)" },
+];
+
+export class AgyRunner implements RunnerAdapter {
+  readonly id = "agy" as const;
+  readonly label = "Antigravity CLI (agy)";
+  readonly billingKind = "subscription" as const;
+  private cachedModels: { id: string; label: string }[] | null = null;
+
+  async probe(cooldownUntil: number | null): Promise<RunnerHealth> {
+    const started = Date.now();
+    const bin = resolveWorkingBinary("agy");
+    if (!bin) {
+      return {
+        id: this.id,
+        label: this.label,
+        billingKind: this.billingKind,
+        installed: false,
+        authenticated: false,
+        binaryPath: null,
+        version: null,
+        latencyMs: Date.now() - started,
+        models: FALLBACK_AGY_MODELS,
+        cooldownUntil,
+        error: "agy CLI not found on PATH",
+      };
+    }
+
+    let models = this.cachedModels ?? FALLBACK_AGY_MODELS;
+    let authenticated = true;
+    let error: string | undefined;
+
+    try {
+      const out = execFileSync(bin.path, ["models"], {
+        encoding: "utf8",
+        timeout: 8_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const parsed: { id: string; label: string }[] = [];
+      for (const line of out.split("\n")) {
+        const m = /^([a-z0-9][a-z0-9._-]+)\t+(.+)$/i.exec(line.trim());
+        if (m) parsed.push({ id: m[1]!, label: m[2]!.trim() });
+      }
+      if (parsed.length > 0) {
+        models = parsed;
+        this.cachedModels = parsed;
+      }
+      if (/not logged in|please login|unauthorized/i.test(out)) {
+        authenticated = false;
+        error = "Run `agy login` to authenticate";
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/login|auth|unauthorized/i.test(msg)) {
+        authenticated = false;
+        error = "Run `agy login` to authenticate";
+      }
+    }
+
+    return {
+      id: this.id,
+      label: this.label,
+      billingKind: this.billingKind,
+      installed: true,
+      authenticated,
+      binaryPath: bin.path,
+      version: bin.version,
+      latencyMs: Date.now() - started,
+      models,
+      cooldownUntil,
+      ...(error ? { error } : {}),
+    };
+  }
+
+  async run(req: RunnerRunRequest, cb: RunnerCallbacks): Promise<RunnerRunResult> {
+    const started = Date.now();
+    const bin = resolveWorkingBinary("agy");
+    if (!bin) {
+      return {
+        text: "",
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: Date.now() - started,
+        rawCli: "",
+        error: "agy CLI is not installed on this machine.",
+      };
+    }
+
+    const args = [
+      "-p",
+      req.prompt.cliPrompt,
+      "--output-format",
+      "stream-json",
+      "--disable-slash-commands",
+    ];
+    if (req.model) {
+      args.push("--model", req.model);
+    }
+
+    return new Promise((resolve) => {
+      const child = spawn(bin.path, args, {
+        cwd: req.cwd,
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const onAbort = () => killProcessGroup(child, 500);
+      if (req.signal.aborted) {
+        onAbort();
+      } else {
+        req.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      let stdoutBuf = "";
+      let stderrText = "";
+      let rawLines: string[] = [];
+      let fullText = "";
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let resultError: string | undefined;
+
+      const handleLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        rawLines.push(trimmed);
+        cb.onRaw?.(trimmed);
+
+        try {
+          const obj = JSON.parse(trimmed) as Record<string, unknown>;
+          if (obj.event === "step_update" && obj.step_update && typeof obj.step_update === "object") {
+            const su = obj.step_update as Record<string, unknown>;
+            if (su.step_type === "agent_response" && typeof su.text_delta === "string") {
+              fullText += su.text_delta;
+              cb.onDelta(su.text_delta);
+            }
+            if (su.usage && typeof su.usage === "object") {
+              const u = su.usage as Record<string, unknown>;
+              if (typeof u.input_tokens === "number") inputTokens = u.input_tokens;
+              if (typeof u.output_tokens === "number") outputTokens = u.output_tokens;
+            }
+          } else if (obj.event === "result" && obj.result && typeof obj.result === "object") {
+            const r = obj.result as Record<string, unknown>;
+            if (!fullText && typeof r.response === "string") {
+              fullText = r.response;
+              cb.onDelta(r.response);
+            }
+            if (r.usage && typeof r.usage === "object") {
+              const u = r.usage as Record<string, unknown>;
+              if (typeof u.input_tokens === "number") inputTokens = u.input_tokens;
+              if (typeof u.output_tokens === "number") outputTokens = u.output_tokens;
+            }
+            if (r.status && r.status !== "SUCCESS" && typeof r.error === "string") {
+              resultError = r.error;
+            }
+          }
+        } catch {
+          // Graceful non-JSON fallback (e.g. if CLI prints plain text)
+          fullText += trimmed + "\n";
+          cb.onDelta(trimmed + "\n");
+        }
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const parts = stdoutBuf.split("\n");
+        stdoutBuf = parts.pop() ?? "";
+        for (const p of parts) handleLine(p);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        stderrText += text;
+        cb.onRaw?.(`[stderr] ${text.trim()}`);
+      });
+
+      child.once("close", (code) => {
+        req.signal.removeEventListener("abort", onAbort);
+        if (stdoutBuf.trim()) handleLine(stdoutBuf);
+        const combinedErr = resultError ?? (code !== 0 && !req.signal.aborted ? stderrText.trim() || `agy exited with code ${code}` : undefined);
+        const rateLimited = Boolean(combinedErr && looksRateLimited(combinedErr));
+        resolve({
+          text: fullText.trim(),
+          inputTokens,
+          outputTokens,
+          costUsd: 0, // BYOS subscription
+          durationMs: Date.now() - started,
+          rawCli: rawLines.join("\n") + (stderrText ? `\n--- STDERR ---\n${stderrText.trim()}` : ""),
+          ...(rateLimited ? { rateLimited: true } : {}),
+          ...(combinedErr ? { error: combinedErr } : {}),
+        });
+      });
+
+      child.once("error", (err) => {
+        req.signal.removeEventListener("abort", onAbort);
+        resolve({
+          text: fullText.trim(),
+          inputTokens,
+          outputTokens,
+          costUsd: 0,
+          durationMs: Date.now() - started,
+          rawCli: rawLines.join("\n"),
+          error: err.message,
+        });
+      });
+    });
+  }
+}

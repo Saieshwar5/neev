@@ -1,0 +1,207 @@
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+import type { RunnerHealth } from "@neev/core";
+import { killProcessGroup } from "../sandbox.ts";
+import { resolveWorkingBinary } from "./resolve-bin.ts";
+import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
+
+const CLAUDE_MODELS = [
+  { id: "sonnet", label: "Claude Sonnet (Default)" },
+  { id: "opus", label: "Claude Opus (Deep)" },
+  { id: "haiku", label: "Claude Haiku (Fast)" },
+];
+
+export class ClaudeRunner implements RunnerAdapter {
+  readonly id = "claude" as const;
+  readonly label = "Claude Code CLI";
+  readonly billingKind = "subscription" as const;
+
+  async probe(cooldownUntil: number | null): Promise<RunnerHealth> {
+    const started = Date.now();
+    const bin = resolveWorkingBinary("claude");
+    if (!bin) {
+      return {
+        id: this.id,
+        label: this.label,
+        billingKind: this.billingKind,
+        installed: false,
+        authenticated: false,
+        binaryPath: null,
+        version: null,
+        latencyMs: Date.now() - started,
+        models: CLAUDE_MODELS,
+        cooldownUntil,
+        error: "claude CLI not found",
+      };
+    }
+
+    const hasAuth =
+      Boolean(process.env.ANTHROPIC_API_KEY) ||
+      existsSync(join(homedir(), ".claude", ".credentials.json")) ||
+      existsSync(join(homedir(), ".claude.json"));
+
+    return {
+      id: this.id,
+      label: this.label,
+      billingKind: this.billingKind,
+      installed: true,
+      authenticated: hasAuth,
+      binaryPath: bin.path,
+      version: bin.version,
+      latencyMs: Date.now() - started,
+      models: CLAUDE_MODELS,
+      cooldownUntil,
+      ...(hasAuth ? {} : { error: "Sign in with `claude` or set ANTHROPIC_API_KEY" }),
+    };
+  }
+
+  async run(req: RunnerRunRequest, cb: RunnerCallbacks): Promise<RunnerRunResult> {
+    const started = Date.now();
+    const bin = resolveWorkingBinary("claude");
+    if (!bin) {
+      return {
+        text: "",
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        durationMs: Date.now() - started,
+        rawCli: "",
+        error: "claude CLI is not installed on this machine.",
+      };
+    }
+
+    const args = [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+      "--append-system-prompt",
+      req.prompt.systemPrefix,
+    ];
+    if (req.model) args.push("--model", req.model);
+
+    const lastUser = req.prompt.messages[req.prompt.messages.length - 1]?.content ?? req.prompt.cliPrompt;
+    const historySnippet = req.prompt.messages
+      .slice(0, -1)
+      .map((m) => `${m.role === "user" ? "Founder" : "Assistant"}: ${m.content}`)
+      .join("\n\n");
+    const stdinPayload = historySnippet ? `Conversation so far:\n${historySnippet}\n\nFounder: ${lastUser}` : lastUser;
+
+    return new Promise((resolve) => {
+      const child = spawn(bin.path, args, {
+        cwd: req.cwd,
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      const onAbort = () => killProcessGroup(child, 500);
+      if (req.signal.aborted) onAbort();
+      else req.signal.addEventListener("abort", onAbort, { once: true });
+
+      child.stdin?.write(stdinPayload);
+      child.stdin?.end();
+
+      let stdoutBuf = "";
+      let stderrText = "";
+      const rawLines: string[] = [];
+      let fullText = "";
+      let streamedPartials = false;
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let resultError: string | undefined;
+
+      const handleLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        rawLines.push(trimmed);
+        cb.onRaw?.(trimmed);
+        try {
+          const obj = JSON.parse(trimmed) as Record<string, unknown>;
+          if (obj.type === "stream_event" && obj.event && typeof obj.event === "object") {
+            const ev = obj.event as Record<string, unknown>;
+            if (ev.type === "content_block_delta" && ev.delta && typeof ev.delta === "object") {
+              const d = ev.delta as Record<string, unknown>;
+              if (d.type === "text_delta" && typeof d.text === "string") {
+                streamedPartials = true;
+                fullText += d.text;
+                cb.onDelta(d.text);
+              }
+            }
+          } else if (obj.type === "assistant" && !streamedPartials && obj.message && typeof obj.message === "object") {
+            const msg = obj.message as { content?: { type?: string; text?: string }[] };
+            const text = (msg.content ?? [])
+              .filter((b) => b.type === "text" && typeof b.text === "string")
+              .map((b) => b.text!)
+              .join("");
+            if (text) {
+              fullText += text;
+              cb.onDelta(text);
+            }
+          } else if (obj.type === "result") {
+            if (!fullText && typeof obj.result === "string") {
+              fullText = obj.result;
+              cb.onDelta(obj.result);
+            }
+            if (obj.is_error && typeof obj.result === "string") {
+              resultError = obj.result;
+            }
+            if (obj.usage && typeof obj.usage === "object") {
+              const u = obj.usage as Record<string, unknown>;
+              if (typeof u.input_tokens === "number") inputTokens = u.input_tokens;
+              if (typeof u.output_tokens === "number") outputTokens = u.output_tokens;
+            }
+          }
+        } catch {
+          fullText += trimmed + "\n";
+          cb.onDelta(trimmed + "\n");
+        }
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        const parts = stdoutBuf.split("\n");
+        stdoutBuf = parts.pop() ?? "";
+        for (const p of parts) handleLine(p);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        stderrText += text;
+        cb.onRaw?.(`[stderr] ${text.trim()}`);
+      });
+
+      child.once("close", (code) => {
+        req.signal.removeEventListener("abort", onAbort);
+        if (stdoutBuf.trim()) handleLine(stdoutBuf);
+        const combinedErr = resultError ?? (code !== 0 && !req.signal.aborted ? stderrText.trim() || `claude exited with code ${code}` : undefined);
+        const rateLimited = Boolean(combinedErr && looksRateLimited(combinedErr));
+        resolve({
+          text: fullText.trim(),
+          inputTokens,
+          outputTokens,
+          costUsd: 0,
+          durationMs: Date.now() - started,
+          rawCli: rawLines.join("\n") + (stderrText ? `\n--- STDERR ---\n${stderrText.trim()}` : ""),
+          ...(rateLimited ? { rateLimited: true } : {}),
+          ...(combinedErr ? { error: combinedErr } : {}),
+        });
+      });
+
+      child.once("error", (err) => {
+        req.signal.removeEventListener("abort", onAbort);
+        resolve({
+          text: fullText.trim(),
+          inputTokens,
+          outputTokens,
+          costUsd: 0,
+          durationMs: Date.now() - started,
+          rawCli: rawLines.join("\n"),
+          error: err.message,
+        });
+      });
+    });
+  }
+}

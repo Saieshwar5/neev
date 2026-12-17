@@ -1,0 +1,21 @@
+{
+  "name": "neev",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "build": "pnpm --filter @neev/web build && pnpm --filter @neev/desktop build",
+    "build:web": "pnpm --filter @neev/web build",
+    "dev": "pnpm --filter @neev/web build && pnpm --filter @neev/daemon dev",
+    "dev:daemon": "pnpm --filter @neev/daemon dev",
+    "dev:web": "pnpm --filter @neev/web dev",
+    "desktop": "pnpm --filter @neev/web build && pnpm --filter @neev/desktop dev",
+    "replay": "NEEV_REPLAY=1 pnpm --filter @neev/daemon dev",
+    "test": "pnpm --filter @neev/core test && pnpm --filter @neev/daemon test",
+    "typecheck": "pnpm -r exec tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "@types/node": "^22.15.0"
+  }
+}
