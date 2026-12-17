@@ -1,6 +1,6 @@
-# Neev (नींव) — Master Specification & Technical Architecture (v3.2)
+# Neev (नींव) — Master Specification & Technical Architecture (v3.3)
 
-> **Status:** Final Locked Master Spec v3.2 — Ready for Milestone 1 Implementation  
+> **Status:** Final Locked Master Spec v3.3 — Ready for Milestone 1 Implementation  
 > **Core Concept:** **"T3 Code for General Work & Running a Solo Company"** — a personal, customizable, 24/7 BYOS (Bring Your Own Subscription) + `pi` API control plane with a single harness-agnostic memory, non-blocking async job engine, and a living Right-Side software/app platform.  
 > **Rollout:** Linux Desktop MVP (`v0.1`) → Linux Server Web + Cloud Browser Streaming + Vectors + Worktrees (`v0.2`) → Maker Viewports & Mobile App (`v0.3–v1.0`)
 
@@ -61,7 +61,7 @@ Existing AI tools trap solo founders in three broken constraints:
 * `Alt+L` → Toggle **Maximize Left Agent ↔ Dual-Wing Split**
 * `Alt+Space` → Toggle **Floating Agent Popover** (when Right is maximized)
 * `Ctrl+Tab` → Flip **`CHAT` ↔ `ACTIVITY`** inside the Left Wing
-* `⌘K` / `Ctrl+K` → Instant Lookup across Auto-Topics & Full SQLite History
+* `⌘K` / `Ctrl+K` → **Universal Command Palette** (instant history/topic search, jump to any Right App, toggle Maximize Left/Right, switch runners, or open Left/Right Shutters)
 
 ---
 
@@ -79,16 +79,17 @@ Grounded in **Charles Correa architectural color-blocking, stepped *baoli* depth
 
 ### Visual & Motion Craft Rules
 * **Strict Spatial Grid & Radii:** Locked to a `4px / 8px` spacing grid with consistent radii (`8px` cards, `6px` controls, `10px` shutter tabs) across the OS and `packages/ui-kit`.
-* **Tactile Mechanical Motion:** Single physical motion curve (`cubic-bezier(0.2, 0.9, 0.25, 1)`, `180–250ms`) for weighted shutters, smooth Maximize transitions, and calm pigment-pulse progress bars (no generic spinners).
+* **Tactile Mechanical Motion & Optimistic Zero-Lag UI:** Single physical motion curve (`cubic-bezier(0.2, 0.9, 0.25, 1)`, `180–250ms`) for weighted shutters, smooth Maximize transitions, and pigment-pulse progress bars. Optimistic `0ms` local UI updates reconcile seamlessly with canonical server event IDs over WebSockets (even over 80ms cloud VPS links).
 * **Personal Pigment Reflection:** Your agent's chosen pigment (Terracotta, Cobalt, Emerald, or Indigo) subtly tints active borders, composer send button, and Floating Agent ring — while **Kumkum Vermilion** stays strictly reserved for Tier-2 permissions and urgent alerts.
+* **Rich Structured Rendering & Thoughtful Empty States:** First-class syntax-highlighted diffs, crisp tabular tables, and clean Markdown inside both `CHAT` and Vermilion Approval cards; Day-1 empty states offer direct 1-click starter actions instead of blank void boxes.
 
 ---
 
 ## 4. Technical Architecture (Headless Server-Client TypeScript Monorepo)
 
 Inspired by **T3 Code's** clean server-client separation, extended for **general work, async jobs, memory, and custom apps**:
-* **Single Process, Single Port (`neevd` on `127.0.0.1:4747`):** One headless Node/TS daemon serves **everything** on one port — HTTP API (`/api/*`), WebSocket event bus (`/ws`), local Memory & Tool MCP server (`/mcp`), Webhook receiver (`/webhooks/*`), and the compiled React Web UI. Launching Neev on your **personal Linux laptop** OR a **cloud Linux VPS** is literally one command (`neev start`), secured remotely via Tailscale / Cloudflare Tunnel / Caddy HTTPS + built-in bearer token.
-* **Single Unified `events` Stream (`origin: 'interactive' | 'autonomous'`):** Every chat turn, async job update, permission card, clarification, webhook, cron run, and heartbeat writes to **one append-only SQLite `events` table** (SQLite **`WAL` mode**). `CHAT` (`origin = 'interactive'`) and `ACTIVITY` (`origin = 'autonomous'`) are simply two crisp filtered views over the exact same stream — zero sync drift.
+* **Single Process, Single Port (`neevd` on `127.0.0.1:4747`) + `systemd --user` Service:** One headless Node/TS daemon serves **everything** on one port — HTTP API (`/api/*`), WebSocket event bus (`/ws` with `lastEventId` zero-drop replay & auto-reconnect), local Memory & Tool MCP server (`/mcp`), Webhook receiver (`/webhooks/*`), and the compiled React Web UI. Binds strictly to `127.0.0.1` by default (remote access requires explicit opt-in with a 256-bit bearer token, strict CORS allowlist & rate-limited auth, paired with Tailscale / Cloudflare Tunnel / Caddy HTTPS). `neev service install` registers a Linux `systemd --user` service with auto-restart so Neev runs truly 24/7 even when Electron is closed.
+* **Single Unified `events` Stream (`origin: 'interactive' | 'autonomous'`) + Auto-Migrations:** Every chat turn, async job update, permission card, clarification, webhook, cron run, and heartbeat writes to **one append-only SQLite `events` table** (`WAL` mode). Schema evolves safely via forward-only `PRAGMA user_version` `.sql` migrations with automatic `index.sqlite.bak` snapshots before every upgrade. `CHAT` (`origin = 'interactive'`) and `ACTIVITY` (`origin = 'autonomous'`) are two clean filtered views over the exact same stream.
 * **Define Every Tool Once (Zod → `pi` + MCP):** Every Neev tool (`memory.*`, `tasks.*`, `browser.*`, `app.*`) is defined once using Zod schemas and auto-registered natively into `pi` AND over local MCP for `claude`, `agy`, and `codex`.
 * **Desktop App (Linux Electron)**, **Web App (React/Vite)**, and **future Mobile App** are pure thin clients connecting to your chosen server URL over HTTP + WebSockets.
 
@@ -166,7 +167,7 @@ neev/
    * **`CHAT` View (`origin = 'interactive'`):** Everything you and the agent work on **together**. Even when a task detaches into an Async Background Job, needs a **Tier-2 Vermilion Permission**, or asks a **Needs Input** clarification, **its live progress, approval buttons, and results appear right inline in `CHAT`** — you never have to switch to `ACTIVITY` to approve or monitor something you yourself asked the agent to do.
    * **`ACTIVITY` View (`origin = 'autonomous'`):** Strictly reserved for **24/7 autonomous background work** — Cron schedules, HTTP Webhooks, Filesystem Watchers, Heartbeat Reflections, Nightly Sleep Consolidation logs, and any Tier-2 permission triggered autonomously while you weren't chatting (with 1-click **`Discuss in Chat ↗`** whenever you want to pull an autonomous item into conversation).
 2. **Smart Auto-Offload:** Quick answers/lookups return inline in `CHAT`. Any multi-step or slow request (> ~10s, browsing, coding, scraping, building custom apps) is **immediately promoted to an Async Background Job (`job-id`)**, confirming in ~2s so Chat unlocks instantaneously while the job's compact live progress & approval card updates in place.
-3. **Exact Payload Hash Verification on Vermilion Approvals:** Every Tier-2 Vermilion approval card renders the **exact payload** about to execute (exact recipient + email body, exact shell command, exact amount) and binds approval to a cryptographic hash of that exact payload so nothing can be altered after you click Approve.
+3. **Exact Payload Hash Verification & Stale-Approval Protection:** Every Tier-2 Vermilion approval card renders the **exact payload** about to execute (exact recipient + email body, exact shell command, exact amount) and binds approval to a cryptographic hash of that exact payload so nothing can be altered after you click Approve. Pending autonomous approvals also carry a TTL (default `24h`) and auto-mark **`Stale`** if underlying files/context changed since drafting.
 4. **Crash-Safe `WAL` Checkpoints & Linux Process-Group Reaping:** SQLite runs in **`WAL` mode** flushing job state at every tool-step boundary. If a laptop reboots or daemon restarts mid-job, incomplete jobs cleanly mark **`Interrupted`** with a 1-click **`Resume`** or **`Discard`**. Every spawned CLI/job executes in its own Linux process group (`detached: true`, terminated via `-pid`) with an automatic zombie reaper so clicking **`Kill`** or shutting down never leaks orphan processes.
 5. **Concurrency & Safety Caps (Left Top Shutter):** Default max **4 concurrent workers** (v0.1: max 1 write/coding job + N parallel read/browser jobs; auto git worktrees added in v0.2), **10-minute timeout**, and **per-task API dollar cap** (with 1-click Extend).
 6. **Real 1-Click `Undo` Action Snapshots:** Before any autonomous job mutates local workspace files or custom apps, the daemon records a lightweight snapshot (local git commit/stash or SQLite checkpoint) so the **`Undo`** button on Auto-Done receipts performs a real, instant rollback.
@@ -175,34 +176,39 @@ neev/
 * **First-Launch Auto-Detection & `Health Check / Doctor`:** On boot, the daemon detects installed & authenticated CLIs (`claude`, `agy`, `codex`, `pi`) and exposes a 1-click **`Doctor / Health Check`** inside the Left Top Shutter verifying binary presence, login status, and response latency for every runner in ~2 seconds, with 1-click guided login and OpenRouter key entry.
 * **Isolated CLI Drivers + Graceful PTY Fallback:** Each external CLI (`claude`, `agy`, `codex`) runs behind a tiny isolated driver module. Clean normalized streaming is used by default (with a 1-click **`RAW CLI`** toggle), and if an upstream CLI update ever changes flags or breaks structured JSON parsing, the driver automatically falls back to raw `node-pty` mode so Neev never breaks completely.
 * **1-Line `Subscriptions vs. API Spend` Counter:** Inside the Left Top Shutter, a crisp tabular monospace readout tracks daily hybrid economics at a glance (e.g., `Today: 14 CLI turns (\$0) · 9 pi/OpenRouter jobs (\$0.18)`).
-* **Manual Mid-Thread Switching & Rate-Limit Failover:** Because the daemon owns the canonical timeline, you can switch runners mid-conversation seamlessly. If a CLI hits its rolling quota limit, an instant **1-click failover banner** appears (*"Claude CLI hit limit — switch to agy CLI or pi/OpenRouter?"*), with an optional **auto-failover priority chain** toggle.
+* **Manual Mid-Thread Switching, Cooldown Tracking & Rate-Limit Failover:** Because the daemon owns the canonical timeline, you can switch runners mid-conversation seamlessly. When a CLI hits its rolling quota limit, Neev remembers its cooldown window (so it stops wasting time retrying a rate-limited runner and notifies you when it recovers), shows an instant **1-click failover banner** (*"Claude CLI hit limit — switch to agy CLI or pi/OpenRouter?"*), and supports an optional **auto-failover priority chain** toggle.
+* **Prompt Context Budget Inspector (Inside `RAW CLI`):** Logs exact per-turn assembled token slices (`IDENTITY`, `COMPANY`, `Topic`, `Memory`) so you can inspect exactly what context any runner received in 1 click.
 * **Smart Hybrid Subagent Routing:** Main Agent runs on your primary runner; background jobs/subagents default to a fast/cheap runner (`pi`/OpenRouter Flash or `codex` CLI).
 
 ### C. Identity, Personality & Sleep-Consolidated Harness-Agnostic Memory
 Stored cleanly inside `~/neev/` (100% local-first, 1-click Git sync / export backup, encrypted secrets excluded from git):
 ```text
 ~/neev/
+├── neev.config.json          # Single human-readable, Git-friendly settings file (themes, runner chain, caps, quiet hours)
 ├── IDENTITY.md               # Editable Name, Avatar/Pigment, Trait Dials & Persona (synced into ALL runners)
 ├── COMPANY.md                # Compiled Truth on top + append-only dated timeline below (GBrain style)
+├── DECISIONS.md              # Compiled "Why" Ledger (major founder decisions, reasoning & rejected alternatives)
 ├── MEMORY.md                 # Curated long-term memories with [[wikilinks]]
-├── entities/<slug>.md        # Self-wiring entity pages (people, suppliers, products, decisions)
+├── entities/<slug>.md        # Self-wiring entity pages with YAML aliases (people, suppliers, products)
 ├── files/                    # Default general workspace for PDFs, docs, images, CSVs (+ linked external folders/repos)
+├── browser-profile/          # Isolated Chromium profile for Mini Browser logins/cookies (.gitignored)
 ├── skills/<name>/SKILL.md    # Portable single-folder playbooks (with Skill Review Approval Drawer)
 ├── apps/<app-id>/            # Portable single-folder custom Right Apps (manifest.json + App.tsx, git-versioned)
 ├── triggers.yaml             # Cron, HTTP Webhook & Filesystem Watcher definitions
 ├── secrets.enc               # Encrypted local credentials vault (.gitignored)
 └── index.sqlite              # Canonical Infinite Timeline, Auto-Topics, Async Jobs, Structured Operational Ledger (tasks/schedules/proposals/approvals), FTS5 BM25, Wikilink Graph & Bi-Temporal Facts
 ```
-* **Universal Access via Memory MCP + CLI:** Every runner (`pi`, `claude`, `agy`, `codex`) connects to our local Memory MCP Server (`memory.recall`, `memory.history`, `memory.remember`, `memory.supersede`, `memory.forget`) plus structured operational tools (`tasks.*`, `schedules.*`, `proposals.*`).
-* **Narrative Markdown + Structured Operational Ledger:** Keep qualitative company truth in Markdown (`COMPANY.md`, `MEMORY.md`), while crisp operational records (**`tasks`**, **`schedules`**, **`proposals`**, **`approvals`**) live in dedicated SQLite tables — keeping the **`Home` Courtyard** fast, exact, and never reliant on fragile Markdown parsing.
-* **Off-Record / Throwaway Mode (`◌`):** A compact **`◌ Off-Record`** toggle in the composer lets you ask random one-off questions that never create Auto-Topics, never enter Nightly Sleep Consolidation, and stay strictly ephemeral so company memory never gets polluted.
+* **Automatic Secret Redaction Filter:** Masks API keys, Bearer tokens, passwords, and payment numbers automatically before writing to `events`, `RAW CLI` logs, or Nightly Sleep Consolidation so credentials never leak into Markdown memory or Git backups.
+* **Universal Access via Memory MCP + CLI:** Every runner (`pi`, `claude`, `agy`, `codex`) connects to our local Memory MCP Server (`memory.recall`, `memory.history`, `memory.remember`, `memory.supersede`, `memory.forget`, `memory.purge_topic`) plus structured operational tools (`tasks.*`, `schedules.*`, `proposals.*`).
+* **Narrative Markdown + Structured Operational Ledger:** Keep qualitative company truth in Markdown (`COMPANY.md`, `DECISIONS.md`, `MEMORY.md`), while crisp operational records (**`tasks`**, **`schedules`**, **`proposals`**, **`approvals`**) live in dedicated SQLite tables — keeping the **`Home` Courtyard** fast, exact, and never reliant on fragile Markdown parsing.
+* **Off-Record / Throwaway Mode (`◌`) & Atomic Purge:** A compact **`◌ Off-Record`** toggle in the composer lets you ask random one-off questions that never create Auto-Topics, never enter Nightly Sleep Consolidation, and stay strictly ephemeral. For anything already stored, an atomic **`Purge / Forget Everything About X`** action wipes it cleanly across `index.sqlite`, `FTS5`, `MEMORY.md`, and `entities/`.
 * **Daytime Compaction + Nightly Sleep Consolidation:**
   * **All Day:** Instant verbatim write to SQLite + FTS5 (zero lag, zero extraction token cost); working context auto-compacts into a rolling summary near ~75% context budget; exact history searchable anytime.
-  * **Every Night (Sleep Consolidation) + Poisoning Guard:** Single batch extracts durable facts, updates GBrain Compiled Markdown + `[[wikilink]]` graph, lets the **agent dynamically classify permanence** (`Immutable ∞` / `Long` / `Medium` / `Short`), resolves contradictions bi-temporally (`valid_until`, asking confirmation only if an `Immutable` fact is contradicted), and **soft-decays** unused low-salience memories into Cold Archive (permanent erasure ONLY via explicit hard-delete inside the Left Top Shutter Memory Inspector). Every consolidated memory stores a **Source Quote Link** back to its exact verbatim turn, and a compact **"Last Night's Memory Updates"** strip inside the Left Top Shutter lets you 1-click **`✕ Undo`** any misextracted fact in 5 seconds.
+  * **Every Night (Sleep Consolidation) + Poisoning Guard + Alias Merging:** Single batch extracts durable facts, updates GBrain Compiled Markdown (`COMPANY.md`, `DECISIONS.md`, `MEMORY.md`, `entities/*.md` with `[[wikilink]]` wiring and automatic **Entity Alias Merging** like `[[Rajkot Steel]]` → `[[Rajkot Precision Steel]]`), lets the **agent dynamically classify permanence** (`Immutable ∞` / `Long` / `Medium` / `Short`), resolves contradictions bi-temporally (`valid_until`, asking confirmation only if an `Immutable` fact is contradicted), and **soft-decays** unused low-salience memories into Cold Archive (permanent erasure ONLY via explicit hard-delete inside the Left Top Shutter Memory Inspector). Every consolidated memory stores a **Source Quote Link** back to its exact verbatim turn, and a compact **"Last Night's Memory Updates"** strip inside the Left Top Shutter lets you 1-click **`✕ Undo`** any misextracted fact in 5 seconds.
 
 ### D. Proactive 24/7 Engine, Circuit Breakers & High-Signal Notifications
-* **Periodic Heartbeat Reflection Loop** (fast/cheap `pi` model) reviews `COMPANY.md` goals, structured SQLite `tasks`/`schedules`, recent files, and logs to propose **high-leverage next moves** and **ready-to-activate schedules** quietly in the Right **`Home` Courtyard `Proposals` Zone**.
-* **v0.1 Event Triggers:** Built-in **Cron Scheduler**, **HTTP Webhooks** (`POST /api/webhooks/<id>`), and **Filesystem Watchers (`chokidar`)** (IMAP email watcher deferred cleanly to v0.2).
+* **Periodic Heartbeat Reflection Loop + Proposal Feedback Learning:** Runs on a fast/cheap `pi` model reviewing `COMPANY.md` goals, `DECISIONS.md`, structured SQLite `tasks`/`schedules`, recent files, and logs to propose **high-leverage next moves** and **ready-to-activate schedules** quietly in the Right **`Home` Courtyard `Proposals` Zone**. Every **`Accept`** or **`Dismiss`** logs a lightweight preference signal so future proposals sharpen to your exact taste.
+* **v0.1 Event Triggers + Smart Debouncing:** Built-in **Cron Scheduler**, **HTTP Webhooks** (`POST /api/webhooks/<id>`), and **Filesystem Watchers (`chokidar`)** with **3–5s duplicate-event coalescing** (so 15 dropped files or 4 rapid push webhooks trigger one clean wake-up instead of 15 redundant jobs). IMAP email watcher deferred cleanly to v0.2.
 * **3 Built-In Safety Circuit Breakers (Day 1):**
   * **Trigger Loop Breaker:** Automatically pauses any webhook or file watcher firing more than `10x` in 5 minutes and raises one Vermilion alert (prevents infinite agent-writes-file → watcher-wakes-agent loops).
   * **Daily Autonomous Spend Cap:** Configurable hard daily ceiling (e.g., `\$1–\$2/day`) on background `pi`/OpenRouter Heartbeat & Sleep Consolidation runs.
@@ -212,7 +218,8 @@ Stored cleanly inside `~/neev/` (100% local-first, 1-click Git sync / export bac
 
 ### E. Right-Side Customizable App Platform (`neevBridge` + MCP Hub)
 * **4 Unified Runtimes behind 1 `AppManifest`:** `native` (`Home`), `browser` (Real Chromium Mini Browser + frameless pinned URLs), `custom-app` (AI-built sandboxed React/TSX apps), and `heavy-tool` (WebGL/CAD/IDE).
-* **Lean v0.1 Sandbox (`<iframe sandbox="allow-scripts">` + `postMessage`):** Rather than over-engineering a heavy plugin VM in v0.1, custom Right Apps run inside an isolated **`<iframe sandbox="allow-scripts">`** with a hard React Error Boundary, communicating exclusively over `postMessage` (`window.neevBridge`). Zero direct filesystem, Node, or credential access; fast to build and easy to harden later for third-party plugins.
+* **Lean v0.1 Sandbox + Per-App Capability Declarations:** Custom Right Apps run inside an isolated **`<iframe sandbox="allow-scripts">`** with a hard React Error Boundary, communicating exclusively over `postMessage` (`window.neevBridge`). Each app's `manifest.json` explicitly declares allowed capabilities (e.g., Mail App gets `mcp:gmail` only, never `bash` or `mcp:stripe`), limiting blast radius while keeping v0.1 fast and clean to build.
+* **Isolated Mini-Browser Profile:** The embedded Chromium browser stores cookies, logins, and state inside dedicated `~/neev/browser-profile/` (`.gitignored`), completely isolated from your personal Chrome/Brave profile.
 * **Safe Capability Bridge (`window.neevBridge`):** Custom apps (like a user-built **Mail App**) never see raw API keys; they call `neevBridge.storage`, `neevBridge.mcp(server, tool, args)` (routed through our **MCP Connector Hub** + Tier-2 Vermilion Guardrails), and `neevBridge.agent.sendContext(item)`.
 * **Async Build + Auto-Styled + Crash-Safe Rollback:** Asking *"Build me a custom Mail app"* spawns an Async Job showing a live building pill on the Center Spine, compiles with our auto-injected Modernist Indian `packages/ui-kit`, auto-commits every edit in local git (`v1 → v2`) with **1-click Rollback**, and keeps the **3–4 most recently used Right Apps warm in RAM** (LRU Keep-Alive) for instant 0ms switching.
 
