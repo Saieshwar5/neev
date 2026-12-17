@@ -113,6 +113,7 @@ export class NeevDaemon {
   private config: NeevConfig;
   private identity: AgentIdentity;
   private server: Server | null = null;
+  private connectorPollTimer: NodeJS.Timeout | null = null;
   private stopping = false;
   private activeTurn: {
     state: ActiveTurnState;
@@ -989,8 +990,60 @@ export class NeevDaemon {
 
       const gmailMsgMatch = /^\/api\/connectors\/gmail\/message\/([^/]+)$/.exec(p);
       if (gmailMsgMatch && method === "GET") {
-        const body = await this.connectors.google.readMailBody(gmailMsgMatch[1]!);
-        sendJson(res, 200, { ok: true, id: gmailMsgMatch[1], body });
+        const threadId = url.searchParams.get("threadId") ?? undefined;
+        const detail = await this.connectors.google.readMailDetail(gmailMsgMatch[1]!, threadId);
+        sendJson(res, 200, { ok: true, ...detail, body: detail.cleanText || detail.text });
+        return;
+      }
+
+      if (p === "/api/connectors/gmail/list" && method === "POST") {
+        const body = await readJsonBody(req);
+        const folder =
+          body.folder === "inbox" ||
+          body.folder === "unread" ||
+          body.folder === "starred" ||
+          body.folder === "sent" ||
+          body.folder === "all"
+            ? body.folder
+            : "inbox";
+        const out = await this.connectors.sync("gmail", {
+          folder,
+          query: typeof body.query === "string" ? body.query : "",
+          pageToken: typeof body.pageToken === "string" ? body.pageToken : "",
+          max: typeof body.max === "number" ? body.max : 25,
+        });
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (p === "/api/connectors/gmail/modify" && method === "POST") {
+        const body = await readJsonBody(req);
+        const id = String(body.id ?? "").trim();
+        if (!id) {
+          sendJson(res, 400, { error: "Message ID required" });
+          return;
+        }
+        const addLabelIds = Array.isArray(body.addLabelIds) ? body.addLabelIds.map(String) : [];
+        const removeLabelIds = Array.isArray(body.removeLabelIds) ? body.removeLabelIds.map(String) : [];
+        await this.connectors.google.modifyMailLabels(id, { addLabelIds, removeLabelIds });
+        this.connectors.patchMailCache((cur) => ({
+          ...cur,
+          messages: cur.messages
+            .map((m) => {
+              if (m.id !== id) return m;
+              const nextLabels = Array.from(
+                new Set([...m.labels.filter((l) => !removeLabelIds.includes(l)), ...addLabelIds]),
+              );
+              return {
+                ...m,
+                labels: nextLabels,
+                unread: nextLabels.includes("UNREAD"),
+                starred: nextLabels.includes("STARRED"),
+              };
+            })
+            .filter((m) => !(removeLabelIds.includes("INBOX") && (cur.folder ?? "inbox") === "inbox" && m.id === id)),
+        }));
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -1002,7 +1055,26 @@ export class NeevDaemon {
           return;
         }
         await this.connectors.google.archiveMail(id);
-        await this.connectors.sync("gmail");
+        this.connectors.patchMailCache((cur) => ({
+          ...cur,
+          messages: cur.messages.filter((m) => m.id !== id),
+        }));
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (p === "/api/connectors/gmail/trash" && method === "POST") {
+        const body = await readJsonBody(req);
+        const id = String(body.id ?? "").trim();
+        if (!id) {
+          sendJson(res, 400, { error: "Message ID required" });
+          return;
+        }
+        await this.connectors.google.trashMail(id);
+        this.connectors.patchMailCache((cur) => ({
+          ...cur,
+          messages: cur.messages.filter((m) => m.id !== id),
+        }));
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -1016,9 +1088,24 @@ export class NeevDaemon {
           sendJson(res, 400, { error: "to, subject, and body are required" });
           return;
         }
-        await this.connectors.google.sendMail(to, subject, msgBody);
+        await this.connectors.google.sendMail(to, subject, msgBody, {
+          cc: typeof body.cc === "string" && body.cc.trim() ? body.cc.trim() : undefined,
+          threadId: typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined,
+          inReplyTo: typeof body.inReplyTo === "string" && body.inReplyTo.trim() ? body.inReplyTo.trim() : undefined,
+          references: typeof body.references === "string" && body.references.trim() ? body.references.trim() : undefined,
+        });
         this.store.recordOutbound("gmail", to, `${subject}: ${msgBody.slice(0, 120)}`, "interactive");
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (p === "/api/connectors/calendar/range" && method === "POST") {
+        const body = await readJsonBody(req);
+        const out = await this.connectors.sync("calendar", {
+          timeMin: typeof body.timeMin === "string" ? body.timeMin : undefined,
+          timeMax: typeof body.timeMax === "string" ? body.timeMax : undefined,
+        });
+        sendJson(res, out.ok ? 200 : 400, out);
         return;
       }
 
@@ -1035,12 +1122,43 @@ export class NeevDaemon {
           summary,
           start,
           end,
+          allDay: Boolean(body.allDay),
           description: typeof body.description === "string" ? body.description : "",
           location: typeof body.location === "string" ? body.location : "",
+          calendarId: typeof body.calendarId === "string" && body.calendarId.trim() ? body.calendarId.trim() : "primary",
+          addMeet: Boolean(body.addMeet),
+          attendees: Array.isArray(body.attendees) ? body.attendees.map(String).filter(Boolean) : undefined,
         });
         this.store.recordOutbound("calendar", "primary", `Founder scheduled: ${summary} (${start})`, "interactive");
         await this.connectors.sync("calendar");
         sendJson(res, 201, out);
+        return;
+      }
+
+      const calEventMatch = /^\/api\/connectors\/calendar\/event\/([^/]+)$/.exec(p);
+      if (calEventMatch && method === "PATCH") {
+        const eventId = decodeURIComponent(calEventMatch[1]!);
+        const body = await readJsonBody(req);
+        await this.connectors.google.updateCalendarEvent(eventId, {
+          calendarId: typeof body.calendarId === "string" ? body.calendarId : "primary",
+          summary: typeof body.summary === "string" ? body.summary : undefined,
+          start: typeof body.start === "string" ? body.start : undefined,
+          end: typeof body.end === "string" ? body.end : undefined,
+          allDay: typeof body.allDay === "boolean" ? body.allDay : undefined,
+          description: typeof body.description === "string" ? body.description : undefined,
+          location: typeof body.location === "string" ? body.location : undefined,
+        });
+        await this.connectors.sync("calendar");
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (calEventMatch && method === "DELETE") {
+        const eventId = decodeURIComponent(calEventMatch[1]!);
+        const calendarId = url.searchParams.get("calendarId") ?? "primary";
+        await this.connectors.google.deleteCalendarEvent(eventId, calendarId);
+        await this.connectors.sync("calendar");
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -1073,11 +1191,20 @@ export class NeevDaemon {
       void this.connectors.refreshStatuses().then((list) => {
         if (this.stopping) return;
         for (const c of list) {
-          if (c.connected && !c.lastSyncedAt) {
+          const needsCalUpgrade =
+            c.id === "calendar" && (this.connectors.getCalendarData().calendars?.length ?? 0) === 0;
+          if (c.connected && (!c.lastSyncedAt || needsCalUpgrade)) {
             void this.connectors.sync(c.id);
           }
         }
       });
+      this.connectorPollTimer = setInterval(() => {
+        if (this.stopping) return;
+        for (const c of this.connectors.lastStatuses) {
+          if (c.connected) void this.connectors.sync(c.id);
+        }
+      }, 5 * 60 * 1000);
+      this.connectorPollTimer.unref?.();
     }
 
     const addr = this.server.address();
@@ -1088,6 +1215,10 @@ export class NeevDaemon {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.connectorPollTimer) {
+      clearInterval(this.connectorPollTimer);
+      this.connectorPollTimer = null;
+    }
     if (this.activeTurn) {
       this.activeTurn.abort.abort();
       this.activeTurn = null;

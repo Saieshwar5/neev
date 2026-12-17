@@ -56,26 +56,94 @@ export interface GitHubData {
   syncedAt: number | null;
 }
 
+export type MailFolder = "inbox" | "unread" | "starred" | "sent" | "all";
+
+export interface MailAttachment {
+  filename: string;
+  mimeType: string;
+  size: number;
+  attachmentId?: string;
+}
+
 export interface MailMessage {
   id: string;
   threadId: string;
   from: string;
   to: string;
+  cc?: string;
   subject: string;
   snippet: string;
   body?: string;
   date: string;
+  internalDateMs?: number;
   unread: boolean;
+  starred?: boolean;
+  hasAttachments?: boolean;
   labels: string[];
+}
+
+export interface MailThreadMessage {
+  id: string;
+  threadId: string;
+  from: string;
+  to: string;
+  cc?: string;
+  subject: string;
+  date: string;
+  internalDateMs?: number;
+  snippet: string;
+  unread: boolean;
+  starred: boolean;
+  messageIdHeader?: string;
+  referencesHeader?: string;
+  html: string | null;
+  text: string;
+  cleanText: string;
+  attachments: MailAttachment[];
+}
+
+export interface MailDetail {
+  id: string;
+  threadId: string;
+  subject: string;
+  messages: MailThreadMessage[];
+  /** Convenience fields for latest message in thread */
+  html: string | null;
+  text: string;
+  cleanText: string;
+  attachments: MailAttachment[];
 }
 
 export interface MailData {
   messages: MailMessage[];
+  folder?: MailFolder;
+  query?: string;
+  nextPageToken?: string | null;
   syncedAt: number | null;
+}
+
+export interface CalendarSource {
+  id: string;
+  summary: string;
+  backgroundColor: string;
+  primary: boolean;
+  accessRole: string;
+  selected: boolean;
+}
+
+export interface CalendarAttendee {
+  email: string;
+  displayName?: string;
+  responseStatus?: "accepted" | "declined" | "tentative" | "needsAction" | string;
+  self?: boolean;
+  organizer?: boolean;
 }
 
 export interface CalendarEventItem {
   id: string;
+  calendarId?: string;
+  calendarName?: string;
+  calendarColor?: string;
   summary: string;
   description: string;
   location: string;
@@ -84,11 +152,16 @@ export interface CalendarEventItem {
   end: string;
   allDay: boolean;
   attendees: string[];
+  attendeeDetails?: CalendarAttendee[];
   status: string;
   htmlLink: string;
+  canEdit?: boolean;
 }
 
 export interface CalendarData {
   events: CalendarEventItem[];
+  calendars?: CalendarSource[];
+  rangeStart?: string;
+  rangeEnd?: string;
   syncedAt: number | null;
 }

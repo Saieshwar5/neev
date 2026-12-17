@@ -5,7 +5,7 @@
  * deterministic sync, and exposes unified operations to BOTH Native Right-Wing
  * Apps AND Kiran's ToolRegistry.
  */
-import type { CalendarData, ConnectorId, ConnectorStatus, GitHubData, MailData } from "@neev/core";
+import type { CalendarData, ConnectorId, ConnectorStatus, GitHubData, MailData, MailFolder } from "@neev/core";
 import type { EventBroker } from "../events-bus.ts";
 import type { NeevStore } from "../store.ts";
 import { GitHubConnector } from "./github.ts";
@@ -46,7 +46,14 @@ export class ConnectorHub {
   }
 
   getCalendarData(): CalendarData {
-    return this.readCache<CalendarData>("calendar", { events: [], syncedAt: null });
+    return this.readCache<CalendarData>("calendar", { events: [], calendars: [], syncedAt: null });
+  }
+
+  /** Fast local cache mutation so UI updates feel instantaneous before background sync finishes */
+  patchMailCache(updater: (cur: MailData) => MailData): void {
+    const next = updater(this.getMailData());
+    this.writeCache("gmail", next);
+    this.broker.publish({ type: "connectors_changed" });
   }
 
   get lastStatuses(): ConnectorStatus[] {
@@ -67,7 +74,10 @@ export class ConnectorHub {
     return this.cachedStatuses;
   }
 
-  async sync(id: ConnectorId): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+  async sync(
+    id: ConnectorId,
+    opts?: { folder?: MailFolder; query?: string; pageToken?: string; max?: number; timeMin?: string; timeMax?: string },
+  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
     try {
       if (id === "github") {
         const data = await this.github.sync();
@@ -76,13 +86,32 @@ export class ConnectorHub {
         return { ok: true, data };
       }
       if (id === "gmail") {
-        const data = await this.google.syncMail(20);
+        const data = await this.google.syncMail({
+          max: opts?.max ?? 25,
+          folder: opts?.folder ?? "inbox",
+          query: opts?.query ?? "",
+          pageToken: opts?.pageToken ?? "",
+        });
+        if (opts?.pageToken) {
+          const prev = this.getMailData();
+          const seen = new Set(prev.messages.map((m) => m.id));
+          const merged = [...prev.messages, ...data.messages.filter((m) => !seen.has(m.id))];
+          const combined: MailData = { ...data, messages: merged };
+          this.writeCache("gmail", combined);
+          await this.refreshStatuses();
+          return { ok: true, data: combined };
+        }
         this.writeCache("gmail", data);
         await this.refreshStatuses();
         return { ok: true, data };
       }
       if (id === "calendar") {
-        const data = await this.google.syncCalendar(14);
+        const data = await this.google.syncCalendar({
+          pastDays: 35,
+          futureDays: 95,
+          timeMin: opts?.timeMin,
+          timeMax: opts?.timeMax,
+        });
         this.writeCache("calendar", data);
         await this.refreshStatuses();
         return { ok: true, data };

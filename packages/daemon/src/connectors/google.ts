@@ -10,7 +10,19 @@ import { accessSync, constants, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { CalendarData, CalendarEventItem, ConnectorStatus, MailData, MailMessage } from "@neev/core";
+import type {
+  CalendarAttendee,
+  CalendarData,
+  CalendarEventItem,
+  CalendarSource,
+  ConnectorStatus,
+  MailAttachment,
+  MailData,
+  MailDetail,
+  MailFolder,
+  MailMessage,
+  MailThreadMessage,
+} from "@neev/core";
 import { resolveWorkingBinary } from "../runners/resolve-bin.ts";
 
 const execFileAsync = promisify(execFile);
@@ -227,16 +239,32 @@ export class GoogleWorkspaceConnector {
     };
   }
 
-  async syncMail(max = 20): Promise<MailData> {
+  async syncMail(opts: number | { max?: number; folder?: MailFolder; query?: string; pageToken?: string } = 25): Promise<MailData> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");
 
+    const max = typeof opts === "number" ? opts : opts.max ?? 25;
+    const folder: MailFolder = typeof opts === "number" ? "inbox" : opts.folder ?? "inbox";
+    const query = typeof opts === "number" ? "" : (opts.query ?? "").trim();
+    const pageToken = typeof opts === "number" ? "" : (opts.pageToken ?? "").trim();
+
+    const listParams: Record<string, unknown> = { userId: "me", maxResults: max };
+    if (folder === "inbox") listParams.labelIds = ["INBOX"];
+    else if (folder === "unread") listParams.labelIds = ["INBOX", "UNREAD"];
+    else if (folder === "starred") listParams.labelIds = ["STARRED"];
+    else if (folder === "sent") listParams.labelIds = ["SENT"];
+    if (query) listParams.q = query;
+    if (pageToken) listParams.pageToken = pageToken;
+
     const { stdout } = await execFileAsync(
       gws,
-      ["gmail", "users", "messages", "list", "--params", JSON.stringify({ userId: "me", maxResults: max })],
+      ["gmail", "users", "messages", "list", "--params", JSON.stringify(listParams)],
       { encoding: "utf8", timeout: 15_000 },
     );
-    const listObj = parseJsonFromGws(stdout) as { messages?: { id: string; threadId: string }[] };
+    const listObj = parseJsonFromGws(stdout) as {
+      messages?: { id: string; threadId: string }[];
+      nextPageToken?: string;
+    };
     const ids = (listObj.messages ?? []).slice(0, max);
 
     const fetched = await Promise.allSettled(
@@ -253,7 +281,7 @@ export class GoogleWorkspaceConnector {
               userId: "me",
               id: m.id,
               format: "metadata",
-              metadataHeaders: ["From", "To", "Subject", "Date"],
+              metadataHeaders: ["From", "To", "Cc", "Subject", "Date"],
             }),
           ],
           { encoding: "utf8", timeout: 12_000 },
@@ -262,21 +290,30 @@ export class GoogleWorkspaceConnector {
           id?: string;
           threadId?: string;
           snippet?: string;
+          internalDate?: string;
           labelIds?: string[];
-          payload?: { headers?: { name: string; value: string }[] };
+          payload?: {
+            headers?: { name: string; value: string }[];
+            parts?: { filename?: string }[];
+          };
         };
         const hdr = (name: string) =>
           obj.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? "";
         const labels = obj.labelIds ?? [];
+        const hasAttachments = Boolean(obj.payload?.parts?.some((p) => Boolean(p.filename)));
         const msg: MailMessage = {
           id: String(obj.id ?? m.id),
           threadId: String(obj.threadId ?? m.threadId),
           from: hdr("From") || "Unknown sender",
           to: hdr("To"),
+          cc: hdr("Cc") || undefined,
           subject: hdr("Subject") || "(no subject)",
-          snippet: String(obj.snippet ?? ""),
+          snippet: decodeHtmlEntities(String(obj.snippet ?? "")),
           date: hdr("Date"),
+          internalDateMs: obj.internalDate ? Number(obj.internalDate) : undefined,
           unread: labels.includes("UNREAD"),
+          starred: labels.includes("STARRED"),
+          hasAttachments,
           labels,
         };
         return msg;
@@ -287,29 +324,88 @@ export class GoogleWorkspaceConnector {
       .filter((r): r is PromiseFulfilledResult<MailMessage> => r.status === "fulfilled")
       .map((r) => r.value);
 
-    return { messages, syncedAt: Date.now() };
+    return {
+      messages,
+      folder,
+      query: query || undefined,
+      nextPageToken: listObj.nextPageToken ?? null,
+      syncedAt: Date.now(),
+    };
+  }
+
+  async readMailDetail(messageId: string, threadId?: string): Promise<MailDetail> {
+    const gws = this.findGws();
+    if (!gws) throw new Error("gws CLI not found");
+
+    // Fetch full thread when threadId is available (otherwise fetch message first to discover threadId)
+    let resolvedThreadId = threadId;
+    let fallbackRawMsg: RawGmailMessage | null = null;
+    if (!resolvedThreadId) {
+      const { stdout } = await execFileAsync(
+        gws,
+        ["gmail", "users", "messages", "get", "--params", JSON.stringify({ userId: "me", id: messageId, format: "full" })],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      fallbackRawMsg = parseJsonFromGws(stdout) as RawGmailMessage;
+      resolvedThreadId = fallbackRawMsg.threadId;
+    }
+
+    let rawMessages: RawGmailMessage[] = [];
+    if (resolvedThreadId) {
+      try {
+        const { stdout } = await execFileAsync(
+          gws,
+          [
+            "gmail",
+            "users",
+            "threads",
+            "get",
+            "--params",
+            JSON.stringify({ userId: "me", id: resolvedThreadId, format: "full" }),
+          ],
+          { encoding: "utf8", timeout: 15_000 },
+        );
+        const threadObj = parseJsonFromGws(stdout) as { messages?: RawGmailMessage[] };
+        rawMessages = threadObj.messages ?? [];
+      } catch {
+        if (fallbackRawMsg) rawMessages = [fallbackRawMsg];
+      }
+    } else if (fallbackRawMsg) {
+      rawMessages = [fallbackRawMsg];
+    }
+
+    if (rawMessages.length === 0) {
+      const { stdout } = await execFileAsync(
+        gws,
+        ["gmail", "users", "messages", "get", "--params", JSON.stringify({ userId: "me", id: messageId, format: "full" })],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      rawMessages = [parseJsonFromGws(stdout) as RawGmailMessage];
+    }
+
+    const parsedMessages: MailThreadMessage[] = rawMessages.map((m) => parseFullGmailMessage(m));
+    const focus = parsedMessages.find((m) => m.id === messageId) ?? parsedMessages[parsedMessages.length - 1]!;
+    return {
+      id: focus.id,
+      threadId: focus.threadId,
+      subject: focus.subject,
+      messages: parsedMessages,
+      html: focus.html,
+      text: focus.text,
+      cleanText: focus.cleanText,
+      attachments: focus.attachments,
+    };
   }
 
   async readMailBody(messageId: string): Promise<string> {
-    const gws = this.findGws();
-    if (!gws) throw new Error("gws CLI not found");
-    const { stdout } = await execFileAsync(
-      gws,
-      ["gmail", "users", "messages", "get", "--params", JSON.stringify({ userId: "me", id: messageId, format: "full" })],
-      { encoding: "utf8", timeout: 12_000 },
-    );
-    const obj = parseJsonFromGws(stdout) as {
-      snippet?: string;
-      payload?: { body?: { data?: string }; parts?: { mimeType?: string; body?: { data?: string } }[] };
-    };
-    const decodeB64 = (s?: string) =>
-      s ? Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8") : "";
-    const plainPart = obj.payload?.parts?.find((p) => p.mimeType === "text/plain");
-    const body = decodeB64(plainPart?.body?.data ?? obj.payload?.body?.data);
-    return body.trim() || String(obj.snippet ?? "");
+    const detail = await this.readMailDetail(messageId);
+    return detail.cleanText || detail.text || "";
   }
 
-  async archiveMail(messageId: string): Promise<void> {
+  async modifyMailLabels(
+    messageId: string,
+    input: { addLabelIds?: string[]; removeLabelIds?: string[] },
+  ): Promise<void> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");
     await execFileAsync(
@@ -322,111 +418,440 @@ export class GoogleWorkspaceConnector {
         "--params",
         JSON.stringify({ userId: "me", id: messageId }),
         "--json",
-        JSON.stringify({ removeLabelIds: ["INBOX"] }),
+        JSON.stringify({
+          ...(input.addLabelIds?.length ? { addLabelIds: input.addLabelIds } : {}),
+          ...(input.removeLabelIds?.length ? { removeLabelIds: input.removeLabelIds } : {}),
+        }),
       ],
       { encoding: "utf8", timeout: 12_000 },
     );
   }
 
-  async sendMail(to: string, subject: string, body: string): Promise<{ ok: boolean }> {
+  async archiveMail(messageId: string): Promise<void> {
+    await this.modifyMailLabels(messageId, { removeLabelIds: ["INBOX"] });
+  }
+
+  async trashMail(messageId: string): Promise<void> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");
     await execFileAsync(
       gws,
-      ["gmail", "+send", "--to", to, "--subject", subject, "--body", body],
+      ["gmail", "users", "messages", "trash", "--params", JSON.stringify({ userId: "me", id: messageId })],
+      { encoding: "utf8", timeout: 12_000 },
+    );
+  }
+
+  async sendMail(
+    to: string,
+    subject: string,
+    body: string,
+    opts?: { cc?: string; threadId?: string; inReplyTo?: string; references?: string },
+  ): Promise<{ ok: boolean }> {
+    const gws = this.findGws();
+    if (!gws) throw new Error("gws CLI not found");
+    const headers: string[] = [
+      `To: ${to}`,
+      ...(opts?.cc ? [`Cc: ${opts.cc}`] : []),
+      `Subject: ${encodeMimeSubject(subject)}`,
+      ...(opts?.inReplyTo ? [`In-Reply-To: ${opts.inReplyTo}`] : []),
+      ...(opts?.references ? [`References: ${opts.references}`] : []),
+      "MIME-Version: 1.0",
+      "Content-Type: text/plain; charset=UTF-8",
+    ];
+    const rfc2822 = `${headers.join("\r\n")}\r\n\r\n${body}`;
+    const raw = Buffer.from(rfc2822, "utf8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+
+    const payload: Record<string, unknown> = { raw };
+    if (opts?.threadId) payload.threadId = opts.threadId;
+
+    await execFileAsync(
+      gws,
+      [
+        "gmail",
+        "users",
+        "messages",
+        "send",
+        "--params",
+        JSON.stringify({ userId: "me" }),
+        "--json",
+        JSON.stringify(payload),
+      ],
       { encoding: "utf8", timeout: 15_000 },
     );
     return { ok: true };
   }
 
-  async syncCalendar(days = 14): Promise<CalendarData> {
+  async listCalendars(): Promise<CalendarSource[]> {
+    const gws = this.findGws();
+    if (!gws) throw new Error("gws CLI not found");
+    const { stdout } = await execFileAsync(
+      gws,
+      ["calendar", "calendarList", "list", "--params", JSON.stringify({ maxResults: 30 })],
+      { encoding: "utf8", timeout: 12_000 },
+    );
+    const parsed = parseJsonFromGws(stdout) as { items?: Record<string, unknown>[] };
+    return (parsed.items ?? []).map((c) => ({
+      id: String(c.id ?? "primary"),
+      summary: String(c.summaryOverride ?? c.summary ?? c.id ?? "Calendar"),
+      backgroundColor: String(c.backgroundColor ?? "#E85D04"),
+      primary: Boolean(c.primary),
+      accessRole: String(c.accessRole ?? "reader"),
+      selected: c.selected !== false,
+    }));
+  }
+
+  async syncCalendar(
+    opts: number | { pastDays?: number; futureDays?: number; timeMin?: string; timeMax?: string } = {},
+  ): Promise<CalendarData> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");
 
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
-    const endWindow = new Date(now.getTime() + days * 86_400_000).toISOString();
+    const pastDays = typeof opts === "number" ? 35 : opts.pastDays ?? 35;
+    const futureDays = typeof opts === "number" ? Math.max(opts, 95) : opts.futureDays ?? 95;
+    const rangeStart =
+      typeof opts === "object" && opts.timeMin
+        ? opts.timeMin
+        : new Date(now.getFullYear(), now.getMonth(), now.getDate() - pastDays).toISOString();
+    const rangeEnd =
+      typeof opts === "object" && opts.timeMax
+        ? opts.timeMax
+        : new Date(now.getFullYear(), now.getMonth(), now.getDate() + futureDays).toISOString();
 
-    const { stdout } = await execFileAsync(
-      gws,
-      [
-        "calendar",
-        "events",
-        "list",
-        "--params",
-        JSON.stringify({
-          calendarId: "primary",
-          timeMin: startOfToday,
-          timeMax: endWindow,
-          singleEvents: true,
-          orderBy: "startTime",
-          maxResults: 40,
-        }),
-      ],
-      { encoding: "utf8", timeout: 15_000 },
+    let calendars: CalendarSource[] = [];
+    try {
+      calendars = await this.listCalendars();
+    } catch {
+      calendars = [
+        {
+          id: "primary",
+          summary: "Primary",
+          backgroundColor: "#E85D04",
+          primary: true,
+          accessRole: "owner",
+          selected: true,
+        },
+      ];
+    }
+
+    const activeCalendars = calendars.filter((c) => c.selected);
+    const toFetch = activeCalendars.length > 0 ? activeCalendars : calendars.slice(0, 1);
+
+    const perCal = await Promise.allSettled(
+      toFetch.map(async (cal) => {
+        const { stdout } = await execFileAsync(
+          gws,
+          [
+            "calendar",
+            "events",
+            "list",
+            "--params",
+            JSON.stringify({
+              calendarId: cal.id,
+              timeMin: rangeStart,
+              timeMax: rangeEnd,
+              singleEvents: true,
+              orderBy: "startTime",
+              maxResults: 120,
+            }),
+          ],
+          { encoding: "utf8", timeout: 15_000 },
+        );
+        const parsed = parseJsonFromGws(stdout) as { items?: Record<string, unknown>[] };
+        const canEdit = cal.accessRole === "owner" || cal.accessRole === "writer";
+        return (parsed.items ?? []).map((ev): CalendarEventItem => {
+          const startObj = (ev.start as { dateTime?: string; date?: string } | undefined) ?? {};
+          const endObj = (ev.end as { dateTime?: string; date?: string } | undefined) ?? {};
+          const attendeesRaw = Array.isArray(ev.attendees)
+            ? (ev.attendees as {
+                email?: string;
+                displayName?: string;
+                responseStatus?: string;
+                self?: boolean;
+                organizer?: boolean;
+              }[])
+            : [];
+          const attendeeDetails: CalendarAttendee[] = attendeesRaw
+            .filter((a) => Boolean(a.email))
+            .map((a) => ({
+              email: String(a.email),
+              displayName: a.displayName ? String(a.displayName) : undefined,
+              responseStatus: a.responseStatus ? String(a.responseStatus) : undefined,
+              self: Boolean(a.self),
+              organizer: Boolean(a.organizer),
+            }));
+          const conf = ev.conferenceData as { entryPoints?: { uri?: string; entryPointType?: string }[] } | undefined;
+          const meetUri =
+            (typeof ev.hangoutLink === "string" ? ev.hangoutLink : null) ??
+            conf?.entryPoints?.find((e) => e.entryPointType === "video")?.uri ??
+            null;
+          return {
+            id: String(ev.id ?? ""),
+            calendarId: cal.id,
+            calendarName: cal.summary,
+            calendarColor: cal.backgroundColor,
+            summary: String(ev.summary ?? "(Untitled event)"),
+            description: String(ev.description ?? ""),
+            location: String(ev.location ?? ""),
+            meetLink: meetUri,
+            start: String(startObj.dateTime ?? startObj.date ?? ""),
+            end: String(endObj.dateTime ?? endObj.date ?? ""),
+            allDay: Boolean(startObj.date && !startObj.dateTime),
+            attendees: attendeeDetails.map((a) => a.email),
+            attendeeDetails,
+            status: String(ev.status ?? "confirmed"),
+            htmlLink: String(ev.htmlLink ?? ""),
+            canEdit,
+          };
+        });
+      }),
     );
 
-    const parsed = parseJsonFromGws(stdout) as { items?: Record<string, unknown>[] };
-    const events: CalendarEventItem[] = (parsed.items ?? []).map((ev) => {
-      const startObj = (ev.start as { dateTime?: string; date?: string } | undefined) ?? {};
-      const endObj = (ev.end as { dateTime?: string; date?: string } | undefined) ?? {};
-      const attendeesRaw = Array.isArray(ev.attendees) ? (ev.attendees as { email?: string }[]) : [];
-      const conf = ev.conferenceData as { entryPoints?: { uri?: string; entryPointType?: string }[] } | undefined;
-      const meetUri =
-        (typeof ev.hangoutLink === "string" ? ev.hangoutLink : null) ??
-        conf?.entryPoints?.find((e) => e.entryPointType === "video")?.uri ??
-        null;
-      return {
-        id: String(ev.id ?? ""),
-        summary: String(ev.summary ?? "(Untitled event)"),
-        description: String(ev.description ?? ""),
-        location: String(ev.location ?? ""),
-        meetLink: meetUri,
-        start: String(startObj.dateTime ?? startObj.date ?? ""),
-        end: String(endObj.dateTime ?? endObj.date ?? ""),
-        allDay: Boolean(startObj.date && !startObj.dateTime),
-        attendees: attendeesRaw.map((a) => String(a.email ?? "")).filter(Boolean),
-        status: String(ev.status ?? "confirmed"),
-        htmlLink: String(ev.htmlLink ?? ""),
-      };
-    });
+    const events = perCal
+      .filter((r): r is PromiseFulfilledResult<CalendarEventItem[]> => r.status === "fulfilled")
+      .flatMap((r) => r.value)
+      .sort((a, b) => a.start.localeCompare(b.start));
 
-    return { events, syncedAt: Date.now() };
+    return {
+      events,
+      calendars,
+      rangeStart,
+      rangeEnd,
+      syncedAt: Date.now(),
+    };
   }
 
   async createCalendarEvent(input: {
     summary: string;
     start: string;
     end: string;
+    allDay?: boolean;
     description?: string;
     location?: string;
-  }): Promise<{ ok: boolean; htmlLink?: string }> {
+    calendarId?: string;
+    addMeet?: boolean;
+    attendees?: string[];
+  }): Promise<{ ok: boolean; id?: string; htmlLink?: string; meetLink?: string }> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");
+    const calendarId = input.calendarId || "primary";
+    const params: Record<string, unknown> = { calendarId };
+    const body: Record<string, unknown> = {
+      summary: input.summary,
+      description: input.description ?? "",
+      location: input.location ?? "",
+      start: input.allDay ? { date: input.start.slice(0, 10) } : { dateTime: input.start },
+      end: input.allDay ? { date: input.end.slice(0, 10) } : { dateTime: input.end },
+    };
+    if (input.attendees?.length) {
+      body.attendees = input.attendees.map((email) => ({ email }));
+    }
+    if (input.addMeet) {
+      params.conferenceDataVersion = 1;
+      body.conferenceData = {
+        createRequest: {
+          requestId: `neev-${Date.now()}`,
+          conferenceSolutionKey: { type: "hangoutsMeet" },
+        },
+      };
+    }
     const { stdout } = await execFileAsync(
       gws,
-      [
-        "calendar",
-        "events",
-        "insert",
-        "--params",
-        JSON.stringify({ calendarId: "primary" }),
-        "--json",
-        JSON.stringify({
-          summary: input.summary,
-          description: input.description ?? "",
-          location: input.location ?? "",
-          start: { dateTime: input.start },
-          end: { dateTime: input.end },
-        }),
-      ],
+      ["calendar", "events", "insert", "--params", JSON.stringify(params), "--json", JSON.stringify(body)],
       { encoding: "utf8", timeout: 15_000 },
     );
     try {
-      const obj = parseJsonFromGws(stdout) as { htmlLink?: string };
-      return { ok: true, htmlLink: obj.htmlLink };
+      const obj = parseJsonFromGws(stdout) as { id?: string; htmlLink?: string; hangoutLink?: string };
+      return { ok: true, id: obj.id, htmlLink: obj.htmlLink, meetLink: obj.hangoutLink };
     } catch {
       return { ok: true };
     }
   }
+
+  async updateCalendarEvent(
+    eventId: string,
+    patch: {
+      calendarId?: string;
+      summary?: string;
+      start?: string;
+      end?: string;
+      allDay?: boolean;
+      description?: string;
+      location?: string;
+    },
+  ): Promise<{ ok: boolean }> {
+    const gws = this.findGws();
+    if (!gws) throw new Error("gws CLI not found");
+    const calendarId = patch.calendarId || "primary";
+    const body: Record<string, unknown> = {};
+    if (patch.summary !== undefined) body.summary = patch.summary;
+    if (patch.description !== undefined) body.description = patch.description;
+    if (patch.location !== undefined) body.location = patch.location;
+    if (patch.start) body.start = patch.allDay ? { date: patch.start.slice(0, 10) } : { dateTime: patch.start };
+    if (patch.end) body.end = patch.allDay ? { date: patch.end.slice(0, 10) } : { dateTime: patch.end };
+    await execFileAsync(
+      gws,
+      [
+        "calendar",
+        "events",
+        "patch",
+        "--params",
+        JSON.stringify({ calendarId, eventId }),
+        "--json",
+        JSON.stringify(body),
+      ],
+      { encoding: "utf8", timeout: 15_000 },
+    );
+    return { ok: true };
+  }
+
+  async deleteCalendarEvent(eventId: string, calendarId = "primary"): Promise<{ ok: boolean }> {
+    const gws = this.findGws();
+    if (!gws) throw new Error("gws CLI not found");
+    await execFileAsync(
+      gws,
+      ["calendar", "events", "delete", "--params", JSON.stringify({ calendarId, eventId })],
+      { encoding: "utf8", timeout: 12_000 },
+    );
+    return { ok: true };
+  }
+}
+
+interface RawMimePart {
+  mimeType?: string;
+  filename?: string;
+  headers?: { name: string; value: string }[];
+  body?: { data?: string; size?: number; attachmentId?: string };
+  parts?: RawMimePart[];
+}
+
+interface RawGmailMessage {
+  id?: string;
+  threadId?: string;
+  snippet?: string;
+  internalDate?: string;
+  labelIds?: string[];
+  payload?: RawMimePart;
+}
+
+function decodeBase64Url(data?: string): string {
+  if (!data) return "";
+  try {
+    return Buffer.from(data.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
+function encodeMimeSubject(subject: string): string {
+  if (/^[\x20-\x7e]*$/.test(subject)) return subject;
+  return `=?UTF-8?B?${Buffer.from(subject, "utf8").toString("base64")}?=`;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/[\u200b-\u200d\ufeff\u00ad]/g, "");
+}
+
+function walkMimeParts(
+  part: RawMimePart | undefined,
+  acc: { html: string[]; text: string[]; attachments: MailAttachment[] },
+): void {
+  if (!part) return;
+  const mime = (part.mimeType ?? "").toLowerCase();
+  if (part.filename && part.filename.trim().length > 0) {
+    acc.attachments.push({
+      filename: part.filename,
+      mimeType: part.mimeType ?? "application/octet-stream",
+      size: Number(part.body?.size ?? 0),
+      attachmentId: part.body?.attachmentId,
+    });
+  }
+  if (mime === "text/html" && part.body?.data) {
+    acc.html.push(decodeBase64Url(part.body.data));
+  } else if (mime === "text/plain" && part.body?.data) {
+    acc.text.push(decodeBase64Url(part.body.data));
+  }
+  if (Array.isArray(part.parts)) {
+    for (const child of part.parts) {
+      walkMimeParts(child, acc);
+    }
+  }
+}
+
+function stripHtmlToCleanText(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<head[\s\S]*?<\/head>/gi, "")
+      .replace(/<(br|hr)\s*\/?>/gi, "\n")
+      .replace(/<\/(p|div|tr|li|h[1-6]|section|article)>/gi, "\n")
+      .replace(/<[^>]+>/g, " "),
+  )
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+function cleanTrackingPlainText(raw: string): string {
+  return raw
+    .replace(/[\u200b-\u200d\ufeff\u00ad]/g, "")
+    .replace(/https?:\/\/[^\s)>"']+/g, (url) => {
+      if (url.length <= 68) return url;
+      try {
+        const u = new URL(url);
+        return `[${u.hostname.replace(/^www\./, "")} link]`;
+      } catch {
+        return "[link]";
+      }
+    })
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function parseFullGmailMessage(m: RawGmailMessage): MailThreadMessage {
+  const hdr = (name: string) =>
+    m.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? "";
+  const labels = m.labelIds ?? [];
+  const acc = { html: [] as string[], text: [] as string[], attachments: [] as MailAttachment[] };
+  walkMimeParts(m.payload, acc);
+
+  const html = acc.html.join("\n").trim() || null;
+  const rawText = acc.text.join("\n").trim();
+  const text = rawText || (html ? stripHtmlToCleanText(html) : decodeHtmlEntities(String(m.snippet ?? "")));
+  const cleanText = rawText ? cleanTrackingPlainText(rawText) : text;
+
+  return {
+    id: String(m.id ?? ""),
+    threadId: String(m.threadId ?? ""),
+    from: hdr("From") || "Unknown sender",
+    to: hdr("To"),
+    cc: hdr("Cc") || undefined,
+    subject: hdr("Subject") || "(no subject)",
+    date: hdr("Date"),
+    internalDateMs: m.internalDate ? Number(m.internalDate) : undefined,
+    snippet: decodeHtmlEntities(String(m.snippet ?? "")),
+    unread: labels.includes("UNREAD"),
+    starred: labels.includes("STARRED"),
+    messageIdHeader: hdr("Message-ID") || hdr("Message-Id") || undefined,
+    referencesHeader: hdr("References") || undefined,
+    html,
+    text,
+    cleanText,
+    attachments: acc.attachments,
+  };
 }

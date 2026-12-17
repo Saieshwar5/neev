@@ -12,6 +12,8 @@ import type {
   GitHubData,
   KnowHowEntry,
   MailData,
+  MailDetail,
+  MailFolder,
   MemoryFact,
   MemoryPermanence,
   NeevConfig,
@@ -173,17 +175,77 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ repo, title, body }),
     }),
+  readMailDetail: (id: string, threadId?: string) =>
+    req<{ ok: boolean; body: string } & MailDetail>(
+      `/api/connectors/gmail/message/${encodeURIComponent(id)}${threadId ? `?threadId=${encodeURIComponent(threadId)}` : ""}`,
+    ),
   readMailBody: (id: string) =>
     req<{ ok: boolean; id: string; body: string }>(`/api/connectors/gmail/message/${encodeURIComponent(id)}`),
-  archiveMail: (id: string) =>
-    req<{ ok: boolean }>("/api/connectors/gmail/archive", { method: "POST", body: JSON.stringify({ id }) }),
-  sendMail: (to: string, subject: string, body: string) =>
-    req<{ ok: boolean }>("/api/connectors/gmail/send", { method: "POST", body: JSON.stringify({ to, subject, body }) }),
-  createCalendarEvent: (payload: { summary: string; start: string; end: string; description?: string; location?: string }) =>
-    req<{ ok: boolean; htmlLink?: string }>("/api/connectors/calendar/event", {
+  listMail: (payload: { folder?: MailFolder; query?: string; pageToken?: string; max?: number }) =>
+    req<{ ok: boolean; data?: MailData; error?: string }>("/api/connectors/gmail/list", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  modifyMail: (id: string, payload: { addLabelIds?: string[]; removeLabelIds?: string[] }) =>
+    req<{ ok: boolean }>("/api/connectors/gmail/modify", {
+      method: "POST",
+      body: JSON.stringify({ id, ...payload }),
+    }),
+  archiveMail: (id: string) =>
+    req<{ ok: boolean }>("/api/connectors/gmail/archive", { method: "POST", body: JSON.stringify({ id }) }),
+  trashMail: (id: string) =>
+    req<{ ok: boolean }>("/api/connectors/gmail/trash", { method: "POST", body: JSON.stringify({ id }) }),
+  sendMail: (
+    to: string,
+    subject: string,
+    body: string,
+    opts?: { cc?: string; threadId?: string; inReplyTo?: string; references?: string },
+  ) =>
+    req<{ ok: boolean }>("/api/connectors/gmail/send", {
+      method: "POST",
+      body: JSON.stringify({ to, subject, body, ...(opts ?? {}) }),
+    }),
+  syncCalendarRange: (timeMin: string, timeMax: string) =>
+    req<{ ok: boolean; data?: CalendarData; error?: string }>("/api/connectors/calendar/range", {
+      method: "POST",
+      body: JSON.stringify({ timeMin, timeMax }),
+    }),
+  createCalendarEvent: (payload: {
+    summary: string;
+    start: string;
+    end: string;
+    allDay?: boolean;
+    description?: string;
+    location?: string;
+    calendarId?: string;
+    addMeet?: boolean;
+    attendees?: string[];
+  }) =>
+    req<{ ok: boolean; id?: string; htmlLink?: string; meetLink?: string }>("/api/connectors/calendar/event", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateCalendarEvent: (
+    eventId: string,
+    payload: {
+      calendarId?: string;
+      summary?: string;
+      start?: string;
+      end?: string;
+      allDay?: boolean;
+      description?: string;
+      location?: string;
+    },
+  ) =>
+    req<{ ok: boolean }>(`/api/connectors/calendar/event/${encodeURIComponent(eventId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteCalendarEvent: (eventId: string, calendarId = "primary") =>
+    req<{ ok: boolean }>(
+      `/api/connectors/calendar/event/${encodeURIComponent(eventId)}?calendarId=${encodeURIComponent(calendarId)}`,
+      { method: "DELETE" },
+    ),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {
