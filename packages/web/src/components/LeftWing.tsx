@@ -11,6 +11,7 @@ import type {
 import { PigmentAvatar, SectionLabel } from "@neev/ui-kit";
 import { api } from "../api.ts";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { ModelPicker } from "./ModelPicker.tsx";
 
 const CLAMP_HEIGHT_PX = 246;
 
@@ -145,6 +146,8 @@ interface Props {
   leftTab: "chat" | "activity";
   onLeftTabChange: (t: "chat" | "activity") => void;
   outboundAudit: { id: string; channel: string; target: string; summary: string; origin: string; createdAt: number }[];
+  shutterTab?: React.ReactNode;
+  enableTypeAnywhere?: boolean;
   compact?: boolean;
   onRefresh: () => void;
 }
@@ -163,7 +166,6 @@ export function LeftWing(props: Props) {
   const folioSheetRef = useRef<HTMLDivElement | null>(null);
 
   const isRunning = props.activeTurn?.status === "running";
-  const currentRunner = props.runners.find((r) => r.id === props.config.activeRunner);
   const lastEvent = props.chatEvents.at(-1);
   const showRateLimitBanner = Boolean(lastEvent?.meta?.rateLimited);
 
@@ -222,8 +224,29 @@ export function LeftWing(props: Props) {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(Math.max(el.scrollHeight, 42), 156)}px`;
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 38), 148)}px`;
   }, [input]);
+
+  // Type-anywhere composer focus (when no input, shutter, modal, or Reading Folio is open)
+  useEffect(() => {
+    if (!props.enableTypeAnywhere || props.leftTab !== "chat" || focusedEvent) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key.length !== 1) return;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        active instanceof HTMLSelectElement ||
+        (active instanceof HTMLElement && active.isContentEditable)
+      ) {
+        return;
+      }
+      textareaRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [props.enableTypeAnywhere, props.leftTab, focusedEvent]);
 
   function handleScroll() {
     const el = scrollRef.current;
@@ -274,17 +297,12 @@ export function LeftWing(props: Props) {
     }
   }
 
-  async function switchRunner(runnerId: RunnerId) {
+  async function selectRunnerAndModel(runnerId: RunnerId, model?: string) {
     const r = props.runners.find((x) => x.id === runnerId);
     await api.updateConfig({
       activeRunner: runnerId,
-      activeModel: r?.models[0]?.id ?? "",
+      activeModel: model ?? r?.models[0]?.id ?? "",
     });
-    props.onRefresh();
-  }
-
-  async function switchModel(model: string) {
-    await api.updateConfig({ activeModel: model });
     props.onRefresh();
   }
 
@@ -298,33 +316,44 @@ export function LeftWing(props: Props) {
 
   return (
     <div style={{ position: "relative", display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      <div className="wing-mode-strip" style={props.compact ? { paddingTop: 10 } : undefined}>
-        <div className="segmented">
-          <button
-            className={props.leftTab === "chat" ? "active" : ""}
-            onClick={() => props.onLeftTabChange("chat")}
-          >
-            CHAT
-          </button>
-          <button
-            className={props.leftTab === "activity" ? "active" : ""}
-            onClick={() => props.onLeftTabChange("activity")}
-          >
-            ACTIVITY
-            {props.activityEvents.length > 0 && (
-              <span className="tabular" style={{ opacity: 0.85 }}>· {props.activityEvents.length}</span>
-            )}
-          </button>
+      <div className="wing-mode-strip">
+        <div className="wing-mode-left">
+          <div className="segmented">
+            <button
+              className={props.leftTab === "chat" ? "active" : ""}
+              onClick={() => props.onLeftTabChange("chat")}
+            >
+              CHAT
+            </button>
+            <button
+              className={props.leftTab === "activity" ? "active" : ""}
+              onClick={() => props.onLeftTabChange("activity")}
+            >
+              ACTIVITY
+              {props.activityEvents.length > 0 && (
+                <span className="tabular" style={{ opacity: 0.85 }}>· {props.activityEvents.length}</span>
+              )}
+            </button>
+          </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div className="wing-mode-center">
+          {!props.compact && props.shutterTab}
+        </div>
+
+        <div className="wing-mode-right">
           {props.activeTopicTitle && props.leftTab === "chat" && (
-            <button className="neev-btn neev-btn-ghost" onClick={props.onClearTopic} title="Show full timeline">
+            <button
+              className="micro-action-btn"
+              style={{ border: "1px solid var(--border-subtle)", maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}
+              onClick={props.onClearTopic}
+              title="Show full timeline"
+            >
               {props.activeTopicTitle} ✕
             </button>
           )}
           {props.config.autonomousPaused && (
-            <span className="neev-badge" style={{ borderColor: "var(--pigment-vermilion)", color: "var(--pigment-vermilion)" }}>
+            <span className="neev-badge" style={{ borderColor: "var(--pigment-vermilion)", color: "var(--pigment-vermilion)", fontSize: 10 }}>
               PAUSED
             </span>
           )}
@@ -391,14 +420,16 @@ export function LeftWing(props: Props) {
                 <React.Fragment key={ev.id}>
                   {chapterBanner}
                   <div className={`msg-bubble role-${ev.role} ${ev.offRecord ? "off-record" : ""}`}>
-                    <div className="msg-user-meta">
-                      <span>{ev.role === "steer" ? "↳ Mid-Turn Steer" : "You"}</span>
-                      <span className="tabular" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        {ev.offRecord && <span>◌ Off-Record</span>}
-                        <span>{formatClock(ev.createdAt)}</span>
-                      </span>
-                    </div>
+                    {ev.role === "steer" && (
+                      <div className="tabular" style={{ fontSize: 10, fontWeight: 700, color: "var(--pigment-turmeric)", marginBottom: 2 }}>
+                        ↳ Mid-Turn Steer
+                      </div>
+                    )}
                     <div className="msg-body">{ev.content}</div>
+                    <div className="msg-user-hover-time">
+                      {ev.offRecord ? "◌ Off-Record · " : ""}
+                      {formatClock(ev.createdAt)}
+                    </div>
                   </div>
                 </React.Fragment>
               );
@@ -467,7 +498,7 @@ export function LeftWing(props: Props) {
                 </span>
                 <div style={{ display: "flex", gap: 6 }}>
                   {failoverSuggestions.map((r) => (
-                    <button key={r.id} className="neev-btn neev-btn-accent" onClick={() => switchRunner(r.id)}>
+                    <button key={r.id} className="neev-btn neev-btn-accent" onClick={() => selectRunnerAndModel(r.id)}>
                       Switch to {r.id}
                     </button>
                   ))}
@@ -512,54 +543,34 @@ export function LeftWing(props: Props) {
               />
 
               <div className="command-bar">
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <div className="runner-pill-group">
-                    <select
-                      aria-label="Active Runner"
-                      className="runner-pill-select"
-                      value={props.config.activeRunner}
-                      onChange={(e) => switchRunner(e.target.value as RunnerId)}
-                    >
-                      {props.runners.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.id} {r.authenticated ? "●" : "○"}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="runner-pill-sep">/</span>
-                    <select
-                      aria-label="Active Model"
-                      className="runner-pill-select"
-                      style={{ maxWidth: 195, fontWeight: 600 }}
-                      value={props.config.activeModel}
-                      onChange={(e) => switchModel(e.target.value)}
-                    >
-                      {(currentRunner?.models ?? []).map((m) => (
-                        <option key={m.id} value={m.id}>{m.label}</option>
-                      ))}
-                    </select>
-                  </div>
+                <ModelPicker
+                  runners={props.runners}
+                  activeRunner={props.config.activeRunner}
+                  activeModel={props.config.activeModel}
+                  onSelect={(r, m) => void selectRunnerAndModel(r, m)}
+                />
 
+                <div className="command-bar-mid">
                   <button
                     type="button"
-                    className={`micro-action-btn ${offRecord ? "neev-btn-accent" : ""}`}
+                    className="micro-action-btn"
                     style={
                       offRecord
-                        ? { background: "var(--agent-accent)", color: "#FAF7F1", padding: "3px 8px" }
+                        ? { background: "var(--agent-accent)", color: "#FAF7F1", padding: "3px 7px" }
                         : { padding: "3px 7px" }
                     }
                     onClick={() => setOffRecord(!offRecord)}
-                    title="Toggle ephemeral Off-Record mode"
+                    title="Toggle ephemeral Off-Record mode (not saved to topics or memory)"
                   >
-                    ◌ Off-Record
+                    <span>◌</span>
+                    <span className="off-record-label">Off-Record</span>
                   </button>
-                </div>
 
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   {props.chatEvents.some((e) => e.offRecord) && (
                     <button
                       type="button"
                       className="micro-action-btn"
+                      title="Purge all Off-Record turns"
                       onClick={async () => {
                         await api.clearOffRecord();
                         props.onRefresh();
@@ -568,11 +579,14 @@ export function LeftWing(props: Props) {
                       Purge ◌
                     </button>
                   )}
+                </div>
+
+                <div className="command-bar-send">
                   <button
                     type="submit"
                     className={`neev-btn ${isRunning ? "" : "neev-btn-accent"}`}
                     style={{
-                      padding: "4px 12px",
+                      padding: "4px 11px",
                       fontSize: 11.5,
                       ...(isRunning ? { background: "var(--pigment-turmeric)", color: "#1A1715" } : {}),
                     }}

@@ -63,10 +63,11 @@ export function RightWing(props: Props) {
             return (
               <div
                 key={r.id}
-                className="neev-card"
+                className="neev-card-quiet"
                 style={{
                   padding: 14,
                   borderColor: isActive ? "var(--agent-accent)" : undefined,
+                  borderLeftWidth: isActive ? 3 : 1,
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -119,7 +120,7 @@ export function RightWing(props: Props) {
           <SectionLabel>Shared Residential Chromium (Milestone 3)</SectionLabel>
           <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Mini Browser & Browser Control</h2>
         </div>
-        <div className="neev-card" style={{ padding: 16, lineHeight: 1.6, fontSize: 13 }}>
+        <div className="neev-card-quiet" style={{ padding: 16, lineHeight: 1.6, fontSize: 13 }}>
           The engine-agnostic <code>@neev/browser</code> contract and <code>NodeTransport</code> seam are active
           in <code>neevd</code>. In <b>Milestone 3</b>, this viewport mounts the live shared raw-CDP Chromium
           driver adapted from <code>ocean-v1</code> (working Google Sign-In, instant Take Over / Handoff,
@@ -137,7 +138,7 @@ export function RightWing(props: Props) {
           <SectionLabel>Right-Wing Living Software Platform (Milestone 3)</SectionLabel>
           <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Custom Self-Updating Apps</h2>
         </div>
-        <div className="neev-card" style={{ padding: 16, lineHeight: 1.6, fontSize: 13 }}>
+        <div className="neev-card-quiet" style={{ padding: 16, lineHeight: 1.6, fontSize: 13 }}>
           Your portable apps directory is bootstrapped at <code className="tabular">{props.neevHome}/apps/</code>.
           In <b>Milestone 3</b>, Neev compiles 3-file apps (<code>manifest.json</code> + zero-LLM{" "}
           <code>sync.ts</code> + React <code>App.tsx</code>) in ~80ms via <code>esbuild</code>, mounts them
@@ -220,7 +221,7 @@ export function RightWing(props: Props) {
         </div>
       </div>
 
-      <div className="neev-card" style={{ padding: 16 }}>
+      <div className="neev-card-quiet" style={{ padding: 14 }}>
         <SectionLabel>bwrap Command Sandbox Live Verification</SectionLabel>
         <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
           <input
@@ -243,7 +244,7 @@ export function RightWing(props: Props) {
         )}
       </div>
 
-      <div className="neev-card" style={{ padding: 16 }}>
+      <div className="neev-card-quiet" style={{ padding: 14 }}>
         <SectionLabel>Workspace Root & Bootstrapped Truth Files</SectionLabel>
         <div className="tabular" style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.7 }}>
           <div><b>Home:</b> {props.neevHome}</div>

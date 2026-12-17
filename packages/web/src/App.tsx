@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { ActiveTurnState, ServerNotice, TimelineEvent } from "@neev/core";
 import { PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
@@ -6,6 +6,7 @@ import { LeftShutter } from "./components/LeftShutter.tsx";
 import { LeftWing } from "./components/LeftWing.tsx";
 import { RightShutter, type LayoutMode } from "./components/RightShutter.tsx";
 import { RightWing, type RightAppId } from "./components/RightWing.tsx";
+import { AppsIcon, CliIcon, HomeIcon, MaxLeftIcon, MaxRightIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
 
 export function App() {
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -21,6 +22,46 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
+  const [splitRatio, setSplitRatio] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("neev:splitRatio"));
+      return Number.isFinite(saved) && saved >= 0.3 && saved <= 0.72 ? saved : 0.48;
+    } catch {
+      return 0.48;
+    }
+  });
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("neev:splitRatio", splitRatio.toFixed(3));
+    } catch {
+      // ignore
+    }
+  }, [splitRatio]);
+
+  function startDragSplit(e: React.PointerEvent) {
+    if (layout !== "split") return;
+    e.preventDefault();
+    setDraggingSplit(true);
+    const sidebarPx = sidebarCollapsed ? 54 : 184;
+    const spinePx = 54;
+    const onMove = (ev: PointerEvent) => {
+      const total = (shellRef.current?.clientWidth ?? window.innerWidth) - sidebarPx - spinePx;
+      if (total <= 200) return;
+      const leftPx = ev.clientX - sidebarPx;
+      const next = Math.min(0.72, Math.max(0.3, leftPx / total));
+      setSplitRatio(next);
+    };
+    const onUp = () => {
+      setDraggingSplit(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
 
   const reload = useCallback(async (topicOverride?: string | null) => {
     try {
@@ -156,27 +197,55 @@ export function App() {
     ? data.topics.find((t) => t.id === selectedTopicId)?.title ?? null
     : null;
 
-  const spineItems: { id: RightAppId; icon: string; label: string }[] = [
-    { id: "home", icon: "⌂", label: "HOME" },
-    { id: "runners", icon: "⚡", label: "CLI" },
-    { id: "browser", icon: "◎", label: "WEB" },
-    { id: "apps", icon: "◫", label: "APPS" },
+  const spineItems: { id: RightAppId; icon: React.ReactNode; label: string }[] = [
+    { id: "home", icon: <HomeIcon />, label: "HOME" },
+    { id: "runners", icon: <CliIcon />, label: "CLI" },
+    { id: "browser", icon: <WebIcon />, label: "WEB" },
+    { id: "apps", icon: <AppsIcon />, label: "APPS" },
   ];
 
+  const shellStyle =
+    layout === "split"
+      ? ({
+          "--split-left": `${(splitRatio * 100).toFixed(2)}fr`,
+          "--split-right": `${((1 - splitRatio) * 100).toFixed(2)}fr`,
+        } as React.CSSProperties)
+      : undefined;
+
+  const leftShutterTab = (
+    <button
+      className="shutter-tab-inline"
+      onClick={() => {
+        setLeftShutterOpen((v) => !v);
+        setRightShutterOpen(false);
+      }}
+    >
+      <PigmentAvatar letter={data.identity.avatar} size={16} pulsing={data.activeTurn?.status === "running"} />
+      <span>{data.identity.name}</span>
+      <span className="tabular" style={{ opacity: 0.65 }}>· Alt+1 ▾</span>
+    </button>
+  );
+
+  const anyOverlayOpen = leftShutterOpen || rightShutterOpen || searchOpen;
+
   return (
-    <div className={`neev-shell mode-${layout} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+    <div
+      ref={shellRef}
+      style={shellStyle}
+      className={`neev-shell mode-${layout} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}
+    >
       {/* 1. FAR-LEFT AUTO-TOPIC SIDEBAR */}
       <aside className="col-far-left">
-        <div style={{ padding: "12px 10px 8px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <div style={{ height: 40, padding: "0 10px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, borderBottom: "1px solid var(--border-subtle)" }}>
           {!sidebarCollapsed && (
-            <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 800, fontSize: 13 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 800, fontSize: 12.5, letterSpacing: "0.04em" }}>
               <span style={{ color: "var(--agent-accent)" }}>■</span>
               <span>NEEV</span>
             </div>
           )}
           <button
-            className="neev-btn neev-btn-ghost"
-            style={{ padding: "3px 7px", fontSize: 11 }}
+            className="micro-action-btn"
+            style={{ padding: "3px 6px", fontSize: 12 }}
             onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
             title="Collapse/Expand sidebar"
           >
@@ -184,15 +253,15 @@ export function App() {
           </button>
         </div>
 
-        <div style={{ padding: "0 8px 8px" }}>
+        <div style={{ padding: "8px 8px 6px" }}>
           <button
-            className="neev-btn"
-            style={{ width: "100%", justifyContent: sidebarCollapsed ? "center" : "space-between", padding: "5px 8px", fontSize: 11 }}
+            className="sidebar-search-btn"
+            style={{ justifyContent: sidebarCollapsed ? "center" : "space-between" }}
             onClick={() => setSearchOpen(true)}
             title="Search Infinite Timeline (Ctrl+K)"
           >
             <span>⌕{sidebarCollapsed ? "" : " Search"}</span>
-            {!sidebarCollapsed && <span className="tabular" style={{ opacity: 0.6 }}>⌘K</span>}
+            {!sidebarCollapsed && <span className="tabular" style={{ opacity: 0.55, fontSize: 10 }}>⌘K</span>}
           </button>
         </div>
 
@@ -231,7 +300,7 @@ export function App() {
           ))}
         </div>
 
-        <div style={{ padding: "8px", borderTop: "1.5px solid var(--border-subtle)" }}>
+        <div style={{ padding: "8px 10px", borderTop: "1px solid var(--border-subtle)" }}>
           <div className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)", textAlign: sidebarCollapsed ? "center" : "left" }}>
             {sidebarCollapsed ? `$${data.spend.apiSpendUsd.toFixed(0)}` : `${data.spend.cliTurns} CLI · $${data.spend.apiSpendUsd.toFixed(2)} API`}
           </div>
@@ -240,18 +309,6 @@ export function App() {
 
       {/* 2. LEFT AGENT WING */}
       <section className="col-left-wing">
-        <button
-          className="shutter-tab"
-          onClick={() => {
-            setLeftShutterOpen((v) => !v);
-            setRightShutterOpen(false);
-          }}
-        >
-          <PigmentAvatar letter={data.identity.avatar} size={16} pulsing={data.activeTurn?.status === "running"} />
-          <span>{data.identity.name}</span>
-          <span className="tabular" style={{ opacity: 0.65 }}>· Alt+1 ▾</span>
-        </button>
-
         {leftShutterOpen && (
           <LeftShutter
             identity={data.identity}
@@ -282,12 +339,23 @@ export function App() {
           leftTab={leftTab}
           onLeftTabChange={setLeftTab}
           outboundAudit={data.outboundAudit}
+          shutterTab={leftShutterTab}
+          enableTypeAnywhere={layout !== "max-right" && !anyOverlayOpen}
           onRefresh={() => void reload()}
         />
       </section>
 
-      {/* 3. CENTER SPINE */}
+      {/* 3. CENTER SPINE (+ Drag-to-Resize Handle) */}
       <nav className="col-center-spine" aria-label="Right Wing App Spine">
+        {layout === "split" && (
+          <div
+            className={`split-drag-handle ${draggingSplit ? "is-dragging" : ""}`}
+            onPointerDown={startDragSplit}
+            onDoubleClick={() => setSplitRatio(0.48)}
+            title="Drag to resize split (double-click to reset)"
+          />
+        )}
+
         {spineItems.map((item) => (
           <button
             key={item.id}
@@ -298,7 +366,7 @@ export function App() {
             }}
             title={item.label}
           >
-            <span style={{ fontSize: 16, lineHeight: 1 }}>{item.icon}</span>
+            {item.icon}
             <span>{item.label}</span>
           </button>
         ))}
@@ -310,7 +378,7 @@ export function App() {
           onClick={() => setLayout(layout === "max-left" ? "split" : "max-left")}
           title="Maximize Left Agent (Alt+L)"
         >
-          <span style={{ fontSize: 14 }}>{layout === "max-left" ? "◧" : "◨"}</span>
+          {layout === "max-left" ? <SplitIcon /> : <MaxLeftIcon />}
           <span>LEFT</span>
         </button>
         <button
@@ -318,7 +386,7 @@ export function App() {
           onClick={() => setLayout(layout === "max-right" ? "split" : "max-right")}
           title="Maximize Right App (Alt+M)"
         >
-          <span style={{ fontSize: 14 }}>{layout === "max-right" ? "◧" : "⤢"}</span>
+          {layout === "max-right" ? <SplitIcon /> : <MaxRightIcon />}
           <span>MAX</span>
         </button>
       </nav>
