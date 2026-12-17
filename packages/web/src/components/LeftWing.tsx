@@ -160,6 +160,7 @@ export function LeftWing(props: Props) {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const folioSheetRef = useRef<HTMLDivElement | null>(null);
 
   const isRunning = props.activeTurn?.status === "running";
   const currentRunner = props.runners.find((r) => r.id === props.config.activeRunner);
@@ -173,7 +174,7 @@ export function LeftWing(props: Props) {
 
   const topicMap = useMemo(() => new Map(props.topics.map((t) => [t.id, t])), [props.topics]);
 
-  // Esc closes Reading Folio Sheet cleanly
+  // Esc or clicking anywhere outside the Reading Folio Sheet (Right Wing, Sidebar, Spine, blurred area) collapses it
   useEffect(() => {
     if (!focusedEvent) return;
     const onKey = (e: KeyboardEvent) => {
@@ -182,8 +183,18 @@ export function LeftWing(props: Props) {
         setFocusedEventId(null);
       }
     };
+    const onPointerDown = (e: PointerEvent) => {
+      const sheet = folioSheetRef.current;
+      if (sheet && e.target instanceof Node && !sheet.contains(e.target)) {
+        setFocusedEventId(null);
+      }
+    };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
   }, [focusedEvent]);
 
   // Live ticking elapsed timer while streaming/thinking
@@ -582,7 +593,7 @@ export function LeftWing(props: Props) {
               aria-label="Focused Reading Folio"
               onClick={() => setFocusedEventId(null)}
             >
-              <div className="folio-sheet" onClick={(e) => e.stopPropagation()}>
+              <div className="folio-sheet" ref={folioSheetRef} onClick={(e) => e.stopPropagation()}>
                 <div className="folio-sheet-header">
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                     <PigmentAvatar letter={props.identity.avatar} size={22} />
