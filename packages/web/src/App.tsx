@@ -270,6 +270,7 @@ export function App() {
           identity={data.identity}
           config={data.config}
           runners={data.runners}
+          topics={data.topics}
           chatEvents={data.chatEvents}
           activityEvents={data.activityEvents}
           activeTurn={data.activeTurn}
@@ -411,6 +412,7 @@ export function App() {
                   identity={data.identity}
                   config={data.config}
                   runners={data.runners}
+                  topics={data.topics}
                   chatEvents={data.chatEvents}
                   activityEvents={data.activityEvents}
                   activeTurn={data.activeTurn}

@@ -33,7 +33,30 @@ function CodeBlock(props: { className?: string; children?: React.ReactNode }) {
   );
 }
 
+/** Ensure GFM pipe tables separated from preceding list/paragraph lines without a blank line still render cleanly. */
+function normalizeMarkdown(src: string): string {
+  const lines = src.split("\n");
+  const out: string[] = [];
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\s*```/.test(line)) inFence = !inFence;
+    const next = lines[i + 1] ?? "";
+    const looksTableHeader =
+      !inFence &&
+      /^\s*\|.+\|\s*$/.test(line) &&
+      /^\s*\|[\s:-]+\|[\s|:-]*$/.test(next);
+    const prev = out[out.length - 1] ?? "";
+    if (looksTableHeader && prev.trim() !== "" && !/^\s*\|.+\|\s*$/.test(prev)) {
+      out.push("");
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
 export const MarkdownView = React.memo(function MarkdownView(props: { content: string }) {
+  const normalized = normalizeMarkdown(props.content);
   return (
     <div className="md-body">
       <ReactMarkdown
@@ -64,7 +87,7 @@ export const MarkdownView = React.memo(function MarkdownView(props: { content: s
           ),
         }}
       >
-        {props.content}
+        {normalized}
       </ReactMarkdown>
     </div>
   );
