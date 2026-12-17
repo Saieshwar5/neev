@@ -2,8 +2,12 @@ import React, { useState } from "react";
 import type {
   AgentIdentity,
   AsyncJob,
+  CalendarData,
+  ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
+  GitHubData,
+  MailData,
   NeevConfig,
   NodeDescriptor,
   RunnerHealth,
@@ -13,9 +17,12 @@ import type {
 } from "@neev/core";
 import { SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api } from "../api.ts";
+import { CalendarApp } from "./apps/CalendarApp.tsx";
+import { GitHubApp } from "./apps/GitHubApp.tsx";
+import { MailApp } from "./apps/MailApp.tsx";
 import type { LayoutMode } from "./RightShutter.tsx";
 
-export type RightAppId = "home" | "runners" | "browser" | "apps";
+export type RightAppId = "home" | "mail" | "calendar" | "github" | "runners" | "browser" | "apps";
 
 interface Props {
   activeApp: RightAppId;
@@ -27,12 +34,18 @@ interface Props {
   jobs: AsyncJob[];
   toolCount: number;
   memoryCount: number;
+  connectors: ConnectorStatus[];
+  githubData: GitHubData;
+  mailData: MailData;
+  calendarData: CalendarData;
   spend: DailySpendSummary;
   node: NodeDescriptor;
   neevHome: string;
   safeMode: boolean;
   layout: LayoutMode;
   onLayoutChange: (m: LayoutMode) => void;
+  onSelectApp: (app: RightAppId) => void;
+  onDraftToChat: (prompt: string) => void;
   onRefresh: () => void;
 }
 
@@ -59,6 +72,39 @@ export function RightWing(props: Props) {
       activeModel: model ?? r?.models[0]?.id ?? "",
     });
     props.onRefresh();
+  }
+
+  if (props.activeApp === "github") {
+    return (
+      <GitHubApp
+        status={props.connectors.find((c) => c.id === "github")}
+        data={props.githubData}
+        onDraftToChat={props.onDraftToChat}
+        onRefresh={props.onRefresh}
+      />
+    );
+  }
+
+  if (props.activeApp === "mail") {
+    return (
+      <MailApp
+        status={props.connectors.find((c) => c.id === "gmail")}
+        data={props.mailData}
+        onDraftToChat={props.onDraftToChat}
+        onRefresh={props.onRefresh}
+      />
+    );
+  }
+
+  if (props.activeApp === "calendar") {
+    return (
+      <CalendarApp
+        status={props.connectors.find((c) => c.id === "calendar")}
+        data={props.calendarData}
+        onDraftToChat={props.onDraftToChat}
+        onRefresh={props.onRefresh}
+      />
+    );
   }
 
   if (props.activeApp === "runners") {
@@ -173,7 +219,7 @@ export function RightWing(props: Props) {
     <div className="right-viewport">
       <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
         <div>
-          <SectionLabel>Founder Courtyard · Neev v0.1 (Stage 2 Live · {props.toolCount} Tools · {props.memoryCount} Memories)</SectionLabel>
+          <SectionLabel>Founder Courtyard · Neev v0.1 (Native Apps Live · {props.toolCount} Tools · {props.memoryCount} Memories)</SectionLabel>
           <h1 style={{ margin: 0, fontSize: 24, fontWeight: 800, letterSpacing: "-0.02em" }}>
             {props.identity.name} is ready.
           </h1>
@@ -235,6 +281,42 @@ export function RightWing(props: Props) {
           <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>
             {props.node.capabilities.join(" · ")}
           </div>
+        </div>
+      </div>
+
+      <div className="neev-card-quiet" style={{ padding: 14 }}>
+        <SectionLabel>Connected Native Apps (Sign In Once · 0 LLM Tokens)</SectionLabel>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
+          {props.connectors.map((c) => {
+            const targetApp: RightAppId = c.id === "github" ? "github" : c.id === "gmail" ? "mail" : "calendar";
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => props.onSelectApp(targetApp)}
+                style={{
+                  textAlign: "left",
+                  padding: "9px 11px",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  borderRadius: 3,
+                  cursor: "pointer",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontWeight: 800, fontSize: 12.5 }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <StatusDot tone={c.connected ? "emerald" : c.needsReauth ? "turmeric" : "muted"} />
+                    {c.label}
+                  </span>
+                  <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>Open →</span>
+                </div>
+                <div className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)", marginTop: 4 }}>
+                  {c.connected ? c.account ?? "Connected" : c.needsReauth ? "Needs reconnect" : "Not connected"}
+                </div>
+              </button>
+            );
+          })}
         </div>
       </div>
 

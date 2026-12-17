@@ -162,6 +162,7 @@ interface Props {
   shutterTab?: React.ReactNode;
   enableTypeAnywhere?: boolean;
   compact?: boolean;
+  draftFromApp?: { id: number; text: string } | null;
   onRefresh: () => void;
 }
 
@@ -270,6 +271,14 @@ export function LeftWing(props: Props) {
     if (userScrolledUp || !scrollRef.current) return;
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [props.chatEvents.length, props.activeTurn?.text, userScrolledUp]);
+
+  // Accept 1-click "Send to Kiran" drafts from Native Right-Wing Apps (GitHub, Mail, Calendar)
+  useEffect(() => {
+    if (!props.draftFromApp?.text) return;
+    setInput(props.draftFromApp.text);
+    setFocusedEventId(null);
+    textareaRef.current?.focus();
+  }, [props.draftFromApp?.id]);
 
   // Auto-grow Command Slab textarea smoothly (1 to 6 lines)
   useEffect(() => {

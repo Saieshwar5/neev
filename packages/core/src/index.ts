@@ -268,7 +268,9 @@ export type ServerNotice =
   | { type: "tasks_changed" }
   | { type: "deliverables_changed" }
   | { type: "jobs_changed"; jobId?: string }
-  | { type: "memory_changed" };
+  | { type: "memory_changed" }
+  | { type: "connectors_changed"; connectorId?: string };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";
+export * from "./connectors.ts";

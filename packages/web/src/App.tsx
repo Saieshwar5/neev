@@ -6,7 +6,7 @@ import { LeftShutter } from "./components/LeftShutter.tsx";
 import { LeftWing } from "./components/LeftWing.tsx";
 import { RightShutter, type LayoutMode } from "./components/RightShutter.tsx";
 import { RightWing, type RightAppId } from "./components/RightWing.tsx";
-import { AppsIcon, CliIcon, HomeIcon, MaxLeftIcon, MaxRightIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
+import { AppsIcon, CalIcon, CliIcon, GitIcon, HomeIcon, MailIcon, MaxLeftIcon, MaxRightIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
 
 export function App() {
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -22,6 +22,7 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
+  const [draftFromApp, setDraftFromApp] = useState<{ id: number; text: string } | null>(null);
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("neev:splitRatio"));
@@ -122,7 +123,8 @@ export function App() {
         notice.type === "tasks_changed" ||
         notice.type === "deliverables_changed" ||
         notice.type === "jobs_changed" ||
-        notice.type === "memory_changed"
+        notice.type === "memory_changed" ||
+        notice.type === "connectors_changed"
       ) {
         void reload();
       }
@@ -180,6 +182,12 @@ export function App() {
     return () => clearTimeout(t);
   }, [searchOpen, searchQuery]);
 
+  const handleDraftToChat = useCallback((text: string) => {
+    setLeftTab("chat");
+    setDraftFromApp({ id: Date.now(), text });
+    if (layout === "max-right") setFloatingOpen(true);
+  }, [layout]);
+
   if (loadError) {
     return (
       <div style={{ padding: 32 }}>
@@ -204,6 +212,9 @@ export function App() {
 
   const spineItems: { id: RightAppId; icon: React.ReactNode; label: string }[] = [
     { id: "home", icon: <HomeIcon />, label: "HOME" },
+    { id: "mail", icon: <MailIcon />, label: "MAIL" },
+    { id: "calendar", icon: <CalIcon />, label: "CAL" },
+    { id: "github", icon: <GitIcon />, label: "GIT" },
     { id: "runners", icon: <CliIcon />, label: "CLI" },
     { id: "browser", icon: <WebIcon />, label: "WEB" },
     { id: "apps", icon: <AppsIcon />, label: "APPS" },
@@ -351,6 +362,7 @@ export function App() {
           outboundAudit={data.outboundAudit}
           shutterTab={leftShutterTab}
           enableTypeAnywhere={layout !== "max-right" && !anyOverlayOpen}
+          draftFromApp={draftFromApp}
           onRefresh={() => void reload()}
         />
       </section>
@@ -435,12 +447,18 @@ export function App() {
           jobs={data.jobs}
           toolCount={data.tools.length}
           memoryCount={data.memories.length}
+          connectors={data.connectors}
+          githubData={data.githubData}
+          mailData={data.mailData}
+          calendarData={data.calendarData}
           spend={data.spend}
           node={data.node}
           neevHome={data.neevHome}
           safeMode={data.safeMode}
           layout={layout}
           onLayoutChange={setLayout}
+          onSelectApp={setRightApp}
+          onDraftToChat={handleDraftToChat}
           onRefresh={() => void reload()}
         />
       </main>
@@ -510,6 +528,7 @@ export function App() {
                   onLeftTabChange={setLeftTab}
                   outboundAudit={data.outboundAudit}
                   compact
+                  draftFromApp={draftFromApp}
                   onRefresh={() => void reload()}
                 />
               </div>

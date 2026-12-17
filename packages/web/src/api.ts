@@ -4,9 +4,14 @@ import type {
   AgentIdentity,
   ApprovalCard,
   AsyncJob,
+  CalendarData,
+  ConnectorId,
+  ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
+  GitHubData,
   KnowHowEntry,
+  MailData,
   MemoryFact,
   MemoryPermanence,
   NeevConfig,
@@ -53,6 +58,10 @@ export interface BootstrapPayload {
   knowhow: { file: string; entries: KnowHowEntry[] }[];
   sleepRuns: SleepRunSummary[];
   tools: { name: string; description: string; actionKind: ActionKind }[];
+  connectors: ConnectorStatus[];
+  githubData: GitHubData;
+  mailData: MailData;
+  calendarData: CalendarData;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -151,6 +160,28 @@ export const api = {
     req<{ ok: boolean }>("/api/knowhow", { method: "POST", body: JSON.stringify({ target, lesson }) }),
   runSleep: () => req<{ ok: boolean; run: SleepRunSummary }>("/api/sleep/run", { method: "POST" }),
   undoSleep: (id: string) => req<{ ok: boolean; removed: number }>(`/api/sleep/${encodeURIComponent(id)}/undo`, { method: "POST" }),
+
+  // Stage 3A: Connector Hub & Native Apps
+  syncConnector: (id: ConnectorId) =>
+    req<{ ok: boolean; error?: string }>(`/api/connectors/${id}/sync`, { method: "POST" }),
+  loginConnector: (id: ConnectorId) =>
+    req<{ started: boolean; message: string; command?: string }>(`/api/connectors/${id}/login`, { method: "POST" }),
+  createGitHubIssue: (repo: string, title: string, body: string) =>
+    req<{ ok: boolean; url: string }>("/api/connectors/github/issue", {
+      method: "POST",
+      body: JSON.stringify({ repo, title, body }),
+    }),
+  readMailBody: (id: string) =>
+    req<{ ok: boolean; id: string; body: string }>(`/api/connectors/gmail/message/${encodeURIComponent(id)}`),
+  archiveMail: (id: string) =>
+    req<{ ok: boolean }>("/api/connectors/gmail/archive", { method: "POST", body: JSON.stringify({ id }) }),
+  sendMail: (to: string, subject: string, body: string) =>
+    req<{ ok: boolean }>("/api/connectors/gmail/send", { method: "POST", body: JSON.stringify({ to, subject, body }) }),
+  createCalendarEvent: (payload: { summary: string; start: string; end: string; description?: string; location?: string }) =>
+    req<{ ok: boolean; htmlLink?: string }>("/api/connectors/calendar/event", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

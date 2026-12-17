@@ -16,6 +16,7 @@ import {
   type EventOrigin,
   type NodeTransport,
 } from "@neev/core";
+import type { ConnectorHub } from "../connectors/hub.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { ActionGate } from "../gate.ts";
 import { addKnowHowEntry } from "../memory/knowhow.ts";
@@ -28,6 +29,7 @@ export interface ToolContext {
   gate: ActionGate;
   broker: EventBroker;
   nodeTransport: NodeTransport;
+  connectors?: ConnectorHub;
   origin: EventOrigin;
   turnId?: string | null;
   jobId?: string | null;
@@ -97,6 +99,7 @@ export class ToolRegistry {
     gate: ActionGate;
     broker: EventBroker;
     nodeTransport: NodeTransport;
+    connectors?: ConnectorHub;
   };
 
   constructor(deps: {
@@ -105,6 +108,7 @@ export class ToolRegistry {
     gate: ActionGate;
     broker: EventBroker;
     nodeTransport: NodeTransport;
+    connectors?: ConnectorHub;
   }) {
     this.deps = deps;
     this.registerBuiltins();
@@ -530,6 +534,149 @@ export class ToolRegistry {
           data: { dispatched: true, channel: args.channel, target: args.target },
           summary: `Recorded approved ${args.channel} dispatch to ${args.target}`,
         };
+      },
+    });
+
+    // 14. github_list
+    this.register({
+      name: "github_list",
+      description: "List connected GitHub repositories, open PRs, issues, and notifications.",
+      actionKind: "read",
+      schema: z.object({ refresh: z.boolean().optional() }),
+      jsonSchema: { type: "object", properties: { refresh: { type: "boolean" } } },
+      summarize: () => "List GitHub repos, PRs & issues",
+      execute: async (args, ctx) => {
+        if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+        if (args.refresh || !ctx.connectors.getGitHubData().syncedAt) {
+          await ctx.connectors.sync("github");
+        }
+        const data = ctx.connectors.getGitHubData();
+        return {
+          data,
+          summary: `Loaded ${data.repos.length} GitHub repos, ${data.items.length} open PRs/issues`,
+        };
+      },
+    });
+
+    // 15. github_create_issue (GATED)
+    this.register({
+      name: "github_create_issue",
+      description: "Open a new GitHub issue on a repository (requires Vermilion founder approval).",
+      actionKind: "send",
+      schema: z.object({ repo: z.string().min(3), title: z.string().min(2), body: z.string().default("") }),
+      jsonSchema: {
+        type: "object",
+        required: ["repo", "title"],
+        properties: { repo: { type: "string" }, title: { type: "string" }, body: { type: "string" } },
+      },
+      summarize: (a) => `Create GitHub issue in ${a.repo}: "${a.title}"`,
+      execute: async (args, ctx) => {
+        if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+        const out = await ctx.connectors.github.createIssue(args.repo, args.title, args.body);
+        ctx.store.recordOutbound("github", args.repo, `Created issue: ${args.title}`, ctx.origin);
+        void ctx.connectors.sync("github");
+        return { data: out, summary: `Created GitHub issue in ${args.repo}: ${out.url}` };
+      },
+    });
+
+    // 16. gmail_list
+    this.register({
+      name: "gmail_list",
+      description: "List recent emails from connected Gmail inbox (wrapped in untrusted_data).",
+      actionKind: "read",
+      schema: z.object({ refresh: z.boolean().optional() }),
+      jsonSchema: { type: "object", properties: { refresh: { type: "boolean" } } },
+      summarize: () => "List recent Gmail messages",
+      execute: async (args, ctx) => {
+        if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+        if (args.refresh || !ctx.connectors.getMailData().syncedAt) {
+          const res = await ctx.connectors.sync("gmail");
+          if (!res.ok) throw new Error(res.error ?? "Gmail sync failed");
+        }
+        const data = ctx.connectors.getMailData();
+        return {
+          data: {
+            syncedAt: data.syncedAt,
+            messages: data.messages.map((m) => ({
+              ...m,
+              subject: wrapUntrustedData(`gmail:${m.id}`, m.subject),
+              snippet: wrapUntrustedData(`gmail:${m.id}`, m.snippet),
+            })),
+          },
+          summary: `Loaded ${data.messages.length} Gmail message(s)`,
+        };
+      },
+    });
+
+    // 17. gmail_send (GATED)
+    this.register({
+      name: "gmail_send",
+      description: "Send an email via connected Gmail account (requires Vermilion founder approval).",
+      actionKind: "send",
+      schema: z.object({ to: z.string().email(), subject: z.string().min(1), body: z.string().min(1) }),
+      jsonSchema: {
+        type: "object",
+        required: ["to", "subject", "body"],
+        properties: { to: { type: "string" }, subject: { type: "string" }, body: { type: "string" } },
+      },
+      summarize: (a) => `Send Gmail to ${a.to}: "${a.subject}"`,
+      execute: async (args, ctx) => {
+        if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+        await ctx.connectors.google.sendMail(args.to, args.subject, args.body);
+        ctx.store.recordOutbound("gmail", args.to, `${args.subject}: ${args.body.slice(0, 120)}`, ctx.origin);
+        return { data: { sent: true, to: args.to }, summary: `Sent Gmail to ${args.to}: "${args.subject}"` };
+      },
+    });
+
+    // 18. calendar_list
+    this.register({
+      name: "calendar_list",
+      description: "List upcoming events from connected Google Calendar (next 14 days).",
+      actionKind: "read",
+      schema: z.object({ refresh: z.boolean().optional() }),
+      jsonSchema: { type: "object", properties: { refresh: { type: "boolean" } } },
+      summarize: () => "List upcoming Google Calendar events",
+      execute: async (args, ctx) => {
+        if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+        if (args.refresh || !ctx.connectors.getCalendarData().syncedAt) {
+          const res = await ctx.connectors.sync("calendar");
+          if (!res.ok) throw new Error(res.error ?? "Calendar sync failed");
+        }
+        const data = ctx.connectors.getCalendarData();
+        return { data, summary: `Loaded ${data.events.length} upcoming calendar event(s)` };
+      },
+    });
+
+    // 19. calendar_create_event (GATED)
+    this.register({
+      name: "calendar_create_event",
+      description: "Create a Google Calendar event (requires Vermilion founder approval).",
+      actionKind: "send",
+      schema: z.object({
+        summary: z.string().min(1),
+        start: z.string().min(10),
+        end: z.string().min(10),
+        description: z.string().optional(),
+        location: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["summary", "start", "end"],
+        properties: {
+          summary: { type: "string" },
+          start: { type: "string" },
+          end: { type: "string" },
+          description: { type: "string" },
+          location: { type: "string" },
+        },
+      },
+      summarize: (a) => `Schedule Calendar event "${a.summary}" (${a.start})`,
+      execute: async (args, ctx) => {
+        if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+        const out = await ctx.connectors.google.createCalendarEvent(args);
+        ctx.store.recordOutbound("calendar", "primary", `Scheduled: ${args.summary} (${args.start})`, ctx.origin);
+        void ctx.connectors.sync("calendar");
+        return { data: out, summary: `Scheduled "${args.summary}" on Google Calendar` };
       },
     });
   }

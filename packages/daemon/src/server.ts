@@ -17,6 +17,7 @@ import {
 } from "@neev/core";
 import { createStubBrowserDevice, type BrowserDevice } from "@neev/browser";
 import { assembleContext } from "./context.ts";
+import { ConnectorHub } from "./connectors/hub.ts";
 import { CredentialStore } from "./credentials.ts";
 import { EventBroker } from "./events-bus.ts";
 import { ActionGate } from "./gate.ts";
@@ -97,6 +98,7 @@ export class NeevDaemon {
   readonly store: NeevStore;
   readonly creds: CredentialStore;
   readonly broker: EventBroker;
+  readonly connectors: ConnectorHub;
   readonly gate: ActionGate;
   readonly tools: ToolRegistry;
   readonly jobs: JobManager;
@@ -131,6 +133,7 @@ export class NeevDaemon {
     this.store.reconcileOrphanedJobs();
     this.creds = new CredentialStore(this.paths.secretsPath);
     this.broker = new EventBroker();
+    this.connectors = new ConnectorHub(this.store, this.broker);
     this.gate = new ActionGate(this.store, this.broker);
     this.runners = new RunnerRegistry(this.store, this.creds);
     this.nodeTransport = new InProcessNodeTransport(this.paths.filesDir);
@@ -140,6 +143,7 @@ export class NeevDaemon {
       gate: this.gate,
       broker: this.broker,
       nodeTransport: this.nodeTransport,
+      connectors: this.connectors,
     });
     this.jobs = new JobManager({
       store: this.store,
@@ -519,6 +523,12 @@ export class NeevDaemon {
           knowhow: listKnowHow(this.paths),
           sleepRuns: this.store.listSleepRuns(6),
           tools: this.tools.listDefinitions(),
+          connectors: this.connectors.lastStatuses.length
+            ? this.connectors.lastStatuses
+            : await this.connectors.refreshStatuses(),
+          githubData: this.connectors.getGitHubData(),
+          mailData: this.connectors.getMailData(),
+          calendarData: this.connectors.getCalendarData(),
         });
         return;
       }
@@ -935,6 +945,104 @@ export class NeevDaemon {
         return;
       }
 
+      // ─── Stage 3A: Connector Hub & Native Apps (GitHub, Gmail, Google Calendar) ───
+      if (p === "/api/connectors" && method === "GET") {
+        const statuses = await this.connectors.refreshStatuses();
+        sendJson(res, 200, {
+          connectors: statuses,
+          githubData: this.connectors.getGitHubData(),
+          mailData: this.connectors.getMailData(),
+          calendarData: this.connectors.getCalendarData(),
+        });
+        return;
+      }
+
+      const connActMatch = /^\/api\/connectors\/(github|gmail|calendar)\/(sync|login)$/.exec(p);
+      if (connActMatch && method === "POST") {
+        const id = connActMatch[1] as "github" | "gmail" | "calendar";
+        const action = connActMatch[2]!;
+        if (action === "login") {
+          sendJson(res, 200, this.connectors.triggerLogin(id));
+          return;
+        }
+        const out = await this.connectors.sync(id);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (p === "/api/connectors/github/issue" && method === "POST") {
+        const body = await readJsonBody(req);
+        const repo = String(body.repo ?? "").trim();
+        const title = String(body.title ?? "").trim();
+        const issueBody = String(body.body ?? "");
+        if (!repo || !title) {
+          sendJson(res, 400, { error: "Repository and title are required." });
+          return;
+        }
+        const out = await this.connectors.github.createIssue(repo, title, issueBody);
+        this.store.recordOutbound("github", repo, `Founder created issue: ${title}`, "interactive");
+        void this.connectors.sync("github");
+        sendJson(res, 201, { ok: true, ...out });
+        return;
+      }
+
+      const gmailMsgMatch = /^\/api\/connectors\/gmail\/message\/([^/]+)$/.exec(p);
+      if (gmailMsgMatch && method === "GET") {
+        const body = await this.connectors.google.readMailBody(gmailMsgMatch[1]!);
+        sendJson(res, 200, { ok: true, id: gmailMsgMatch[1], body });
+        return;
+      }
+
+      if (p === "/api/connectors/gmail/archive" && method === "POST") {
+        const body = await readJsonBody(req);
+        const id = String(body.id ?? "").trim();
+        if (!id) {
+          sendJson(res, 400, { error: "Message ID required" });
+          return;
+        }
+        await this.connectors.google.archiveMail(id);
+        await this.connectors.sync("gmail");
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (p === "/api/connectors/gmail/send" && method === "POST") {
+        const body = await readJsonBody(req);
+        const to = String(body.to ?? "").trim();
+        const subject = String(body.subject ?? "").trim();
+        const msgBody = String(body.body ?? "").trim();
+        if (!to || !subject || !msgBody) {
+          sendJson(res, 400, { error: "to, subject, and body are required" });
+          return;
+        }
+        await this.connectors.google.sendMail(to, subject, msgBody);
+        this.store.recordOutbound("gmail", to, `${subject}: ${msgBody.slice(0, 120)}`, "interactive");
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (p === "/api/connectors/calendar/event" && method === "POST") {
+        const body = await readJsonBody(req);
+        const summary = String(body.summary ?? "").trim();
+        const start = String(body.start ?? "").trim();
+        const end = String(body.end ?? "").trim();
+        if (!summary || !start || !end) {
+          sendJson(res, 400, { error: "summary, start, and end are required" });
+          return;
+        }
+        const out = await this.connectors.google.createCalendarEvent({
+          summary,
+          start,
+          end,
+          description: typeof body.description === "string" ? body.description : "",
+          location: typeof body.location === "string" ? body.location : "",
+        });
+        this.store.recordOutbound("calendar", "primary", `Founder scheduled: ${summary} (${start})`, "interactive");
+        await this.connectors.sync("calendar");
+        sendJson(res, 201, out);
+        return;
+      }
+
       if (!p.startsWith("/api/") && this.serveStatic(res, p)) {
         return;
       }
@@ -958,8 +1066,18 @@ export class NeevDaemon {
       this.server!.listen(port, host, () => resolveStart());
     });
 
-    // Warm Doctor cache asynchronously after listen so startup is instant
+    // Warm Doctor + Connectors asynchronously after listen so startup is instant
     void this.refreshNodeCapabilities();
+    if (!this.replayMode) {
+      void this.connectors.refreshStatuses().then((list) => {
+        if (this.stopping) return;
+        for (const c of list) {
+          if (c.connected && !c.lastSyncedAt) {
+            void this.connectors.sync(c.id);
+          }
+        }
+      });
+    }
 
     const addr = this.server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;

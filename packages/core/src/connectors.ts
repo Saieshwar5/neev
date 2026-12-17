@@ -1,0 +1,94 @@
+export type ConnectorId = "github" | "gmail" | "calendar";
+
+export interface ConnectorStatus {
+  id: ConnectorId;
+  label: string;
+  connected: boolean;
+  needsReauth: boolean;
+  account: string | null;
+  authMethod: "gh-cli" | "gws-oauth" | "token" | "none";
+  binaryPath: string | null;
+  lastSyncedAt: number | null;
+  error?: string;
+}
+
+export interface GitHubRepo {
+  fullName: string;
+  name: string;
+  description: string;
+  private: boolean;
+  language: string | null;
+  stars: number;
+  openIssues: number;
+  updatedAt: string;
+  url: string;
+}
+
+export interface GitHubItem {
+  id: string;
+  number: number;
+  repo: string;
+  title: string;
+  kind: "pr" | "issue";
+  state: string;
+  author: string;
+  updatedAt: string;
+  url: string;
+  labels: string[];
+  body?: string;
+}
+
+export interface GitHubNotification {
+  id: string;
+  repo: string;
+  title: string;
+  type: string;
+  reason: string;
+  unread: boolean;
+  updatedAt: string;
+  url: string;
+}
+
+export interface GitHubData {
+  repos: GitHubRepo[];
+  items: GitHubItem[];
+  notifications: GitHubNotification[];
+  syncedAt: number | null;
+}
+
+export interface MailMessage {
+  id: string;
+  threadId: string;
+  from: string;
+  to: string;
+  subject: string;
+  snippet: string;
+  body?: string;
+  date: string;
+  unread: boolean;
+  labels: string[];
+}
+
+export interface MailData {
+  messages: MailMessage[];
+  syncedAt: number | null;
+}
+
+export interface CalendarEventItem {
+  id: string;
+  summary: string;
+  description: string;
+  location: string;
+  meetLink: string | null;
+  start: string;
+  end: string;
+  allDay: boolean;
+  attendees: string[];
+  status: string;
+  htmlLink: string;
+}
+
+export interface CalendarData {
+  events: CalendarEventItem[];
+  syncedAt: number | null;
+}

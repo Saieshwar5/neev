@@ -78,3 +78,32 @@ export function SplitIcon() {
     </svg>
   );
 }
+
+export function MailIcon() {
+  return (
+    <svg {...baseProps}>
+      <rect x="2.5" y="4" width="15" height="12" rx="1" />
+      <path d="M3 5l7 5.5L17 5" />
+    </svg>
+  );
+}
+
+export function CalIcon() {
+  return (
+    <svg {...baseProps}>
+      <rect x="3" y="4.5" width="14" height="12.5" rx="1" />
+      <path d="M3 8.5h14M7 2.5v3M13 2.5v3" />
+    </svg>
+  );
+}
+
+export function GitIcon() {
+  return (
+    <svg {...baseProps}>
+      <circle cx="6" cy="5.5" r="2" />
+      <circle cx="14" cy="5.5" r="2" />
+      <circle cx="6" cy="14.5" r="2" />
+      <path d="M6 7.5v5M14 7.5c0 3-8 2-8 5" />
+    </svg>
+  );
+}
