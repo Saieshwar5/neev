@@ -16,6 +16,21 @@ import { MarkdownView } from "./MarkdownView.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 
 const CLAMP_HEIGHT_PX = 246;
+const USER_CLAMP_HEIGHT_PX = 116;
+
+function summarizeUserMessage(content: string): string {
+  const lines = content.split("\n").filter((l) => l.trim().length > 0).length;
+  const words = content.trim().split(/\s+/).filter(Boolean).length;
+  const parts: string[] = [];
+  if (/^Summarize this email|^Draft a .*reply to this email|From:\s.+\nSubject:/i.test(content)) {
+    parts.push("Email");
+  } else if (/GitHub repo|Pull Request|workflow run/i.test(content)) {
+    parts.push("GitHub");
+  }
+  parts.push(`${lines} ${lines === 1 ? "line" : "lines"}`);
+  if (words >= 40) parts.push(`${words} words`);
+  return parts.join(" · ");
+}
 
 function summarizeStructure(content: string): string {
   const lines = content.split("\n").filter((l) => l.trim().length > 0).length;
@@ -40,6 +55,74 @@ function formatClock(ms: number): string {
   } catch {
     return "";
   }
+}
+
+function UserMessageCard(props: { ev: TimelineEvent; onExpandFolio: () => void }) {
+  const { ev } = props;
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const [needsClamp, setNeedsClamp] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const summary = useMemo(() => summarizeUserMessage(ev.content), [ev.content]);
+
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el) return;
+    const measure = () => {
+      setNeedsClamp(el.scrollHeight > USER_CLAMP_HEIGHT_PX + 24);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ev.content]);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(ev.content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  }
+
+  return (
+    <div className={`msg-bubble role-${ev.role} ${ev.offRecord ? "off-record" : ""}`}>
+      {ev.role === "steer" && (
+        <div className="tabular" style={{ fontSize: 10, fontWeight: 700, color: "var(--pigment-turmeric)", marginBottom: 2 }}>
+          ↳ Mid-Turn Steer
+        </div>
+      )}
+
+      <div className={`folio-clamp-wrap ${needsClamp ? "is-user-clamped" : ""}`} ref={contentRef}>
+        <div className="msg-body">{ev.content}</div>
+        {needsClamp && <div className="folio-fade-veil is-user-veil" />}
+      </div>
+
+      {needsClamp && (
+        <button type="button" className="folio-expand-bar is-user-bar" onClick={props.onExpandFolio}>
+          <span>⤢ Expand to read</span>
+          <span className="folio-summary">{summary}</span>
+        </button>
+      )}
+
+      <div className="msg-user-hover-row">
+        <button
+          type="button"
+          className="micro-action-btn"
+          style={{ padding: "0 4px", fontSize: 10 }}
+          onClick={handleCopy}
+        >
+          {copied ? "Copied ✓" : "Copy"}
+        </button>
+        <span>
+          {ev.offRecord ? "◌ Off-Record · " : ""}
+          {formatClock(ev.createdAt)}
+        </span>
+      </div>
+    </div>
+  );
 }
 
 interface AssistantCardProps {
@@ -697,18 +780,7 @@ export function LeftWing(props: Props) {
               return (
                 <React.Fragment key={ev.id}>
                   {chapterBanner}
-                  <div className={`msg-bubble role-${ev.role} ${ev.offRecord ? "off-record" : ""}`}>
-                    {ev.role === "steer" && (
-                      <div className="tabular" style={{ fontSize: 10, fontWeight: 700, color: "var(--pigment-turmeric)", marginBottom: 2 }}>
-                        ↳ Mid-Turn Steer
-                      </div>
-                    )}
-                    <div className="msg-body">{ev.content}</div>
-                    <div className="msg-user-hover-time">
-                      {ev.offRecord ? "◌ Off-Record · " : ""}
-                      {formatClock(ev.createdAt)}
-                    </div>
-                  </div>
+                  <UserMessageCard ev={ev} onExpandFolio={() => setFocusedEventId(ev.id)} />
                 </React.Fragment>
               );
             })}
@@ -900,12 +972,37 @@ export function LeftWing(props: Props) {
               <div className="folio-sheet" ref={folioSheetRef} onClick={(e) => e.stopPropagation()}>
                 <div className="folio-sheet-header">
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <PigmentAvatar letter={props.identity.avatar} size={22} />
+                    {focusedEvent.role === "user" || focusedEvent.role === "steer" ? (
+                      <div
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: 4,
+                          background: "var(--ink-primary)",
+                          color: "var(--ink-inverse)",
+                          fontWeight: 800,
+                          fontSize: 11,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        Y
+                      </div>
+                    ) : (
+                      <PigmentAvatar letter={props.identity.avatar} size={22} />
+                    )}
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 800, fontSize: 13 }}>{props.identity.name} · Focused Reading</div>
+                      <div style={{ fontWeight: 800, fontSize: 13 }}>
+                        {focusedEvent.role === "user" || focusedEvent.role === "steer"
+                          ? "You · Focused Reading"
+                          : `${props.identity.name} · Focused Reading`}
+                      </div>
                       <div className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                        {focusedEvent.runnerId ?? "neev"}
-                        {focusedEvent.model ? ` · ${focusedEvent.model}` : ""} · {summarizeStructure(focusedEvent.content)}
+                        {focusedEvent.role === "user" || focusedEvent.role === "steer"
+                          ? summarizeUserMessage(focusedEvent.content)
+                          : `${focusedEvent.runnerId ?? "neev"}${focusedEvent.model ? ` · ${focusedEvent.model}` : ""} · ${summarizeStructure(focusedEvent.content)}`}
                       </div>
                     </div>
                   </div>
@@ -947,7 +1044,13 @@ export function LeftWing(props: Props) {
                 </div>
 
                 <div className="folio-sheet-body">
-                  <MarkdownView content={focusedEvent.content} />
+                  {focusedEvent.role === "user" || focusedEvent.role === "steer" ? (
+                    <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.65, fontSize: 13.5, overflowWrap: "anywhere" }}>
+                      {focusedEvent.content}
+                    </div>
+                  ) : (
+                    <MarkdownView content={focusedEvent.content} />
+                  )}
                 </div>
 
                 <div className="folio-sheet-footer tabular">

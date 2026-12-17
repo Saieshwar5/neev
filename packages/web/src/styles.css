@@ -414,6 +414,11 @@
   overflow: hidden;
 }
 
+.folio-clamp-wrap.is-user-clamped {
+  max-height: 116px;
+  overflow: hidden;
+}
+
 .folio-fade-veil {
   position: absolute;
   left: 0;
@@ -422,6 +427,38 @@
   height: 76px;
   background: linear-gradient(to bottom, transparent 0%, var(--bg-surface) 88%);
   pointer-events: none;
+}
+
+.folio-fade-veil.is-user-veil {
+  height: 52px;
+  background: linear-gradient(to bottom, transparent 0%, var(--bg-rail) 88%);
+}
+
+.folio-expand-bar.is-user-bar {
+  margin-top: 7px;
+  padding: 5px 10px;
+  font-size: 11px;
+}
+
+.msg-user-hover-row {
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink-muted);
+  opacity: 0;
+  max-height: 0;
+  overflow: hidden;
+  transition: opacity 140ms ease, max-height 140ms ease;
+}
+
+.msg-bubble.role-user:hover .msg-user-hover-row,
+.msg-bubble.role-user.off-record .msg-user-hover-row {
+  opacity: 0.9;
+  max-height: 20px;
 }
 
 .folio-expand-bar {
