@@ -1,0 +1,1072 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kendra Studio OS — Hierarchical AI Agents + Live CAD / Browser / UI Viewports</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .mat-limestone {
+      --ground: #EFECE4;
+      --wing-l: #F7F4ED;
+      --wing-r: #EAE6DC;
+      --card: #FDFCF9;
+      --card-2: #E4DFD4;
+      --ink: #151412;
+      --ink-2: #5A564D;
+      --line: #CDC7BA;
+      --line-strong: #151412;
+      --rail-l: #16181E;
+      --rail-r: #1C221F;
+      --rail-fg: #F5F2EB;
+      --terracotta: #D94E28;
+      --cobalt: #1E4DD8;
+      --emerald: #137A4B;
+      --turmeric: #E59A0B;
+      --vermilion: #C92A2A;
+      --indigo: #4638B5;
+      --shutter: #F7F4ED;
+      --shadow: 3px 3px 0 rgba(21, 20, 18, 0.13);
+    }
+
+    .mat-basalt {
+      --ground: #101215;
+      --wing-l: #15181D;
+      --wing-r: #111317;
+      --card: #1C2027;
+      --card-2: #252A33;
+      --ink: #F3EFE6;
+      --ink-2: #9E998F;
+      --line: #303540;
+      --line-strong: #555C6B;
+      --rail-l: #0A0B0E;
+      --rail-r: #0D1210;
+      --rail-fg: #F3EFE6;
+      --terracotta: #F0623A;
+      --cobalt: #4E7EFF;
+      --emerald: #26A86C;
+      --turmeric: #F4B41A;
+      --vermilion: #EF4747;
+      --indigo: #8172FF;
+      --shutter: #1A1E25;
+      --shadow: 3px 3px 0 rgba(0, 0, 0, 0.45);
+    }
+
+    html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+
+    .step-box {
+      background: var(--card);
+      border: 1.5px solid var(--line);
+      box-shadow: var(--shadow);
+    }
+
+    .draft-grid {
+      background-image:
+        linear-gradient(to right, rgba(128,122,110,0.09) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(128,122,110,0.09) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    /* Mechanical Top Shutters (Zero Permanent Headers!) */
+    .shutter-tray {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      z-index: 35;
+      transform: translateY(-102%);
+      transition: transform 0.28s cubic-bezier(0.2, 0.9, 0.25, 1);
+      background: var(--shutter);
+      border-bottom: 2px solid var(--line-strong);
+      box-shadow: 0 22px 48px rgba(0, 0, 0, 0.28);
+    }
+    .shutter-tray.open { transform: translateY(0); }
+
+    .shutter-tab {
+      position: absolute;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 25;
+      background: var(--card);
+      border: 1.5px solid var(--line-strong);
+      border-top: none;
+      border-radius: 0 0 10px 10px;
+      box-shadow: 0 3px 0 rgba(21, 20, 18, 0.14);
+      transition: padding-top 0.14s ease;
+    }
+    .shutter-tab:hover { padding-top: 5px; }
+
+    .grip { display: inline-grid; grid-template-columns: repeat(3, 3px); gap: 2px; }
+    .grip span { width: 3px; height: 3px; border-radius: 50%; background: var(--ink-2); opacity: 0.7; }
+
+    .scrim {
+      position: absolute;
+      inset: 0;
+      z-index: 20;
+      background: rgba(10, 11, 14, 0.26);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+    .scrim.open { opacity: 1; pointer-events: auto; }
+
+    /* Agent Hierarchy Tree Connector Lines inside Far-Left Sidebar */
+    .tree-branch {
+      position: relative;
+      padding-left: 14px;
+    }
+    .tree-branch::before {
+      content: '';
+      position: absolute;
+      left: 6px;
+      top: -12px;
+      bottom: 50%;
+      width: 2px;
+      background: rgba(245, 242, 235, 0.22);
+      transition: background 0.25s ease;
+    }
+    .tree-branch::after {
+      content: '';
+      position: absolute;
+      left: 6px;
+      top: 50%;
+      width: 8px;
+      height: 2px;
+      background: rgba(245, 242, 235, 0.22);
+      transition: background 0.25s ease;
+    }
+    .tree-branch.delegating::before,
+    .tree-branch.delegating::after {
+      background: #F4B41A;
+      box-shadow: 0 0 8px rgba(244, 180, 26, 0.8);
+    }
+
+    .pulse-live { animation: pulseLive 1.2s infinite; }
+    @keyframes pulseLive { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    .wing-folded { width: 0 !important; min-width: 0 !important; overflow: hidden !important; border-right: none !important; }
+    .fade-in { animation: fadeIn 0.18s ease-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <div id="os" class="mat-limestone h-screen w-screen flex overflow-hidden" style="background: var(--ground); color: var(--ink);">
+
+    <!-- =========================================================================
+         1. FAR-LEFT SIDEBAR: AGENT HIERARCHY TREE (TOP CHIEF → CHILD AGENTS)
+         ========================================================================= -->
+    <aside class="w-[82px] shrink-0 h-full flex flex-col items-center justify-between py-2.5 px-1.5 select-none" style="background: var(--rail-l); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="w-full flex flex-col items-center gap-2">
+        <!-- Collapse Left Wing Toggle + Mode Indicator -->
+        <div class="w-full flex items-center justify-between px-1 mb-0.5">
+          <span class="font-mono text-[11px] font-bold opacity-55">TREE</span>
+          <button onclick="toggleFoldLeft()" title="Fold / Unfold Agent Wing" class="w-6 h-6 rounded flex items-center justify-center text-xs cursor-pointer" style="background: rgba(255,255,255,0.08);">
+            <span id="fold-glyph">◧</span>
+          </button>
+        </div>
+
+        <!-- HIERARCHICAL TREE CONTAINER -->
+        <div id="hierarchy-rail" class="w-full flex flex-col gap-2">
+          <!-- Populated by JS: Root CHIEF at top + branched child agents below -->
+        </div>
+      </div>
+
+      <!-- Add Sub-Agent under CHIEF -->
+      <button onclick="addSubAgent()" title="Add Child Agent reporting to CHIEF" class="w-full py-1.5 rounded-md font-mono text-xs font-bold cursor-pointer" style="border: 1.5px dashed rgba(244,180,26,0.5); color: #F4B41A;">
+        + SUB
+      </button>
+    </aside>
+
+    <!-- =========================================================================
+         2. LEFT SECTION: AI AGENT COMMAND, DELEGATION & CONFIG (TOP SHUTTER)
+         ========================================================================= -->
+    <section id="left-wing" class="relative h-full flex flex-col min-w-0 transition-all duration-300" style="width: 39%; background: var(--wing-l); border-right: 2px solid var(--line-strong);">
+
+      <!-- LEFT TOP SHUTTER HANDLE (No permanent header!) -->
+      <button onclick="toggleShutter('left')" class="shutter-tab px-3.5 py-1.5 flex items-center gap-2 text-xs font-mono font-bold cursor-pointer" style="color: var(--ink);">
+        <span class="grip"><span></span><span></span><span></span></span>
+        <span id="l-swatch" class="w-2.5 h-2.5 rounded-xs" style="background: var(--terracotta);"></span>
+        <span id="l-handle-text">CHIEF // ROOT</span>
+        <span style="color: var(--ink-2);">▾</span>
+      </button>
+
+      <div id="scrim-left" class="scrim" onclick="closeShutter('left')"></div>
+
+      <!-- LEFT TOP SHUTTER: FULL AGENT & HIERARCHY CONFIGURATION -->
+      <div id="shutter-left" class="shutter-tray p-4 space-y-3 text-xs">
+        <div class="flex items-start justify-between gap-2 pb-2.5" style="border-bottom: 1.5px solid var(--line);">
+          <div>
+            <div id="ls-name" class="font-mono font-bold text-sm">CHIEF // ROOT ORCHESTRATOR</div>
+            <div id="ls-desc" style="color: var(--ink-2);">Can message, delegate, and collect outputs from every child agent below</div>
+          </div>
+          <button id="btn-topology" onclick="toggleTopology()" class="px-2.5 py-1 rounded font-mono font-bold cursor-pointer shrink-0" style="background: var(--card-2); border: 1px solid var(--line-strong);">
+            TOPOLOGY: TREE (5)
+          </button>
+        </div>
+
+        <!-- Tiered Model Routing (Smart cost/power split!) -->
+        <div class="grid grid-cols-2 gap-2 font-mono">
+          <div class="p-2.5 rounded-md" style="background: var(--card); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">ROOT MODEL (STRATEGY)</div>
+            <select class="w-full mt-1 font-bold bg-transparent focus:outline-none" style="color: var(--ink);">
+              <option>Gemini 4 Pro / High</option>
+              <option>Claude Opus</option>
+              <option>GPT-5.5 High</option>
+            </select>
+          </div>
+          <div class="p-2.5 rounded-md" style="background: var(--card); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">CHILD MODELS (FAST EXEC)</div>
+            <select class="w-full mt-1 font-bold bg-transparent focus:outline-none" style="color: var(--ink);">
+              <option>Gemini 4 Flash</option>
+              <option>Local Qwen3-32B</option>
+              <option>Claude Haiku</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Hierarchy Routing Permissions -->
+        <div class="flex flex-wrap items-center justify-between gap-2 font-mono">
+          <div class="flex flex-wrap gap-1.5">
+            <label class="px-2 py-1 rounded flex items-center gap-1.5 cursor-pointer" style="background: var(--card); border: 1px solid var(--line);"><input type="checkbox" checked /> <span>AUTO-DELEGATE</span></label>
+            <label class="px-2 py-1 rounded flex items-center gap-1.5 cursor-pointer" style="background: var(--card); border: 1px solid var(--line);"><input type="checkbox" checked /> <span>DRIVE RIGHT UI</span></label>
+            <label class="px-2 py-1 rounded flex items-center gap-1.5 cursor-pointer" style="background: var(--card); border: 1px solid var(--line);"><input type="checkbox" checked /> <span>APPROVE PURCHASES</span></label>
+          </div>
+          <button onclick="closeShutter('left')" class="px-3 py-1 rounded font-bold cursor-pointer" style="background: var(--ink); color: var(--card);">CLOSE ▴</button>
+        </div>
+      </div>
+
+      <!-- LIVE AGENT CHAT & DELEGATION FEED -->
+      <div id="chat-feed" class="flex-1 overflow-y-auto px-3.5 pt-11 pb-3 space-y-3"></div>
+
+      <!-- BOTTOM COMPOSER + MULTI-AGENT ORCHESTRATION TRIGGERS -->
+      <div class="p-3 space-y-2" style="background: var(--wing-l); border-top: 1.5px solid var(--line);">
+        <div id="prompt-bar" class="flex flex-wrap gap-1.5"></div>
+        <form onsubmit="submitCommand(event)" class="flex items-center gap-2 p-1.5 rounded-lg step-box">
+          <input id="cmd-input" type="text" placeholder="Command CHIEF (auto-delegates to CAD / WEB / UI) or active specialist..." class="flex-1 min-w-0 bg-transparent px-2.5 py-1.5 text-xs focus:outline-none" style="color: var(--ink);" />
+          <button type="submit" class="px-3.5 py-1.5 rounded-md font-mono text-xs font-bold text-white cursor-pointer shrink-0" style="background: var(--terracotta);">RUN ↗</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- =========================================================================
+         3. RIGHT SECTION'S SIDEBAR (CENTER SPINE — VISUAL SOFTWARE / UI VIEWPORTS)
+         ========================================================================= -->
+    <aside class="w-[66px] shrink-0 h-full flex flex-col items-center justify-between py-2.5 px-1.5 select-none" style="background: var(--rail-r); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="w-full flex flex-col items-center gap-2">
+        <span class="font-mono text-[11px] font-bold opacity-55 mb-0.5">UI</span>
+        <div id="viewport-rail" class="w-full flex flex-col items-center gap-2"></div>
+      </div>
+      <button onclick="openRightShutter()" title="Mount another Live UI / Software Viewport" class="w-11 py-1.5 rounded-md font-mono text-xs font-bold cursor-pointer" style="border: 1.5px dashed rgba(244,180,26,0.5); color: #F4B41A;">+ UI</button>
+    </aside>
+
+    <!-- =========================================================================
+         4. RIGHT SECTION: LIVE VISUAL SOFTWARE (3D CAD / BROWSER / D2C UI / HOME)
+         ========================================================================= -->
+    <section id="right-wing" class="relative flex-1 h-full flex flex-col min-w-0 draft-grid" style="background-color: var(--wing-r);">
+
+      <!-- RIGHT TOP SHUTTER HANDLE -->
+      <button onclick="toggleShutter('right')" class="shutter-tab px-3.5 py-1.5 flex items-center gap-2 text-xs font-mono font-bold cursor-pointer" style="color: var(--ink);">
+        <span class="grip"><span></span><span></span><span></span></span>
+        <span id="r-swatch" class="w-2.5 h-2.5 rounded-xs" style="background: var(--cobalt);"></span>
+        <span id="r-handle-text">CAD // 3D PARAMETRIC</span>
+        <span style="color: var(--ink-2);">▾</span>
+      </button>
+
+      <div id="scrim-right" class="scrim" onclick="closeShutter('right')"></div>
+
+      <!-- RIGHT TOP SHUTTER: VIEWPORT, MATERIAL & MOUNT NEW SOFTWARE -->
+      <div id="shutter-right" class="shutter-tray p-4 space-y-3 text-xs font-mono">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom: 1.5px solid var(--line);">
+          <div>
+            <div class="font-bold text-sm">RIGHT SHUTTER // LIVE SOFTWARE &amp; UI VIEWPORTS</div>
+            <div class="font-sans" style="color: var(--ink-2);">Everything visual lives on the Right: CAD, Browser, Storefront UI, Apps &amp; custom mounted software</div>
+          </div>
+          <div class="flex gap-1.5">
+            <button onclick="setMat('mat-limestone')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:#EFECE4; color:#151412; border:1.5px solid #151412;">LIMESTONE</button>
+            <button onclick="setMat('mat-basalt')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:#15181D; color:#F3EFE6; border:1.5px solid #555C6B;">BASALT</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="p-2.5 rounded-md space-y-1.5" style="background: var(--card); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">MOUNT LIVE SOFTWARE VIEWPORT</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button onclick="mountViewport('pkg', 'PKG', 'PACKAGING // DIELINE', '#E59A0B')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">+ PACKAGING</button>
+              <button onclick="mountViewport('code', 'IDE', 'CODE // LIVE PREVIEW', '#4638B5')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">+ CODE IDE</button>
+              <button onclick="mountViewport('ship', 'LOG', 'LOGISTICS // MAP', '#137A4B')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">+ LOGISTICS</button>
+            </div>
+          </div>
+          <div class="p-2.5 rounded-md space-y-1.5" style="background: var(--card); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">STAGE SPLIT</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button onclick="setSplit(32)" class="px-2 py-1 rounded cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">32/68 CAD MAX</button>
+              <button onclick="setSplit(39)" class="px-2 py-1 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1.5px solid var(--line-strong);">39/61 BALANCED</button>
+              <button onclick="toggleFoldLeft()" class="px-2.5 py-1 rounded font-bold text-white cursor-pointer" style="background: var(--terracotta);">FULLSCREEN UI</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end">
+          <button onclick="closeShutter('right')" class="px-3 py-1 rounded font-bold cursor-pointer" style="background: var(--ink); color: var(--card);">CLOSE ▴</button>
+        </div>
+      </div>
+
+      <!-- LIVE VISUAL STAGE (CAD / BROWSER / STOREFRONT / HOME) -->
+      <div id="right-stage" class="flex-1 overflow-y-auto px-4 pt-11 pb-4 flex flex-col min-h-0"></div>
+    </section>
+
+  </div>
+
+  <script>
+    // ==================== STATE ====================
+    let topologyMulti = true;
+    let leftFolded = false;
+    let activeAgentId = 'chief';
+    let activeViewportId = 'cad';
+    let delegatingIds = new Set();
+
+    // Live Parametric CAD Model State (Driven by BOTH User Sliders AND Left AI Agent!)
+    const cad = {
+      height: 218,       // mm
+      diameter: 74,      // mm
+      threadPitch: 2.0,  // mm
+      wall: 1.2,         // mm
+      exploded: false,
+      wireframe: false,
+      finish: '#D94E28',
+      finishName: 'Matte Terracotta',
+      rotY: 0.45,
+      rotX: 0.28,
+      unitCost: 148
+    };
+
+    // Live Agentic Browser State
+    const browserState = {
+      url: 'https://suppliers.indiamart.com/rajkot-304-steel-bottles',
+      agentControlling: true,
+      statusText: 'WEB agent comparing 304 stainless steel MOQ quotes...',
+      quotes: [
+        { vendor: 'Rajkot Precision Steel', moq: '500 pcs', price: '₹142/unit', lead: '14 days', tag: 'BEST MATCH' },
+        { vendor: 'Pune Thermal Works', moq: '1,000 pcs', price: '₹136/unit', lead: '21 days', tag: 'LOWEST COST' },
+        { vendor: 'Moradabad Craft Metal', moq: '250 pcs', price: '₹164/unit', lead: '10 days', tag: 'FAST SAMPLE' }
+      ]
+    };
+
+    // Live Storefront State
+    const storeState = {
+      device: 'desktop',
+      retailPrice: 1299,
+      headline: 'Vacuum-Insulated 304 Steel Bottle — Engineered in India'
+    };
+
+    // Hierarchical Agent Tree (CHIEF at top -> reports below)
+    const agents = [
+      {
+        id: 'chief', isRoot: true, code: '00', name: 'CHIEF', role: 'Root Orchestrator', color: '#D94E28',
+        desc: 'Top-level AI mind · Coordinates CAD, WEB, D2C UI & OPS agents below',
+        prompts: [
+          { label: 'Full D2C Cascade (CAD + Browser + UI)', cmd: 'Update bottle cap thread to 2.4mm in CAD, explode view, find best steel supplier in Browser, and sync unit cost' },
+          { label: 'Switch CAD to Cobalt + Taller 240mm', cmd: 'Make the bottle 240mm tall in Cobalt finish inside CAD' },
+          { label: 'Open Live Agentic Browser', cmd: 'Show me the Browser viewport while WEB agent compares supplier quotes' }
+        ],
+        msgs: [
+          {
+            role: 'ai',
+            tag: 'ROOT ORCHESTRATOR ONLINE',
+            text: 'I sit at the top of your <strong>Agent Hierarchy</strong>. Give me a high-level D2C product goal and watch me delegate simultaneously down the tree to <strong>CAD</strong>, <strong>WEB</strong>, and <strong>UI</strong>—while you interact directly with the live 3D CAD and Browser viewports on the right.',
+            delegations: [
+              { agent: 'CAD', color: '#1E4DD8', status: 'READY · Bottle_v4.step loaded' },
+              { agent: 'WEB', color: '#137A4B', status: 'READY · 3 Rajkot quotes cached' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'cad_ag', isRoot: false, parent: 'chief', code: '01', name: 'CAD', role: 'Product & 3D CAD Agent', color: '#1E4DD8',
+        desc: 'Reports to CHIEF · Drives parametric dimensions, tolerances & exploded assemblies',
+        prompts: [
+          { label: 'Explode Cap Assembly', cmd: 'Toggle exploded view on the 3D CAD model so I can inspect cap threads' },
+          { label: 'Set Thread Pitch 2.4mm', cmd: 'Set cap thread pitch to 2.4mm and switch finish to Brushed Steel' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'CHILD AGENT // REPORTS TO CHIEF', text: 'Connected directly to the <strong>3D CAD Viewport</strong> on the right. Drag the bottle to rotate it, move any parameter slider, or command me here to edit dimensions.' }
+        ]
+      },
+      {
+        id: 'web_ag', isRoot: false, parent: 'chief', code: '02', name: 'WEB', role: 'Browser & Sourcing Agent', color: '#137A4B',
+        desc: 'Reports to CHIEF · Operates the live embedded Browser on the Right',
+        prompts: [
+          { label: 'Compare Rajkot MOQs', cmd: 'Open the live Browser and highlight the lowest 500-MOQ supplier' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'CHILD AGENT // REPORTS TO CHIEF', text: 'I control the live <strong>WEB Browser</strong> on the right. Switch to WEB in the center spine to watch me browse supplier portals or click <em>Take Over</em> to browse manually.' }
+        ]
+      },
+      {
+        id: 'ui_ag', isRoot: false, parent: 'chief', code: '03', name: 'UI', role: 'D2C Storefront Agent', color: '#E59A0B',
+        desc: 'Reports to CHIEF · Syncs CAD finishes & pricing straight into your D2C product page',
+        prompts: [
+          { label: 'Preview Storefront Mobile', cmd: 'Open the D2C UI storefront in mobile view synced to current CAD finish' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'CHILD AGENT // REPORTS TO CHIEF', text: 'Whenever <strong>CAD</strong> changes the bottle color or <strong>WEB</strong> lowers manufacturing cost, I keep your live D2C Storefront page in sync.' }
+        ]
+      },
+      {
+        id: 'ops_ag', isRoot: false, parent: 'chief', code: '04', name: 'OPS', role: 'Unit Economics & Ops', color: '#C92A2A',
+        desc: 'Reports to CHIEF · Tracks landed cost, margins, GST & inventory',
+        prompts: [
+          { label: 'Open D2C Courtyard', cmd: 'Open Home Courtyard with live unit-economics breakdown' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'CHILD AGENT // REPORTS TO CHIEF', text: 'Tracking real-time gross margin across CAD material weight + supplier quotes + shipping.' }
+        ]
+      }
+    ];
+
+    // Right Section Visual Software Viewports
+    const viewports = [
+      { id: 'home', code: 'HM', name: 'HOME', full: 'HOME // D2C COURTYARD', color: '#E59A0B' },
+      { id: 'cad', code: '3D', name: 'CAD', full: 'CAD // 3D PARAMETRIC', color: '#1E4DD8' },
+      { id: 'web', code: 'WB', name: 'WEB', full: 'BROWSER // LIVE AGENT VIEW', color: '#137A4B' },
+      { id: 'store', code: 'UI', name: 'STORE', full: 'STORE // LIVE D2C UI', color: '#D94E28' }
+    ];
+
+    // ==================== SHUTTERS & TOPOLOGY ====================
+    function toggleShutter(side) {
+      const t = document.getElementById('shutter-' + side);
+      const s = document.getElementById('scrim-' + side);
+      const on = !t.classList.contains('open');
+      t.classList.toggle('open', on);
+      s.classList.toggle('open', on);
+    }
+    function closeShutter(side) {
+      document.getElementById('shutter-' + side).classList.remove('open');
+      document.getElementById('scrim-' + side).classList.remove('open');
+    }
+    function openRightShutter() {
+      if (!document.getElementById('shutter-right').classList.contains('open')) toggleShutter('right');
+    }
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeShutter('left'); closeShutter('right'); } });
+
+    function setMat(cls) {
+      const el = document.getElementById('os');
+      el.classList.remove('mat-limestone', 'mat-basalt');
+      el.classList.add(cls);
+      if (activeViewportId === 'cad') drawCAD();
+    }
+
+    function setSplit(pct) {
+      leftFolded = false;
+      const lw = document.getElementById('left-wing');
+      lw.classList.remove('wing-folded');
+      lw.style.width = pct + '%';
+      closeShutter('right');
+      setTimeout(() => { if (activeViewportId === 'cad') drawCAD(); }, 320);
+    }
+
+    function toggleFoldLeft() {
+      leftFolded = !leftFolded;
+      document.getElementById('left-wing').classList.toggle('wing-folded', leftFolded);
+      document.getElementById('fold-glyph').textContent = leftFolded ? '◨' : '◧';
+      closeShutter('right');
+      setTimeout(() => { if (activeViewportId === 'cad') drawCAD(); }, 320);
+    }
+
+    function toggleTopology() {
+      topologyMulti = !topologyMulti;
+      document.getElementById('btn-topology').textContent = topologyMulti ? `TOPOLOGY: TREE (${agents.length})` : 'TOPOLOGY: SINGLE (1)';
+      if (!topologyMulti) activeAgentId = 'chief';
+      renderAll();
+    }
+
+    // ==================== RENDER HIERARCHY LEFT RAIL ====================
+    function renderHierarchyRail() {
+      const box = document.getElementById('hierarchy-rail');
+      box.innerHTML = '';
+
+      const root = agents[0];
+      const rootActive = activeAgentId === root.id;
+      const rootBtn = document.createElement('button');
+      rootBtn.className = 'w-full py-2 px-1.5 rounded-lg flex flex-col items-center gap-0.5 cursor-pointer transition-transform hover:scale-[1.03]';
+      rootBtn.style.background = rootActive ? root.color : 'rgba(217, 78, 40, 0.22)';
+      rootBtn.style.border = rootActive ? '2px solid #F5F2EB' : '1.5px solid rgba(217, 78, 40, 0.65)';
+      rootBtn.onclick = () => { activeAgentId = root.id; if (leftFolded) toggleFoldLeft(); renderAll(); };
+      rootBtn.innerHTML = `
+        <span class="font-mono text-[10px] tracking-widest opacity-85">ROOT</span>
+        <span class="font-mono text-xs font-bold">${root.name}</span>
+      `;
+      box.appendChild(rootBtn);
+
+      if (!topologyMulti) return;
+
+      // Branched Sub-Agents reporting to CHIEF
+      const childrenWrap = document.createElement('div');
+      childrenWrap.className = 'w-full flex flex-col gap-1.5 pt-1';
+
+      agents.slice(1).forEach(ch => {
+        const on = activeAgentId === ch.id;
+        const isDel = delegatingIds.has(ch.id);
+        const row = document.createElement('div');
+        row.className = 'tree-branch w-full' + (isDel ? ' delegating' : '');
+
+        const b = document.createElement('button');
+        b.className = 'w-full py-1.5 px-1 rounded-md flex items-center justify-between gap-1 cursor-pointer transition-transform hover:scale-[1.03]';
+        b.style.background = on ? ch.color : 'rgba(255,255,255,0.07)';
+        b.style.border = on ? '1.5px solid #F5F2EB' : (isDel ? '1.5px solid #F4B41A' : '1px solid rgba(255,255,255,0.12)');
+        b.onclick = () => {
+          activeAgentId = ch.id;
+          if (leftFolded) toggleFoldLeft();
+          // Smart viewport pairing when clicking a specialist agent
+          if (ch.id === 'cad_ag') activeViewportId = 'cad';
+          if (ch.id === 'web_ag') activeViewportId = 'web';
+          if (ch.id === 'ui_ag') activeViewportId = 'store';
+          if (ch.id === 'ops_ag') activeViewportId = 'home';
+          renderAll();
+        };
+        b.innerHTML = `
+          <span class="w-2 h-2 rounded-xs shrink-0 ${isDel ? 'pulse-live' : ''}" style="background:${on ? '#fff' : ch.color};"></span>
+          <span class="font-mono text-[11px] font-bold truncate flex-1 text-left">${ch.name}</span>
+        `;
+        row.appendChild(b);
+        childrenWrap.appendChild(row);
+      });
+      box.appendChild(childrenWrap);
+    }
+
+    // ==================== RENDER CENTER-RIGHT VIEWPORT RAIL ====================
+    function renderViewportRail() {
+      const box = document.getElementById('viewport-rail');
+      box.innerHTML = '';
+      viewports.forEach(v => {
+        const on = activeViewportId === v.id;
+        const b = document.createElement('button');
+        b.className = 'w-12 py-1.5 rounded-md flex flex-col items-center gap-0.5 cursor-pointer transition-transform hover:scale-105';
+        b.style.background = on ? v.color : 'rgba(255,255,255,0.06)';
+        b.style.border = on ? '1.5px solid #F5F2EB' : '1px solid rgba(255,255,255,0.12)';
+        b.onclick = () => { activeViewportId = v.id; renderAll(); };
+        b.innerHTML = `<span class="font-mono text-xs font-bold">${v.code}</span><span class="font-mono text-[10px] opacity-90">${v.name}</span>`;
+        box.appendChild(b);
+      });
+    }
+
+    // ==================== RENDER LEFT AGENT CHAT ====================
+    function renderChat() {
+      const a = agents.find(x => x.id === activeAgentId) || agents[0];
+      document.getElementById('l-swatch').style.background = a.color;
+      document.getElementById('l-handle-text').textContent = a.isRoot ? `${a.name} // ROOT` : `${a.name} ↳ CHIEF`;
+      document.getElementById('ls-name').textContent = `${a.name} // ${a.role.toUpperCase()}`;
+      document.getElementById('ls-desc').textContent = a.desc;
+
+      const feed = document.getElementById('chat-feed');
+      feed.innerHTML = '';
+      a.msgs.forEach(m => {
+        const d = document.createElement('div');
+        d.className = 'fade-in flex ' + (m.role === 'user' ? 'justify-end' : 'justify-start');
+        if (m.role === 'user') {
+          d.innerHTML = `<div class="max-w-[88%] px-3.5 py-2.5 rounded-lg text-xs font-medium text-white" style="background:${a.color}; box-shadow: 2px 2px 0 rgba(0,0,0,0.16);">${m.text}</div>`;
+        } else {
+          const delHtml = m.delegations ? `
+            <div class="pt-2 space-y-1.5 font-mono">
+              ${m.delegations.map(del => `
+                <div class="px-2.5 py-1.5 rounded flex items-center justify-between gap-2 text-[11px]" style="background: var(--card-2); border-left: 3px solid ${del.color};">
+                  <span><strong style="color:${del.color};">↳ ${del.agent}</strong> · ${del.status}</span>
+                </div>`).join('')}
+            </div>` : '';
+          d.innerHTML = `
+            <div class="max-w-[96%] p-3.5 rounded-lg text-xs leading-relaxed step-box space-y-1.5" style="border-left: 4px solid ${a.color};">
+              ${m.tag ? `<div class="font-mono text-[11px] font-bold tracking-wide" style="color:${a.color};">${m.tag}</div>` : ''}
+              <div>${m.text}</div>
+              ${delHtml}
+            </div>`;
+        }
+        feed.appendChild(d);
+      });
+      feed.scrollTop = feed.scrollHeight;
+
+      const pb = document.getElementById('prompt-bar');
+      pb.innerHTML = '';
+      a.prompts.forEach(p => {
+        const b = document.createElement('button');
+        b.className = 'font-mono text-[11px] px-2.5 py-1 rounded cursor-pointer';
+        b.style.background = 'var(--card-2)';
+        b.style.border = '1px solid var(--line)';
+        b.style.color = 'var(--ink)';
+        b.textContent = '→ ' + p.label;
+        b.onclick = () => executeCommand(p.cmd);
+        pb.appendChild(b);
+      });
+    }
+
+    // ==================== RENDER RIGHT VISUAL SOFTWARE VIEWPORT ====================
+    function renderStage() {
+      const v = viewports.find(x => x.id === activeViewportId) || viewports[0];
+      document.getElementById('r-swatch').style.background = v.color;
+      document.getElementById('r-handle-text').textContent = v.full;
+
+      const st = document.getElementById('right-stage');
+      st.innerHTML = '';
+
+      if (v.id === 'cad') {
+        const mass = Math.round((cad.height * cad.diameter * cad.wall) / 68);
+        st.innerHTML = `
+          <div class="fade-in flex-1 flex flex-col gap-3 min-h-0">
+            <!-- LIVE 3D PARAMETRIC CAD VIEWPORT -->
+            <div class="relative flex-1 min-h-[300px] rounded-xl step-box overflow-hidden flex flex-col" style="border-top: 4px solid var(--cobalt);">
+              <!-- Viewport Micro HUD -->
+              <div class="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono" style="background: var(--card-2); border-bottom: 1px solid var(--line);">
+                <div class="flex items-center gap-2">
+                  <span class="w-2 h-2 rounded-full pulse-live" style="background: var(--cobalt);"></span>
+                  <strong>Bottle_v4.step</strong>
+                  <span style="color: var(--ink-2);">· Drag canvas to rotate 3D</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <button onclick="cad.exploded=!cad.exploded; renderStage();" class="px-2 py-0.5 rounded font-bold cursor-pointer" style="background:${cad.exploded ? 'var(--terracotta)' : 'var(--card)'}; color:${cad.exploded ? '#fff' : 'var(--ink)'}; border:1px solid var(--line);">EXPLODED: ${cad.exploded ? 'ON' : 'OFF'}</button>
+                  <button onclick="cad.wireframe=!cad.wireframe; renderStage();" class="px-2 py-0.5 rounded font-bold cursor-pointer" style="background:${cad.wireframe ? 'var(--cobalt)' : 'var(--card)'}; color:${cad.wireframe ? '#fff' : 'var(--ink)'}; border:1px solid var(--line);">WIREFRAME</button>
+                  <button onclick="sendCADToAgent()" class="px-2 py-0.5 rounded font-bold cursor-pointer text-white" style="background: var(--terracotta);">↙ SEND PART LEFT</button>
+                </div>
+              </div>
+
+              <!-- Interactive 3D Canvas -->
+              <div class="relative flex-1 min-h-[240px]">
+                <canvas id="cad-canvas" class="w-full h-full cursor-grab active:cursor-grabbing block"></canvas>
+                <!-- Live Engineering Readout Overlay -->
+                <div class="pointer-events-none absolute top-3 left-3 p-2.5 rounded-lg font-mono text-[11px] space-y-0.5" style="background: var(--card); border: 1px solid var(--line); opacity: 0.94;">
+                  <div class="font-bold" style="color: var(--cobalt);">PARAMETRIC SPEC</div>
+                  <div>HEIGHT : <strong>${cad.height} mm</strong></div>
+                  <div>DIAMETER: <strong>Ø${cad.diameter} mm</strong></div>
+                  <div>THREAD : <strong>${cad.threadPitch.toFixed(1)} mm pitch</strong></div>
+                  <div>MASS   : <strong>${mass} g (304 SS)</strong></div>
+                  <div>FINISH : <strong>${cad.finishName}</strong></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Interactive Direct CAD Sliders (User can edit right here while Left Agent watches!) -->
+            <div class="p-3 rounded-xl step-box grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs font-mono">
+              <label class="space-y-1">
+                <div class="flex justify-between"><span style="color:var(--ink-2);">HEIGHT</span><strong>${cad.height}mm</strong></div>
+                <input type="range" min="160" max="260" value="${cad.height}" oninput="cad.height=+this.value; updateCADReadout()" class="w-full accent-[#1E4DD8]" />
+              </label>
+              <label class="space-y-1">
+                <div class="flex justify-between"><span style="color:var(--ink-2);">DIAMETER</span><strong>Ø${cad.diameter}mm</strong></div>
+                <input type="range" min="58" max="92" value="${cad.diameter}" oninput="cad.diameter=+this.value; updateCADReadout()" class="w-full accent-[#1E4DD8]" />
+              </label>
+              <label class="space-y-1">
+                <div class="flex justify-between"><span style="color:var(--ink-2);">CAP THREAD</span><strong>${cad.threadPitch.toFixed(1)}mm</strong></div>
+                <input type="range" min="1.2" max="3.2" step="0.2" value="${cad.threadPitch}" oninput="cad.threadPitch=+this.value; updateCADReadout()" class="w-full accent-[#D94E28]" />
+              </label>
+              <div class="space-y-1">
+                <div style="color:var(--ink-2);">COATING</div>
+                <div class="flex gap-1.5 pt-0.5">
+                  <button onclick="setFinish('#D94E28','Matte Terracotta')" class="w-6 h-6 rounded cursor-pointer border-2" style="background:#D94E28; border-color:${cad.finish==='#D94E28'?'var(--ink)':'transparent'};"></button>
+                  <button onclick="setFinish('#1E4DD8','Indian Cobalt')" class="w-6 h-6 rounded cursor-pointer border-2" style="background:#1E4DD8; border-color:${cad.finish==='#1E4DD8'?'var(--ink)':'transparent'};"></button>
+                  <button onclick="setFinish('#137A4B','Forest Green')" class="w-6 h-6 rounded cursor-pointer border-2" style="background:#137A4B; border-color:${cad.finish==='#137A4B'?'var(--ink)':'transparent'};"></button>
+                  <button onclick="setFinish('#7E8794','Brushed Steel')" class="w-6 h-6 rounded cursor-pointer border-2" style="background:#7E8794; border-color:${cad.finish==='#7E8794'?'var(--ink)':'transparent'};"></button>
+                </div>
+              </div>
+            </div>
+          </div>`;
+        initCADCanvas();
+      } else if (v.id === 'web') {
+        st.innerHTML = `
+          <div class="fade-in flex-1 flex flex-col rounded-xl step-box overflow-hidden" style="border-top: 4px solid var(--emerald);">
+            <!-- Embedded Live Browser Chrome -->
+            <div class="p-2.5 flex flex-wrap items-center gap-2 text-xs font-mono" style="background: var(--card-2); border-bottom: 1.5px solid var(--line);">
+              <span class="px-2 py-0.5 rounded font-bold text-white" style="background:${browserState.agentControlling ? 'var(--emerald)' : 'var(--turmeric)'};">
+                ${browserState.agentControlling ? '● WEB AGENT ACTIVE' : '● USER IN CONTROL'}
+              </span>
+              <div class="flex-1 min-w-[180px] px-2.5 py-1 rounded truncate" style="background: var(--card); border: 1px solid var(--line);">${browserState.url}</div>
+              <button onclick="browserState.agentControlling=!browserState.agentControlling; renderStage();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card); border: 1px solid var(--line-strong);">
+                ${browserState.agentControlling ? 'TAKE OVER' : 'HAND BACK TO AGENT'}
+              </button>
+            </div>
+
+            <!-- Live Browser Viewport Content -->
+            <div class="flex-1 p-4 space-y-3 text-xs overflow-y-auto" style="background: var(--card);">
+              <div class="p-2.5 rounded-lg font-mono flex items-center justify-between" style="background: rgba(19,122,75,0.12); border: 1px solid var(--emerald);">
+                <span>↳ ${browserState.statusText}</span>
+                <span class="font-bold" style="color: var(--emerald);">3 QUOTES EXTRACTED</span>
+              </div>
+
+              <div class="space-y-2.5">
+                ${browserState.quotes.map(q => `
+                  <div class="p-3.5 rounded-lg flex flex-wrap items-center justify-between gap-2" style="background: var(--wing-l); border: 1.5px solid var(--line);">
+                    <div>
+                      <div class="font-bold text-sm">${q.vendor} <span class="ml-1 font-mono text-[11px] px-2 py-0.5 rounded text-white" style="background: var(--emerald);">${q.tag}</span></div>
+                      <div class="font-mono mt-1" style="color: var(--ink-2);">MOQ: ${q.moq} · Lead time: ${q.lead}</div>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <span class="font-mono text-base font-bold">${q.price}</span>
+                      <button onclick="selectSupplier('${q.vendor}', '${q.price}')" class="px-2.5 py-1.5 rounded font-mono font-bold text-white cursor-pointer" style="background: var(--terracotta);">↙ SEND TO CHIEF</button>
+                    </div>
+                  </div>`).join('')}
+              </div>
+            </div>
+          </div>`;
+      } else if (v.id === 'store') {
+        const margin = Math.round(((storeState.retailPrice - cad.unitCost - 180) / storeState.retailPrice) * 100);
+        st.innerHTML = `
+          <div class="fade-in flex-1 flex flex-col gap-3">
+            <div class="p-3 rounded-xl step-box flex flex-wrap items-center justify-between gap-2 text-xs font-mono" style="border-top: 4px solid var(--terracotta);">
+              <span>LIVE D2C STOREFRONT · SYNCED TO CAD FINISH (${cad.finishName.toUpperCase()})</span>
+              <div class="flex gap-1.5">
+                <button onclick="storeState.device='desktop'; renderStage();" class="px-2.5 py-1 rounded cursor-pointer font-bold" style="background:${storeState.device==='desktop'?'var(--ink)':'var(--card-2)'}; color:${storeState.device==='desktop'?'var(--card)':'var(--ink)'};">DESKTOP</button>
+                <button onclick="storeState.device='mobile'; renderStage();" class="px-2.5 py-1 rounded cursor-pointer font-bold" style="background:${storeState.device==='mobile'?'var(--ink)':'var(--card-2)'}; color:${storeState.device==='mobile'?'var(--card)':'var(--ink)'};">MOBILE</button>
+              </div>
+            </div>
+
+            <div class="flex-1 flex justify-center items-start">
+              <div class="rounded-xl step-box p-5 space-y-4 transition-all" style="width:${storeState.device==='mobile'?'340px':'100%'}; border-top: 6px solid ${cad.finish};">
+                <div class="grid grid-cols-1 ${storeState.device==='mobile'?'':'md:grid-cols-12'} gap-4 items-center">
+                  <div class="${storeState.device==='mobile'?'':'md:col-span-5'} h-44 rounded-lg flex flex-col items-center justify-center text-white font-mono p-4 text-center" style="background:${cad.finish};">
+                    <div class="text-xs opacity-80">CAD SYNCED RENDER</div>
+                    <div class="text-lg font-bold mt-1">${cad.height}mm × Ø${cad.diameter}mm</div>
+                    <div class="text-xs mt-1 px-2 py-0.5 rounded bg-black/25">${cad.finishName}</div>
+                  </div>
+                  <div class="${storeState.device==='mobile'?'':'md:col-span-7'} space-y-2.5">
+                    <span class="font-mono text-xs font-bold px-2 py-0.5 rounded" style="background: var(--card-2); color:${cad.finish};">DIRECT-TO-CONSUMER · 304 STEEL</span>
+                    <h2 class="text-lg font-bold leading-snug">${storeState.headline}</h2>
+                    <div class="flex items-baseline gap-3 font-mono">
+                      <span class="text-2xl font-bold">₹${storeState.retailPrice}</span>
+                      <span class="text-xs font-bold" style="color: var(--emerald);">Est. Gross Margin: ${margin}%</span>
+                    </div>
+                    <button class="w-full py-2.5 rounded-lg font-mono text-xs font-bold text-white" style="background:${cad.finish};">PRE-ORDER BATCH 01</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      } else if (v.id === 'home') {
+        const landed = cad.unitCost + 180;
+        const margin = Math.round(((storeState.retailPrice - landed) / storeState.retailPrice) * 100);
+        st.innerHTML = `
+          <div class="fade-in space-y-3 text-xs">
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5 font-mono">
+              <div class="p-3 rounded-lg step-box" style="border-top: 4px solid var(--emerald);"><div style="color:var(--ink-2);">LANDED COST</div><div class="text-lg font-bold mt-0.5">₹${landed}</div><div style="color:var(--emerald);">FROM WEB AGENT</div></div>
+              <div class="p-3 rounded-lg step-box" style="border-top: 4px solid var(--terracotta);"><div style="color:var(--ink-2);">GROSS MARGIN</div><div class="text-lg font-bold mt-0.5">${margin}%</div><div style="color:var(--terracotta);">AT ₹${storeState.retailPrice} MRP</div></div>
+              <div class="p-3 rounded-lg step-box" style="border-top: 4px solid var(--cobalt);"><div style="color:var(--ink-2);">CAD REV</div><div class="text-lg font-bold mt-0.5">v4.2</div><div style="color:var(--cobalt);">${cad.height}×Ø${cad.diameter}mm</div></div>
+              <div class="p-3 rounded-lg step-box" style="border-top: 4px solid var(--turmeric);"><div style="color:var(--ink-2);">PRE-ORDERS</div><div class="text-lg font-bold mt-0.5">184</div><div style="color:var(--turmeric);">₹2.39L COLLECTED</div></div>
+            </div>
+            <div class="p-4 rounded-lg step-box space-y-2" style="border-left: 4px solid var(--cobalt);">
+              <div class="font-mono font-bold">SOLO D2C FOUNDER WORKBENCH — EVERYTHING VISUAL ON THE RIGHT</div>
+              <p style="color: var(--ink-2);">Jump between <strong>3D CAD</strong>, <strong>Live Agentic Browser</strong>, and <strong>D2C Storefront UI</strong> in the center spine while your <strong>CHIEF → Specialist Agent Tree</strong> orchestrates work from the Left.</p>
+              <div class="flex flex-wrap gap-2 pt-1 font-mono">
+                <button onclick="activeViewportId='cad'; renderAll();" class="px-3 py-1.5 rounded font-bold text-white cursor-pointer" style="background: var(--cobalt);">OPEN 3D CAD →</button>
+                <button onclick="activeViewportId='web'; renderAll();" class="px-3 py-1.5 rounded font-bold text-white cursor-pointer" style="background: var(--emerald);">OPEN LIVE BROWSER →</button>
+                <button onclick="activeViewportId='store'; renderAll();" class="px-3 py-1.5 rounded font-bold text-white cursor-pointer" style="background: var(--terracotta);">OPEN D2C STORE →</button>
+              </div>
+            </div>
+          </div>`;
+      } else {
+        st.innerHTML = `
+          <div class="fade-in p-5 rounded-xl step-box space-y-2 text-xs" style="border-top: 4px solid ${v.color};">
+            <div class="font-mono font-bold text-sm">${v.full} // MOUNTED VIEWPORT</div>
+            <p style="color: var(--ink-2);">Custom visual software viewport mounted right on your center spine. Your Left Agent Hierarchy can inspect and drive this viewport live.</p>
+          </div>`;
+      }
+    }
+
+    // ==================== INTERACTIVE 3D WIREFRAME/SHADED PARAMETRIC CAD CANVAS ====================
+    function initCADCanvas() {
+      const canvas = document.getElementById('cad-canvas');
+      if (!canvas) return;
+      let dragging = false, lx = 0, ly = 0;
+
+      canvas.onpointerdown = e => { dragging = true; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); };
+      canvas.onpointermove = e => {
+        if (!dragging) return;
+        cad.rotY += (e.clientX - lx) * 0.012;
+        cad.rotX = Math.max(-0.65, Math.min(0.85, cad.rotX + (e.clientY - ly) * 0.01));
+        lx = e.clientX; ly = e.clientY;
+        drawCAD();
+      };
+      canvas.onpointerup = () => { dragging = false; };
+      drawCAD();
+    }
+
+    function updateCADReadout() {
+      renderStage();
+    }
+
+    function setFinish(hex, name) {
+      cad.finish = hex; cad.finishName = name;
+      renderStage();
+    }
+
+    function drawCAD() {
+      const canvas = document.getElementById('cad-canvas');
+      if (!canvas) return;
+      const rect = canvas.parentElement.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(300, rect.width) * dpr;
+      canvas.height = Math.max(240, rect.height) * dpr;
+      const ctx = canvas.getContext('2d');
+      ctx.scale(dpr, dpr);
+      const W = rect.width, H = rect.height;
+      ctx.clearRect(0, 0, W, H);
+
+      const isDark = document.getElementById('os').classList.contains('mat-basalt');
+      const lineCol = isDark ? 'rgba(243,239,230,0.72)' : 'rgba(21,20,18,0.82)';
+      const dimCol = isDark ? '#4E7EFF' : '#1E4DD8';
+
+      const cx = W * 0.54, cy = H * 0.54;
+      const scale = Math.min(W, H) / 310;
+      const r = (cad.diameter / 2) * scale * 1.15;
+      const bodyH = (cad.height * 0.72) * scale;
+      const neckH = 22 * scale;
+      const capH = 26 * scale;
+      const explodeGap = cad.exploded ? 34 * scale : 0;
+
+      const tilt = Math.sin(cad.rotX) * 0.42; // vertical squash for 3D ellipses
+      const er = Math.max(6, Math.abs(r * tilt) + 9);
+
+      // Floor reference grid ellipse
+      ctx.save();
+      ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.1)' : 'rgba(21,20,18,0.1)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + bodyH / 2 + 12, r * 1.65, er * 1.65, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Draw cylinder helper
+      function drawCylinder(yTop, h, rad, fillCol, strokeC) {
+        const yBot = yTop + h;
+        const ry = Math.max(5, Math.abs(rad * tilt) + 7);
+        if (!cad.wireframe) {
+          const grad = ctx.createLinearGradient(cx - rad, 0, cx + rad, 0);
+          const shift = (Math.sin(cad.rotY) * 0.2);
+          grad.addColorStop(0, shadeHex(fillCol, -35));
+          grad.addColorStop(Math.max(0.15, Math.min(0.85, 0.35 + shift)), shadeHex(fillCol, 28));
+          grad.addColorStop(1, shadeHex(fillCol, -42));
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.ellipse(cx, yBot, rad, ry, 0, 0, Math.PI);
+          ctx.lineTo(cx - rad, yTop);
+          ctx.ellipse(cx, yTop, rad, ry, 0, Math.PI, 0, true);
+          ctx.closePath();
+          ctx.fill();
+        }
+        // Outlines + CAD meridian ribs
+        ctx.strokeStyle = strokeC;
+        ctx.lineWidth = cad.wireframe ? 1.25 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cx - rad, yTop); ctx.lineTo(cx - rad, yBot);
+        ctx.moveTo(cx + rad, yTop); ctx.lineTo(cx + rad, yBot);
+        ctx.stroke();
+
+        // Top & bottom ellipses
+        ctx.beginPath();
+        ctx.ellipse(cx, yBot, rad, ry, 0, 0, Math.PI);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(cx, yTop, rad, ry, 0, 0, Math.PI * 2);
+        if (!cad.wireframe) { ctx.fillStyle = shadeHex(fillCol, 14); ctx.fill(); }
+        ctx.stroke();
+
+        // Rotating CAD vertical seam lines
+        for (let i = 0; i < 6; i++) {
+          const ang = cad.rotY + (i * Math.PI) / 3;
+          const x = cx + Math.cos(ang) * rad;
+          if (Math.sin(ang) >= -0.1 || cad.wireframe) {
+            ctx.strokeStyle = cad.wireframe ? dimCol : 'rgba(255,255,255,0.18)';
+            ctx.lineWidth = 0.8;
+            ctx.beginPath();
+            ctx.moveTo(x, yTop + Math.sin(ang) * ry);
+            ctx.lineTo(x, yBot + Math.sin(ang) * ry);
+            ctx.stroke();
+          }
+        }
+      }
+
+      const bodyTop = cy - bodyH / 2 + 12;
+      // 1. Main Vacuum Body
+      drawCylinder(bodyTop, bodyH, r, cad.finish, lineCol);
+
+      // 2. Brushed Steel Threaded Neck
+      const neckR = r * 0.66;
+      const neckTop = bodyTop - neckH - explodeGap * 0.4;
+      drawCylinder(neckTop, neckH, neckR, '#9AA3B0', lineCol);
+
+      // Precision Thread Rings (reflects cad.threadPitch!)
+      const turns = Math.max(2, Math.round(7 / cad.threadPitch * 1.4));
+      ctx.strokeStyle = isDark ? '#F4B41A' : '#D94E28';
+      ctx.lineWidth = 1.4;
+      for (let t = 1; t <= turns; t++) {
+        const ty = neckTop + (neckH / (turns + 1)) * t;
+        ctx.beginPath();
+        ctx.ellipse(cx, ty, neckR + 1.5, Math.max(4, Math.abs(neckR * tilt) + 5), 0, 0.1, Math.PI - 0.1);
+        ctx.stroke();
+      }
+
+      // 3. Insulated Cap (lifts cleanly in Exploded View!)
+      const capTop = neckTop - capH - explodeGap;
+      drawCylinder(capTop, capH, r * 0.74, '#2A2E37', lineCol);
+
+      // Technical Blueprint Dimension Callouts
+      ctx.strokeStyle = dimCol;
+      ctx.fillStyle = dimCol;
+      ctx.lineWidth = 1.1;
+      ctx.font = 'bold 11px ui-monospace, monospace';
+
+      // Height callout line
+      const dx = cx + r + 26;
+      ctx.beginPath();
+      ctx.moveTo(dx, capTop); ctx.lineTo(dx, bodyTop + bodyH);
+      ctx.moveTo(dx - 5, capTop); ctx.lineTo(dx + 5, capTop);
+      ctx.moveTo(dx - 5, bodyTop + bodyH); ctx.lineTo(dx + 5, bodyTop + bodyH);
+      ctx.stroke();
+      ctx.fillText(`${cad.height}mm`, dx + 8, cy + 4);
+
+      // Diameter callout
+      const dy = bodyTop + bodyH + er + 14;
+      ctx.beginPath();
+      ctx.moveTo(cx - r, dy); ctx.lineTo(cx + r, dy);
+      ctx.stroke();
+      ctx.fillText(`Ø${cad.diameter}mm`, cx - 22, dy + 13);
+
+      // Thread pitch pointer
+      ctx.fillStyle = isDark ? '#F4B41A' : '#D94E28';
+      ctx.fillText(`← THREAD ${cad.threadPitch.toFixed(1)}mm`, cx + neckR + 10, neckTop + neckH * 0.6);
+      ctx.restore();
+    }
+
+    function shadeHex(hex, amt) {
+      let n = parseInt(hex.slice(1), 16);
+      let r = Math.min(255, Math.max(0, (n >> 16) + amt));
+      let g = Math.min(255, Math.max(0, ((n >> 8) & 255) + amt));
+      let b = Math.min(255, Math.max(0, (n & 255) + amt));
+      return `rgb(${r},${g},${b})`;
+    }
+
+    // ==================== COMMAND EXECUTION & HIERARCHY DELEGATION ====================
+    function pulseHierarchy(ids) {
+      delegatingIds = new Set(ids);
+      renderHierarchyRail();
+      setTimeout(() => { delegatingIds.clear(); renderHierarchyRail(); }, 2800);
+    }
+
+    function executeCommand(text) {
+      const a = agents.find(x => x.id === activeAgentId) || agents[0];
+      if (leftFolded) toggleFoldLeft();
+      a.msgs.push({ role: 'user', text });
+      const low = text.toLowerCase();
+
+      if (low.includes('cascade') || (low.includes('2.4') && low.includes('supplier'))) {
+        cad.threadPitch = 2.4;
+        cad.exploded = true;
+        cad.unitCost = 142;
+        activeViewportId = 'cad';
+        pulseHierarchy(['cad_ag', 'web_ag', 'ui_ag']);
+        a.msgs.push({
+          role: 'ai',
+          tag: 'CHIEF → PARALLEL DELEGATION (3 CHILD AGENTS)',
+          text: 'Dispatched down your Agent Tree simultaneously! Check the animated pulse lines in the Left Sidebar and interact with the updated <strong>3D Exploded CAD Model</strong> on the right.',
+          delegations: [
+            { agent: 'CAD', color: '#1E4DD8', status: 'Set thread_pitch=2.4mm & Exploded=ON' },
+            { agent: 'WEB', color: '#137A4B', status: 'Selected Rajkot Steel ₹142/unit (500 MOQ)' },
+            { agent: 'UI', color: '#E59A0B', status: 'Synced Storefront margin → 75%' }
+          ]
+        });
+      } else if (low.includes('cobalt') || low.includes('240')) {
+        cad.height = 240; cad.finish = '#1E4DD8'; cad.finishName = 'Indian Cobalt';
+        activeViewportId = 'cad';
+        pulseHierarchy(['cad_ag']);
+        a.msgs.push({
+          role: 'ai',
+          tag: a.isRoot ? 'CHIEF → CAD DELEGATION' : 'CAD EXECUTED',
+          text: 'Updated 3D CAD geometry to <strong>240mm height</strong> with <strong>Indian Cobalt</strong> coating. Drag the 3D bottle on the right to inspect!',
+          delegations: a.isRoot ? [{ agent: 'CAD', color: '#1E4DD8', status: 'height=240mm · finish=Cobalt' }] : null
+        });
+      } else if (low.includes('explode')) {
+        cad.exploded = !cad.exploded;
+        activeViewportId = 'cad';
+        pulseHierarchy(['cad_ag']);
+        a.msgs.push({ role: 'ai', tag: 'CAD VIEWPORT UPDATED', text: `Exploded assembly view is now <strong>${cad.exploded ? 'ON' : 'OFF'}</strong> on the Right.` });
+      } else if (low.includes('2.4') || low.includes('steel')) {
+        cad.threadPitch = 2.4; cad.finish = '#7E8794'; cad.finishName = 'Brushed Steel';
+        activeViewportId = 'cad';
+        pulseHierarchy(['cad_ag']);
+        a.msgs.push({ role: 'ai', tag: 'CAD UPDATED', text: 'Updated cap thread pitch to <strong>2.4mm</strong> and switched coating to <strong>Brushed Steel</strong>.' });
+      } else if (low.includes('browser') || low.includes('supplier') || low.includes('moq')) {
+        activeViewportId = 'web';
+        pulseHierarchy(['web_ag']);
+        a.msgs.push({
+          role: 'ai',
+          tag: 'WEB AGENT DRIVING LIVE BROWSER',
+          text: 'Switched the Right Viewport to the <strong>Live Embedded Browser</strong>. You can watch WEB extract Rajkot quotes or hit <em>Take Over</em> anytime.',
+          delegations: a.isRoot ? [{ agent: 'WEB', color: '#137A4B', status: 'Active on suppliers.indiamart.com' }] : null
+        });
+      } else if (low.includes('store') || low.includes('mobile')) {
+        storeState.device = 'mobile';
+        activeViewportId = 'store';
+        pulseHierarchy(['ui_ag']);
+        a.msgs.push({ role: 'ai', tag: 'UI AGENT SYNCED STOREFRONT', text: 'Opened your live <strong>D2C Storefront</strong> in mobile preview, synced directly to the current CAD finish and dimensions.' });
+      } else if (low.includes('courtyard') || low.includes('home')) {
+        activeViewportId = 'home';
+        pulseHierarchy(['ops_ag']);
+        a.msgs.push({ role: 'ai', tag: 'OPS UNIT ECONOMICS', text: 'Opened the <strong>D2C Courtyard</strong> combining CAD spec, supplier landed cost, and live pre-order margin.' });
+      } else {
+        a.msgs.push({ role: 'ai', tag: 'ORCHESTRATED', text: 'Received! Routed across the Agent Tree and reflected in your active Right Viewport.' });
+      }
+
+      renderAll();
+    }
+
+    function sendCADToAgent() {
+      executeCommand(`Inspect current CAD spec (${cad.height}mm × Ø${cad.diameter}mm, ${cad.threadPitch.toFixed(1)}mm thread, ${cad.finishName}) and verify manufacturability`);
+    }
+
+    function selectSupplier(name, price) {
+      activeAgentId = 'chief';
+      cad.unitCost = parseInt(price.replace(/\D/g, ''), 10) || 142;
+      executeCommand(`Lock supplier ${name} at ${price} and update D2C Home unit economics`);
+      activeViewportId = 'home';
+      renderAll();
+    }
+
+    function submitCommand(e) {
+      e.preventDefault();
+      const inp = document.getElementById('cmd-input');
+      const v = inp.value.trim();
+      if (!v) return;
+      inp.value = '';
+      executeCommand(v);
+    }
+
+    function mountViewport(id, code, full, color) {
+      if (!viewports.some(v => v.id === id)) viewports.push({ id, code, name: code, full, color });
+      activeViewportId = id;
+      closeShutter('right');
+      renderAll();
+    }
+
+    function addSubAgent() {
+      const n = agents.length;
+      const id = 'sub_' + n;
+      agents.push({
+        id, isRoot: false, parent: 'chief', code: '0' + n, name: 'A' + n, role: 'Specialist Sub-Agent', color: '#4638B5',
+        desc: 'Reports to CHIEF · Newly attached to the Agent Hierarchy Tree',
+        prompts: [{ label: 'Report to CHIEF', cmd: 'Open Home Courtyard with live status' }],
+        msgs: [{ role: 'ai', tag: 'NEW NODE IN TREE', text: 'Mounted underneath <strong>CHIEF</strong> in the Left Hierarchy Rail!' }]
+      });
+      topologyMulti = true;
+      activeAgentId = id;
+      document.getElementById('btn-topology').textContent = `TOPOLOGY: TREE (${agents.length})`;
+      renderAll();
+    }
+
+    function renderAll() {
+      renderHierarchyRail();
+      renderViewportRail();
+      renderChat();
+      renderStage();
+    }
+
+    window.addEventListener('resize', () => { if (activeViewportId === 'cad') drawCAD(); });
+    renderAll();
+  </script>
+</body>
+</html>

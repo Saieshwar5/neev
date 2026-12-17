@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Idea 3 — PothiOS (Horizontal Folding Jali Folios)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; }
+    .pothi-shell { background: #1B120D; color: #24170E; }
+
+    /* Folding Palace Screen / Pothi Folio Accordion */
+    .folio {
+      transition: flex-grow 0.36s cubic-bezier(0.22, 1, 0.36, 1), min-width 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+      overflow: hidden;
+      position: relative;
+      border-right: 2px solid rgba(217, 161, 66, 0.5);
+    }
+    .folio.collapsed {
+      flex: 0 0 64px;
+      min-width: 64px;
+      max-width: 64px;
+      cursor: pointer;
+    }
+    .folio.expanded {
+      flex: 1 1 0%;
+      min-width: 260px;
+      background: #FCF6EA;
+    }
+    .spine-vertical {
+      writing-mode: vertical-rl;
+      transform: rotate(180deg);
+      letter-spacing: 0.14em;
+    }
+    .jali-tint {
+      background-image: radial-gradient(circle at 6px 6px, rgba(255, 224, 158, 0.22) 1.2px, transparent 1.3px);
+      background-size: 14px 14px;
+    }
+    .folio-card {
+      background: #FFFFFF;
+      border: 1px solid rgba(200, 146, 54, 0.38);
+      box-shadow: 0 4px 14px rgba(36, 23, 14, 0.06);
+    }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-thumb { background: rgba(200, 146, 54, 0.4); border-radius: 99px; }
+  </style>
+</head>
+<body>
+  <div class="pothi-shell h-screen w-screen flex flex-col">
+
+    <!-- FULL-HEIGHT HORIZONTAL FOLDING FOLIO ACCORDION (ZERO SIDEBARS, ZERO HEADERS!) -->
+    <div id="folio-deck" class="flex-1 flex h-full overflow-x-auto">
+      <!-- Rendered dynamically by JS -->
+    </div>
+
+    <!-- Subtle Bottom Guide Strip (shows live open count + quick preset combos) -->
+    <div class="px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs" style="background:#140E0A; color:#F5E6CE; border-top: 1.5px solid rgba(217,161,66,0.45);">
+      <div>
+        <strong style="color:#F5BA4B;">IDEA 3 · POTHI FOLDING FOLIOS:</strong>
+        Click any jewel spine to <strong>unfold or fold</strong> it — open 1, 2, or 3+ worlds simultaneously in ANY mix!
+      </div>
+      <div class="flex flex-wrap gap-1.5">
+        <button onclick="applyPreset(['sutradhar','surface'])" class="px-2.5 py-1 rounded-full cursor-pointer" style="background:rgba(223,107,22,0.22); border:1px solid #DF6B16; color:#FBD3A8;">2-Fold: Agent + Surface</button>
+        <button onclick="applyPreset(['sutradhar','shilpi','surface'])" class="px-2.5 py-1 rounded-full cursor-pointer" style="background:rgba(192,67,104,0.22); border:1px solid #C04368; color:#F9C3D3;">3-Fold: 2 Agents + Surface</button>
+        <button onclick="applyPreset(['apps','surface','ledger'])" class="px-2.5 py-1 rounded-full cursor-pointer" style="background:rgba(15,110,110,0.25); border:1px solid #1FA8A6; color:#A6F0E8;">3-Fold: Pure Work (Zero Chat)</button>
+        <button onclick="applyPreset(['surface'])" class="px-2.5 py-1 rounded-full cursor-pointer" style="background:rgba(217,161,66,0.2); border:1px solid #D9A142; color:#F5BA4B;">1-Fold: Fullscreen Surface</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let surfaceAccent = '#DF6B16';
+
+    const folios = [
+      {
+        id: 'sutradhar',
+        kind: 'AI AGENT',
+        title: 'Sutradhar',
+        glyph: 'सु',
+        spineBg: '#162044',
+        accent: '#DF6B16',
+        open: true,
+        msgs: [
+          { from: 'ai', text: '<strong>Idea 3 — Folding Jali Folios:</strong> Instead of rigid sidebars, EVERY Agent and EVERY Space is a physical folding screen. Click any narrow colored spine to unfold it right beside me—even open <strong>3 folios at once</strong>!' }
+        ]
+      },
+      {
+        id: 'shilpi',
+        kind: 'AI AGENT',
+        title: 'Shilpi Design',
+        glyph: 'शि',
+        spineBg: '#4A182D',
+        accent: '#C04368',
+        open: false,
+        msgs: [
+          { from: 'ai', text: 'Unfold both <strong>Sutradhar</strong> and me alongside <strong>Surface</strong> so two AI minds collaborate on your design in real time!' }
+        ]
+      },
+      {
+        id: 'home',
+        kind: 'WORLD',
+        title: 'Home Courtyard',
+        glyph: '◈',
+        spineBg: '#5A3A10',
+        accent: '#E8A125',
+        open: false
+      },
+      {
+        id: 'apps',
+        kind: 'WORLD',
+        title: 'Apps Bazaar',
+        glyph: '❖',
+        spineBg: '#0E3B3C',
+        accent: '#0F6E6E',
+        open: false
+      },
+      {
+        id: 'surface',
+        kind: 'WORLD',
+        title: 'Surface Studio',
+        glyph: '✦',
+        spineBg: '#6B2216',
+        accent: '#DF6B16',
+        open: true
+      },
+      {
+        id: 'ledger',
+        kind: 'WORLD',
+        title: 'Business Ledger',
+        glyph: '₹',
+        spineBg: '#123B26',
+        accent: '#1E6E46',
+        open: false
+      }
+    ];
+
+    function toggleFolio(id) {
+      const target = folios.find(f => f.id === id);
+      const openCount = folios.filter(f => f.open).length;
+      if (target.open && openCount === 1) return; // keep at least 1 folio open
+      target.open = !target.open;
+      renderDeck();
+    }
+
+    function applyPreset(ids) {
+      folios.forEach(f => { f.open = ids.includes(f.id); });
+      renderDeck();
+    }
+
+    function folioChat(id, text) {
+      const f = folios.find(x => x.id === id);
+      if (!f || !f.msgs) return;
+      f.msgs.push({ from: 'user', text });
+      const low = text.toLowerCase();
+      let reply = 'Synced across your unfolded folios!';
+      if (low.includes('peacock')) {
+        surfaceAccent = '#0F6E6E';
+        folios.find(x => x.id === 'surface').open = true;
+        reply = 'Unfolded <strong>Surface Studio</strong> and painted it in <strong>Peacock Teal</strong>!';
+      } else if (low.includes('ledger')) {
+        folios.find(x => x.id === 'ledger').open = true;
+        reply = 'Unfolded <strong>Business Ledger</strong> right next to us so you can inspect numbers live!';
+      }
+      f.msgs.push({ from: 'ai', text: reply });
+      renderDeck();
+    }
+
+    function renderDeck() {
+      const deck = document.getElementById('folio-deck');
+      deck.innerHTML = '';
+
+      folios.forEach(f => {
+        const panel = document.createElement('section');
+        panel.className = 'folio h-full flex flex-col ' + (f.open ? 'expanded' : 'collapsed');
+
+        if (!f.open) {
+          panel.style.background = f.spineBg;
+          panel.classList.add('jali-tint');
+          panel.onclick = () => toggleFolio(f.id);
+          panel.innerHTML = `
+            <div class="h-full flex flex-col items-center justify-between py-4 px-2 text-[#FAF0DE] select-none">
+              <div class="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white" style="background:${f.accent}; border: 1.5px solid #F5BA4B;">${f.glyph}</div>
+              <div class="spine-vertical text-xs font-bold uppercase tracking-widest opacity-90">${f.title}</div>
+              <div class="text-xs px-1.5 py-0.5 rounded font-mono" style="background:rgba(255,255,255,0.12); color:#F5BA4B;">+</div>
+            </div>`;
+        } else {
+          panel.innerHTML = `
+            <!-- Minimal Brass Fold-Tab at top right corner (No heavy header bar!) -->
+            <div class="px-4 pt-3 pb-2 flex items-center justify-between gap-2" style="border-bottom: 1.5px dashed rgba(200,146,54,0.4);">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0" style="background:${f.accent};">${f.glyph}</span>
+                <div class="min-w-0">
+                  <div class="text-xs font-bold truncate">${f.title}</div>
+                  <div class="text-xs opacity-60">${f.kind} FOLIO</div>
+                </div>
+              </div>
+              <button onclick="toggleFolio('${f.id}')" class="text-xs px-2.5 py-1 rounded-full font-semibold cursor-pointer shrink-0" style="background:#F3E6CC; color:#24170E; border: 1px solid rgba(200,146,54,0.5);">Fold ✕</button>
+            </div>
+            <div class="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+              ${renderFolioBody(f)}
+            </div>`;
+        }
+        deck.appendChild(panel);
+      });
+    }
+
+    function renderFolioBody(f) {
+      if (f.kind === 'AI AGENT') {
+        const msgsHtml = f.msgs.map(m => m.from === 'user'
+          ? `<div class="flex justify-end"><div class="max-w-[88%] rounded-2xl px-3 py-2 text-white" style="background:${f.accent};">${m.text}</div></div>`
+          : `<div class="p-3 rounded-2xl folio-card leading-relaxed">${m.text}</div>`
+        ).join('');
+        return `
+          <div class="space-y-2.5">${msgsHtml}</div>
+          <div class="pt-2 flex flex-wrap gap-1.5">
+            <button onclick="folioChat('${f.id}','Paint Surface in Peacock Teal')" class="px-2.5 py-1 rounded-full cursor-pointer font-medium" style="background:#F3E6CC; border:1px solid rgba(200,146,54,0.5);">✦ Paint Surface Peacock</button>
+            <button onclick="folioChat('${f.id}','Unfold the Business Ledger folio')" class="px-2.5 py-1 rounded-full cursor-pointer font-medium" style="background:#F3E6CC; border:1px solid rgba(200,146,54,0.5);">✦ Unfold Ledger Folio</button>
+          </div>`;
+      }
+      if (f.id === 'surface') {
+        return `
+          <div class="p-4 rounded-2xl folio-card space-y-3" style="border-top: 4px solid ${surfaceAccent};">
+            <div class="flex items-center justify-between">
+              <span class="font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full text-white" style="background:${surfaceAccent};">Live Canvas Folio</span>
+              <span class="font-mono opacity-60">Fluid Width</span>
+            </div>
+            <div class="h-32 rounded-xl flex flex-col items-center justify-center text-white font-bold" style="background: linear-gradient(135deg, ${surfaceAccent}, #162044);">
+              <span class="text-2xl mb-1">❖</span>
+              Jaipur Block-Print Collection
+            </div>
+            <div class="leading-relaxed opacity-80">Try unfolding <strong>Shilpi Design</strong> or <strong>Business Ledger</strong> from the jewel spines to see how this folio automatically breathes and adapts to 2, 3, or 4 open screens!</div>
+          </div>`;
+      }
+      if (f.id === 'home') {
+        return `
+          <div class="p-4 rounded-2xl folio-card space-y-2" style="border-top: 4px solid #E8A125;">
+            <div class="font-bold text-sm">Evening Courtyard</div>
+            <div class="text-xl font-bold text-[#1E6E46]">₹24.8L <span class="text-xs font-normal opacity-75">Q4 Forecast</span></div>
+            <div class="p-2.5 rounded-xl bg-[#FAF2E1]">2 supplier approvals ready for review</div>
+          </div>`;
+      }
+      if (f.id === 'apps') {
+        return `
+          <div class="space-y-2">
+            <div class="p-3 rounded-xl folio-card" style="border-left: 4px solid #1E6E46;"><strong>WhatsApp Business</strong><div class="opacity-70">5 VIP client replies</div></div>
+            <div class="p-3 rounded-xl folio-card" style="border-left: 4px solid #DF6B16;"><strong>UPI &amp; Stripe</strong><div class="opacity-70">₹1.84L settled this week</div></div>
+            <div class="p-3 rounded-xl folio-card" style="border-left: 4px solid #B92B32;"><strong>Gmail Proposals</strong><div class="opacity-70">Meera Textiles opened 4x</div></div>
+          </div>`;
+      }
+      return `
+        <div class="space-y-2">
+          <div class="p-3 rounded-xl folio-card flex justify-between"><span>Meera Textiles (UPI)</span><strong class="text-[#1E6E46]">+₹84,000</strong></div>
+          <div class="p-3 rounded-xl folio-card flex justify-between"><span>Deccan Craft (Overdue)</span><strong class="text-[#B92B32]">₹42,500</strong></div>
+          <div class="p-3 rounded-xl folio-card flex justify-between"><span>Jaipur Printers (PO)</span><strong>-₹28,500</strong></div>
+        </div>`;
+    }
+
+    renderDeck();
+  </script>
+</body>
+</html>

@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kendra — Modernist Indian AI-Native OS (Zero Kitsch)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    /* REAL Contemporary Indian Materiality: Raw Limestone / Laterite / Basalt + Bold Pigment Color-Blocking */
+    .mat-limestone {
+      --ground: #EFECE4;         /* Raw lime plaster — warm, matte, zero glare */
+      --wing-left: #F7F4ED;
+      --wing-right: #ECE8DF;
+      --surface: #FDFCF9;
+      --surface-2: #E5E0D5;
+      --ink: #161513;            /* Deep charcoal ink */
+      --ink-2: #59554C;
+      --line: #CFC9BC;
+      --line-strong: #161513;
+      --rail-left-bg: #181A20;   /* Matte basalt */
+      --rail-right-bg: #1E2421;  /* Deep slate-green stone */
+      --rail-fg: #F5F2EB;
+      /* Bold Functional Pigments (Correa / NID / Indian Modernist Signage) */
+      --terracotta: #D94E28;
+      --turmeric: #E59A0B;
+      --cobalt: #1E4DD8;
+      --emerald: #137A4B;
+      --vermilion: #C92A2A;
+      --indigo: #3B2FA3;
+      --shutter-bg: #F7F4ED;
+      --shadow-step: 3px 3px 0px rgba(22, 21, 19, 0.14);
+    }
+
+    .mat-basalt {
+      --ground: #111214;         /* Deccan volcanic basalt */
+      --wing-left: #16181C;
+      --wing-right: #121417;
+      --surface: #1D2026;
+      --surface-2: #262A32;
+      --ink: #F3EFE6;
+      --ink-2: #A29D93;
+      --line: #323640;
+      --line-strong: #565C6B;
+      --rail-left-bg: #0B0C0E;
+      --rail-right-bg: #0E1211;
+      --rail-fg: #F3EFE6;
+      --terracotta: #F0623A;
+      --turmeric: #F4B41A;
+      --cobalt: #4C7BFF;
+      --emerald: #26A86C;
+      --vermilion: #EF4747;
+      --indigo: #7B6CFF;
+      --shutter-bg: #1B1E24;
+      --shadow-step: 3px 3px 0px rgba(0, 0, 0, 0.45);
+    }
+
+    html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+
+    /* Stepped Architectural Cards (Baoli Depth — crisp, tactile, zero ornamental fluff) */
+    .step-card {
+      background: var(--surface);
+      border: 1.5px solid var(--line);
+      box-shadow: var(--shadow-step);
+    }
+
+    /* Tactile Hardware Pull-Down Shutter (Clean Architectural Threshold) */
+    .shutter-tray {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      z-index: 30;
+      transform: translateY(-102%);
+      transition: transform 0.28s cubic-bezier(0.2, 0.9, 0.25, 1);
+      background: var(--shutter-bg);
+      border-bottom: 2px solid var(--line-strong);
+      box-shadow: 0 20px 44px rgba(0, 0, 0, 0.24);
+    }
+    .shutter-tray.open { transform: translateY(0); }
+
+    .shutter-handle {
+      position: absolute;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 25;
+      background: var(--surface);
+      border: 1.5px solid var(--line-strong);
+      border-top: none;
+      border-radius: 0 0 10px 10px;
+      box-shadow: 0 3px 0 rgba(22, 21, 19, 0.14);
+      transition: padding-top 0.14s ease, background 0.14s ease;
+    }
+    .shutter-handle:hover { padding-top: 5px; }
+
+    .grip-dots {
+      display: inline-grid;
+      grid-template-columns: repeat(3, 3px);
+      gap: 2px;
+    }
+    .grip-dots span { width: 3px; height: 3px; border-radius: 50%; background: var(--ink-2); opacity: 0.7; }
+
+    .shutter-scrim {
+      position: absolute;
+      inset: 0;
+      z-index: 20;
+      background: rgba(15, 15, 18, 0.22);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+    .shutter-scrim.open { opacity: 1; pointer-events: auto; }
+
+    /* High-density subtle architectural drafting grid */
+    .draft-grid {
+      background-image:
+        linear-gradient(to right, rgba(128,122,110,0.08) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(128,122,110,0.08) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    /* Folded Left Wing Mode (Best of PothiOS remixed in!) */
+    .wing-collapsed { width: 0 !important; min-width: 0 !important; overflow: hidden !important; border-right: none !important; }
+
+    .fade-in { animation: fadeIn 0.18s ease-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <!-- ZERO HEADERS · MODERNIST INDIAN DUAL-WING + CENTER RAIL + DUAL HARDWARE SHUTTERS -->
+  <div id="os-root" class="mat-limestone h-screen w-screen flex overflow-hidden" style="background: var(--ground); color: var(--ink);">
+
+    <!-- =========================================================================
+         1. FAR-LEFT RAIL: AI AGENTS (BOLD COLOR-CODED BLOCKS — ZERO CLIP-ART)
+         ========================================================================= -->
+    <aside class="w-[62px] shrink-0 h-full flex flex-col items-center justify-between py-2.5 px-1.5 select-none" style="background: var(--rail-left-bg); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="flex flex-col items-center gap-2 w-full">
+        <!-- Collapse/Expand Left Chat Wing Toggle -->
+        <button onclick="toggleLeftFold()" title="Fold / Unfold Chat Wing" class="w-10 h-8 rounded-md flex items-center justify-center text-xs font-mono font-bold cursor-pointer mb-1" style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16);">
+          <span id="fold-icon">◧</span>
+        </button>
+
+        <div id="agent-rail" class="flex flex-col items-center gap-2 w-full"></div>
+      </div>
+
+      <button onclick="addAgent()" title="Add Specialist Agent" class="w-10 h-10 rounded-md flex items-center justify-center text-sm font-bold cursor-pointer" style="border: 1.5px dashed rgba(255,255,255,0.35); color: #F4B41A;">+</button>
+    </aside>
+
+    <!-- =========================================================================
+         2. LEFT SECTION: AI AGENT MIND + MECHANICAL TOP SHUTTER
+         ========================================================================= -->
+    <section id="left-wing" class="relative h-full flex flex-col min-w-0 transition-all duration-300" style="width: 42%; background: var(--wing-left); border-right: 2px solid var(--line-strong);">
+
+      <!-- CLOSED LEFT TOP SHUTTER HANDLE (Hardware detent pull-tab — NO header!) -->
+      <button onclick="toggleShutter('left')" class="shutter-handle px-3.5 py-1.5 flex items-center gap-2.5 text-xs font-semibold cursor-pointer" style="color: var(--ink);">
+        <span class="grip-dots"><span></span><span></span><span></span></span>
+        <span id="l-tab-swatch" class="w-2.5 h-2.5 rounded-xs shrink-0" style="background: var(--terracotta);"></span>
+        <span id="l-tab-name" class="font-mono tracking-tight">CORE // CHIEF</span>
+        <span class="font-mono text-xs" style="color: var(--ink-2);">▾</span>
+      </button>
+
+      <div id="scrim-left" class="shutter-scrim" onclick="closeShutter('left')"></div>
+
+      <!-- OPEN LEFT TOP SHUTTER (High-Density Control Panel) -->
+      <div id="shutter-left" class="shutter-tray p-4 space-y-3 text-xs">
+        <div class="flex items-center justify-between gap-2 pb-2.5" style="border-bottom: 1.5px solid var(--line);">
+          <div class="flex items-center gap-2.5">
+            <div id="ls-badge" class="w-9 h-9 rounded-md flex items-center justify-center font-mono font-bold text-white" style="background: var(--terracotta);">01</div>
+            <div>
+              <div id="ls-title" class="font-bold text-sm">CORE · Chief Operating Agent</div>
+              <div id="ls-sub" style="color: var(--ink-2);">Direct read/write access to Right Workspace + Live Tools</div>
+            </div>
+          </div>
+          <button id="btn-single-multi" onclick="toggleSingleMulti()" class="px-2.5 py-1 rounded-md font-mono font-semibold cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line-strong);">
+            MODE: MULTI (4)
+          </button>
+        </div>
+
+        <!-- Dense 3-Block Telemetry Strip (Indian high-density clarity) -->
+        <div class="grid grid-cols-3 gap-2 font-mono">
+          <div class="p-2 rounded-md" style="background: var(--surface); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">MODEL</div>
+            <select class="w-full mt-1 font-bold bg-transparent focus:outline-none" style="color: var(--ink);">
+              <option>Gemini 4 Neon</option>
+              <option>Claude Sonnet</option>
+              <option>Local Qwen3</option>
+            </select>
+          </div>
+          <div class="p-2 rounded-md" style="background: var(--surface); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">CONTEXT</div>
+            <div class="font-bold mt-1" style="color: var(--cobalt);">31% · 39.4k</div>
+          </div>
+          <div class="p-2 rounded-md" style="background: var(--surface); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">PERMISSION</div>
+            <div class="font-bold mt-1" style="color: var(--emerald);">AUTO-SURFACE</div>
+          </div>
+        </div>
+
+        <!-- Active Capabilities -->
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap gap-1.5 font-mono">
+            <label class="px-2 py-1 rounded-md flex items-center gap-1.5 cursor-pointer" style="background: var(--surface); border: 1px solid var(--line);"><input type="checkbox" checked /> <span>LIVE_UI</span></label>
+            <label class="px-2 py-1 rounded-md flex items-center gap-1.5 cursor-pointer" style="background: var(--surface); border: 1px solid var(--line);"><input type="checkbox" checked /> <span>STRIPE_SQL</span></label>
+            <label class="px-2 py-1 rounded-md flex items-center gap-1.5 cursor-pointer" style="background: var(--surface); border: 1px solid var(--line);"><input type="checkbox" checked /> <span>MAIL_WA</span></label>
+          </div>
+          <button onclick="closeShutter('left')" class="px-3 py-1 rounded-md font-mono font-bold cursor-pointer" style="background: var(--ink); color: var(--surface);">CLOSE ▴</button>
+        </div>
+      </div>
+
+      <!-- FULL-HEIGHT AGENT CONVERSATION -->
+      <div id="chat-feed" class="flex-1 overflow-y-auto px-4 pt-11 pb-3 space-y-3"></div>
+
+      <!-- Bottom Tactile Composer -->
+      <div class="p-3 space-y-2" style="background: var(--wing-left); border-top: 1.5px solid var(--line);">
+        <div id="chat-prompts" class="flex flex-wrap gap-1.5"></div>
+        <form onsubmit="handleSend(event)" class="flex items-center gap-2 p-1.5 rounded-lg step-card">
+          <input id="chat-box" type="text" placeholder="Command active agent — edits Right World in place..." class="flex-1 min-w-0 bg-transparent px-2.5 py-1.5 text-xs focus:outline-none" style="color: var(--ink);" />
+          <button type="submit" class="px-3.5 py-1.5 rounded-md text-xs font-mono font-bold text-white cursor-pointer shrink-0" style="background: var(--terracotta);">RUN ↗</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- =========================================================================
+         3. RIGHT SECTION'S SIDEBAR (CENTER SPINE — LEFT SIDE OF RIGHT SECTION!)
+         ========================================================================= -->
+    <aside class="w-[62px] shrink-0 h-full flex flex-col items-center justify-between py-2.5 px-1.5 select-none" style="background: var(--rail-right-bg); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="flex flex-col items-center gap-2 w-full">
+        <div class="text-xs font-mono font-bold tracking-widest opacity-50 mb-1">WORK</div>
+        <div id="space-rail" class="flex flex-col items-center gap-2 w-full"></div>
+      </div>
+      <button onclick="openRightShutter()" title="Add Any Custom Space" class="w-10 h-10 rounded-md flex items-center justify-center text-sm font-bold cursor-pointer" style="border: 1.5px dashed rgba(255,255,255,0.35); color: #F4B41A;">+</button>
+    </aside>
+
+    <!-- =========================================================================
+         4. RIGHT SECTION: HIGH-DENSITY LIVING WORK WORLD + MECHANICAL TOP SHUTTER
+         ========================================================================= -->
+    <section id="right-wing" class="relative flex-1 h-full flex flex-col min-w-0 draft-grid" style="background-color: var(--wing-right);">
+
+      <!-- CLOSED RIGHT TOP SHUTTER HANDLE -->
+      <button onclick="toggleShutter('right')" class="shutter-handle px-3.5 py-1.5 flex items-center gap-2.5 text-xs font-semibold cursor-pointer" style="color: var(--ink);">
+        <span class="grip-dots"><span></span><span></span><span></span></span>
+        <span id="r-tab-swatch" class="w-2.5 h-2.5 rounded-xs shrink-0" style="background: var(--cobalt);"></span>
+        <span id="r-tab-name" class="font-mono tracking-tight">HOME // COURTYARD</span>
+        <span class="font-mono text-xs" style="color: var(--ink-2);">▾</span>
+      </button>
+
+      <div id="scrim-right" class="shutter-scrim" onclick="closeShutter('right')"></div>
+
+      <!-- OPEN RIGHT TOP SHUTTER (Material, Split, Custom Spaces) -->
+      <div id="shutter-right" class="shutter-tray p-4 space-y-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom: 1.5px solid var(--line);">
+          <div>
+            <div class="font-bold text-sm font-mono">RIGHT SHUTTER // WORKSPACE CONTROLS</div>
+            <div style="color: var(--ink-2);">Switch physical material, split ratio, or mount any new Space onto the center spine</div>
+          </div>
+          <div class="flex items-center gap-1.5 font-mono">
+            <button onclick="setMaterial('mat-limestone')" class="px-2.5 py-1 rounded-md font-bold cursor-pointer" style="background: #EFECE4; color: #161513; border: 1.5px solid #161513;">LIMESTONE</button>
+            <button onclick="setMaterial('mat-basalt')" class="px-2.5 py-1 rounded-md font-bold cursor-pointer" style="background: #16181C; color: #F3EFE6; border: 1.5px solid #565C6B;">BASALT</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono">
+          <div class="p-2.5 rounded-md space-y-1.5" style="background: var(--surface); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">MOUNT CUSTOM SPACE TO CENTER RAIL</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button onclick="addSpace('metrics', 'KPI', 'KP', '#137A4B')" class="px-2.5 py-1 rounded-md font-bold cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line);">+ KPI MATRIX</button>
+              <button onclick="addSpace('sprint', 'OPS', 'OP', '#C92A2A')" class="px-2.5 py-1 rounded-md font-bold cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line);">+ OPS BOARD</button>
+              <button onclick="addSpace('scratch', 'DOC', 'DC', '#3B2FA3')" class="px-2.5 py-1 rounded-md font-bold cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line);">+ SPEC DOC</button>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-md space-y-1.5" style="background: var(--surface); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">STAGE PROPORTION</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button onclick="setSplit(34)" class="px-2.5 py-1 rounded-md cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line);">34 / 66</button>
+              <button onclick="setSplit(42)" class="px-2.5 py-1 rounded-md font-bold cursor-pointer" style="background: var(--surface-2); border: 1.5px solid var(--line-strong);">42 / 58</button>
+              <button onclick="setSplit(56)" class="px-2.5 py-1 rounded-md cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line);">56 / 44</button>
+              <button onclick="toggleLeftFold()" class="px-2.5 py-1 rounded-md font-bold cursor-pointer" style="background: var(--terracotta); color: #fff;">FULLSCREEN RIGHT</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end">
+          <button onclick="closeShutter('right')" class="px-3 py-1 rounded-md font-mono font-bold cursor-pointer" style="background: var(--ink); color: var(--surface);">CLOSE ▴</button>
+        </div>
+      </div>
+
+      <!-- FULL-HEIGHT LIVING WORK STAGE -->
+      <div id="right-stage" class="flex-1 overflow-y-auto px-4 sm:px-5 pt-11 pb-5 space-y-3.5"></div>
+    </section>
+
+  </div>
+
+  <script>
+    let multiMode = true;
+    let leftFolded = false;
+    let activeAgent = 'core';
+    let activeSpace = 'home';
+
+    const surfaceCanvas = {
+      accent: '#D94E28',
+      accentName: 'TERRACOTTA',
+      title: 'Checkout & Subscription v3',
+      density: 'HIGH',
+      cta: 'Upgrade to Pro — ₹1,999/mo'
+    };
+
+    const agents = [
+      {
+        id: 'core', code: '01', label: 'CORE', role: 'Chief Operating Agent', color: '#D94E28',
+        sub: 'Full-context founder brain · Orchestrates every Right space',
+        prompts: [
+          { t: 'Highlight risks on Home', cmd: 'Flag the top operational risk across our live Home metrics' },
+          { t: 'Restyle Surface → Cobalt', cmd: 'Switch the Surface pricing component to Indian Cobalt' },
+          { t: 'Mount KPI Matrix space', cmd: 'Add the KPI Matrix space to the center rail' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'MODERNIST INDIAN DESIGN SYSTEM', text: 'Zero lotus clip-art. Zero wedding borders. This is <strong>real Indian design philosophy</strong> translated into modern software: warm raw limestone materiality, fearless functional pigment color-blocking (Terracotta, Cobalt, Turmeric, Emerald, Vermilion), high-density scannable grids, and tactile mechanical Top Shutters.' },
+          { role: 'ai', tag: 'ARCHITECTURE CHECK', text: 'Notice the 4-column flow: <strong>Left Rail → AI Chat (Left Shutter) → Center Rail → Work World (Right Shutter)</strong>. You can also fold this entire Chat Wing away via the <code>◧</code> button at top-left whenever you want 100% fullscreen design.' }
+        ]
+      },
+      {
+        id: 'ui', code: '02', label: 'UI', role: 'Design Systems Agent', color: '#1E4DD8',
+        sub: 'Live layout engineering, color-blocking & Surface prototypes',
+        prompts: [
+          { t: 'Switch Surface → Emerald', cmd: 'Switch the Surface pricing component to Emerald pigment' },
+          { t: 'Switch Surface → Turmeric', cmd: 'Switch the Surface pricing component to Turmeric pigment' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'SURFACE LINK ACTIVE', text: 'I edit the <strong>Surface</strong> workspace directly across the center rail. Click any pigment prompt below or open Surface to test live restyling.' }
+        ]
+      },
+      {
+        id: 'ops', code: '03', label: 'OPS', role: 'Finance & Infra Agent', color: '#137A4B',
+        sub: 'MRR, Stripe churn, API uptime, SQL & alerts',
+        prompts: [
+          { t: 'Audit churn spike', cmd: 'Inspect why 2 annual renewals are stuck in pending' },
+          { t: 'Open Apps Matrix', cmd: 'Switch right wing to Apps to inspect live webhooks' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'TELEMETRY LIVE', text: 'MRR is <strong>₹18.4L (+14.2%)</strong>, API p95 latency is <strong>62ms</strong>, and 2 enterprise renewals need follow-up before Friday.' }
+        ]
+      },
+      {
+        id: 'growth', code: '04', label: 'GTM', role: 'Comms & Growth Agent', color: '#C92A2A',
+        sub: 'Inbound leads, WhatsApp/Email triage & campaigns',
+        prompts: [
+          { t: 'Triage 4 hot demos', cmd: 'Rank today’s 4 inbound demo requests by deal size' }
+        ],
+        msgs: [
+          { role: 'ai', tag: 'PIPELINE SYNCED', text: '4 qualified inbound demos booked overnight. Click any lead card in <strong>Home</strong> or <strong>Apps</strong> to pull full context straight into this thread.' }
+        ]
+      }
+    ];
+
+    const spaces = [
+      { id: 'home', code: 'HM', name: 'HOME', full: 'HOME // COURTYARD', color: '#E59A0B' },
+      { id: 'apps', code: 'AP', name: 'APPS', full: 'APPS // LIVE MATRIX', color: '#137A4B' },
+      { id: 'surface', code: 'SF', name: 'SURF', full: 'SURFACE // UI BENCH', color: '#1E4DD8' }
+    ];
+
+    function toggleShutter(side) {
+      const t = document.getElementById('shutter-' + side);
+      const s = document.getElementById('scrim-' + side);
+      const open = !t.classList.contains('open');
+      t.classList.toggle('open', open);
+      s.classList.toggle('open', open);
+    }
+    function closeShutter(side) {
+      document.getElementById('shutter-' + side).classList.remove('open');
+      document.getElementById('scrim-' + side).classList.remove('open');
+    }
+    function openRightShutter() {
+      if (!document.getElementById('shutter-right').classList.contains('open')) toggleShutter('right');
+    }
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeShutter('left'); closeShutter('right'); } });
+
+    function setMaterial(cls) {
+      const r = document.getElementById('os-root');
+      r.classList.remove('mat-limestone', 'mat-basalt');
+      r.classList.add(cls);
+    }
+
+    function setSplit(pct) {
+      leftFolded = false;
+      const lw = document.getElementById('left-wing');
+      lw.classList.remove('wing-collapsed');
+      lw.style.width = pct + '%';
+      closeShutter('right');
+    }
+
+    function toggleLeftFold() {
+      leftFolded = !leftFolded;
+      document.getElementById('left-wing').classList.toggle('wing-collapsed', leftFolded);
+      document.getElementById('fold-icon').textContent = leftFolded ? '◨' : '◧';
+      closeShutter('right');
+    }
+
+    function toggleSingleMulti() {
+      multiMode = !multiMode;
+      document.getElementById('btn-single-multi').textContent = multiMode ? `MODE: MULTI (${agents.length})` : 'MODE: SINGLE (1)';
+      if (!multiMode) activeAgent = agents[0].id;
+      renderAll();
+    }
+
+    function renderRails() {
+      const ar = document.getElementById('agent-rail');
+      ar.innerHTML = '';
+      (multiMode ? agents : [agents[0]]).forEach(a => {
+        const on = a.id === activeAgent;
+        const b = document.createElement('button');
+        b.className = 'w-11 py-1.5 rounded-md flex flex-col items-center gap-0.5 cursor-pointer transition-transform hover:scale-105';
+        b.style.background = on ? a.color : 'rgba(255,255,255,0.06)';
+        b.style.border = on ? '1.5px solid #F5F2EB' : '1px solid rgba(255,255,255,0.12)';
+        b.onclick = () => {
+          activeAgent = a.id;
+          if (leftFolded) toggleLeftFold();
+          renderAll();
+        };
+        b.innerHTML = `<span class="font-mono text-xs font-bold">${a.code}</span><span class="font-mono text-[11px] opacity-90">${a.label}</span>`;
+        ar.appendChild(b);
+      });
+
+      const sr = document.getElementById('space-rail');
+      sr.innerHTML = '';
+      spaces.forEach(s => {
+        const on = s.id === activeSpace;
+        const b = document.createElement('button');
+        b.className = 'w-11 py-1.5 rounded-md flex flex-col items-center gap-0.5 cursor-pointer transition-transform hover:scale-105';
+        b.style.background = on ? s.color : 'rgba(255,255,255,0.06)';
+        b.style.border = on ? '1.5px solid #F5F2EB' : '1px solid rgba(255,255,255,0.12)';
+        b.onclick = () => { activeSpace = s.id; renderAll(); };
+        b.innerHTML = `<span class="font-mono text-xs font-bold">${s.code}</span><span class="font-mono text-[11px] opacity-90">${s.name}</span>`;
+        sr.appendChild(b);
+      });
+    }
+
+    function renderChat() {
+      const a = agents.find(x => x.id === activeAgent) || agents[0];
+      document.getElementById('l-tab-swatch').style.background = a.color;
+      document.getElementById('l-tab-name').textContent = `${a.label} // ${a.code}`;
+      document.getElementById('ls-badge').style.background = a.color;
+      document.getElementById('ls-badge').textContent = a.code;
+      document.getElementById('ls-title').textContent = `${a.label} · ${a.role}`;
+      document.getElementById('ls-sub').textContent = a.sub;
+
+      const feed = document.getElementById('chat-feed');
+      feed.innerHTML = '';
+      a.msgs.forEach(m => {
+        const d = document.createElement('div');
+        d.className = 'fade-in flex ' + (m.role === 'user' ? 'justify-end' : 'justify-start');
+        d.innerHTML = m.role === 'user'
+          ? `<div class="max-w-[88%] px-3.5 py-2.5 rounded-lg text-xs font-medium text-white" style="background:${a.color}; box-shadow: 2px 2px 0 rgba(0,0,0,0.18);">${m.text}</div>`
+          : `<div class="max-w-[95%] p-3.5 rounded-lg text-xs leading-relaxed step-card space-y-1.5" style="border-left: 4px solid ${a.color};">
+              ${m.tag ? `<div class="font-mono text-xs font-bold tracking-wide" style="color:${a.color};">${m.tag}</div>` : ''}
+              <div>${m.text}</div>
+            </div>`;
+        feed.appendChild(d);
+      });
+      feed.scrollTop = feed.scrollHeight;
+
+      const ps = document.getElementById('chat-prompts');
+      ps.innerHTML = '';
+      a.prompts.forEach(p => {
+        const b = document.createElement('button');
+        b.className = 'text-xs font-mono px-2.5 py-1 rounded-md cursor-pointer';
+        b.style.background = 'var(--surface-2)';
+        b.style.border = '1px solid var(--line)';
+        b.style.color = 'var(--ink)';
+        b.textContent = '→ ' + p.t;
+        b.onclick = () => runCmd(p.cmd);
+        ps.appendChild(b);
+      });
+    }
+
+    function renderStage() {
+      const s = spaces.find(x => x.id === activeSpace) || spaces[0];
+      document.getElementById('r-tab-swatch').style.background = s.color;
+      document.getElementById('r-tab-name').textContent = s.full;
+
+      const st = document.getElementById('right-stage');
+      st.innerHTML = '';
+
+      if (s.id === 'home') {
+        // High-density Indian architectural clarity: simultaneous live metrics, color-coded territories, zero wasted whitespace
+        st.innerHTML = `
+          <div class="fade-in space-y-3.5 text-xs">
+            <!-- Dense Top Signal Band (4 color-blocked KPIs — instant scan in 0.2s) -->
+            <div class="grid grid-cols-2 xl:grid-cols-4 gap-2.5">
+              <div class="p-3 rounded-lg step-card" style="border-top: 4px solid var(--emerald);">
+                <div class="font-mono" style="color: var(--ink-2);">NET MRR</div>
+                <div class="text-lg font-bold font-mono mt-0.5">₹18.4L</div>
+                <div class="font-mono font-bold mt-0.5" style="color: var(--emerald);">+14.2% MoM</div>
+              </div>
+              <div class="p-3 rounded-lg step-card" style="border-top: 4px solid var(--vermilion);">
+                <div class="font-mono" style="color: var(--ink-2);">ACTION NEEDED</div>
+                <div class="text-lg font-bold font-mono mt-0.5">02</div>
+                <div class="font-mono font-bold mt-0.5" style="color: var(--vermilion);">RENEWALS STUCK</div>
+              </div>
+              <div class="p-3 rounded-lg step-card" style="border-top: 4px solid var(--cobalt);">
+                <div class="font-mono" style="color: var(--ink-2);">API P95</div>
+                <div class="text-lg font-bold font-mono mt-0.5">62ms</div>
+                <div class="font-mono font-bold mt-0.5" style="color: var(--cobalt);">99.98% UP</div>
+              </div>
+              <div class="p-3 rounded-lg step-card" style="border-top: 4px solid var(--turmeric);">
+                <div class="font-mono" style="color: var(--ink-2);">INBOUND DEMOS</div>
+                <div class="text-lg font-bold font-mono mt-0.5">04</div>
+                <div class="font-mono font-bold mt-0.5" style="color: var(--turmeric);">₹6.2L PIPELINE</div>
+              </div>
+            </div>
+
+            <!-- Two-Column High-Density Operations Courtyard -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              <div class="lg:col-span-7 p-3.5 rounded-lg step-card space-y-2.5" style="border-left: 4px solid var(--vermilion);">
+                <div class="flex items-center justify-between">
+                  <span class="font-mono font-bold">PRIORITY QUEUE · LIVE</span>
+                  <button onclick="runCmd('Flag the top operational risk across our live Home metrics')" class="px-2 py-0.5 rounded font-mono font-bold cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line);">↙ SEND LEFT</button>
+                </div>
+                <div class="divide-y" style="border-color: var(--line);">
+                  <div class="py-2 flex items-center justify-between gap-2">
+                    <div><strong>KitePay Annual Renewal</strong> <span style="color: var(--ink-2);">· ₹2.4L · Invoice pending 9d</span></div>
+                    <span class="px-2 py-0.5 rounded font-mono text-white" style="background: var(--vermilion);">URGENT</span>
+                  </div>
+                  <div class="py-2 flex items-center justify-between gap-2">
+                    <div><strong>Checkout v3 Pricing Card</strong> <span style="color: var(--ink-2);">· A/B test ready on Surface</span></div>
+                    <button onclick="activeSpace='surface'; renderAll();" class="px-2 py-0.5 rounded font-mono text-white cursor-pointer" style="background: var(--cobalt);">SURFACE →</button>
+                  </div>
+                  <div class="py-2 flex items-center justify-between gap-2">
+                    <div><strong>Webhook Retry Worker</strong> <span style="color: var(--ink-2);">· 3 retries auto-healed</span></div>
+                    <span class="px-2 py-0.5 rounded font-mono text-white" style="background: var(--emerald);">HEALTHY</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="lg:col-span-5 p-3.5 rounded-lg step-card space-y-2.5" style="border-left: 4px solid var(--cobalt);">
+                <div class="font-mono font-bold">AGENT ACTIVITY STREAM</div>
+                <div class="space-y-2 font-mono">
+                  <div class="p-2 rounded" style="background: var(--surface-2);">
+                    <span style="color: var(--terracotta);">[01 CORE]</span> Synced Stripe + Postgres MRR view
+                  </div>
+                  <div class="p-2 rounded" style="background: var(--surface-2);">
+                    <span style="color: var(--cobalt);">[02 UI]</span> Updated Surface pricing tokens
+                  </div>
+                  <div class="p-2 rounded" style="background: var(--surface-2);">
+                    <span style="color: var(--vermilion);">[04 GTM]</span> Scored 4 inbound WhatsApp/Email demos
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      } else if (s.id === 'apps') {
+        st.innerHTML = `
+          <div class="fade-in grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            ${appBlock('STRIPE + UPI BILLING', '₹18.4L MRR · 2 stuck annual renewals', 'var(--emerald)', 'Inspect why 2 annual renewals are stuck in pending')}
+            ${appBlock('GITHUB + CI PIPELINE', 'PR #418 passed · 0 failing checks', 'var(--cobalt)', 'Summarize PR #418 changes and check deploy readiness')}
+            ${appBlock('WHATSAPP + GMAIL INBOX', '4 high-intent inbound demos waiting', 'var(--vermilion)', 'Rank today’s 4 inbound demo requests by deal size')}
+            ${appBlock('POSTGRES + ANALYTICS', 'p95 query 18ms · 14.2k daily active', 'var(--turmeric)', 'Query Postgres for top 5 converting signup channels this week')}
+          </div>`;
+      } else if (s.id === 'surface') {
+        st.innerHTML = `
+          <div class="fade-in space-y-3.5 text-xs">
+            <div class="p-4 rounded-lg step-card space-y-4" style="border-top: 5px solid ${surfaceCanvas.accent};">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="font-mono font-bold" style="color:${surfaceCanvas.accent};">LIVE UI WORKBENCH // PIGMENT: ${surfaceCanvas.accentName}</div>
+                  <h3 class="text-base font-bold mt-0.5">${surfaceCanvas.title}</h3>
+                </div>
+                <button onclick="runCmd('Critique the current Surface pricing layout for conversion clarity')" class="px-2.5 py-1 rounded-md font-mono font-bold cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line-strong);">↙ CRITIQUE WITH LEFT AGENT</button>
+              </div>
+
+              <!-- Crisp Modern UI Component Under Active Edit -->
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div class="p-4 rounded-lg space-y-2.5" style="background: var(--wing-right); border: 2px solid ${surfaceCanvas.accent};">
+                  <div class="flex items-center justify-between font-mono">
+                    <span class="font-bold px-2 py-0.5 rounded text-white" style="background:${surfaceCanvas.accent};">PRO STUDIO</span>
+                    <span style="color: var(--ink-2);">SELECTED</span>
+                  </div>
+                  <div class="text-xl font-bold font-mono">₹1,999<span class="text-xs font-normal" style="color: var(--ink-2);"> / month</span></div>
+                  <ul class="space-y-1" style="color: var(--ink-2);">
+                    <li>• Unlimited specialist AI agents</li>
+                    <li>• Custom Right-Rail Surfaces &amp; MCP apps</li>
+                    <li>• Local + Cloud model routing</li>
+                  </ul>
+                  <button class="w-full py-2 rounded-md font-mono font-bold text-white" style="background:${surfaceCanvas.accent};">${surfaceCanvas.cta}</button>
+                </div>
+
+                <div class="p-4 rounded-lg space-y-2.5" style="background: var(--wing-right); border: 1.5px solid var(--line);">
+                  <div class="font-mono font-bold" style="color: var(--ink-2);">SOLO FOUNDER</div>
+                  <div class="text-xl font-bold font-mono">₹0<span class="text-xs font-normal" style="color: var(--ink-2);"> / self-hosted</span></div>
+                  <ul class="space-y-1" style="color: var(--ink-2);">
+                    <li>• 1 Chief Agent + Local Ollama</li>
+                    <li>• Home, Apps &amp; Surface workspaces</li>
+                    <li>• Full local privacy</li>
+                  </ul>
+                  <button class="w-full py-2 rounded-md font-mono font-bold" style="background: var(--surface-2); border: 1px solid var(--line-strong);">Start Local</button>
+                </div>
+              </div>
+
+              <!-- Instant Pigment Color-Blocking Swatches -->
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2" style="border-top: 1px solid var(--line);">
+                <span class="font-mono" style="color: var(--ink-2);">TEST FUNCTIONAL PIGMENT VIA LEFT AGENT:</span>
+                <div class="flex flex-wrap gap-1.5 font-mono">
+                  <button onclick="runCmd('Switch the Surface pricing component to Terracotta pigment')" class="px-2.5 py-1 rounded text-white cursor-pointer" style="background:#D94E28;">TERRACOTTA</button>
+                  <button onclick="runCmd('Switch the Surface pricing component to Indian Cobalt')" class="px-2.5 py-1 rounded text-white cursor-pointer" style="background:#1E4DD8;">COBALT</button>
+                  <button onclick="runCmd('Switch the Surface pricing component to Emerald pigment')" class="px-2.5 py-1 rounded text-white cursor-pointer" style="background:#137A4B;">EMERALD</button>
+                  <button onclick="runCmd('Switch the Surface pricing component to Turmeric pigment')" class="px-2.5 py-1 rounded text-black font-bold cursor-pointer" style="background:#E59A0B;">TURMERIC</button>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      } else {
+        st.innerHTML = `
+          <div class="fade-in p-4 rounded-lg step-card space-y-2 text-xs" style="border-top: 4px solid ${s.color};">
+            <div class="font-mono font-bold text-sm">${s.full} // CUSTOM MOUNTED SPACE</div>
+            <p style="color: var(--ink-2);">Mounted directly onto your center spine from the Right Top Shutter. Every custom space has its own high-density layout and talks directly across the center rail to your Left Agent.</p>
+          </div>`;
+      }
+    }
+
+    function appBlock(title, sub, accent, prompt) {
+      return `
+        <div class="p-4 rounded-lg step-card flex flex-col justify-between gap-3" style="border-left: 4px solid ${accent};">
+          <div>
+            <div class="font-mono font-bold">${title}</div>
+            <div class="mt-1" style="color: var(--ink-2);">${sub}</div>
+          </div>
+          <button onclick="runCmd('${prompt.replace(/'/g, "\\'")}')" class="self-start px-2.5 py-1 rounded font-mono font-bold cursor-pointer" style="background: var(--surface-2); border: 1px solid var(--line);">↙ PULL INTO LEFT AGENT</button>
+        </div>`;
+    }
+
+    function runCmd(text) {
+      const a = agents.find(x => x.id === activeAgent) || agents[0];
+      if (leftFolded) toggleLeftFold();
+      a.msgs.push({ role: 'user', text });
+      const low = text.toLowerCase();
+      let tag = 'SYNCED ACROSS SPINE';
+      let reply = 'Processed and synced with the Right World.';
+      if (low.includes('cobalt')) {
+        surfaceCanvas.accent = '#1E4DD8'; surfaceCanvas.accentName = 'COBALT'; activeSpace = 'surface';
+        tag = 'SURFACE RESTYLED'; reply = 'Switched the Surface pricing card to crisp <strong>Indian Cobalt (#1E4DD8)</strong> for sharp contrast against Raw Limestone.';
+      } else if (low.includes('emerald')) {
+        surfaceCanvas.accent = '#137A4B'; surfaceCanvas.accentName = 'EMERALD'; activeSpace = 'surface';
+        tag = 'SURFACE RESTYLED'; reply = 'Applied <strong>Emerald (#137A4B)</strong> across the Surface Pro plan card.';
+      } else if (low.includes('turmeric')) {
+        surfaceCanvas.accent = '#E59A0B'; surfaceCanvas.accentName = 'TURMERIC'; activeSpace = 'surface';
+        tag = 'SURFACE RESTYLED'; reply = 'Applied high-signal <strong>Turmeric (#E59A0B)</strong> to the active Surface block.';
+      } else if (low.includes('terracotta')) {
+        surfaceCanvas.accent = '#D94E28'; surfaceCanvas.accentName = 'TERRACOTTA'; activeSpace = 'surface';
+        tag = 'SURFACE RESTYLED'; reply = 'Restored warm <strong>Terracotta (#D94E28)</strong> on Surface.';
+      } else if (low.includes('kpi')) {
+        addSpace('metrics', 'KPI', 'KP', '#137A4B');
+        tag = 'SPACE MOUNTED'; reply = 'Mounted <strong>KPI MATRIX</strong> onto the center rail and opened it on the Right.';
+      } else if (low.includes('apps')) {
+        activeSpace = 'apps';
+        tag = 'OPENED APPS MATRIX'; reply = 'Switched Right World to <strong>APPS</strong> — click any app tile to inspect live data here.';
+      } else if (low.includes('risk') || low.includes('renewal')) {
+        activeSpace = 'home';
+        tag = 'RISK AUDIT'; reply = 'Top risk: <strong>KitePay (₹2.4L)</strong> is 9 days past invoice date. Ready for me to draft a direct founder follow-up?';
+      }
+      a.msgs.push({ role: 'ai', tag, text: reply });
+      renderAll();
+    }
+
+    function handleSend(e) {
+      e.preventDefault();
+      const inp = document.getElementById('chat-box');
+      const v = inp.value.trim();
+      if (!v) return;
+      inp.value = '';
+      runCmd(v);
+    }
+
+    function addSpace(id, name, code, color) {
+      if (!spaces.some(x => x.id === id)) spaces.push({ id, code, name, full: `${name} // CUSTOM`, color });
+      activeSpace = id;
+      closeShutter('right');
+      renderAll();
+    }
+
+    function addAgent() {
+      const idx = agents.length + 1;
+      const code = '0' + idx;
+      const id = 'ag-' + idx;
+      agents.push({
+        id, code, label: 'A' + idx, role: 'Custom Specialist', color: '#3B2FA3',
+        sub: 'Newly mounted agent on the Left Rail',
+        prompts: [{ t: 'Restyle Surface → Cobalt', cmd: 'Switch the Surface pricing component to Indian Cobalt' }],
+        msgs: [{ role: 'ai', tag: 'AGENT ONLINE', text: 'Mounted on Left Rail. Pull down the Left Top Shutter to configure model and permissions.' }]
+      });
+      multiMode = true;
+      activeAgent = id;
+      document.getElementById('btn-single-multi').textContent = `MODE: MULTI (${agents.length})`;
+      renderAll();
+    }
+
+    function renderAll() {
+      renderRails();
+      renderChat();
+      renderStage();
+    }
+
+    renderAll();
+  </script>
+</body>
+</html>

@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Solo Company OS — Left Dual-View (Chat & Activity) + Customization Shutter</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .mat-limestone {
+      --ground: #EFECE4;
+      --wing-l: #F7F4ED;
+      --wing-r: #EAE6DC;
+      --card: #FDFCF9;
+      --card-2: #E6E1D6;
+      --ink: #151412;
+      --ink-2: #5C574E;
+      --line: #CFC9BC;
+      --line-strong: #151412;
+      --rail-l: #16181E;
+      --rail-r: #1C221F;
+      --rail-fg: #F5F2EB;
+      --terracotta: #D94E28;
+      --cobalt: #1E4DD8;
+      --emerald: #137A4B;
+      --turmeric: #E59A0B;
+      --vermilion: #C92A2A;
+      --indigo: #4638B5;
+      --shutter: #F7F4ED;
+      --shadow: 3px 3px 0 rgba(21, 20, 18, 0.13);
+    }
+
+    .mat-basalt {
+      --ground: #101215;
+      --wing-l: #15181D;
+      --wing-r: #111317;
+      --card: #1C2027;
+      --card-2: #252A33;
+      --ink: #F3EFE6;
+      --ink-2: #A29D93;
+      --line: #303540;
+      --line-strong: #586070;
+      --rail-l: #0A0B0E;
+      --rail-r: #0D1210;
+      --rail-fg: #F3EFE6;
+      --terracotta: #F0623A;
+      --cobalt: #4E7EFF;
+      --emerald: #26A86C;
+      --turmeric: #F4B41A;
+      --vermilion: #EF4747;
+      --indigo: #8172FF;
+      --shutter: #1A1E25;
+      --shadow: 3px 3px 0 rgba(0, 0, 0, 0.45);
+    }
+
+    html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+
+    .step-card {
+      background: var(--card);
+      border: 1.5px solid var(--line);
+      box-shadow: var(--shadow);
+    }
+
+    .draft-grid {
+      background-image:
+        linear-gradient(to right, rgba(128,122,110,0.08) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(128,122,110,0.08) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    /* Mechanical Top Shutters */
+    .shutter-tray {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      z-index: 40;
+      transform: translateY(-102%);
+      transition: transform 0.28s cubic-bezier(0.2, 0.9, 0.25, 1);
+      background: var(--shutter);
+      border-bottom: 2px solid var(--line-strong);
+      box-shadow: 0 24px 52px rgba(0, 0, 0, 0.28);
+      max-height: 84%;
+      overflow-y: auto;
+    }
+    .shutter-tray.open { transform: translateY(0); }
+
+    .shutter-tab {
+      position: absolute;
+      top: 0; left: 50%;
+      transform: translateX(-50%);
+      z-index: 30;
+      background: var(--card);
+      border: 1.5px solid var(--line-strong);
+      border-top: none;
+      border-radius: 0 0 10px 10px;
+      box-shadow: 0 3px 0 rgba(21, 20, 18, 0.14);
+      transition: padding-top 0.14s ease;
+    }
+    .shutter-tab:hover { padding-top: 5px; }
+
+    .grip { display: inline-grid; grid-template-columns: repeat(3, 3px); gap: 2px; }
+    .grip span { width: 3px; height: 3px; border-radius: 50%; background: var(--ink-2); opacity: 0.7; }
+
+    .scrim {
+      position: absolute; inset: 0; z-index: 25;
+      background: rgba(10, 11, 14, 0.26);
+      opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+    }
+    .scrim.open { opacity: 1; pointer-events: auto; }
+
+    .pulse-dot { animation: pulseDot 1.3s infinite; }
+    @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+    .fade-in { animation: fadeIn 0.18s ease-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <div id="os-root" class="mat-limestone h-screen w-screen flex overflow-hidden" style="background: var(--ground); color: var(--ink);">
+
+    <!-- =========================================================================
+         1. SLIM FAR-LEFT SIDEBAR: AUTO-ORGANIZED TOPICS (SEARCH/LOOKUP) + LIVE SUBAGENTS
+         ========================================================================= -->
+    <aside id="topic-sidebar" class="w-[168px] shrink-0 h-full flex flex-col justify-between py-2.5 px-2 select-none transition-all duration-200" style="background: var(--rail-l); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="space-y-2.5 min-h-0 flex-1 flex flex-col">
+        <!-- Quick Search / Lookup Input + Compact Collapse Toggle -->
+        <div class="flex items-center gap-1.5">
+          <div class="flex-1 flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs" style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.12);">
+            <span class="opacity-60">⌕</span>
+            <input id="topic-search" type="text" oninput="renderTopics()" placeholder="Lookup..." class="w-full bg-transparent text-xs text-[#F5F2EB] focus:outline-none placeholder:text-white/40" />
+          </div>
+          <button onclick="toggleSidebarCompact()" title="Compact / Expand Sidebar" class="w-7 h-7 rounded-md flex items-center justify-center text-xs cursor-pointer shrink-0" style="background: rgba(255,255,255,0.08);">
+            <span id="sb-toggle-glyph">⇤</span>
+          </button>
+        </div>
+
+        <!-- Read-only Auto-Organized Topics (Zero manual chat management!) -->
+        <div class="flex-1 overflow-y-auto space-y-1">
+          <div class="px-1.5 font-mono text-[10px] tracking-widest uppercase opacity-50 flex items-center justify-between">
+            <span>AUTO TOPICS</span>
+            <button id="clear-filter-btn" onclick="selectTopic(null)" class="hidden text-[#F4B41A] cursor-pointer">ALL</button>
+          </div>
+          <div id="topic-list" class="space-y-1 pt-0.5"></div>
+        </div>
+      </div>
+
+      <!-- Bottom Pinned: Active Ephemeral Subagents (Only shows when workers are alive!) -->
+      <div id="active-subagents-dock" class="pt-2 space-y-1.5" style="border-top: 1px solid rgba(255,255,255,0.12);">
+        <div class="px-1 font-mono text-[10px] tracking-widest uppercase flex items-center justify-between" style="color: #F4B41A;">
+          <span>LIVE WORKERS</span>
+          <span id="worker-count" class="font-bold">2</span>
+        </div>
+        <div id="worker-rail-list" class="space-y-1"></div>
+      </div>
+    </aside>
+
+    <!-- =========================================================================
+         2. LEFT AGENT WING: ZERO HEADER + CUSTOMIZATION TOP SHUTTER + [CHAT | ACTIVITY] VIEWS
+         ========================================================================= -->
+    <section id="left-wing" class="relative h-full flex flex-col min-w-0" style="width: 45%; background: var(--wing-l); border-right: 2px solid var(--line-strong);">
+
+      <!-- LEFT TOP SHUTTER HANDLE (Click or Alt+1 → Agent Customization!) -->
+      <button onclick="toggleShutter('left')" class="shutter-tab px-3.5 py-1.5 flex items-center gap-2 text-xs font-mono font-bold cursor-pointer" style="color: var(--ink);">
+        <span class="grip"><span></span><span></span><span></span></span>
+        <span id="handle-avatar" class="w-4 h-4 rounded-xs flex items-center justify-center text-[10px] font-bold text-white" style="background: var(--terracotta);">V</span>
+        <span id="handle-name">VIKRAM // CUSTOMIZE</span>
+        <span style="color: var(--ink-2);">▾</span>
+      </button>
+
+      <div id="scrim-left" class="scrim" onclick="closeShutter('left')"></div>
+
+      <!-- OPEN LEFT TOP SHUTTER: AGENT CUSTOMIZATION STUDIO (Identity, Personality, Runner, Memory) -->
+      <div id="shutter-left" class="shutter-tray p-4 space-y-3 text-xs">
+        <div class="flex items-center justify-between gap-2 pb-2" style="border-bottom: 1.5px solid var(--line);">
+          <div class="flex items-center gap-2">
+            <button onclick="setShutterTab('identity')" id="stab-identity" class="px-2.5 py-1 rounded font-mono font-bold cursor-pointer" style="background: var(--ink); color: var(--card);">IDENTITY &amp; SOUL</button>
+            <button onclick="setShutterTab('engine')" id="stab-engine" class="px-2.5 py-1 rounded font-mono font-bold cursor-pointer" style="background: var(--card-2); color: var(--ink);">RUNNERS &amp; CAPS</button>
+            <button onclick="setShutterTab('memory')" id="stab-memory" class="px-2.5 py-1 rounded font-mono font-bold cursor-pointer" style="background: var(--card-2); color: var(--ink);">MEMORY (4)</button>
+          </div>
+          <button onclick="closeShutter('left')" class="px-2.5 py-1 rounded font-mono font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line-strong);">CLOSE ▴</button>
+        </div>
+
+        <!-- TAB 1: IDENTITY & PERSONALITY -->
+        <div id="shutter-body-identity" class="space-y-3">
+          <div class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+            <div class="sm:col-span-5 space-y-1.5">
+              <div class="font-mono text-[11px]" style="color: var(--ink-2);">AGENT NAME (SYNCS TO IDENTITY.MD)</div>
+              <input id="inp-agent-name" type="text" value="Vikram" oninput="updateAgentName(this.value)" class="w-full px-2.5 py-1.5 rounded-md font-bold text-xs focus:outline-none" style="background: var(--card); border: 1.5px solid var(--line-strong); color: var(--ink);" />
+            </div>
+            <div class="sm:col-span-7 space-y-1.5">
+              <div class="font-mono text-[11px]" style="color: var(--ink-2);">AVATAR EMBLEM &amp; PIGMENT</div>
+              <div class="flex items-center gap-1.5">
+                <button onclick="setAgentColor('#D94E28')" class="w-7 h-7 rounded-md cursor-pointer border-2" style="background:#D94E28; border-color:var(--ink);"></button>
+                <button onclick="setAgentColor('#1E4DD8')" class="w-7 h-7 rounded-md cursor-pointer" style="background:#1E4DD8;"></button>
+                <button onclick="setAgentColor('#137A4B')" class="w-7 h-7 rounded-md cursor-pointer" style="background:#137A4B;"></button>
+                <button onclick="setAgentColor('#4638B5')" class="w-7 h-7 rounded-md cursor-pointer" style="background:#4638B5;"></button>
+                <button onclick="setAgentColor('#C92A2A')" class="w-7 h-7 rounded-md cursor-pointer" style="background:#C92A2A;"></button>
+                <span class="text-[11px] font-mono ml-1" style="color: var(--ink-2);">or upload image</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 font-mono">
+            <label class="p-2 rounded-md space-y-1" style="background: var(--card); border: 1px solid var(--line);">
+              <div class="flex justify-between text-[11px]"><span>CONCISE</span><span>DETAILED</span></div>
+              <input type="range" min="1" max="10" value="3" class="w-full accent-[#D94E28]" />
+            </label>
+            <label class="p-2 rounded-md space-y-1" style="background: var(--card); border: 1px solid var(--line);">
+              <div class="flex justify-between text-[11px]"><span>BLUNT</span><span>WARM</span></div>
+              <input type="range" min="1" max="10" value="4" class="w-full accent-[#1E4DD8]" />
+            </label>
+            <label class="p-2 rounded-md space-y-1" style="background: var(--card); border: 1px solid var(--line);">
+              <div class="flex justify-between text-[11px]"><span>CALM</span><span>PROACTIVE</span></div>
+              <input type="range" min="1" max="10" value="8" class="w-full accent-[#137A4B]" />
+            </label>
+          </div>
+
+          <div class="space-y-1">
+            <div class="font-mono text-[11px]" style="color: var(--ink-2);">PERSONALITY INSTRUCTIONS (COMPILED INTO IDENTITY.MD FOR ALL HARNESSES)</div>
+            <textarea rows="2" class="w-full p-2 rounded-md text-xs focus:outline-none" style="background: var(--card); border: 1px solid var(--line); color: var(--ink);">Act like a sharp solo-founder co-founder. Be direct, flag blind spots early, auto-execute safe prep, and never waste words.</textarea>
+          </div>
+        </div>
+
+        <!-- TAB 2: RUNNERS & SUBAGENT CAPS -->
+        <div id="shutter-body-engine" class="hidden space-y-2.5 font-mono">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div class="p-2.5 rounded-md" style="background: var(--card); border: 1px solid var(--line);">
+              <div class="text-[11px]" style="color: var(--ink-2);">MAIN AGENT RUNNER (MID-THREAD SWITCHABLE)</div>
+              <select id="runner-select" onchange="switchRunner(this.value)" class="w-full mt-1 font-bold bg-transparent focus:outline-none" style="color: var(--ink);">
+                <option value="claude CLI">claude CLI (Subscription)</option>
+                <option value="agy CLI">agy CLI (Antigravity Subscription)</option>
+                <option value="codex CLI">codex CLI (Subscription)</option>
+                <option value="pi / OpenRouter">pi SDK → OpenRouter API</option>
+              </select>
+            </div>
+            <div class="p-2.5 rounded-md" style="background: var(--card); border: 1px solid var(--line);">
+              <div class="text-[11px]" style="color: var(--ink-2);">DEFAULT SUBAGENT RUNNER (FAST/CHEAP)</div>
+              <select class="w-full mt-1 font-bold bg-transparent focus:outline-none" style="color: var(--ink);">
+                <option>pi SDK → OpenRouter Flash</option>
+                <option>codex CLI (Fast)</option>
+                <option>Inherit Main Runner</option>
+              </select>
+            </div>
+          </div>
+          <div class="flex flex-wrap gap-2 text-[11px]">
+            <span class="px-2 py-1 rounded" style="background: var(--card); border: 1px solid var(--line);">MAX PARALLEL: <strong>4</strong></span>
+            <span class="px-2 py-1 rounded" style="background: var(--card); border: 1px solid var(--line);">TIMEOUT: <strong>10m</strong></span>
+            <span class="px-2 py-1 rounded" style="background: var(--card); border: 1px solid var(--line);">SLEEP CONSOLIDATION: <strong>02:00 AM</strong></span>
+          </div>
+        </div>
+
+        <!-- TAB 3: MEMORY INSPECTOR (STRICTLY INSIDE LEFT SHUTTER!) -->
+        <div id="shutter-body-memory" class="hidden space-y-2">
+          <div class="font-mono text-[11px] flex justify-between" style="color: var(--ink-2);">
+            <span>SQLITE FTS5 + WIKILINK GRAPH · SOFT DECAY ACTIVE</span>
+            <span>NIGHTLY CONSOLIDATION: OK</span>
+          </div>
+          <div id="memory-list" class="space-y-1.5"></div>
+        </div>
+      </div>
+
+      <!-- COMPACT FLOATING VIEW SWITCHER: [CHAT] vs [ACTIVITY] (Zero full-width header bar!) -->
+      <div class="pt-9 pb-2 px-4 flex items-center justify-between gap-2">
+        <div class="inline-flex p-1 rounded-lg font-mono text-xs font-bold" style="background: var(--card-2); border: 1.5px solid var(--line-strong);">
+          <button id="btn-view-chat" onclick="switchLeftView('chat')" class="px-3.5 py-1 rounded-md cursor-pointer transition-colors">
+            CHAT
+          </button>
+          <button id="btn-view-activity" onclick="switchLeftView('activity')" class="px-3.5 py-1 rounded-md cursor-pointer flex items-center gap-1.5 transition-colors">
+            <span>ACTIVITY</span>
+            <span id="act-perm-badge" class="px-1.5 py-0.5 rounded text-[10px] font-bold text-white" style="background: var(--vermilion);">2</span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-2 font-mono text-[11px]">
+          <span id="active-runner-pill" class="px-2 py-0.5 rounded" style="background: var(--card); border: 1px solid var(--line); color: var(--ink-2);">claude CLI</span>
+          <button id="btn-raw-cli" onclick="toggleRawCLI()" class="px-2 py-0.5 rounded cursor-pointer font-bold" style="background: var(--card); border: 1px solid var(--line); color: var(--ink-2);">RAW CLI</button>
+        </div>
+      </div>
+
+      <!-- ==================== LEFT VIEW 1: PURE CHAT TIMELINE ==================== -->
+      <div id="view-chat" class="hidden flex-1 flex flex-col min-h-0">
+        <div id="chat-stream" class="flex-1 overflow-y-auto px-4 py-2 space-y-3"></div>
+
+        <!-- Optional Raw CLI PTY Peek Strip -->
+        <pre id="raw-cli-panel" class="hidden mx-4 mb-2 p-2.5 rounded-lg font-mono text-[11px] overflow-x-auto" style="background: #101215; color: #7EE787; border: 1px solid var(--line-strong);">$ claude --output-format stream-json --mcp-config ~/.kendra/memory-mcp.json
+[mcp:memory] loaded IDENTITY.md (Vikram) + COMPANY.md + 3 active topic anchors
+[stream] turn_complete tokens=1.4k cost=$0.00 (subscription)</pre>
+
+        <div class="p-3 pt-2" style="border-top: 1.5px solid var(--line);">
+          <form onsubmit="submitChat(event)" class="flex items-center gap-2 p-1.5 rounded-lg step-card">
+            <input id="chat-input" type="text" placeholder="Talk to Vikram (infinite timeline — topics auto-organize on the left)..." class="flex-1 min-w-0 bg-transparent px-2.5 py-1.5 text-xs focus:outline-none" style="color: var(--ink);" />
+            <button type="submit" class="px-3.5 py-1.5 rounded-md font-mono text-xs font-bold text-white cursor-pointer shrink-0" style="background: var(--terracotta);">SEND ↗</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- ==================== LEFT VIEW 2: ZERO-CHAT ACTIVITY VIEW ==================== -->
+      <div id="view-activity" class="flex-1 flex flex-col min-h-0">
+        <div id="activity-stream" class="flex-1 overflow-y-auto px-4 py-2 space-y-3.5 text-xs">
+          <!-- Populated dynamically: Permissions Deck, Live Working Subagents, Proactive/Event Feed -->
+        </div>
+
+        <!-- Fire-and-Forget Queue Bar (No need to discuss — just queue a background job!) -->
+        <div class="p-3 pt-2" style="border-top: 1.5px solid var(--line);">
+          <form onsubmit="queueBackgroundJob(event)" class="flex items-center gap-2 p-1.5 rounded-lg step-card">
+            <span class="pl-2 font-mono text-xs font-bold" style="color: var(--turmeric);">⚡</span>
+            <input id="queue-input" type="text" placeholder="Queue background work (no discussion needed — spawns worker automatically)..." class="flex-1 min-w-0 bg-transparent px-1.5 py-1.5 text-xs focus:outline-none" style="color: var(--ink);" />
+            <button type="submit" class="px-3 py-1.5 rounded-md font-mono text-xs font-bold text-white cursor-pointer shrink-0" style="background: var(--cobalt);">QUEUE ↗</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================================
+         3. CENTER SPINE: RIGHT SECTION'S LEFT SIDEBAR (WORK TOOLS ONLY)
+         ========================================================================= -->
+    <aside class="w-[62px] shrink-0 h-full flex flex-col items-center justify-between py-2.5 px-1.5 select-none" style="background: var(--rail-r); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="w-full flex flex-col items-center gap-2">
+        <span class="font-mono text-[10px] font-bold opacity-50 mb-0.5">WORK</span>
+        <div id="right-rail" class="w-full flex flex-col items-center gap-2"></div>
+      </div>
+      <button onclick="toggleShutter('right')" title="Mount URL, Template or AI Surface" class="w-10 py-1.5 rounded-md font-mono text-xs font-bold cursor-pointer" style="border: 1.5px dashed rgba(244,180,26,0.5); color: #F4B41A;">+</button>
+    </aside>
+
+    <!-- =========================================================================
+         4. RIGHT WING: STRICTLY 1 ACTIVE WORK VIEWPORT (HOME COURTYARD / LIVE BROWSER)
+         ========================================================================= -->
+    <section id="right-wing" class="relative flex-1 h-full flex flex-col min-w-0 draft-grid" style="background-color: var(--wing-r);">
+      <button onclick="toggleShutter('right')" class="shutter-tab px-3.5 py-1.5 flex items-center gap-2 text-xs font-mono font-bold cursor-pointer" style="color: var(--ink);">
+        <span class="grip"><span></span><span></span><span></span></span>
+        <span id="r-swatch" class="w-2.5 h-2.5 rounded-xs" style="background: var(--turmeric);"></span>
+        <span id="r-handle-text">HOME // COURTYARD</span>
+        <span style="color: var(--ink-2);">▾</span>
+      </button>
+
+      <div id="scrim-right" class="scrim" onclick="closeShutter('right')"></div>
+
+      <!-- RIGHT TOP SHUTTER -->
+      <div id="shutter-right" class="shutter-tray p-4 space-y-3 text-xs font-mono">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2" style="border-bottom: 1.5px solid var(--line);">
+          <div class="font-bold text-sm">RIGHT SHUTTER // MATERIAL &amp; WORKSPACES</div>
+          <div class="flex gap-1.5">
+            <button onclick="setMaterial('mat-limestone')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:#EFECE4; color:#151412; border:1.5px solid #151412;">LIMESTONE</button>
+            <button onclick="setMaterial('mat-basalt')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:#15181D; color:#F3EFE6; border:1.5px solid #586070;">BASALT</button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap gap-1.5">
+            <button onclick="mountRight('shopify', 'SH', 'SHOPIFY // URL EMBED', '#137A4B')" class="px-2.5 py-1 rounded cursor-pointer" style="background: var(--card); border: 1px solid var(--line);">+ PIN SHOPIFY URL</button>
+            <button onclick="mountRight('calc', 'AI', 'MARGIN CALC // AI SURFACE', '#4638B5')" class="px-2.5 py-1 rounded cursor-pointer" style="background: var(--card); border: 1px solid var(--line);">+ AI GENERATED SURFACE</button>
+          </div>
+          <button onclick="closeShutter('right')" class="px-3 py-1 rounded font-bold cursor-pointer" style="background: var(--ink); color: var(--card);">CLOSE ▴</button>
+        </div>
+      </div>
+
+      <div id="right-stage" class="flex-1 overflow-y-auto px-4 pt-11 pb-4 space-y-3.5 text-xs"></div>
+    </section>
+
+  </div>
+
+  <script>
+    // ==================== STATE ====================
+    let leftView = 'activity'; // Start on ACTIVITY so user immediately sees their brand-new view!
+    let activeRight = 'home';
+    let selectedTopicId = null;
+    let sidebarCompact = false;
+    let rawCliOpen = false;
+    let agentName = 'Vikram';
+    let agentColor = '#D94E28';
+    let activeRunner = 'claude CLI';
+
+    const topics = [
+      { id: 't1', title: 'Rajkot Steel Sourcing', color: '#137A4B', time: '12m ago' },
+      { id: 't2', title: 'Stripe Webhook Fix', color: '#1E4DD8', time: '1h ago' },
+      { id: 't3', title: 'Q4 Pricing & Launch', color: '#D94E28', time: 'Yesterday' },
+      { id: 't4', title: 'Daily Brief · Dec 17', color: '#E59A0B', time: '08:00 AM' }
+    ];
+
+    const permissions = [
+      { id: 'p1', topicId: 't1', title: 'Send 3 supplier quote follow-ups via Gmail', detail: 'To: Rajkot Precision, Pune Thermal, Moradabad Craft · Drafts verified against COMPANY.md target ₹140/unit.', tier: 'EXTERNAL EMAIL' },
+      { id: 'p2', topicId: 't2', title: 'Deploy webhook retry hotfix to production', detail: 'PR #419 passed 24/24 tests in isolated git worktree (sub-2). Ready to merge & restart daemon.', tier: 'DEPLOY / SHELL' }
+    ];
+
+    const workers = [
+      { id: 'sub-1', topicId: 't1', task: 'Comparing 4 competitor pricing pages', runner: 'pi / OpenRouter Flash', pct: 74, status: 'running', browserTab: 'competitor-pricing', log: 'Extracted pricing tiers from 3/4 sites. Comparing 750ml insulated bottle SKUs...' },
+      { id: 'sub-2', topicId: 't2', task: 'Running Stripe webhook test suite', runner: 'codex CLI · git worktree', pct: 92, status: 'running', browserTab: null, log: '22/24 integration tests passed. Verifying duplicate event.id idempotency...' }
+    ];
+
+    const activityEvents = [
+      { id: 'e1', topicId: 't4', kind: 'AUTO-EXECUTED (SAFE)', color: '#137A4B', text: '08:00 AM Daily Brief compiled & synced to Home Courtyard.', time: '08:00 AM', undoable: true },
+      { id: 'e2', topicId: 't2', kind: 'WEBHOOK TRIGGER', color: '#1E4DD8', text: 'Stripe paid renewal ₹24,000 (KitePay Annual) — logged to Ledger.', time: '10:14 AM', undoable: false }
+    ];
+
+    const proposals = [
+      { id: 'pr1', title: 'Schedule Monday 8:30 AM Supplier & Payout Brief?', reason: 'Heartbeat noticed you check Rajkot stock & Stripe payouts every Monday morning.', badge: 'PROPOSED SCHEDULE' },
+      { id: 'pr2', title: 'Audit checkout drop-off from Tuesday deploy?', reason: 'Conversion dipped 11% after pricing card edit. Safe read-only subagent can diagnose in 2m.', badge: 'NEXT BEST MOVE' }
+    ];
+
+    const chatMessages = [
+      { topicId: 't4', from: 'ai', text: 'Morning! Your 08:00 AM brief is already live on the Right Courtyard, and <strong>2 items</strong> are waiting in your <strong>ACTIVITY</strong> view whenever you want to approve them.' },
+      { topicId: 't1', from: 'user', text: 'Check the 3 Rajkot steel suppliers and compare competitor pricing pages.' },
+      { topicId: 't1', from: 'ai', chip: '✓ Spawned sub-1 (Browser) & drafted 3 Gmail follow-ups · Open in Activity →', text: 'Done — Rajkot Precision came in strongest at <strong>₹142/unit (500 MOQ)</strong>. I kept the raw scraping logs out of our chat; flip to <strong>ACTIVITY</strong> to approve sending the 3 emails or watch sub-1 finish the competitor check.' }
+    ];
+
+    const memories = [
+      { id: 'm1', tier: 'IMMUTABLE (∞)', color: '#C92A2A', text: 'Agent Name: Vikram · Founder prefers blunt, concise updates.' },
+      { id: 'm2', tier: 'LONG (365d)', color: '#1E4DD8', text: 'Target landed unit cost for 750ml bottle must stay under ₹150.' },
+      { id: 'm3', tier: 'MEDIUM (45d)', color: '#137A4B', text: 'Rajkot Precision Steel quoted ₹142/unit at 500 MOQ (valid_from Dec 17).' },
+      { id: 'm4', tier: 'SHORT (7d · DECAYING)', color: '#E59A0B', text: 'Investigating Tuesday checkout CSS alignment blip.' }
+    ];
+
+    const rightSpaces = [
+      { id: 'home', code: 'HM', name: 'HOME', full: 'HOME // COURTYARD', color: '#E59A0B' },
+      { id: 'web', code: 'WB', name: 'WEB', full: 'BROWSER // LIVE + SUB-TABS', color: '#137A4B' }
+    ];
+
+    // ==================== SHUTTERS & CUSTOMIZATION ====================
+    function toggleShutter(side) {
+      const t = document.getElementById('shutter-' + side);
+      const s = document.getElementById('scrim-' + side);
+      const open = !t.classList.contains('open');
+      t.classList.toggle('open', open);
+      s.classList.toggle('open', open);
+    }
+    function closeShutter(side) {
+      document.getElementById('shutter-' + side).classList.remove('open');
+      document.getElementById('scrim-' + side).classList.remove('open');
+    }
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { closeShutter('left'); closeShutter('right'); }
+      if (e.altKey && e.key === '1') { e.preventDefault(); toggleShutter('left'); }
+      if (e.altKey && e.key === '2') { e.preventDefault(); toggleShutter('right'); }
+    });
+
+    function setShutterTab(tab) {
+      ['identity', 'engine', 'memory'].forEach(t => {
+        document.getElementById('shutter-body-' + t).classList.toggle('hidden', t !== tab);
+        const btn = document.getElementById('stab-' + t);
+        btn.style.background = t === tab ? 'var(--ink)' : 'var(--card-2)';
+        btn.style.color = t === tab ? 'var(--card)' : 'var(--ink)';
+      });
+    }
+
+    function updateAgentName(val) {
+      agentName = val.trim() || 'Agent';
+      document.getElementById('handle-name').textContent = `${agentName.toUpperCase()} // CUSTOMIZE`;
+      document.getElementById('handle-avatar').textContent = agentName[0].toUpperCase();
+      document.getElementById('chat-input').placeholder = `Talk to ${agentName} (infinite timeline — topics auto-organize on the left)...`;
+      memories[0].text = `Agent Name: ${agentName} · Founder prefers blunt, concise updates.`;
+      renderMemories();
+    }
+
+    function setAgentColor(hex) {
+      agentColor = hex;
+      document.getElementById('handle-avatar').style.background = hex;
+      renderChat();
+    }
+
+    function switchRunner(val) {
+      activeRunner = val;
+      document.getElementById('active-runner-pill').textContent = val;
+    }
+
+    function setMaterial(cls) {
+      const r = document.getElementById('os-root');
+      r.classList.remove('mat-limestone', 'mat-basalt');
+      r.classList.add(cls);
+    }
+
+    function toggleRawCLI() {
+      rawCliOpen = !rawCliOpen;
+      document.getElementById('raw-cli-panel').classList.toggle('hidden', !rawCliOpen);
+      const b = document.getElementById('btn-raw-cli');
+      b.style.background = rawCliOpen ? 'var(--ink)' : 'var(--card)';
+      b.style.color = rawCliOpen ? 'var(--card)' : 'var(--ink-2)';
+      if (leftView !== 'chat') switchLeftView('chat');
+    }
+
+    function toggleSidebarCompact() {
+      sidebarCompact = !sidebarCompact;
+      const sb = document.getElementById('topic-sidebar');
+      sb.style.width = sidebarCompact ? '58px' : '168px';
+      document.getElementById('sb-toggle-glyph').textContent = sidebarCompact ? '⇥' : '⇤';
+      renderTopics();
+      renderWorkersRail();
+    }
+
+    // ==================== SWITCH LEFT VIEW: CHAT vs ACTIVITY ====================
+    function switchLeftView(view) {
+      leftView = view;
+      document.getElementById('view-chat').classList.toggle('hidden', view !== 'chat');
+      document.getElementById('view-activity').classList.toggle('hidden', view !== 'activity');
+      const bc = document.getElementById('btn-view-chat');
+      const ba = document.getElementById('btn-view-activity');
+      bc.style.background = view === 'chat' ? 'var(--ink)' : 'transparent';
+      bc.style.color = view === 'chat' ? 'var(--card)' : 'var(--ink)';
+      ba.style.background = view === 'activity' ? 'var(--ink)' : 'transparent';
+      ba.style.color = view === 'activity' ? 'var(--card)' : 'var(--ink)';
+    }
+
+    // ==================== RENDER FUNCTIONS ====================
+    function selectTopic(id) {
+      selectedTopicId = (selectedTopicId === id) ? null : id;
+      document.getElementById('clear-filter-btn').classList.toggle('hidden', !selectedTopicId);
+      renderTopics();
+      renderChat();
+      renderActivity();
+    }
+
+    function renderTopics() {
+      const q = (document.getElementById('topic-search').value || '').toLowerCase();
+      const box = document.getElementById('topic-list');
+      box.innerHTML = '';
+      topics.filter(t => t.title.toLowerCase().includes(q)).forEach(t => {
+        const active = selectedTopicId === t.id;
+        const b = document.createElement('button');
+        b.className = 'w-full text-left px-2 py-1.5 rounded-md flex items-center gap-2 cursor-pointer transition-colors';
+        b.style.background = active ? 'rgba(255,255,255,0.14)' : 'transparent';
+        b.style.border = active ? '1px solid rgba(255,255,255,0.28)' : '1px solid transparent';
+        b.onclick = () => selectTopic(t.id);
+        b.title = t.title;
+        b.innerHTML = sidebarCompact
+          ? `<span class="w-3 h-3 rounded-xs mx-auto" style="background:${t.color};"></span>`
+          : `<span class="w-2.5 h-2.5 rounded-xs shrink-0" style="background:${t.color};"></span>
+             <div class="min-w-0 flex-1">
+               <div class="text-xs font-medium truncate">${t.title}</div>
+               <div class="font-mono text-[10px] opacity-45">${t.time}</div>
+             </div>`;
+        box.appendChild(b);
+      });
+    }
+
+    function renderWorkersRail() {
+      const activeW = workers.filter(w => w.status !== 'killed');
+      document.getElementById('worker-count').textContent = activeW.length;
+      document.getElementById('active-subagents-dock').classList.toggle('hidden', activeW.length === 0);
+      const list = document.getElementById('worker-rail-list');
+      list.innerHTML = '';
+      activeW.forEach(w => {
+        const b = document.createElement('button');
+        b.className = 'w-full text-left px-2 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer';
+        b.style.background = 'rgba(244, 180, 26, 0.14)';
+        b.style.border = '1px solid rgba(244, 180, 26, 0.38)';
+        b.onclick = () => { switchLeftView('activity'); };
+        b.innerHTML = sidebarCompact
+          ? `<span class="w-2.5 h-2.5 rounded-full mx-auto pulse-dot" style="background:#F4B41A;"></span>`
+          : `<span class="w-2 h-2 rounded-full shrink-0 pulse-dot" style="background:#F4B41A;"></span>
+             <span class="font-mono text-[11px] truncate flex-1">${w.id} · ${w.pct}%</span>`;
+        list.appendChild(b);
+      });
+    }
+
+    function renderChat() {
+      const box = document.getElementById('chat-stream');
+      box.innerHTML = '';
+      const filtered = selectedTopicId ? chatMessages.filter(m => m.topicId === selectedTopicId) : chatMessages;
+      filtered.forEach(m => {
+        const d = document.createElement('div');
+        d.className = 'fade-in flex ' + (m.from === 'user' ? 'justify-end' : 'justify-start');
+        if (m.from === 'user') {
+          d.innerHTML = `<div class="max-w-[86%] px-3.5 py-2.5 rounded-lg text-xs font-medium text-white" style="background:${agentColor}; box-shadow: 2px 2px 0 rgba(0,0,0,0.16);">${m.text}</div>`;
+        } else {
+          d.innerHTML = `
+            <div class="max-w-[94%] p-3.5 rounded-lg text-xs leading-relaxed step-card space-y-2" style="border-left: 4px solid ${agentColor};">
+              <div class="flex items-center gap-1.5 font-mono text-[11px] font-bold" style="color:${agentColor};">
+                <span class="w-4 h-4 rounded-xs flex items-center justify-center text-[10px] text-white" style="background:${agentColor};">${agentName[0].toUpperCase()}</span>
+                <span>${agentName.toUpperCase()}</span>
+              </div>
+              <div>${m.text}</div>
+              ${m.chip ? `<button onclick="switchLeftView('activity')" class="font-mono text-[11px] px-2.5 py-1 rounded cursor-pointer font-bold" style="background: var(--card-2); border: 1px solid var(--line); color: var(--ink);">${m.chip}</button>` : ''}
+            </div>`;
+        }
+        box.appendChild(d);
+      });
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function renderActivity() {
+      const badge = document.getElementById('act-perm-badge');
+      badge.textContent = permissions.length;
+      badge.classList.toggle('hidden', permissions.length === 0);
+
+      const box = document.getElementById('activity-stream');
+      box.innerHTML = '';
+
+      const visPerms = selectedTopicId ? permissions.filter(p => p.topicId === selectedTopicId) : permissions;
+      const visWorkers = (selectedTopicId ? workers.filter(w => w.topicId === selectedTopicId) : workers).filter(w => w.status !== 'killed');
+      const visEvents = selectedTopicId ? activityEvents.filter(e => e.topicId === selectedTopicId) : activityEvents;
+
+      // 1. NEEDS PERMISSION DECK
+      if (visPerms.length > 0) {
+        const sec = document.createElement('div');
+        sec.className = 'space-y-2 fade-in';
+        sec.innerHTML = `<div class="font-mono text-[11px] font-bold tracking-wider" style="color: var(--vermilion);">● NEEDS YOUR PERMISSION (${visPerms.length})</div>`;
+        visPerms.forEach(p => {
+          const card = document.createElement('div');
+          card.className = 'p-3.5 rounded-lg step-card space-y-2';
+          card.style.borderLeft = '4px solid var(--vermilion)';
+          card.innerHTML = `
+            <div class="flex items-center justify-between gap-2">
+              <strong class="text-xs">${p.title}</strong>
+              <span class="font-mono text-[10px] px-1.5 py-0.5 rounded text-white shrink-0" style="background: var(--vermilion);">${p.tier}</span>
+            </div>
+            <p style="color: var(--ink-2);">${p.detail}</p>
+            <div class="flex flex-wrap gap-1.5 pt-1 font-mono">
+              <button onclick="resolvePerm('${p.id}', true)" class="px-3 py-1 rounded font-bold text-white cursor-pointer" style="background: var(--emerald);">✓ APPROVE</button>
+              <button onclick="discussInChat('Let us review before approving: ${p.title.replace(/'/g,"")}')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">DISCUSS IN CHAT ↗</button>
+              <button onclick="resolvePerm('${p.id}', false)" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="color: var(--vermilion); background: var(--card); border: 1px solid var(--line);">REJECT</button>
+            </div>`;
+          sec.appendChild(card);
+        });
+        box.appendChild(sec);
+      }
+
+      // 2. LIVE WORKING SUBAGENTS
+      if (visWorkers.length > 0) {
+        const sec = document.createElement('div');
+        sec.className = 'space-y-2 fade-in';
+        sec.innerHTML = `<div class="font-mono text-[11px] font-bold tracking-wider" style="color: var(--cobalt);">⚡ WORKING NOW (${visWorkers.length} EPHEMERAL SUBAGENTS)</div>`;
+        visWorkers.forEach(w => {
+          const card = document.createElement('div');
+          card.className = 'p-3.5 rounded-lg step-card space-y-2';
+          card.style.borderLeft = '4px solid var(--cobalt)';
+          card.innerHTML = `
+            <div class="flex items-center justify-between gap-2 font-mono">
+              <span><strong style="color: var(--cobalt);">${w.id}</strong> · ${w.task}</span>
+              <span class="font-bold">${w.status === 'paused' ? 'PAUSED' : w.pct + '%'}</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--card-2);">
+              <div class="h-full" style="width:${w.pct}%; background: var(--cobalt);"></div>
+            </div>
+            <div class="font-mono text-[11px] p-2 rounded" style="background: var(--card-2); color: var(--ink-2);">${w.log}</div>
+            <div class="flex flex-wrap items-center justify-between gap-1.5 font-mono text-[11px]">
+              <span style="color: var(--ink-2);">${w.runner}</span>
+              <div class="flex flex-wrap gap-1.5">
+                ${w.browserTab ? `<button onclick="activeRight='web'; renderRight();" class="px-2 py-0.5 rounded font-bold text-white cursor-pointer" style="background: var(--emerald);">WATCH TAB →</button>` : ''}
+                <button onclick="steerWorker('${w.id}')" class="px-2 py-0.5 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">STEER</button>
+                <button onclick="togglePauseWorker('${w.id}')" class="px-2 py-0.5 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">${w.status === 'paused' ? 'RESUME' : 'PAUSE'}</button>
+                <button onclick="killWorker('${w.id}')" class="px-2 py-0.5 rounded font-bold cursor-pointer" style="color: var(--vermilion); background: var(--card); border: 1px solid var(--line);">KILL</button>
+              </div>
+            </div>`;
+          sec.appendChild(card);
+        });
+        box.appendChild(sec);
+      }
+
+      // 3. PROACTIVE / EVENT TRIGGERS & SAFE AUTO-EXECUTIONS
+      const evSec = document.createElement('div');
+      evSec.className = 'space-y-2 fade-in';
+      evSec.innerHTML = `<div class="font-mono text-[11px] font-bold tracking-wider" style="color: var(--ink-2);">📡 AUTO-DONE &amp; EVENT TRIGGERS</div>`;
+      visEvents.forEach(ev => {
+        const c = document.createElement('div');
+        c.className = 'p-3 rounded-lg step-card flex items-center justify-between gap-2';
+        c.style.borderLeft = `4px solid ${ev.color}`;
+        c.innerHTML = `
+          <div class="min-w-0">
+            <div class="font-mono text-[10px] font-bold" style="color:${ev.color};">${ev.kind} · ${ev.time}</div>
+            <div class="mt-0.5">${ev.text}</div>
+          </div>
+          <button onclick="discussInChat('Tell me more about: ${ev.text.replace(/'/g,"")}')" class="font-mono text-[10px] px-2 py-1 rounded font-bold cursor-pointer shrink-0" style="background: var(--card-2); border: 1px solid var(--line);">CHAT ↗</button>`;
+        evSec.appendChild(c);
+      });
+      box.appendChild(evSec);
+    }
+
+    function renderMemories() {
+      const box = document.getElementById('memory-list');
+      box.innerHTML = '';
+      document.getElementById('stab-memory').textContent = `MEMORY (${memories.length})`;
+      memories.forEach(m => {
+        const d = document.createElement('div');
+        d.className = 'p-2 rounded-md flex items-center justify-between gap-2';
+        d.style.background = 'var(--card)';
+        d.style.border = '1px solid var(--line)';
+        d.innerHTML = `
+          <div class="min-w-0">
+            <span class="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded text-white mr-1.5" style="background:${m.color};">${m.tier}</span>
+            <span>${m.text}</span>
+          </div>
+          <button onclick="deleteMemory('${m.id}')" class="font-mono text-[10px] px-1.5 py-0.5 rounded cursor-pointer shrink-0" style="color: var(--vermilion); border: 1px solid var(--line);">DELETE</button>`;
+        box.appendChild(d);
+      });
+    }
+
+    function renderRight() {
+      const rail = document.getElementById('right-rail');
+      rail.innerHTML = '';
+      rightSpaces.forEach(s => {
+        const on = activeRight === s.id;
+        const b = document.createElement('button');
+        b.className = 'w-11 py-1.5 rounded-md flex flex-col items-center gap-0.5 cursor-pointer';
+        b.style.background = on ? s.color : 'rgba(255,255,255,0.06)';
+        b.style.border = on ? '1.5px solid #F5F2EB' : '1px solid rgba(255,255,255,0.12)';
+        b.onclick = () => { activeRight = s.id; renderRight(); };
+        b.innerHTML = `<span class="font-mono text-xs font-bold">${s.code}</span><span class="font-mono text-[10px] opacity-90">${s.name}</span>`;
+        rail.appendChild(b);
+      });
+
+      const cur = rightSpaces.find(x => x.id === activeRight) || rightSpaces[0];
+      document.getElementById('r-swatch').style.background = cur.color;
+      document.getElementById('r-handle-text').textContent = cur.full;
+
+      const st = document.getElementById('right-stage');
+      if (cur.id === 'home') {
+        st.innerHTML = `
+          <div class="fade-in space-y-3.5">
+            <div class="grid grid-cols-3 gap-2.5 font-mono">
+              <div class="p-3 rounded-lg step-card" style="border-top: 4px solid var(--emerald);"><div style="color:var(--ink-2);">MRR</div><div class="text-base font-bold mt-0.5">₹18.4L</div><div style="color:var(--emerald);">+14.2%</div></div>
+              <div class="p-3 rounded-lg step-card" style="border-top: 4px solid var(--vermilion);"><div style="color:var(--ink-2);">PERMISSIONS</div><div class="text-base font-bold mt-0.5">${permissions.length}</div><div style="color:var(--vermilion);">IN ACTIVITY</div></div>
+              <div class="p-3 rounded-lg step-card" style="border-top: 4px solid var(--turmeric);"><div style="color:var(--ink-2);">HEARTBEAT</div><div class="text-base font-bold mt-0.5">6 LIVE</div><div style="color:var(--turmeric);">24/7 ENGINE</div></div>
+            </div>
+
+            <div class="p-4 rounded-lg step-card space-y-2.5" style="border-left: 4px solid var(--turmeric);">
+              <div class="font-mono font-bold flex justify-between">
+                <span>PROACTIVE CO-FOUNDER PROPOSALS (${proposals.length})</span>
+                <span style="color: var(--ink-2);">ZERO-SPAM ZONE</span>
+              </div>
+              ${proposals.length === 0 ? '<div style="color:var(--ink-2);">All proposals handled! Heartbeat reflection runs again at 6:00 PM.</div>' : proposals.map(pr => `
+                <div class="p-3 rounded-md space-y-1.5" style="background: var(--card-2);">
+                  <div class="flex items-center justify-between gap-2">
+                    <strong>${pr.title}</strong>
+                    <span class="font-mono text-[10px] px-1.5 py-0.5 rounded text-white" style="background: var(--indigo);">${pr.badge}</span>
+                  </div>
+                  <div style="color: var(--ink-2);">${pr.reason}</div>
+                  <div class="flex gap-1.5 pt-1 font-mono">
+                    <button onclick="acceptProposal('${pr.id}')" class="px-2.5 py-1 rounded font-bold text-white cursor-pointer" style="background: var(--emerald);">ACCEPT</button>
+                    <button onclick="dismissProposal('${pr.id}')" class="px-2.5 py-1 rounded cursor-pointer" style="background: var(--card); border: 1px solid var(--line);">DISMISS</button>
+                  </div>
+                </div>`).join('')}
+            </div>
+          </div>`;
+      } else if (cur.id === 'web') {
+        st.innerHTML = `
+          <div class="fade-in rounded-xl step-card overflow-hidden flex flex-col" style="border-top: 4px solid var(--emerald); min-height: 400px;">
+            <div class="p-2 flex flex-wrap items-center gap-1.5 font-mono text-[11px]" style="background: var(--card-2); border-bottom: 1.5px solid var(--line);">
+              <span class="px-2.5 py-1 rounded font-bold text-white" style="background: var(--emerald);">Main Tab</span>
+              <span class="px-2.5 py-1 rounded font-bold" style="background: var(--card); border: 1px solid var(--cobalt); color: var(--cobalt);">⚡ sub-1: Competitor Pricing (Live)</span>
+              <span class="ml-auto px-2 py-1 rounded font-bold" style="background: var(--card); border: 1px solid var(--line-strong);">TAKE OVER</span>
+            </div>
+            <div class="p-4 space-y-2.5">
+              <div class="font-mono text-[11px] px-2.5 py-1.5 rounded" style="background: var(--card-2);">https://competitor-bottles.in/collections/insulated-750ml</div>
+              <div class="p-3.5 rounded-lg" style="background: var(--wing-l); border: 1px solid var(--line);">
+                <div class="font-bold">sub-1 isolated background browser context</div>
+                <p class="mt-1" style="color: var(--ink-2);">Subagents never hijack your active Right screen — you clicked <strong>WATCH TAB →</strong> inside the Left Activity View to inspect sub-1 live.</p>
+              </div>
+            </div>
+          </div>`;
+      } else {
+        st.innerHTML = `<div class="fade-in p-4 rounded-lg step-card" style="border-top: 4px solid ${cur.color};"><strong>${cur.full}</strong><p class="mt-1" style="color:var(--ink-2);">Mounted directly onto the Center Spine from the Right Top Shutter.</p></div>`;
+      }
+    }
+
+    // ==================== INTERACTIVE ACTIONS ====================
+    function resolvePerm(id, approved) {
+      const idx = permissions.findIndex(p => p.id === id);
+      if (idx === -1) return;
+      const p = permissions.splice(idx, 1)[0];
+      activityEvents.unshift({
+        id: 'ev-' + Date.now(), topicId: p.topicId,
+        kind: approved ? 'APPROVED & EXECUTED' : 'REJECTED BY FOUNDER',
+        color: approved ? '#137A4B' : '#C92A2A',
+        text: `${p.title} — ${approved ? 'executed cleanly.' : 'cancelled.'}`,
+        time: 'Just now'
+      });
+      renderActivity();
+      renderRight();
+    }
+
+    function steerWorker(id) {
+      const w = workers.find(x => x.id === id);
+      if (!w) return;
+      w.log = 'Steered by founder: "Focus only on 750ml 304-steel SKUs under ₹1,500." Continuing...';
+      w.pct = Math.min(98, w.pct + 12);
+      renderActivity();
+    }
+
+    function togglePauseWorker(id) {
+      const w = workers.find(x => x.id === id);
+      if (!w) return;
+      w.status = w.status === 'paused' ? 'running' : 'paused';
+      renderActivity();
+      renderWorkersRail();
+    }
+
+    function killWorker(id) {
+      const w = workers.find(x => x.id === id);
+      if (!w) return;
+      w.status = 'killed';
+      activityEvents.unshift({ id: 'k-' + Date.now(), topicId: w.topicId, kind: 'WORKER STOPPED', color: '#C92A2A', text: `Stopped ${w.id} (${w.task}).`, time: 'Just now' });
+      renderActivity();
+      renderWorkersRail();
+    }
+
+    function discussInChat(text) {
+      switchLeftView('chat');
+      chatMessages.push({ topicId: selectedTopicId || 't1', from: 'user', text });
+      chatMessages.push({ topicId: selectedTopicId || 't1', from: 'ai', text: `Pulled that exact event context into Chat. Here is my recommendation before we act on it...` });
+      renderChat();
+    }
+
+    function submitChat(e) {
+      e.preventDefault();
+      const inp = document.getElementById('chat-input');
+      const v = inp.value.trim();
+      if (!v) return;
+      inp.value = '';
+      chatMessages.push({ topicId: selectedTopicId || 't1', from: 'user', text: v });
+      chatMessages.push({ topicId: selectedTopicId || 't1', from: 'ai', chip: '✓ Logged to Infinite Timeline · Check Activity →', text: `Got it — handling via <strong>${activeRunner}</strong> while keeping our chat clean.` });
+      renderChat();
+    }
+
+    function queueBackgroundJob(e) {
+      e.preventDefault();
+      const inp = document.getElementById('queue-input');
+      const v = inp.value.trim();
+      if (!v) return;
+      inp.value = '';
+      const id = 'sub-' + (workers.length + 1);
+      workers.unshift({ id, topicId: selectedTopicId || 't1', task: v, runner: 'pi / OpenRouter Flash', pct: 18, status: 'running', browserTab: null, log: 'Queued directly from Activity View — executing silently without opening Chat...' });
+      renderActivity();
+      renderWorkersRail();
+    }
+
+    function acceptProposal(id) {
+      const idx = proposals.findIndex(p => p.id === id);
+      if (idx === -1) return;
+      const pr = proposals.splice(idx, 1)[0];
+      activityEvents.unshift({ id: 'a-' + Date.now(), topicId: 't4', kind: 'PROPOSAL ACTIVATED', color: '#137A4B', text: `Activated: ${pr.title}`, time: 'Just now' });
+      renderRight();
+      renderActivity();
+    }
+
+    function dismissProposal(id) {
+      const idx = proposals.findIndex(p => p.id === id);
+      if (idx > -1) proposals.splice(idx, 1);
+      renderRight();
+    }
+
+    function deleteMemory(id) {
+      const idx = memories.findIndex(m => m.id === id);
+      if (idx > -1) memories.splice(idx, 1);
+      renderMemories();
+    }
+
+    function mountRight(id, code, full, color) {
+      if (!rightSpaces.some(x => x.id === id)) rightSpaces.push({ id, code, name: code, full, color });
+      activeRight = id;
+      closeShutter('right');
+      renderRight();
+    }
+
+    // Init
+    switchLeftView('activity');
+    renderTopics();
+    renderWorkersRail();
+    renderChat();
+    renderActivity();
+    renderMemories();
+    renderRight();
+  </script>
+</body>
+</html>

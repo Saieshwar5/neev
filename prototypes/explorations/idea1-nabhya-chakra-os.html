@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Idea 1 — Nabhya (Mandala / Chakra Radial AI OS)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; }
+    .nabhya-root {
+      background:
+        radial-gradient(circle at 50% 88%, rgba(223, 107, 22, 0.16), transparent 46%),
+        radial-gradient(circle at 15% 20%, rgba(15, 110, 110, 0.12), transparent 40%),
+        #FAF3E5;
+      color: #23170E;
+    }
+    .jali-mesh {
+      background-image: radial-gradient(circle at 8px 8px, rgba(200, 146, 54, 0.22) 1.2px, transparent 1.3px);
+      background-size: 18px 18px;
+    }
+    .craft-card {
+      background: rgba(255, 253, 248, 0.94);
+      border: 1.5px solid rgba(200, 146, 54, 0.42);
+      box-shadow: 0 10px 30px rgba(35, 23, 14, 0.08);
+    }
+
+    /* Floating Contextual Petal Chat */
+    .petal-drawer {
+      position: fixed;
+      bottom: 122px;
+      left: 50%;
+      transform: translateX(-50%) translateY(24px) scale(0.95);
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      z-index: 40;
+      width: min(560px, calc(100vw - 24px));
+    }
+    .petal-drawer.open {
+      transform: translateX(-50%) translateY(0) scale(1);
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    /* Concentric Mandala Chakra Hub (Anchored Bottom-Center, Zero Sidebars!) */
+    .chakra-dock {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 50;
+    }
+    .orbit-ring {
+      background: linear-gradient(180deg, #162044 0%, #0E1530 100%);
+      border: 2px solid #D9A142;
+      box-shadow: 0 14px 40px rgba(14, 21, 48, 0.45), inset 0 1px 0 rgba(255, 226, 160, 0.25);
+    }
+    .petal-btn { transition: transform 0.16s ease, box-shadow 0.16s ease; }
+    .petal-btn:hover { transform: translateY(-2px) scale(1.04); }
+
+    .spin-slow { animation: spinSlow 24s linear infinite; }
+    @keyframes spinSlow { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+    .fade-bloom { animation: fadeBloom 0.24s ease-out; }
+    @keyframes fadeBloom { from { opacity: 0; transform: scale(0.985) translateY(6px); } to { opacity: 1; transform: scale(1) translateY(0); } }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-thumb { background: rgba(200, 146, 54, 0.4); border-radius: 99px; }
+  </style>
+</head>
+<body>
+  <div class="nabhya-root jali-mesh h-screen w-screen relative overflow-hidden flex flex-col">
+
+    <!-- FULL-SCREEN UNINTERRUPTED CANVAS (ZERO SIDEBARS, ZERO HEADERS!) -->
+    <main id="canvas-stage" class="flex-1 overflow-y-auto px-4 sm:px-8 pt-6 pb-36 max-w-6xl w-full mx-auto">
+      <!-- Rendered dynamically by selected Outer Ring World -->
+    </main>
+
+    <!-- FLOATING AI PETAL CHAT (Blooms right above the Chakra Hub when invoked, folds away cleanly!) -->
+    <div id="petal-chat" class="petal-drawer rounded-3xl overflow-hidden" style="background: #FCF7EE; border: 2px solid #C89236; box-shadow: 0 24px 60px rgba(20, 15, 35, 0.32);">
+      <div class="px-4 py-2.5 flex items-center justify-between" style="background: #162044; color: #FAF3E5; border-bottom: 1.5px solid #D9A142;">
+        <div class="flex items-center gap-2.5">
+          <div id="petal-glyph" class="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white" style="background:#DF6B16;">सु</div>
+          <div>
+            <div id="petal-agent-name" class="text-xs font-bold">Sutradhar · Blooming over Courtyard</div>
+            <div class="text-xs text-[#D5C7AE]">Zero-sidebar contextual AI petal</div>
+          </div>
+        </div>
+        <button onclick="togglePetal(false)" class="text-xs px-2.5 py-1 rounded-full cursor-pointer" style="background: rgba(217,161,66,0.2); color: #F5C362;">Fold into Chakra ▾</button>
+      </div>
+
+      <div id="petal-msgs" class="p-4 space-y-2.5 max-h-60 overflow-y-auto text-xs"></div>
+
+      <div class="p-3 space-y-2" style="background: #F4E9D4; border-top: 1px dashed rgba(200,146,54,0.45);">
+        <div class="flex flex-wrap gap-1.5">
+          <button onclick="petalSend('Transform Surface into Royal Peacock Gold')" class="text-xs px-2.5 py-1 rounded-full bg-white cursor-pointer" style="border: 1px solid rgba(200,146,54,0.5);">✦ Style Surface: Peacock</button>
+          <button onclick="petalSend('Summarize today’s urgent business actions')" class="text-xs px-2.5 py-1 rounded-full bg-white cursor-pointer" style="border: 1px solid rgba(200,146,54,0.5);">✦ Morning Synthesis</button>
+          <button onclick="petalSend('Launch WhatsApp VIP campaign draft')" class="text-xs px-2.5 py-1 rounded-full bg-white cursor-pointer" style="border: 1px solid rgba(200,146,54,0.5);">✦ Draft VIP Message</button>
+        </div>
+        <form onsubmit="petalSubmit(event)" class="flex gap-2">
+          <input id="petal-input" type="text" placeholder="Whisper to the Chakra Agent — modifies the canvas behind me..." class="flex-1 text-xs px-3 py-2 rounded-xl bg-white focus:outline-none" style="border: 1.5px solid rgba(200,146,54,0.5);" />
+          <button type="submit" class="px-4 py-2 rounded-xl text-xs font-bold text-white cursor-pointer" style="background:#DF6B16;">Bloom ↗</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- ==================== THE MANDALA / CHAKRA ORBITAL DOCK ==================== -->
+    <div class="chakra-dock flex flex-col items-center gap-2">
+      <!-- Outer Orbital Strip (Living Worlds) + Inner Bindu (AI Agents) unified into ONE radial bar -->
+      <div class="orbit-ring rounded-full px-3 sm:px-4 py-2 flex items-center gap-2 sm:gap-3">
+        <!-- Left Arc: AI Minds (Inner Ring) -->
+        <div class="flex items-center gap-1.5 pr-2 sm:pr-3" style="border-right: 1px dashed rgba(217,161,66,0.45);">
+          <span class="hidden md:inline text-xs font-semibold uppercase tracking-wider text-[#D9A142] mr-1">Minds</span>
+          <div id="chakra-agents" class="flex items-center gap-1.5"></div>
+        </div>
+
+        <!-- Center Bindu: Glowing Lotus Trigger (Opens/Folds Contextual AI Petal!) -->
+        <button id="bindu-btn" onclick="togglePetal()" title="Tap Center Lotus to Bloom / Fold AI Agent" class="relative w-12 h-12 rounded-full flex items-center justify-center cursor-pointer shrink-0 petal-btn" style="background: radial-gradient(circle, #F5BA4B 0%, #DF6B16 70%); border: 2px solid #FAF3E5; box-shadow: 0 0 22px rgba(245, 186, 75, 0.55);">
+          <svg class="w-7 h-7 spin-slow" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L14.5 8.5L21 11L14.5 13.5L12 20L9.5 13.5L3 11L9.5 8.5L12 2Z" stroke="#FFFBF0" stroke-width="1.5" fill="rgba(255,255,255,0.25)"/>
+          </svg>
+        </button>
+
+        <!-- Right Arc: Living Worlds (Outer Ring) -->
+        <div class="flex items-center gap-1.5 pl-2 sm:pl-3" style="border-left: 1px dashed rgba(217,161,66,0.45);">
+          <div id="chakra-worlds" class="flex items-center gap-1.5"></div>
+          <span class="hidden md:inline text-xs font-semibold uppercase tracking-wider text-[#34C6B8] ml-1">Worlds</span>
+        </div>
+      </div>
+      <div class="text-xs px-3 py-0.5 rounded-full font-medium" style="background: rgba(22,32,68,0.85); color: #F5C362; border: 1px solid rgba(217,161,66,0.4);">
+        Idea 1: Zero Sidebars · Tap the center Lotus to bloom AI over any World
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    let petalOpen = true;
+    let activeAgent = 'sutradhar';
+    let activeWorld = 'courtyard';
+    let surfaceTone = { color: '#DF6B16', name: 'Kesari Saffron' };
+
+    const agents = [
+      { id: 'sutradhar', name: 'Sutradhar', glyph: 'सु', color: '#DF6B16', msgs: [
+        { from: 'ai', text: '<strong>Idea 1 — Nabhya (Radial Chakra OS):</strong> Notice there are <em>zero sidebars and zero headers</em>! Your whole screen is a calm breathing canvas. Whenever you need AI, tap the glowing <strong>Center Lotus</strong> and I bloom right over whatever you are looking at.' }
+      ]},
+      { id: 'shilpi', name: 'Shilpi', glyph: 'शि', color: '#C04368', msgs: [
+        { from: 'ai', text: 'I am <strong>Shilpi</strong>. Switch to the <strong>Surface</strong> world on the right arc and ask me to restyle your design live!' }
+      ]},
+      { id: 'ganit', name: 'Ganit', glyph: 'ग', color: '#1E6E46', msgs: [
+        { from: 'ai', text: 'I am <strong>Ganit</strong>. Revenue is up +24% this month across 14 artisan hubs. Fold me back into the Chakra whenever you want pure focus!' }
+      ]}
+    ];
+
+    const worlds = [
+      { id: 'courtyard', name: 'Home', glyph: '◈', color: '#E8A125' },
+      { id: 'apps', name: 'Apps', glyph: '❖', color: '#0F6E6E' },
+      { id: 'surface', name: 'Surface', glyph: '✦', color: '#C04368' }
+    ];
+
+    function togglePetal(force) {
+      petalOpen = typeof force === 'boolean' ? force : !petalOpen;
+      document.getElementById('petal-chat').classList.toggle('open', petalOpen);
+    }
+
+    function renderChakra() {
+      const agBox = document.getElementById('chakra-agents');
+      agBox.innerHTML = '';
+      agents.forEach(a => {
+        const on = a.id === activeAgent;
+        const b = document.createElement('button');
+        b.className = 'petal-btn w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold text-white cursor-pointer';
+        b.style.background = a.color;
+        b.style.boxShadow = on ? '0 0 0 2.5px #FAF3E5, 0 0 12px ' + a.color : 'none';
+        b.title = a.name;
+        b.textContent = a.glyph;
+        b.onclick = () => { activeAgent = a.id; togglePetal(true); renderAll(); };
+        agBox.appendChild(b);
+      });
+
+      const wBox = document.getElementById('chakra-worlds');
+      wBox.innerHTML = '';
+      worlds.forEach(w => {
+        const on = w.id === activeWorld;
+        const b = document.createElement('button');
+        b.className = 'petal-btn px-2.5 h-9 rounded-full flex items-center gap-1.5 text-xs font-semibold cursor-pointer';
+        b.style.background = on ? w.color : 'rgba(255,255,255,0.08)';
+        b.style.color = '#FAF3E5';
+        b.style.border = on ? '1.5px solid #FAF3E5' : '1px solid rgba(217,161,66,0.35)';
+        b.innerHTML = `<span>${w.glyph}</span><span class="hidden sm:inline">${w.name}</span>`;
+        b.onclick = () => { activeWorld = w.id; renderAll(); };
+        wBox.appendChild(b);
+      });
+    }
+
+    function renderCanvas() {
+      const st = document.getElementById('canvas-stage');
+      if (activeWorld === 'courtyard') {
+        st.innerHTML = `
+          <div class="fade-bloom space-y-5">
+            <div class="text-center space-y-1">
+              <div class="text-xs font-bold uppercase tracking-[0.2em]" style="color:#DF6B16;">Nabhya · Full-Screen Living Courtyard</div>
+              <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">100% Canvas, Zero Sidebars</h1>
+              <p class="text-xs max-w-xl mx-auto" style="color:#6A5644;">Every pixel of your screen belongs to your living work. AI orbits quietly in the Chakra Dock below and blooms on demand.</p>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div class="p-5 rounded-3xl craft-card space-y-2" style="border-top: 4px solid #1E6E46;">
+                <div class="text-xs font-bold uppercase" style="color:#1E6E46;">Revenue Pulse</div>
+                <div class="text-2xl font-bold">₹24.8L</div>
+                <div class="text-xs" style="color:#6A5644;">+24% MoM across 14 craft hubs</div>
+                <button onclick="openWithContext('Break down our ₹24.8L revenue by artisan hub')" class="text-xs px-3 py-1 rounded-full font-semibold cursor-pointer" style="background:#F4E9D4; color:#DF6B16;">✦ Bloom AI Here</button>
+              </div>
+              <div class="p-5 rounded-3xl craft-card space-y-2" style="border-top: 4px solid #B92B32;">
+                <div class="text-xs font-bold uppercase" style="color:#B92B32;">Pending Blessings</div>
+                <div class="text-2xl font-bold">2 Approvals</div>
+                <div class="text-xs" style="color:#6A5644;">Jaipur Brass PO &amp; Diwali VIP Broadcast</div>
+                <button onclick="openWithContext('Help me review both pending approvals right now')" class="text-xs px-3 py-1 rounded-full font-semibold cursor-pointer" style="background:#F4E9D4; color:#B92B32;">✦ Review with AI</button>
+              </div>
+              <div class="p-5 rounded-3xl craft-card space-y-2" style="border-top: 4px solid #0F6E6E;">
+                <div class="text-xs font-bold uppercase" style="color:#0F6E6E;">Live Channels</div>
+                <div class="text-2xl font-bold">5 Warm Leads</div>
+                <div class="text-xs" style="color:#6A5644;">WhatsApp Business &amp; Gmail synchronized</div>
+                <button onclick="activeWorld='apps'; renderAll();" class="text-xs px-3 py-1 rounded-full font-semibold cursor-pointer" style="background:#F4E9D4; color:#0F6E6E;">Open Apps →</button>
+              </div>
+            </div>
+          </div>`;
+      } else if (activeWorld === 'apps') {
+        st.innerHTML = `
+          <div class="fade-bloom space-y-5">
+            <div class="text-center">
+              <div class="text-xs font-bold uppercase tracking-[0.2em]" style="color:#0F6E6E;">Outer Ring · Connected Apps</div>
+              <h2 class="text-xl font-bold mt-1">Full-Viewport Modular Apps</h2>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
+              ${wTile('WhatsApp Business', '5 VIP buyers waiting', '#1E6E46', 'Draft replies for my 5 WhatsApp VIP buyers')}
+              ${wTile('UPI & Razorpay', '₹24.8L settled cleanly', '#DF6B16', 'Check overdue invoices and prepare polite reminders')}
+              ${wTile('Storefront Studio', 'Jaipur Indigo Drop live', '#C04368', 'Transform Surface into Royal Peacock Gold')}
+              ${wTile('Gmail Proposals', 'Meera Textiles opened 4x', '#B92B32', 'Write a warm follow-up note to Meera Textiles')}
+              ${wTile('Calendar & Calls', '4:00 PM Weaver Sync', '#0F6E6E', 'Prepare 3 talking points for my 4pm Weaver call')}
+              ${wTile('Add MCP App', 'Tally, Notion, Zoho, Slack', '#293A80', 'Recommend which MCP app I should plug in next')}
+            </div>
+          </div>`;
+      } else {
+        st.innerHTML = `
+          <div class="fade-bloom max-w-3xl mx-auto space-y-4">
+            <div class="text-center">
+              <div class="text-xs font-bold uppercase tracking-[0.2em]" style="color:${surfaceTone.color};">Live Surface Studio · ${surfaceTone.name}</div>
+              <h2 class="text-xl font-bold mt-1">Unobstructed Full-Screen Design Canvas</h2>
+            </div>
+            <div class="p-6 rounded-3xl craft-card space-y-4" style="border-top: 6px solid ${surfaceTone.color};">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-bold uppercase tracking-widest px-3 py-1 rounded-full text-white" style="background:${surfaceTone.color};">Festive Artisan Drop</span>
+                <button onclick="openWithContext('Transform Surface into Royal Peacock Gold')" class="text-xs px-3 py-1 rounded-full font-semibold cursor-pointer" style="background:#F4E9D4; color:${surfaceTone.color};">✦ Bloom AI to Edit</button>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+                <div class="h-44 rounded-2xl flex flex-col items-center justify-center text-white font-bold" style="background: linear-gradient(135deg, ${surfaceTone.color}, #162044);">
+                  <span class="text-3xl mb-2">❖</span>
+                  <span class="text-sm">Jaipur Indigo Handloom</span>
+                </div>
+                <div class="space-y-2">
+                  <h3 class="text-lg font-bold">Hand-Carved Teak Block Dupatta</h3>
+                  <p class="text-xs leading-relaxed" style="color:#6A5644;">Full-bleed canvas lets you design without any sidebar squeezing your layout. Fold the Chakra Petal whenever you want zero distractions.</p>
+                  <div class="text-xl font-bold pt-1" style="color:${surfaceTone.color};">₹3,450</div>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      }
+    }
+
+    function wTile(name, sub, col, prompt) {
+      return `
+        <div class="p-4 rounded-2xl craft-card space-y-2.5" style="border-top: 4px solid ${col};">
+          <div class="text-sm font-bold">${name}</div>
+          <div style="color:#6A5644;">${sub}</div>
+          <button onclick="openWithContext('${prompt.replace(/'/g, "\\'")}')" class="px-3 py-1 rounded-full font-semibold cursor-pointer" style="background:#F4E9D4; color:${col};">✦ Bloom AI on this</button>
+        </div>`;
+    }
+
+    function renderPetal() {
+      const a = agents.find(x => x.id === activeAgent) || agents[0];
+      document.getElementById('petal-glyph').textContent = a.glyph;
+      document.getElementById('petal-glyph').style.background = a.color;
+      document.getElementById('petal-agent-name').textContent = `${a.name} · Orbiting over ${activeWorld.toUpperCase()}`;
+      const box = document.getElementById('petal-msgs');
+      box.innerHTML = '';
+      a.msgs.forEach(m => {
+        const d = document.createElement('div');
+        d.className = 'flex ' + (m.from === 'user' ? 'justify-end' : 'justify-start');
+        d.innerHTML = m.from === 'user'
+          ? `<div class="max-w-[85%] rounded-2xl px-3.5 py-2 text-white" style="background:${a.color};">${m.text}</div>`
+          : `<div class="max-w-[92%] rounded-2xl px-3.5 py-2.5 bg-white" style="border: 1px solid rgba(200,146,54,0.4);">${m.text}</div>`;
+        box.appendChild(d);
+      });
+      box.scrollTop = box.scrollHeight;
+      document.getElementById('petal-chat').classList.toggle('open', petalOpen);
+    }
+
+    function openWithContext(text) {
+      togglePetal(true);
+      petalSend(text);
+    }
+
+    function petalSend(text) {
+      const a = agents.find(x => x.id === activeAgent) || agents[0];
+      a.msgs.push({ from: 'user', text });
+      const low = text.toLowerCase();
+      let reply = 'Done! Notice how you can fold me back into the Chakra Lotus anytime to view the full canvas cleanly.';
+      if (low.includes('peacock')) {
+        surfaceTone = { color: '#0F6E6E', name: 'Royal Peacock Teal' };
+        activeWorld = 'surface';
+        reply = 'Switched the Surface world behind me to <strong>Royal Peacock Teal</strong>! Click <em>Fold into Chakra ▾</em> to admire the full-bleed view.';
+      } else if (low.includes('vip')) {
+        reply = 'Drafted a warm Diwali VIP preview message for your 5 WhatsApp buyers. Ready to dispatch!';
+      }
+      a.msgs.push({ from: 'ai', text: reply });
+      renderAll();
+    }
+
+    function petalSubmit(e) {
+      e.preventDefault();
+      const inp = document.getElementById('petal-input');
+      const v = inp.value.trim();
+      if (!v) return;
+      inp.value = '';
+      petalSend(v);
+    }
+
+    function renderAll() {
+      renderChakra();
+      renderCanvas();
+      renderPetal();
+    }
+
+    renderAll();
+  </script>
+</body>
+</html>

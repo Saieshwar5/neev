@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Right-Side App Platform + Maximize to Floating Agent Prototype</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .mat-limestone {
+      --ground: #EFECE4;
+      --wing-l: #F7F4ED;
+      --wing-r: #ECE8DF;
+      --card: #FDFCF9;
+      --card-2: #E6E1D6;
+      --ink: #151412;
+      --ink-2: #5C574E;
+      --line: #CFC9BC;
+      --line-strong: #151412;
+      --rail-l: #16181E;
+      --rail-r: #1C221F;
+      --rail-fg: #F5F2EB;
+      --terracotta: #D94E28;
+      --cobalt: #1E4DD8;
+      --emerald: #137A4B;
+      --turmeric: #E59A0B;
+      --vermilion: #C92A2A;
+      --indigo: #4638B5;
+      --shutter: #F7F4ED;
+      --shadow: 3px 3px 0 rgba(21, 20, 18, 0.14);
+    }
+
+    .mat-basalt {
+      --ground: #101215;
+      --wing-l: #15181D;
+      --wing-r: #111317;
+      --card: #1C2027;
+      --card-2: #252A33;
+      --ink: #F3EFE6;
+      --ink-2: #A29D93;
+      --line: #303540;
+      --line-strong: #586070;
+      --rail-l: #0A0B0E;
+      --rail-r: #0D1210;
+      --rail-fg: #F3EFE6;
+      --terracotta: #F0623A;
+      --cobalt: #4E7EFF;
+      --emerald: #26A86C;
+      --turmeric: #F4B41A;
+      --vermilion: #EF4747;
+      --indigo: #8172FF;
+      --shutter: #1A1E25;
+      --shadow: 3px 3px 0 rgba(0, 0, 0, 0.45);
+    }
+
+    html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+
+    .step-card {
+      background: var(--card);
+      border: 1.5px solid var(--line);
+      box-shadow: var(--shadow);
+    }
+
+    .draft-grid {
+      background-image:
+        linear-gradient(to right, rgba(128,122,110,0.08) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(128,122,110,0.08) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    /* Shutters */
+    .shutter-tray {
+      position: absolute; top: 0; left: 0; right: 0; z-index: 40;
+      transform: translateY(-102%);
+      transition: transform 0.28s cubic-bezier(0.2, 0.9, 0.25, 1);
+      background: var(--shutter);
+      border-bottom: 2px solid var(--line-strong);
+      box-shadow: 0 22px 48px rgba(0,0,0,0.26);
+    }
+    .shutter-tray.open { transform: translateY(0); }
+
+    .shutter-tab {
+      position: absolute; top: 0; left: 50%; transform: translateX(-50%); z-index: 30;
+      background: var(--card);
+      border: 1.5px solid var(--line-strong); border-top: none;
+      border-radius: 0 0 10px 10px;
+      box-shadow: 0 3px 0 rgba(21, 20, 18, 0.14);
+      transition: padding-top 0.14s ease;
+    }
+    .shutter-tab:hover { padding-top: 5px; }
+
+    .grip { display: inline-grid; grid-template-columns: repeat(3, 3px); gap: 2px; }
+    .grip span { width: 3px; height: 3px; border-radius: 50%; background: var(--ink-2); opacity: 0.7; }
+
+    .scrim {
+      position: absolute; inset: 0; z-index: 25;
+      background: rgba(10,11,14,0.24);
+      opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+    }
+    .scrim.open { opacity: 1; pointer-events: auto; }
+
+    /* Maximize Collapse Animation for Left Side */
+    .left-collapsed {
+      width: 0 !important;
+      min-width: 0 !important;
+      padding: 0 !important;
+      border: none !important;
+      overflow: hidden !important;
+      opacity: 0;
+    }
+
+    /* Floating Agent System (Appears ONLY when Right is Maximized!) */
+    .floating-pill {
+      position: fixed; bottom: 18px; right: 20px; z-index: 60;
+      background: #16181E; color: #F5F2EB;
+      border: 2px solid #D94E28;
+      box-shadow: 4px 4px 0 rgba(21,20,18,0.28), 0 12px 32px rgba(0,0,0,0.3);
+      transition: transform 0.2s ease, opacity 0.2s ease;
+    }
+    .floating-pill:hover { transform: translateY(-2px); }
+
+    .floating-popover {
+      position: fixed; bottom: 72px; right: 20px; z-index: 60;
+      width: min(370px, calc(100vw - 32px));
+      background: var(--wing-l);
+      border: 2px solid var(--line-strong);
+      border-radius: 14px;
+      box-shadow: 5px 5px 0 rgba(21,20,18,0.22), 0 24px 60px rgba(0,0,0,0.32);
+      transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.25, 1), opacity 0.2s ease;
+    }
+    .floating-popover.hidden-pop {
+      transform: translateY(16px) scale(0.96);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .pulse-dot { animation: pulseDot 1.3s infinite; }
+    @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+    .fade-in { animation: fadeIn 0.16s ease-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <div id="os-root" class="mat-limestone h-screen w-screen flex overflow-hidden" style="background: var(--ground); color: var(--ink);">
+
+    <!-- 1. SLIM FAR-LEFT TOPIC SIDEBAR (Collapses completely on Maximize Right!) -->
+    <aside id="left-sidebar" class="w-[144px] shrink-0 h-full flex flex-col justify-between py-2.5 px-2 select-none transition-all duration-300" style="background: var(--rail-l); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="space-y-2">
+        <div class="px-2 py-1.5 rounded-md text-xs opacity-70" style="background: rgba(255,255,255,0.08);">⌕ Search ⌘K</div>
+        <div class="px-1 font-mono text-[10px] tracking-widest opacity-50">AUTO TOPICS</div>
+        <div class="space-y-1 text-xs">
+          <div class="px-2 py-1.5 rounded flex items-center gap-2" style="background: rgba(255,255,255,0.12);"><span class="w-2 h-2 rounded-xs" style="background:#D94E28;"></span><span class="truncate">Custom Mail App</span></div>
+          <div class="px-2 py-1.5 rounded flex items-center gap-2 opacity-80"><span class="w-2 h-2 rounded-xs" style="background:#137A4B;"></span><span class="truncate">Rajkot Sourcing</span></div>
+          <div class="px-2 py-1.5 rounded flex items-center gap-2 opacity-80"><span class="w-2 h-2 rounded-xs" style="background:#1E4DD8;"></span><span class="truncate">Bottle CAD v4</span></div>
+        </div>
+      </div>
+      <div class="p-2 rounded-md font-mono text-[10px] flex items-center gap-1.5" style="background: rgba(244,180,26,0.14); border: 1px solid rgba(244,180,26,0.35); color:#F4B41A;">
+        <span class="w-2 h-2 rounded-full pulse-dot" style="background:#F4B41A;"></span>
+        <span>1 worker live</span>
+      </div>
+    </aside>
+
+    <!-- 2. LEFT AGENT WING (Collapses into Floating Agent System when Right is Maximized!) -->
+    <section id="left-wing" class="relative h-full flex flex-col min-w-0 transition-all duration-300" style="width: 34%; background: var(--wing-l); border-right: 2px solid var(--line-strong);">
+      <button onclick="toggleShutter('left')" class="shutter-tab px-3 py-1.5 flex items-center gap-2 text-xs font-mono font-bold cursor-pointer" style="color: var(--ink);">
+        <span class="grip"><span></span><span></span><span></span></span>
+        <span class="w-4 h-4 rounded-xs flex items-center justify-center text-[10px] font-bold text-white" style="background: var(--terracotta);">V</span>
+        <span>VIKRAM ▾</span>
+      </button>
+      <div id="scrim-left" class="scrim" onclick="closeShutter('left')"></div>
+      <div id="shutter-left" class="shutter-tray p-4 space-y-2.5 text-xs font-mono">
+        <div class="flex justify-between items-center"><strong>VIKRAM // IDENTITY &amp; ENGINE</strong><button onclick="closeShutter('left')" class="px-2 py-0.5 rounded cursor-pointer" style="background:var(--ink);color:var(--card);">CLOSE ▴</button></div>
+        <div class="p-2 rounded" style="background:var(--card);border:1px solid var(--line);">Runner: <strong>claude CLI</strong> · Subagents: <strong>pi / OpenRouter Flash</strong></div>
+      </div>
+
+      <!-- Compact Chat / Activity Pill -->
+      <div class="pt-9 pb-2 px-3 flex items-center justify-between">
+        <div class="inline-flex p-0.5 rounded-md font-mono text-[11px] font-bold" style="background: var(--card-2); border: 1.5px solid var(--line-strong);">
+          <button id="l-btn-chat" onclick="setAgentTab('chat')" class="px-2.5 py-1 rounded cursor-pointer">CHAT</button>
+          <button id="l-btn-act" onclick="setAgentTab('act')" class="px-2.5 py-1 rounded cursor-pointer flex items-center gap-1">ACT <span id="l-perm-dot" class="px-1 rounded text-[10px] text-white" style="background:var(--vermilion);">1</span></button>
+        </div>
+        <button onclick="toggleMaximize()" class="font-mono text-[11px] px-2 py-1 rounded font-bold cursor-pointer" style="background: var(--card); border: 1px solid var(--line-strong);" title="Maximize Right App & float agent (Alt+M)">⤢ MAX RIGHT</button>
+      </div>
+
+      <div id="docked-agent-body" class="flex-1 overflow-y-auto px-3 py-2 space-y-2.5 text-xs"></div>
+
+      <div class="p-2.5" style="border-top: 1.5px solid var(--line);">
+        <form onsubmit="sendAgentMsg(event, 'docked-input')" class="flex gap-1.5 p-1 rounded-lg step-card">
+          <input id="docked-input" type="text" placeholder="Tell Vikram to edit Mail, browse, or build an app..." class="flex-1 min-w-0 bg-transparent px-2 py-1 text-xs focus:outline-none" style="color: var(--ink);" />
+          <button type="submit" class="px-3 py-1 rounded font-mono text-xs font-bold text-white cursor-pointer" style="background: var(--terracotta);">↗</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- 3. CENTER SPINE: RIGHT SIDE'S APP LAUNCHER RAIL (Always accessible even when Maximized!) -->
+    <aside class="w-[64px] shrink-0 h-full flex flex-col items-center justify-between py-2.5 px-1.5 select-none" style="background: var(--rail-r); color: var(--rail-fg); border-right: 1.5px solid var(--line-strong);">
+      <div class="w-full flex flex-col items-center gap-2">
+        <span class="font-mono text-[10px] font-bold opacity-50">APPS</span>
+        <div id="app-spine" class="w-full flex flex-col items-center gap-2"></div>
+      </div>
+      <button onclick="toggleShutter('right')" title="Build Custom App or Mount Software" class="w-11 py-1.5 rounded-md font-mono text-xs font-bold cursor-pointer" style="border: 1.5px dashed rgba(244,180,26,0.55); color: #F4B41A;">+ APP</button>
+    </aside>
+
+    <!-- 4. RIGHT WING: FULL CUSTOMIZABLE APP PLATFORM (Mail / Browser / CAD / Home / Custom Built) -->
+    <section id="right-wing" class="relative flex-1 h-full flex flex-col min-w-0 draft-grid" style="background-color: var(--wing-r);">
+
+      <!-- RIGHT TOP SHUTTER HANDLE + INLINE MAXIMIZE/RESTORE BUTTON -->
+      <div class="shutter-tab px-3 py-1.5 flex items-center gap-2.5 text-xs font-mono font-bold" style="color: var(--ink);">
+        <button onclick="toggleShutter('right')" class="flex items-center gap-2 cursor-pointer">
+          <span class="grip"><span></span><span></span><span></span></span>
+          <span id="r-swatch" class="w-2.5 h-2.5 rounded-xs" style="background: var(--terracotta);"></span>
+          <span id="r-title">MAIL // CUSTOM APP</span>
+          <span style="color: var(--ink-2);">▾</span>
+        </button>
+        <span style="color: var(--line);">|</span>
+        <button id="btn-max-toggle" onclick="toggleMaximize()" class="px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer text-white" style="background: var(--terracotta);" title="Shortcut: Alt+M">
+          ⤢ MAXIMIZE
+        </button>
+      </div>
+
+      <div id="scrim-right" class="scrim" onclick="closeShutter('right')"></div>
+
+      <!-- RIGHT TOP SHUTTER: BUILD CUSTOM APPS, MATERIAL & RUNTIME CONTROLS -->
+      <div id="shutter-right" class="shutter-tray p-4 space-y-3 text-xs font-mono">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2" style="border-bottom: 1.5px solid var(--line);">
+          <div>
+            <div class="font-bold text-sm">RIGHT SHUTTER // APP PLATFORM &amp; MATERIAL</div>
+            <div class="font-sans" style="color: var(--ink-2);">Mount built-in software, pin web URLs, or ask Vikram to compile &amp; mount brand-new interactive custom apps</div>
+          </div>
+          <div class="flex gap-1.5">
+            <button onclick="setMaterial('mat-limestone')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:#EFECE4;color:#151412;border:1.5px solid #151412;">LIMESTONE</button>
+            <button onclick="setMaterial('mat-basalt')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:#15181D;color:#F3EFE6;border:1.5px solid #586070;">BASALT</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="p-2.5 rounded-md space-y-1.5" style="background: var(--card); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">AI-BUILD &amp; MOUNT NEW CUSTOM APP</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button onclick="buildCustomApp('ledger', 'INV', 'LEDGER', 'INVOICES // CUSTOM APP', '#137A4B')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">+ BUILD INVOICE APP</button>
+              <button onclick="buildCustomApp('crm', 'CRM', 'CRM', 'LEADS CRM // CUSTOM APP', '#4638B5')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">+ BUILD CRM APP</button>
+            </div>
+          </div>
+          <div class="p-2.5 rounded-md space-y-1.5" style="background: var(--card); border: 1px solid var(--line);">
+            <div style="color: var(--ink-2);">APP SANDBOX VERSIONING (SAFE ROLLBACK)</div>
+            <div class="flex items-center justify-between">
+              <span style="color: var(--emerald);">● apps/my-mail/ v4 · git synced</span>
+              <button onclick="closeShutter('right')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--ink); color: var(--card);">CLOSE ▴</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- FULL-HEIGHT RIGHT APP VIEWPORT -->
+      <div id="right-viewport" class="flex-1 overflow-hidden px-4 pt-11 pb-4 flex flex-col min-h-0"></div>
+    </section>
+
+  </div>
+
+  <!-- =========================================================================
+       FLOATING AGENT SYSTEM (ONLY VISIBLE WHEN RIGHT APP IS MAXIMIZED!)
+       ========================================================================= -->
+  <div id="floating-popover" class="floating-popover hidden-pop flex flex-col overflow-hidden" style="max-height: 440px;">
+    <div class="px-3 py-2 flex items-center justify-between gap-2 font-mono text-xs" style="background: #16181E; color: #F5F2EB; border-bottom: 1.5px solid var(--terracotta);">
+      <div class="flex items-center gap-2">
+        <span class="w-5 h-5 rounded-xs flex items-center justify-center text-[11px] font-bold text-white" style="background: var(--terracotta);">V</span>
+        <strong>VIKRAM · FLOATING</strong>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <button onclick="setAgentTab(agentTab==='chat'?'act':'chat')" class="px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer" style="background: rgba(255,255,255,0.12);" id="float-mode-btn">ACT • 1</button>
+        <button onclick="toggleMaximize()" class="px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer" style="background: var(--terracotta); color: #fff;" title="Restore Dual-Wing Split">◧ SPLIT</button>
+        <button onclick="toggleFloatingPop(false)" class="px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer" style="background: rgba(255,255,255,0.12);">−</button>
+      </div>
+    </div>
+
+    <div id="floating-agent-body" class="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs"></div>
+
+    <div class="p-2" style="border-top: 1px solid var(--line); background: var(--wing-l);">
+      <div class="flex flex-wrap gap-1 mb-1.5">
+        <button onclick="runQuickAgentCmd('Delete all promotional emails in my Mail app')" class="font-mono text-[10px] px-2 py-0.5 rounded cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">→ Clean promo mails</button>
+        <button onclick="runQuickAgentCmd('Draft a polite reply accepting ₹142/unit to Rajkot Steel')" class="font-mono text-[10px] px-2 py-0.5 rounded cursor-pointer" style="background: var(--card-2); border: 1px solid var(--line);">→ Draft Rajkot reply</button>
+      </div>
+      <form onsubmit="sendAgentMsg(event, 'float-input')" class="flex gap-1.5 p-1 rounded-md step-card">
+        <input id="float-input" type="text" placeholder="Ask Vikram while staying fullscreen..." class="flex-1 min-w-0 bg-transparent px-2 py-1 text-xs focus:outline-none" style="color: var(--ink);" />
+        <button type="submit" class="px-3 py-1 rounded font-mono text-xs font-bold text-white cursor-pointer" style="background: var(--terracotta);">↗</button>
+      </form>
+    </div>
+  </div>
+
+  <button id="floating-pill" onclick="toggleFloatingPop()" class="floating-pill hidden rounded-full px-3.5 py-2 flex items-center gap-2.5 font-mono text-xs font-bold cursor-pointer">
+    <span class="w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold text-white" style="background: var(--terracotta);">V</span>
+    <span>VIKRAM</span>
+    <span id="pill-badge" class="px-1.5 py-0.5 rounded-full text-[10px] text-white" style="background: var(--vermilion);">1</span>
+    <span class="w-2 h-2 rounded-full pulse-dot" style="background: #F4B41A;" title="1 background worker active"></span>
+  </button>
+
+  <script>
+    // ==================== STATE ====================
+    let isMaximized = false;
+    let floatingOpen = false;
+    let agentTab = 'chat';
+    let activeApp = 'mail';
+    let mailFolder = 'inbox';
+    let selectedMailId = 'm1';
+    let mailReplyDraft = '';
+    let browserUrl = 'https://suppliers.indiamart.com/rajkot-304-steel';
+    let cadRot = 0.5;
+    let cadExploded = true;
+    let pendingPerm = true;
+
+    const apps = [
+      { id: 'home', code: 'HM', name: 'HOME', full: 'HOME // COURTYARD', color: '#E59A0B' },
+      { id: 'mail', code: 'ML', name: 'MAIL', full: 'MAIL // CUSTOM AI APP', color: '#D94E28' },
+      { id: 'web', code: 'WB', name: 'WEB', full: 'MINI BROWSER // LIVE', color: '#137A4B' },
+      { id: 'cad', code: '3D', name: 'CAD', full: 'CAD // 3D DESIGN TOOL', color: '#1E4DD8' }
+    ];
+
+    let emails = [
+      { id: 'm1', folder: 'inbox', unread: true, starred: true, promo: false, from: 'Rajkot Precision Steel', email: 'sales@rajkotsteel.in', subject: 'Revised Quote: 750ml 304 SS Bottle — ₹142/unit', time: '10:42 AM', body: 'Hi Founder,\n\nWe reviewed your updated 2.4mm cap thread STEP file. For 500 units MOQ in Matte Terracotta powder coating, we can lock ₹142/unit ex-factory with 14-day delivery.\n\nLet us know if you would like us to ship 3 pre-production samples tomorrow.' },
+      { id: 'm2', folder: 'inbox', unread: true, starred: false, promo: false, from: 'Meera Textiles', email: 'orders@meeratextiles.in', subject: 'Bulk Corporate Gifting Inquiry — 50 pcs', time: '09:18 AM', body: 'Hello! We saw your insulated steel bottle preview and would love a quote for 50 laser-engraved units for our annual team summit next month.' },
+      { id: 'm3', folder: 'inbox', unread: false, starred: false, promo: false, from: 'Stripe Billing', email: 'receipts@stripe.com', subject: 'Payout settled: ₹1,84,200 to HDFC Bank', time: 'Yesterday', body: 'Your weekly payout of ₹1,84,200 has been initiated and settled.' },
+      { id: 'm4', folder: 'inbox', unread: true, starred: false, promo: true, from: 'CloudSaaS Weekly', email: 'promo@cloudsaas.io', subject: '🔥 40% Off Enterprise Analytics — Limited Promo!', time: 'Yesterday', body: 'Promotional newsletter blast — safe to delete.' },
+      { id: 'm5', folder: 'inbox', unread: true, starred: false, promo: true, from: 'AdGrowth Deals', email: 'news@adgrowth.co', subject: '10 Hacks to 10x ROAS This Weekend!', time: '2d ago', body: 'Promotional newsletter blast — safe to delete.' }
+    ];
+
+    const chatLog = [
+      { from: 'ai', text: 'I built your custom <strong>Mail App</strong> right on the Right Side (connected safely through the daemon’s Gmail capability bridge). Try opening, starring, replying, or deleting emails — or hit <strong>⤢ MAXIMIZE</strong> (or <code>Alt+M</code>) to collapse me into a <strong>Floating Agent System</strong>!' }
+    ];
+
+    // ==================== MAXIMIZE RIGHT → FLOATING AGENT ====================
+    function toggleMaximize() {
+      isMaximized = !isMaximized;
+      document.getElementById('left-sidebar').classList.toggle('left-collapsed', isMaximized);
+      document.getElementById('left-wing').classList.toggle('left-collapsed', isMaximized);
+      document.getElementById('btn-max-toggle').textContent = isMaximized ? '◧ RESTORE SPLIT' : '⤢ MAXIMIZE';
+      document.getElementById('floating-pill').classList.toggle('hidden', !isMaximized);
+
+      if (isMaximized) {
+        // Automatically open the floating chat briefly so the user immediately sees the floating system!
+        toggleFloatingPop(true);
+      } else {
+        toggleFloatingPop(false);
+      }
+      setTimeout(() => { if (activeApp === 'cad') drawMiniCAD(); }, 320);
+    }
+
+    function toggleFloatingPop(force) {
+      floatingOpen = typeof force === 'boolean' ? force : !floatingOpen;
+      document.getElementById('floating-popover').classList.toggle('hidden-pop', !floatingOpen);
+      renderAgentBodies();
+    }
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { closeShutter('left'); closeShutter('right'); if (floatingOpen) toggleFloatingPop(false); }
+      if (e.altKey && e.key.toLowerCase() === 'm') { e.preventDefault(); toggleMaximize(); }
+      if (e.altKey && e.code === 'Space' && isMaximized) { e.preventDefault(); toggleFloatingPop(); }
+    });
+
+    function toggleShutter(side) {
+      const t = document.getElementById('shutter-' + side);
+      const s = document.getElementById('scrim-' + side);
+      const open = !t.classList.contains('open');
+      t.classList.toggle('open', open); s.classList.toggle('open', open);
+    }
+    function closeShutter(side) {
+      document.getElementById('shutter-' + side).classList.remove('open');
+      document.getElementById('scrim-' + side).classList.remove('open');
+    }
+    function setMaterial(cls) {
+      const r = document.getElementById('os-root');
+      r.classList.remove('mat-limestone', 'mat-basalt'); r.classList.add(cls);
+      if (activeApp === 'cad') drawMiniCAD();
+    }
+
+    // ==================== AGENT BODY (SHARED BY DOCKED LEFT & FLOATING POPOVER!) ====================
+    function setAgentTab(t) {
+      agentTab = t;
+      renderAgentBodies();
+    }
+
+    function renderAgentBodies() {
+      const bc = document.getElementById('l-btn-chat'), ba = document.getElementById('l-btn-act');
+      bc.style.background = agentTab === 'chat' ? 'var(--ink)' : 'transparent';
+      bc.style.color = agentTab === 'chat' ? 'var(--card)' : 'var(--ink)';
+      ba.style.background = agentTab === 'act' ? 'var(--ink)' : 'transparent';
+      ba.style.color = agentTab === 'act' ? 'var(--card)' : 'var(--ink)';
+
+      document.getElementById('l-perm-dot').classList.toggle('hidden', !pendingPerm);
+      document.getElementById('pill-badge').classList.toggle('hidden', !pendingPerm);
+      document.getElementById('float-mode-btn').textContent = agentTab === 'chat' ? (pendingPerm ? 'ACT • 1' : 'ACT') : 'CHAT';
+
+      let html = '';
+      if (agentTab === 'chat') {
+        html = chatLog.map(m => m.from === 'user'
+          ? `<div class="flex justify-end"><div class="max-w-[88%] px-3 py-2 rounded-lg text-white font-medium" style="background:var(--terracotta);">${m.text}</div></div>`
+          : `<div class="p-3 rounded-lg step-card leading-relaxed" style="border-left: 3.5px solid var(--terracotta);">${m.text}</div>`
+        ).join('');
+      } else {
+        html = pendingPerm
+          ? `<div class="p-3 rounded-lg step-card space-y-2" style="border-left: 4px solid var(--vermilion);">
+              <div class="font-mono text-[10px] font-bold" style="color:var(--vermilion);">● NEEDS PERMISSION · EXTERNAL EMAIL</div>
+              <div><strong>Send accepted quote email to Rajkot Precision Steel?</strong></div>
+              <div class="flex gap-1.5 font-mono">
+                <button onclick="approveMailPerm(true)" class="px-2.5 py-1 rounded font-bold text-white cursor-pointer" style="background:var(--emerald);">✓ APPROVE</button>
+                <button onclick="approveMailPerm(false)" class="px-2.5 py-1 rounded cursor-pointer" style="background:var(--card-2);">REJECT</button>
+              </div>
+            </div>`
+          : `<div class="p-3 rounded-lg step-card font-mono text-[11px]" style="border-left:4px solid var(--emerald); color:var(--emerald);">✓ All permissions cleared! 1 background worker scraping quotes.</div>`;
+      }
+
+      ['docked-agent-body', 'floating-agent-body'].forEach(id => {
+        const el = document.getElementById(id);
+        el.innerHTML = html;
+        el.scrollTop = el.scrollHeight;
+      });
+    }
+
+    function approveMailPerm(ok) {
+      pendingPerm = false;
+      chatLog.push({ from: 'ai', text: ok ? '✓ Approved & dispatched email to Rajkot Precision Steel via Gmail connector!' : 'Rejected email send — draft remains saved.' });
+      renderAgentBodies();
+    }
+
+    function runQuickAgentCmd(text) {
+      agentTab = 'chat';
+      chatLog.push({ from: 'user', text });
+      const low = text.toLowerCase();
+      if (low.includes('promo') || low.includes('delete')) {
+        const before = emails.filter(e => e.folder === 'inbox' && e.promo).length;
+        emails.forEach(e => { if (e.promo) e.folder = 'trash'; });
+        activeApp = 'mail';
+        chatLog.push({ from: 'ai', text: `Moved <strong>${before} promotional newsletters</strong> to Trash inside your Mail App right behind me. You can restore them from Trash anytime!` });
+      } else if (low.includes('rajkot') || low.includes('reply') || low.includes('draft')) {
+        activeApp = 'mail'; mailFolder = 'inbox'; selectedMailId = 'm1';
+        mailReplyDraft = 'Hi Rajkot Precision team,\n\n₹142/unit for 500 MOQ in Matte Terracotta works for Batch 01. Please ship 3 pre-production samples tomorrow and share the tracking ID.\n\nBest,\nFounder';
+        chatLog.push({ from: 'ai', text: 'Loaded a crisp acceptance reply draft straight into the <strong>Rajkot Precision Steel</strong> thread in your Mail App!' });
+      } else if (low.includes('cad') || low.includes('explode')) {
+        activeApp = 'cad'; cadExploded = !cadExploded;
+        chatLog.push({ from: 'ai', text: `Toggled Exploded View in your <strong>3D CAD</strong> viewport.` });
+      } else {
+        chatLog.push({ from: 'ai', text: `Handled! Executed seamlessly across your active Right App (${activeApp.toUpperCase()}).` });
+      }
+      renderAll();
+    }
+
+    function sendAgentMsg(e, inputId) {
+      e.preventDefault();
+      const inp = document.getElementById(inputId);
+      const v = inp.value.trim();
+      if (!v) return;
+      inp.value = '';
+      runQuickAgentCmd(v);
+    }
+
+    // ==================== RIGHT SIDE: CUSTOM MAIL APP + MINI BROWSER + CAD + HOME ====================
+    function renderSpine() {
+      const box = document.getElementById('app-spine');
+      box.innerHTML = '';
+      apps.forEach(a => {
+        const on = a.id === activeApp;
+        const b = document.createElement('button');
+        b.className = 'w-11 py-1.5 rounded-md flex flex-col items-center gap-0.5 cursor-pointer transition-transform hover:scale-105';
+        b.style.background = on ? a.color : 'rgba(255,255,255,0.06)';
+        b.style.border = on ? '1.5px solid #F5F2EB' : '1px solid rgba(255,255,255,0.12)';
+        b.onclick = () => { activeApp = a.id; renderAll(); };
+        b.innerHTML = `<span class="font-mono text-xs font-bold">${a.code}</span><span class="font-mono text-[10px] opacity-90">${a.name}</span>`;
+        box.appendChild(b);
+      });
+    }
+
+    function renderRightViewport() {
+      const app = apps.find(x => x.id === activeApp) || apps[0];
+      document.getElementById('r-swatch').style.background = app.color;
+      document.getElementById('r-title').textContent = app.full;
+      const vp = document.getElementById('right-viewport');
+
+      if (app.id === 'mail') {
+        const list = emails.filter(e => mailFolder === 'starred' ? (e.starred && e.folder !== 'trash') : e.folder === mailFolder);
+        const cur = list.find(e => e.id === selectedMailId) || list[0] || null;
+        if (cur) { selectedMailId = cur.id; cur.unread = false; }
+
+        const inboxCount = emails.filter(e => e.folder === 'inbox').length;
+        const trashCount = emails.filter(e => e.folder === 'trash').length;
+
+        vp.innerHTML = `
+          <div class="fade-in flex-1 flex flex-col rounded-xl step-card overflow-hidden min-h-0" style="border-top: 4px solid var(--terracotta);">
+            <!-- Custom Mail App Top Filter Bar -->
+            <div class="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono" style="background: var(--card-2); border-bottom: 1.5px solid var(--line);">
+              <div class="flex flex-wrap gap-1.5">
+                <button onclick="mailFolder='inbox'; renderRightViewport();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:${mailFolder==='inbox'?'var(--terracotta)':'var(--card)'}; color:${mailFolder==='inbox'?'#fff':'var(--ink)'};">INBOX (${inboxCount})</button>
+                <button onclick="mailFolder='starred'; renderRightViewport();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:${mailFolder==='starred'?'var(--turmeric)':'var(--card)'}; color:${mailFolder==='starred'?'#151412':'var(--ink)'};">★ STARRED</button>
+                <button onclick="mailFolder='sent'; renderRightViewport();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:${mailFolder==='sent'?'var(--emerald)':'var(--card)'}; color:${mailFolder==='sent'?'#fff':'var(--ink)'};">SENT</button>
+                <button onclick="mailFolder='trash'; renderRightViewport();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:${mailFolder==='trash'?'var(--vermilion)':'var(--card)'}; color:${mailFolder==='trash'?'#fff':'var(--ink)'};">TRASH (${trashCount})</button>
+              </div>
+              <button onclick="runQuickAgentCmd('Delete all promotional emails in my Mail app')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background: var(--card); border: 1px solid var(--line-strong); color: var(--terracotta);">✦ AI CLEAN PROMOS</button>
+            </div>
+
+            <!-- Master-Detail Mail Workspace -->
+            <div class="flex-1 grid grid-cols-1 md:grid-cols-12 min-h-0">
+              <!-- Email List -->
+              <div class="md:col-span-5 overflow-y-auto divide-y" style="border-right: 1.5px solid var(--line); border-color: var(--line); background: var(--wing-l);">
+                ${list.length === 0 ? `<div class="p-6 text-center text-xs" style="color:var(--ink-2);">No emails in ${mailFolder}.</div>` : list.map(e => `
+                  <div onclick="selectedMailId='${e.id}'; mailReplyDraft=''; renderRightViewport();" class="p-3 cursor-pointer transition-colors space-y-1" style="background:${cur && cur.id===e.id ? 'var(--card)' : 'transparent'}; border-left: 4px solid ${cur && cur.id===e.id ? 'var(--terracotta)' : (e.unread ? 'var(--cobalt)' : 'transparent')};">
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span class="font-bold truncate">${e.from}</span>
+                      <span class="font-mono text-[10px] shrink-0" style="color:var(--ink-2);">${e.time}</span>
+                    </div>
+                    <div class="text-xs font-medium truncate">${e.subject}</div>
+                    <div class="flex items-center justify-between text-[11px]" style="color:var(--ink-2);">
+                      <span class="truncate">${e.body.slice(0, 48)}...</span>
+                      ${e.starred ? '<span style="color:var(--turmeric);">★</span>' : ''}
+                    </div>
+                  </div>`).join('')}
+              </div>
+
+              <!-- Open Email Reader + Actions (Open, Close, Star, Delete, Reply, Send to Agent) -->
+              <div class="md:col-span-7 overflow-y-auto p-4 flex flex-col justify-between gap-4" style="background: var(--card);">
+                ${!cur ? `<div class="m-auto text-xs" style="color:var(--ink-2);">Select an email to open</div>` : `
+                  <div class="space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom: 1.5px solid var(--line);">
+                      <div class="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                        <button onclick="toggleStar('${cur.id}')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:var(--card-2); border:1px solid var(--line);">${cur.starred ? '★ STARRED' : '☆ STAR'}</button>
+                        <button onclick="deleteMail('${cur.id}')" class="px-2.5 py-1 rounded font-bold text-white cursor-pointer" style="background:var(--vermilion);">${cur.folder==='trash' ? 'PERMA DELETE' : 'DELETE'}</button>
+                        <button onclick="runQuickAgentCmd('Draft a polite reply accepting ₹142/unit to Rajkot Steel')" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:var(--card-2); border:1px solid var(--line-strong); color:var(--terracotta);">↙ ASK VIKRAM</button>
+                      </div>
+                      <button onclick="selectedMailId=null; renderRightViewport();" class="font-mono text-[11px] px-2 py-1 rounded cursor-pointer" style="color:var(--ink-2);">CLOSE ✕</button>
+                    </div>
+
+                    <div>
+                      <h3 class="text-sm font-bold">${cur.subject}</h3>
+                      <div class="font-mono text-[11px] mt-1" style="color:var(--ink-2);">From: <strong>${cur.from}</strong> &lt;${cur.email}&gt; · ${cur.time}</div>
+                    </div>
+
+                    <div class="text-xs leading-relaxed whitespace-pre-line p-3.5 rounded-lg" style="background: var(--wing-l); border: 1px solid var(--line);">${cur.body}</div>
+                  </div>
+
+                  <!-- Live Reply Box -->
+                  <div class="space-y-2 pt-2" style="border-top: 1px dashed var(--line);">
+                    <textarea id="mail-reply-box" rows="3" placeholder="Write reply or click '↙ ASK VIKRAM' to draft automatically..." class="w-full p-2.5 rounded-lg text-xs focus:outline-none" style="background: var(--wing-l); border: 1.5px solid var(--line); color: var(--ink);">${mailReplyDraft}</textarea>
+                    <div class="flex justify-between items-center font-mono text-[11px]">
+                      <span style="color:var(--ink-2);">Daemon Gmail Bridge · Tier-2 guarded</span>
+                      <button onclick="sendMailReply('${cur.from}')" class="px-3.5 py-1.5 rounded font-bold text-white cursor-pointer" style="background: var(--emerald);">SEND REPLY ↗</button>
+                    </div>
+                  </div>
+                `}
+              </div>
+            </div>
+          </div>`;
+      } else if (app.id === 'web') {
+        vp.innerHTML = `
+          <div class="fade-in flex-1 flex flex-col rounded-xl step-card overflow-hidden" style="border-top: 4px solid var(--emerald);">
+            <div class="p-2 flex flex-wrap items-center gap-1.5 font-mono text-[11px]" style="background: var(--card-2); border-bottom: 1.5px solid var(--line);">
+              <button onclick="browserUrl='https://suppliers.indiamart.com/rajkot-304-steel'; renderRightViewport();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:var(--emerald); color:#fff;">IndiaMART</button>
+              <button onclick="browserUrl='https://admin.shopify.com/store/my-d2c-brand'; renderRightViewport();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:var(--card); border:1px solid var(--line);">Shopify Admin</button>
+              <button onclick="browserUrl='https://cad.onshape.com/documents/bottle-v4'; renderRightViewport();" class="px-2.5 py-1 rounded font-bold cursor-pointer" style="background:var(--card); border:1px solid var(--cobalt); color:var(--cobalt);">⚡ sub-1: Pricing Tab</button>
+            </div>
+            <div class="px-3 py-2 flex items-center gap-2 font-mono text-xs" style="background: var(--card); border-bottom: 1px solid var(--line);">
+              <span class="opacity-50">← → ↻</span>
+              <input value="${browserUrl}" class="flex-1 px-2.5 py-1 rounded text-xs" style="background: var(--card-2); color: var(--ink);" readonly />
+              <span class="px-2 py-0.5 rounded font-bold text-white" style="background: var(--emerald);">INTERACTIVE</span>
+            </div>
+            <div class="flex-1 p-5 space-y-3 text-xs overflow-y-auto" style="background: var(--wing-l);">
+              <div class="p-4 rounded-lg step-card space-y-2">
+                <div class="font-mono text-[11px] font-bold" style="color: var(--emerald);">EMBEDDED MINI BROWSER (NATIVE WEBVIEW ON LINUX DESKTOP)</div>
+                <p>Browse real websites with persistent cookies &amp; logins right inside your Right canvas—or hit <strong>⤢ MAXIMIZE</strong> above to browse fullscreen while Vikram floats quietly in the corner ready to help.</p>
+              </div>
+            </div>
+          </div>`;
+      } else if (app.id === 'cad') {
+        vp.innerHTML = `
+          <div class="fade-in flex-1 flex flex-col rounded-xl step-card overflow-hidden" style="border-top: 4px solid var(--cobalt);">
+            <div class="px-3.5 py-2 flex items-center justify-between font-mono text-xs" style="background: var(--card-2); border-bottom: 1px solid var(--line);">
+              <span><strong>Bottle_v4.step</strong> · Drag to rotate · Hit <strong>⤢ MAXIMIZE</strong> for Fullscreen CAD + Floating Agent!</span>
+              <button onclick="cadExploded=!cadExploded; drawMiniCAD();" class="px-2.5 py-1 rounded font-bold text-white cursor-pointer" style="background: var(--terracotta);">EXPLODE: ${cadExploded?'ON':'OFF'}</button>
+            </div>
+            <div class="flex-1 relative"><canvas id="mini-cad" class="w-full h-full block cursor-grab"></canvas></div>
+          </div>`;
+        setTimeout(initMiniCAD, 20);
+      } else if (app.id === 'home') {
+        vp.innerHTML = `
+          <div class="fade-in space-y-3.5 text-xs overflow-y-auto">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 font-mono">
+              <div class="p-4 rounded-lg step-card text-white" style="background:var(--terracotta);"><div class="opacity-85">MRR</div><div class="text-xl font-bold mt-1">₹18.4L</div><div>+14.2% MoM</div></div>
+              <div class="p-4 rounded-lg step-card text-white" style="background:var(--cobalt);"><div class="opacity-85">CUSTOM APPS</div><div class="text-xl font-bold mt-1">${apps.length}</div><div>MOUNTED ON SPINE</div></div>
+              <div class="p-4 rounded-lg step-card text-white" style="background:var(--emerald);"><div class="opacity-85">UNREAD MAIL</div><div class="text-xl font-bold mt-1">${emails.filter(e=>e.folder==='inbox'&&e.unread).length}</div><div>LIVE GMAIL BRIDGE</div></div>
+            </div>
+            <div class="p-4 rounded-lg step-card space-y-2">
+              <div class="font-mono font-bold">RIGHT SIDE = YOUR LIVING SOFTWARE PLATFORM</div>
+              <p style="color:var(--ink-2);">Open <strong>MAIL</strong> (your custom AI-built inbox), <strong>WEB</strong> (mini browser), or <strong>CAD</strong> — then click <strong>⤢ MAXIMIZE</strong> at top-center (or press <code>Alt+M</code>) to collapse the Left Agent into a sleek <strong>Floating Chat System</strong>.</p>
+            </div>
+          </div>`;
+      } else {
+        vp.innerHTML = `
+          <div class="fade-in p-5 rounded-xl step-card space-y-2.5 text-xs" style="border-top: 4px solid ${app.color};">
+            <div class="font-mono font-bold text-sm">${app.full}</div>
+            <p style="color:var(--ink-2);">Newly AI-generated &amp; mounted sandboxed React app! Automatically inherits your Limestone/Basalt Indian Modernist tokens, persistent <code>kendra.storage</code>, and daemon connector permissions.</p>
+          </div>`;
+      }
+    }
+
+    // Mail Actions
+    function toggleStar(id) {
+      const m = emails.find(e => e.id === id);
+      if (m) m.starred = !m.starred;
+      renderRightViewport();
+    }
+    function deleteMail(id) {
+      const idx = emails.findIndex(e => e.id === id);
+      if (idx === -1) return;
+      if (emails[idx].folder === 'trash') emails.splice(idx, 1);
+      else emails[idx].folder = 'trash';
+      selectedMailId = null;
+      renderRightViewport();
+    }
+    function sendMailReply(to) {
+      const txt = document.getElementById('mail-reply-box').value.trim();
+      if (!txt) return;
+      emails.unshift({ id: 's-' + Date.now(), folder: 'sent', unread: false, starred: false, promo: false, from: 'Me → ' + to, email: 'founder@company.in', subject: 'Re: ' + to, time: 'Just now', body: txt });
+      mailReplyDraft = '';
+      mailFolder = 'sent';
+      renderRightViewport();
+    }
+
+    function buildCustomApp(id, code, name, full, color) {
+      if (!apps.some(a => a.id === id)) apps.push({ id, code, name, full, color });
+      activeApp = id;
+      closeShutter('right');
+      chatLog.push({ from: 'ai', text: `Compiled & mounted your new custom app <strong>${name}</strong> onto the Center Spine (backed by <code>kendra.storage</code> + git version v1)!` });
+      renderAll();
+    }
+
+    // Mini interactive CAD Canvas
+    function initMiniCAD() {
+      const c = document.getElementById('mini-cad');
+      if (!c) return;
+      let drag = false, lx = 0;
+      c.onpointerdown = e => { drag = true; lx = e.clientX; c.setPointerCapture(e.pointerId); };
+      c.onpointermove = e => { if (!drag) return; cadRot += (e.clientX - lx) * 0.015; lx = e.clientX; drawMiniCAD(); };
+      c.onpointerup = () => { drag = false; };
+      drawMiniCAD();
+    }
+    function drawMiniCAD() {
+      const c = document.getElementById('mini-cad');
+      if (!c) return;
+      const r = c.parentElement.getBoundingClientRect();
+      c.width = r.width; c.height = r.height;
+      const ctx = c.getContext('2d'), cx = r.width / 2, cy = r.height / 2 + 12;
+      const rad = 46, bh = 150, gap = cadExploded ? 34 : 0;
+      const dark = document.getElementById('os-root').classList.contains('mat-basalt');
+      ctx.clearRect(0, 0, r.width, r.height);
+      // Body
+      ctx.fillStyle = '#D94E28'; ctx.strokeStyle = dark ? '#F3EFE6' : '#151412'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.roundRect(cx - rad, cy - bh / 2, rad * 2, bh, 14); ctx.fill(); ctx.stroke();
+      // Rotating highlight rib
+      const rx = cx + Math.sin(cadRot) * (rad * 0.65);
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.beginPath(); ctx.moveTo(rx, cy - bh / 2 + 6); ctx.lineTo(rx, cy + bh / 2 - 6); ctx.stroke();
+      // Cap
+      ctx.fillStyle = '#252932'; ctx.strokeStyle = dark ? '#F3EFE6' : '#151412';
+      ctx.beginPath(); ctx.roundRect(cx - rad * 0.72, cy - bh / 2 - 34 - gap, rad * 1.44, 30, 8); ctx.fill(); ctx.stroke();
+      // Callout
+      ctx.fillStyle = dark ? '#4E7EFF' : '#1E4DD8'; ctx.font = 'bold 12px ui-monospace, monospace';
+      ctx.fillText('218mm × Ø74mm · Thread 2.4mm', cx + rad + 18, cy);
+    }
+
+    function renderAll() {
+      renderSpine();
+      renderAgentBodies();
+      renderRightViewport();
+    }
+
+    renderAll();
+  </script>
+</body>
+</html>
