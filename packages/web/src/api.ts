@@ -165,7 +165,9 @@ export const api = {
   syncConnector: (id: ConnectorId) =>
     req<{ ok: boolean; error?: string }>(`/api/connectors/${id}/sync`, { method: "POST" }),
   loginConnector: (id: ConnectorId) =>
-    req<{ started: boolean; message: string; command?: string }>(`/api/connectors/${id}/login`, { method: "POST" }),
+    req<{ started: boolean; authUrl?: string; message: string; command?: string }>(`/api/connectors/${id}/login`, {
+      method: "POST",
+    }),
   createGitHubIssue: (repo: string, title: string, body: string) =>
     req<{ ok: boolean; url: string }>("/api/connectors/github/issue", {
       method: "POST",

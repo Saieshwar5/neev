@@ -20,8 +20,27 @@ export function MailApp(props: Props) {
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [startingAuth, setStartingAuth] = useState(false);
 
   const connected = Boolean(props.status?.connected);
+
+  async function handleGoogleSignIn() {
+    setStartingAuth(true);
+    setNotice("Starting Google OAuth listener…");
+    try {
+      const res = await api.loginConnector("gmail");
+      setNotice(res.message);
+      if (res.authUrl) {
+        setAuthUrl(res.authUrl);
+        window.open(res.authUrl, "_blank", "noopener,noreferrer");
+      }
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStartingAuth(false);
+    }
+  }
 
   async function handleSync() {
     setSyncing(true);
@@ -93,12 +112,10 @@ export function MailApp(props: Props) {
             <>
               <button
                 className="neev-btn neev-btn-accent"
-                onClick={async () => {
-                  const res = await api.loginConnector("gmail");
-                  setNotice(res.message);
-                }}
+                disabled={startingAuth}
+                onClick={handleGoogleSignIn}
               >
-                {props.status?.needsReauth ? "Reconnect Google" : "Connect Google"}
+                {startingAuth ? "Opening…" : props.status?.needsReauth ? "Reconnect Google" : "Connect Google"}
               </button>
               <button className="neev-btn" disabled={syncing} onClick={handleSync}>
                 {syncing ? "Checking…" : "Check Status"}
@@ -109,8 +126,31 @@ export function MailApp(props: Props) {
       </div>
 
       {notice && (
-        <div className="neev-card-quiet" style={{ padding: "8px 12px", fontSize: 12, fontWeight: 600 }}>
-          {notice}
+        <div className="neev-card-quiet" style={{ padding: "10px 12px", fontSize: 12, fontWeight: 600, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div>{notice}</div>
+          {authUrl && !connected && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <a
+                href={authUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="neev-btn neev-btn-accent"
+                style={{ textDecoration: "none" }}
+              >
+                Open Google Sign-In Page ↗
+              </a>
+              <button
+                type="button"
+                className="neev-btn"
+                onClick={() => {
+                  void navigator.clipboard.writeText(authUrl);
+                  setNotice("Copied Google sign-in link to clipboard — paste it into any browser tab.");
+                }}
+              >
+                Copy Sign-In Link
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -126,12 +166,10 @@ export function MailApp(props: Props) {
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               className="neev-btn neev-btn-accent"
-              onClick={async () => {
-                const res = await api.loginConnector("gmail");
-                setNotice(res.message);
-              }}
+              disabled={startingAuth}
+              onClick={handleGoogleSignIn}
             >
-              Sign in with Google (Opens Browser)
+              {startingAuth ? "Preparing Sign-In…" : "Sign in with Google (Opens Browser)"}
             </button>
             <button className="neev-btn" onClick={handleSync}>
               I Signed In — Sync Now

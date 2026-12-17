@@ -95,8 +95,13 @@ export class ConnectorHub {
     }
   }
 
-  triggerLogin(id: ConnectorId): { started: boolean; message: string; command?: string } {
+  async triggerLogin(id: ConnectorId): Promise<{ started: boolean; authUrl?: string; message: string; command?: string }> {
     if (id === "github") return this.github.triggerLogin();
-    return this.google.triggerLogin();
+    return this.google.triggerLogin(() => {
+      void (async () => {
+        await this.sync("gmail");
+        await this.sync("calendar");
+      })();
+    });
   }
 }

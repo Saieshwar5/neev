@@ -5,7 +5,7 @@
  * (`~/.local/share/mise/installs/node/ * /bin/gws`) so switching Node versions
  * never breaks Gmail or Calendar access.
  */
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +51,8 @@ function parseJsonFromGws(stdout: string): unknown {
 
 export class GoogleWorkspaceConnector {
   private gwsPath: string | null | undefined;
+  private pendingLoginProc: ChildProcess | null = null;
+  private pendingLoginTimer: NodeJS.Timeout | null = null;
 
   private findGws(): string | null {
     if (this.gwsPath !== undefined) return this.gwsPath;
@@ -130,20 +132,98 @@ export class GoogleWorkspaceConnector {
     }
   }
 
-  triggerLogin(): { started: boolean; message: string; command: string } {
+  async triggerLogin(onComplete?: () => void): Promise<{
+    started: boolean;
+    authUrl?: string;
+    message: string;
+    command: string;
+  }> {
     const gws = this.findGws();
     if (!gws) {
       return { started: false, message: "gws CLI not found on this machine.", command: "" };
     }
-    const child = spawn(gws, ["auth", "login", "--services", "gmail,calendar"], {
-      detached: true,
-      stdio: "ignore",
+
+    // Cancel any stale prior OAuth listener so ports don't pile up
+    if (this.pendingLoginTimer) {
+      clearTimeout(this.pendingLoginTimer);
+      this.pendingLoginTimer = null;
+    }
+    if (this.pendingLoginProc && !this.pendingLoginProc.killed) {
+      try {
+        this.pendingLoginProc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      this.pendingLoginProc = null;
+    }
+
+    const args = ["auth", "login", "--services", "gmail,calendar"];
+    const command = `${gws} ${args.join(" ")}`;
+    const child = spawn(gws, args, {
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    child.unref();
+    this.pendingLoginProc = child;
+
+    // Auto-cleanup if user abandons sign-in after 5 minutes
+    this.pendingLoginTimer = setTimeout(() => {
+      if (this.pendingLoginProc === child && !child.killed) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        this.pendingLoginProc = null;
+      }
+    }, 5 * 60 * 1000);
+    this.pendingLoginTimer.unref?.();
+
+    const authUrl = await new Promise<string | undefined>((resolve) => {
+      let buf = "";
+      let resolved = false;
+      const done = (url?: string) => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(waitTimer);
+        resolve(url);
+      };
+      const inspect = (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        const m = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/.exec(buf);
+        if (m) done(m[0]);
+      };
+      child.stdout?.on("data", inspect);
+      child.stderr?.on("data", inspect);
+      child.once("error", () => done(undefined));
+      child.once("exit", () => done(undefined));
+      const waitTimer = setTimeout(() => done(undefined), 4_000);
+    });
+
+    child.once("exit", (code) => {
+      if (this.pendingLoginProc === child) {
+        this.pendingLoginProc = null;
+      }
+      if (this.pendingLoginTimer) {
+        clearTimeout(this.pendingLoginTimer);
+        this.pendingLoginTimer = null;
+      }
+      if (code === 0) {
+        onComplete?.();
+      }
+    });
+
+    if (authUrl) {
+      return {
+        started: true,
+        authUrl,
+        message: "Google sign-in link ready! Complete sign-in in the new tab (or click 'Open Google Sign-In Page ↗' below) — Neev will auto-sync both Gmail & Calendar as soon as you approve.",
+        command,
+      };
+    }
+
     return {
-      started: true,
-      message: "Opened Google OAuth sign-in in your browser. Once approved, click Refresh.",
-      command: `${gws} auth login --services gmail,calendar`,
+      started: false,
+      message: "Could not obtain Google OAuth URL from gws. Try running the CLI command manually or check ~/.config/gws/client_secret.json.",
+      command,
     };
   }
 

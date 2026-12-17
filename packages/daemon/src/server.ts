@@ -962,7 +962,8 @@ export class NeevDaemon {
         const id = connActMatch[1] as "github" | "gmail" | "calendar";
         const action = connActMatch[2]!;
         if (action === "login") {
-          sendJson(res, 200, this.connectors.triggerLogin(id));
+          const out = await this.connectors.triggerLogin(id);
+          sendJson(res, 200, out);
           return;
         }
         const out = await this.connectors.sync(id);
