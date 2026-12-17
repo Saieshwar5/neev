@@ -1,0 +1,47 @@
+#!/usr/bin/env node
+/**
+ * neev-tool — Universal harness-agnostic CLI bridge placed on PATH for agy, claude, and codex.
+ * Usage: neev-tool <tool_name> '<json_args>'
+ */
+const [, , toolName, rawJson] = process.argv;
+if (!toolName || toolName === "--help" || toolName === "-h") {
+  console.log("Usage: neev-tool <tool_name> '<json_args>'");
+  console.log("Example: neev-tool task_create '{\"title\":\"Call supplier\",\"priority\":\"high\"}'");
+  process.exit(0);
+}
+
+const baseUrl = process.env.NEEV_API_URL || "http://127.0.0.1:4747";
+const origin = process.env.NEEV_ORIGIN || "interactive";
+const turnId = process.env.NEEV_TURN_ID || null;
+const jobId = process.env.NEEV_JOB_ID || null;
+
+let args = {};
+if (rawJson) {
+  try {
+    args = JSON.parse(rawJson);
+  } catch (e) {
+    console.error(`Invalid JSON arguments: ${e.message}`);
+    process.exit(1);
+  }
+}
+
+try {
+  const res = await fetch(`${baseUrl}/api/tools/invoke`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: toolName,
+      args,
+      origin,
+      turnId,
+      jobId,
+      waitForApproval: true,
+    }),
+  });
+  const data = await res.json();
+  console.log(JSON.stringify(data, null, 2));
+  process.exit(data.ok ? 0 : 1);
+} catch (err) {
+  console.error(`neev-tool error: ${err.message}`);
+  process.exit(1);
+}

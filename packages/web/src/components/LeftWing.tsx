@@ -2,6 +2,8 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import type {
   ActiveTurnState,
   AgentIdentity,
+  ApprovalCard,
+  AsyncJob,
   NeevConfig,
   RunnerHealth,
   RunnerId,
@@ -45,6 +47,7 @@ interface AssistantCardProps {
   identity: AgentIdentity;
   onExpandFolio: () => void;
   onQuote: (text: string) => void;
+  onSecondOpinion: () => void;
 }
 
 function AssistantMessageCard(props: AssistantCardProps) {
@@ -127,6 +130,14 @@ function AssistantMessageCard(props: AssistantCardProps) {
           >
             Quote ↳
           </button>
+          <button
+            type="button"
+            className="micro-action-btn"
+            onClick={props.onSecondOpinion}
+            title="Ask a different runner to critique blind spots"
+          >
+            2nd Opinion
+          </button>
         </div>
       </div>
     </div>
@@ -138,6 +149,8 @@ interface Props {
   config: NeevConfig;
   runners: RunnerHealth[];
   topics: TopicChapter[];
+  approvals: ApprovalCard[];
+  jobs: AsyncJob[];
   chatEvents: TimelineEvent[];
   activityEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
@@ -160,6 +173,9 @@ export function LeftWing(props: Props) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
+  const [peekingJobId, setPeekingJobId] = useState<string | null>(null);
+  const [undoneIds, setUndoneIds] = useState<Set<string>>(() => new Set());
+  const [triageIdx, setTriageIdx] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -175,6 +191,42 @@ export function LeftWing(props: Props) {
   );
 
   const topicMap = useMemo(() => new Map(props.topics.map((t) => [t.id, t])), [props.topics]);
+  const approvalMap = useMemo(() => new Map(props.approvals.map((a) => [a.id, a])), [props.approvals]);
+  const jobMap = useMemo(() => new Map(props.jobs.map((j) => [j.id, j])), [props.jobs]);
+  const autonomousApprovals = useMemo(
+    () => props.approvals.filter((a) => a.origin === "autonomous" && a.status === "waiting"),
+    [props.approvals],
+  );
+  const autonomousJobs = useMemo(
+    () => props.jobs.filter((j) => j.origin === "autonomous"),
+    [props.jobs],
+  );
+  const waitingAutonomousCount = autonomousApprovals.length + autonomousJobs.filter((j) => j.status === "running").length;
+
+  // Superhuman-style keyboard triage inside ACTIVITY (J/K move, A approve, D decline)
+  useEffect(() => {
+    if (props.leftTab !== "activity" || autonomousApprovals.length === 0) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return;
+      const k = e.key.toLowerCase();
+      if (k === "j") {
+        e.preventDefault();
+        setTriageIdx((i) => Math.min(autonomousApprovals.length - 1, i + 1));
+      } else if (k === "k") {
+        e.preventDefault();
+        setTriageIdx((i) => Math.max(0, i - 1));
+      } else if (k === "a" || k === "d") {
+        const card = autonomousApprovals[triageIdx];
+        if (!card) return;
+        e.preventDefault();
+        void api.decideApproval(card.id, k === "a").then(() => props.onRefresh());
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [props.leftTab, autonomousApprovals, triageIdx, props.onRefresh]);
 
   // Esc or clicking anywhere outside the Reading Folio Sheet (Right Wing, Sidebar, Spine, blurred area) collapses it
   useEffect(() => {
@@ -270,6 +322,25 @@ export function LeftWing(props: Props) {
     textareaRef.current?.focus();
   }
 
+  async function handleQueueJob() {
+    const text = input.trim();
+    if (!text) return;
+    setErrorMsg(null);
+    setInput("");
+    try {
+      await api.enqueueJob({
+        prompt: text,
+        runnerId: props.config.activeRunner,
+        model: props.config.activeModel,
+        origin: "interactive",
+      });
+      props.onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setInput(text);
+    }
+  }
+
   async function handleSubmit(e?: React.FormEvent) {
     e?.preventDefault();
     const text = input.trim();
@@ -330,8 +401,10 @@ export function LeftWing(props: Props) {
               onClick={() => props.onLeftTabChange("activity")}
             >
               ACTIVITY
-              {props.activityEvents.length > 0 && (
-                <span className="tabular" style={{ opacity: 0.85 }}>· {props.activityEvents.length}</span>
+              {(waitingAutonomousCount > 0 || props.activityEvents.length > 0) && (
+                <span className="tabular" style={{ opacity: 0.85 }}>
+                  · {waitingAutonomousCount > 0 ? waitingAutonomousCount : props.activityEvents.length}
+                </span>
               )}
             </button>
           </div>
@@ -411,8 +484,204 @@ export function LeftWing(props: Props) {
                       identity={props.identity}
                       onExpandFolio={() => setFocusedEventId(ev.id)}
                       onQuote={handleQuote}
+                      onSecondOpinion={async () => {
+                        try {
+                          await api.secondOpinion(ev.content, ev.runnerId ?? props.config.activeRunner);
+                          props.onRefresh();
+                        } catch (e) {
+                          setErrorMsg(e instanceof Error ? e.message : String(e));
+                        }
+                      }}
                     />
                   </React.Fragment>
+                );
+              }
+
+              // Inline Tool Receipt + real 1-click Undo button
+              if (ev.role === "tool") {
+                const undoId = typeof ev.meta?.undoId === "string" ? ev.meta.undoId : null;
+                const alreadyUndone = Boolean(undoId && undoneIds.has(undoId));
+                return (
+                  <React.Fragment key={ev.id}>
+                    {chapterBanner}
+                    <div
+                      className="neev-card-quiet"
+                      style={{
+                        padding: "7px 11px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <span className="tabular" style={{ color: "var(--ink-secondary)" }}>
+                        <b style={{ color: "var(--pigment-emerald)" }}>✓</b> {ev.content}
+                      </span>
+                      {undoId && (
+                        <button
+                          type="button"
+                          className="micro-action-btn"
+                          style={{ border: "1px solid var(--border-subtle)" }}
+                          disabled={alreadyUndone}
+                          onClick={async () => {
+                            await api.undo(undoId);
+                            setUndoneIds((prev) => new Set(prev).add(undoId));
+                            props.onRefresh();
+                          }}
+                        >
+                          {alreadyUndone ? "Undone" : "↶ Undo"}
+                        </button>
+                      )}
+                    </div>
+                  </React.Fragment>
+                );
+              }
+
+              // Inline Vermilion Approval Card (Action Gate)
+              if (ev.role === "approval") {
+                const aprId = typeof ev.meta?.approvalId === "string" ? ev.meta.approvalId : "";
+                const card = approvalMap.get(aprId);
+                const status = card?.status ?? "waiting";
+                return (
+                  <React.Fragment key={ev.id}>
+                    {chapterBanner}
+                    <div
+                      className="neev-card"
+                      style={{
+                        padding: "10px 12px",
+                        borderColor: status === "waiting" ? "var(--pigment-vermilion)" : "var(--border-subtle)",
+                        boxShadow: status === "waiting" ? "var(--shadow-step-sm)" : "none",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <span style={{ fontWeight: 800, fontSize: 12, color: status === "waiting" ? "var(--pigment-vermilion)" : "var(--ink-muted)" }}>
+                          {status === "waiting" ? "● Needs Approval" : `Approval ${status.toUpperCase()}`} · {card?.toolName ?? String(ev.meta?.toolName ?? "")}
+                        </span>
+                        <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
+                          sha256:{card?.payloadHash ?? String(ev.meta?.payloadHash ?? "")}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12.5, marginTop: 5, fontWeight: 600 }}>{ev.content}</div>
+                      {card?.payloadJson && status === "waiting" && (
+                        <pre className="raw-drawer" style={{ marginTop: 6, maxHeight: 110 }}>{card.payloadJson}</pre>
+                      )}
+                      {status === "waiting" && card && (
+                        <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                          <button
+                            type="button"
+                            className="neev-btn neev-btn-accent"
+                            style={{ padding: "4px 10px", fontSize: 11 }}
+                            onClick={async () => {
+                              await api.decideApproval(card.id, true);
+                              props.onRefresh();
+                            }}
+                          >
+                            Approve &amp; Run
+                          </button>
+                          <button
+                            type="button"
+                            className="neev-btn neev-btn-ghost"
+                            style={{ padding: "4px 10px", fontSize: 11 }}
+                            onClick={async () => {
+                              await api.decideApproval(card.id, false);
+                              props.onRefresh();
+                            }}
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </React.Fragment>
+                );
+              }
+
+              // Inline Non-Blocking Async Job Card
+              if (ev.role === "job") {
+                const jobId = typeof ev.meta?.jobId === "string" ? ev.meta.jobId : "";
+                const job = jobMap.get(jobId);
+                const peeking = peekingJobId === jobId;
+                const activeJob = job?.status === "running" || job?.status === "queued";
+                return (
+                  <React.Fragment key={ev.id}>
+                    {chapterBanner}
+                    <div
+                      className="neev-card-quiet"
+                      style={{
+                        padding: "9px 12px",
+                        borderColor: activeJob ? "var(--pigment-turmeric)" : undefined,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 800 }}>
+                          {activeJob && <span className="pulse-dot" />}
+                          <span>⚡ {job?.title ?? ev.content}</span>
+                        </div>
+                        <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                          {job ? `${job.status.toUpperCase()} · ${job.stepCount}/${job.maxSteps} steps · $${job.spendUsd.toFixed(3)}` : ""}
+                        </span>
+                      </div>
+                      {job && (
+                        <>
+                          <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 4 }}>{job.progressText}</div>
+                          <div style={{ display: "flex", gap: 5, marginTop: 7, flexWrap: "wrap" }}>
+                            <button
+                              type="button"
+                              className="micro-action-btn"
+                              style={{ border: "1px solid var(--border-subtle)" }}
+                              onClick={() => setPeekingJobId(peeking ? null : job.id)}
+                            >
+                              {peeking ? "Hide Peek" : "Peek"}
+                            </button>
+                            {activeJob && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="micro-action-btn"
+                                  style={{ border: "1px solid var(--border-subtle)" }}
+                                  onClick={() => void api.jobAction(job.id, "pause").then(() => props.onRefresh())}
+                                >
+                                  Pause
+                                </button>
+                                <button
+                                  type="button"
+                                  className="micro-action-btn"
+                                  style={{ border: "1px solid var(--pigment-vermilion)", color: "var(--pigment-vermilion)" }}
+                                  onClick={() => void api.jobAction(job.id, "kill").then(() => props.onRefresh())}
+                                >
+                                  Kill
+                                </button>
+                              </>
+                            )}
+                            {(job.status === "paused" || job.status === "interrupted") && (
+                              <button
+                                type="button"
+                                className="micro-action-btn"
+                                style={{ border: "1px solid var(--agent-accent)", color: "var(--agent-accent)" }}
+                                onClick={() => void api.jobAction(job.id, "resume", { extraSteps: 20 }).then(() => props.onRefresh())}
+                              >
+                                Resume (+20)
+                              </button>
+                            )}
+                          </div>
+                          {peeking && (
+                            <div className="raw-drawer" style={{ marginTop: 6, maxHeight: 140 }}>
+                              {job.logs.length > 0 ? job.logs.join("\n") : "(waiting for worker output…)"}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </React.Fragment>
+                );
+              }
+
+              if (ev.role === "system") {
+                return (
+                  <div key={ev.id} className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", textAlign: "center" }}>
+                    — {ev.content} —
+                  </div>
                 );
               }
 
@@ -581,7 +850,19 @@ export function LeftWing(props: Props) {
                   )}
                 </div>
 
-                <div className="command-bar-send">
+                <div className="command-bar-send" style={{ gap: 5 }}>
+                  {!isRunning && (
+                    <button
+                      type="button"
+                      className="micro-action-btn"
+                      style={{ border: "1px solid var(--border-subtle)", padding: "4px 7px", fontSize: 11 }}
+                      disabled={!input.trim()}
+                      onClick={() => void handleQueueJob()}
+                      title="Queue as non-blocking background Async Job (CHAT stays free)"
+                    >
+                      ⚡ Queue
+                    </button>
+                  )}
                   <button
                     type="submit"
                     className={`neev-btn ${isRunning ? "" : "neev-btn-accent"}`}
@@ -676,19 +957,62 @@ export function LeftWing(props: Props) {
         </>
       ) : (
         <div className="timeline-scroll">
-          <div className="neev-card" style={{ padding: 14 }}>
-            <SectionLabel>Autonomous 24/7 Feed (origin = autonomous)</SectionLabel>
-            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-              Interactive co-working stays inline in <b>CHAT</b>. This feed is reserved strictly for autonomous
-              24/7 work — Cron schedules, Webhooks, File Watchers, Heartbeats, Prepare Mode drafts, and Nightly Sleep
-              Consolidation.
+          <div className="neev-card-quiet" style={{ padding: 12 }}>
+            <SectionLabel>Autonomous 24/7 Feed · Keyboard Triage (J/K move · A approve · D decline)</SectionLabel>
+            <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+              Interactive work &amp; approvals stay inline in <b>CHAT</b>. This view is strictly for autonomous 24/7
+              runs (schedules, webhooks, watchers, heartbeats, and sleep consolidation).
             </div>
           </div>
 
-          {props.activityEvents.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: "8px 4px" }}>
-              No autonomous activity recorded yet. Schedules and watchers arrive in Milestone 4; the Kill Switch and
-              event isolation boundary are live now.
+          {autonomousApprovals.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <SectionLabel>Needs Permission ({autonomousApprovals.length})</SectionLabel>
+              {autonomousApprovals.map((card, idx) => (
+                <div
+                  key={card.id}
+                  className="neev-card"
+                  style={{
+                    padding: "10px 12px",
+                    borderColor: idx === triageIdx ? "var(--pigment-vermilion)" : "var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontWeight: 800 }}>
+                    <span style={{ color: "var(--pigment-vermilion)" }}>● {card.toolName}</span>
+                    <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>sha256:{card.payloadHash}</span>
+                  </div>
+                  <div style={{ fontSize: 12.5, marginTop: 4 }}>{card.summary}</div>
+                  <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                    <button className="neev-btn neev-btn-accent" style={{ padding: "3px 9px", fontSize: 11 }} onClick={() => void api.decideApproval(card.id, true).then(() => props.onRefresh())}>
+                      Approve (A)
+                    </button>
+                    <button className="neev-btn neev-btn-ghost" style={{ padding: "3px 9px", fontSize: 11 }} onClick={() => void api.decideApproval(card.id, false).then(() => props.onRefresh())}>
+                      Decline (D)
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {autonomousJobs.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <SectionLabel>Autonomous Background Jobs</SectionLabel>
+              {autonomousJobs.map((j) => (
+                <div key={j.id} className="neev-card-quiet" style={{ padding: "8px 10px", fontSize: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
+                    <span>⚡ {j.title}</span>
+                    <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{j.status}</span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>{j.progressText}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {props.activityEvents.length === 0 && autonomousApprovals.length === 0 && autonomousJobs.length === 0 ? (
+            <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: "6px 2px" }}>
+              Quiet right now — zero autonomous runs pending.
             </div>
           ) : (
             props.activityEvents.map((ev) => (
@@ -705,11 +1029,11 @@ export function LeftWing(props: Props) {
           )}
 
           {props.outboundAudit.length > 0 && (
-            <div className="neev-card" style={{ padding: 12 }}>
+            <div className="neev-card-quiet" style={{ padding: 12 }}>
               <SectionLabel>Outbound Audit Log ("What Left My Machine?")</SectionLabel>
               {props.outboundAudit.map((row) => (
-                <div key={row.id} className="tabular" style={{ fontSize: 11, padding: "4px 0" }}>
-                  [{row.channel}] {row.target} — {row.summary}
+                <div key={row.id} className="tabular" style={{ fontSize: 11, padding: "4px 0", borderBottom: "1px solid var(--border-subtle)" }}>
+                  [{row.channel}] <b>{row.target}</b> — {row.summary}
                 </div>
               ))}
             </div>

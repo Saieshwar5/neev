@@ -1,13 +1,22 @@
 import type {
+  ActionKind,
   ActiveTurnState,
   AgentIdentity,
+  ApprovalCard,
+  AsyncJob,
   DailySpendSummary,
+  DeliverableItem,
+  KnowHowEntry,
+  MemoryFact,
+  MemoryPermanence,
   NeevConfig,
   NodeDescriptor,
   RunnerHealth,
   RunnerId,
   ServerNotice,
   ShellExecResult,
+  SleepRunSummary,
+  TaskItem,
   TimelineEvent,
   TopicChapter,
 } from "@neev/core";
@@ -36,6 +45,14 @@ export interface BootstrapPayload {
   activityEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
   outboundAudit: { id: string; channel: string; target: string; summary: string; origin: string; createdAt: number }[];
+  tasks: TaskItem[];
+  approvals: ApprovalCard[];
+  deliverables: DeliverableItem[];
+  jobs: AsyncJob[];
+  memories: MemoryFact[];
+  knowhow: { file: string; entries: KnowHowEntry[] }[];
+  sleepRuns: SleepRunSummary[];
+  tools: { name: string; description: string; actionKind: ActionKind }[];
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -89,6 +106,51 @@ export const api = {
   clearOffRecord: () => req<{ ok: boolean; deleted: number }>("/api/off-record/clear", { method: "POST" }),
   testSandbox: (command: string) =>
     req<ShellExecResult>("/api/shell/test", { method: "POST", body: JSON.stringify({ command }) }),
+
+  // Stage 2: Tools, Approvals, Undo, Tasks, Deliverables, Jobs, Second Opinion, Memory & Sleep
+  invokeTool: (name: string, args: Record<string, unknown>, origin: "interactive" | "autonomous" = "interactive") =>
+    req<{ ok: boolean; summary: string; undoId?: string; approvalId?: string }>("/api/tools/invoke", {
+      method: "POST",
+      body: JSON.stringify({ name, args, origin, waitForApproval: false }),
+    }),
+  decideApproval: (id: string, approve: boolean) =>
+    req<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ approve }),
+    }),
+  undo: (id: string) => req<{ ok: boolean; summary: string }>(`/api/undo/${encodeURIComponent(id)}`, { method: "POST" }),
+  createTask: (title: string, priority: "low" | "medium" | "high" = "medium") =>
+    req<{ ok: boolean; task: TaskItem }>("/api/tasks", { method: "POST", body: JSON.stringify({ title, priority }) }),
+  updateTask: (id: string, patch: Partial<TaskItem>) =>
+    req<{ ok: boolean; task: TaskItem }>(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteTask: (id: string) => req<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  enqueueJob: (payload: { prompt: string; title?: string; runnerId: RunnerId; model: string; origin?: "interactive" | "autonomous" }) =>
+    req<{ ok: boolean; job: AsyncJob }>("/api/jobs", { method: "POST", body: JSON.stringify(payload) }),
+  jobAction: (id: string, action: "steer" | "pause" | "kill" | "resume", body: Record<string, unknown> = {}) =>
+    req<{ ok: boolean; job?: AsyncJob }>(`/api/jobs/${encodeURIComponent(id)}/${action}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  secondOpinion: (content: string, originalRunner: string) =>
+    req<{ ok: boolean; job: AsyncJob; reviewer: string }>("/api/second-opinion", {
+      method: "POST",
+      body: JSON.stringify({ content, originalRunner }),
+    }),
+  addMemory: (content: string, permanence: MemoryPermanence = "long") =>
+    req<{ ok: boolean; memory: MemoryFact }>("/api/memory", { method: "POST", body: JSON.stringify({ content, permanence }) }),
+  deleteMemory: (id: string) => req<{ ok: boolean }>(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  purgeMemory: (keyword: string) =>
+    req<{ ok: boolean; memoriesDeleted: number; eventsDeleted: number }>("/api/memory/purge", {
+      method: "POST",
+      body: JSON.stringify({ keyword }),
+    }),
+  addKnowHow: (target: string, lesson: string) =>
+    req<{ ok: boolean }>("/api/knowhow", { method: "POST", body: JSON.stringify({ target, lesson }) }),
+  runSleep: () => req<{ ok: boolean; run: SleepRunSummary }>("/api/sleep/run", { method: "POST" }),
+  undoSleep: (id: string) => req<{ ok: boolean; removed: number }>(`/api/sleep/${encodeURIComponent(id)}/undo`, { method: "POST" }),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

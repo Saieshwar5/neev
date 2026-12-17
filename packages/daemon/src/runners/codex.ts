@@ -81,6 +81,7 @@ export class CodexRunner implements RunnerAdapter {
         cwd: req.cwd,
         detached: true,
         stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ...(req.env ?? {}) },
       });
 
       const onAbort = () => killProcessGroup(child, 500);

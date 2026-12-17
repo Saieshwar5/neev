@@ -2,13 +2,22 @@ import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
 import {
   redactSecrets,
+  type ActionKind,
+  type ApprovalCard,
+  type AsyncJob,
   type ContextSlice,
   type DailySpendSummary,
+  type DeliverableItem,
   type EventOrigin,
   type EventRole,
+  type MemoryFact,
+  type MemoryPermanence,
   type RunnerId,
+  type SleepRunSummary,
+  type TaskItem,
   type TimelineEvent,
   type TopicChapter,
+  type UndoSnapshot,
 } from "@neev/core";
 
 export interface AppendEventInput {
@@ -131,6 +140,123 @@ export class NeevStore {
         summary TEXT NOT NULL,
         origin TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        priority TEXT NOT NULL DEFAULT 'medium',
+        due_date TEXT,
+        source_event_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        origin TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        action_kind TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        result_summary TEXT,
+        turn_id TEXT,
+        job_id TEXT,
+        created_at INTEGER NOT NULL,
+        decided_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS undo_snapshots (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        before_json TEXT,
+        undone INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS deliverables (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        source_turn_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        runner_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        max_steps INTEGER NOT NULL DEFAULT 30,
+        max_duration_ms INTEGER NOT NULL DEFAULT 900000,
+        max_spend_usd REAL NOT NULL DEFAULT 0.5,
+        spend_usd REAL NOT NULL DEFAULT 0,
+        progress_text TEXT NOT NULL DEFAULT 'Queued',
+        result_text TEXT,
+        logs_json TEXT NOT NULL DEFAULT '[]',
+        parent_turn_id TEXT,
+        lease_owner TEXT,
+        lease_until INTEGER,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'fact',
+        permanence TEXT NOT NULL DEFAULT 'long',
+        entities_json TEXT NOT NULL DEFAULT '[]',
+        source_event_id TEXT,
+        source_quote TEXT,
+        valid_until INTEGER,
+        archived INTEGER NOT NULL DEFAULT 0,
+        sleep_run_id TEXT,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+        content,
+        category,
+        entities_json,
+        content='memories',
+        content_rowid='rowid'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, content, category, entities_json)
+        VALUES (new.rowid, new.content, new.category, new.entities_json);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, category, entities_json)
+        VALUES ('delete', old.rowid, old.content, old.category, old.entities_json);
+      END;
+
+      CREATE TABLE IF NOT EXISTS sleep_runs (
+        id TEXT PRIMARY KEY,
+        ran_at INTEGER NOT NULL,
+        turns_scanned INTEGER NOT NULL DEFAULT 0,
+        facts_added INTEGER NOT NULL DEFAULT 0,
+        facts_decayed INTEGER NOT NULL DEFAULT 0,
+        profile_updated INTEGER NOT NULL DEFAULT 0,
+        undone INTEGER NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT ''
       );
     `);
   }
@@ -407,5 +533,508 @@ export class NeevStore {
       origin: String(r.origin),
       createdAt: Number(r.created_at),
     }));
+  }
+
+  // ─── Tasks Ledger ─────────────────────────────────────────────────────────
+  createTask(input: {
+    title: string;
+    notes?: string;
+    priority?: "low" | "medium" | "high";
+    dueDate?: string | null;
+    sourceEventId?: string | null;
+  }): TaskItem {
+    const id = `tsk_${randomBytes(4).toString("hex")}`;
+    const now = Date.now();
+    const title = redactSecrets(input.title.trim().slice(0, 200));
+    const notes = redactSecrets((input.notes ?? "").trim().slice(0, 2000));
+    const priority = input.priority ?? "medium";
+    const dueDate = input.dueDate ?? null;
+    this.db
+      .prepare(
+        "INSERT INTO tasks (id, title, notes, status, priority, due_date, source_event_id, created_at, updated_at) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)",
+      )
+      .run(id, title, notes, priority, dueDate, input.sourceEventId ?? null, now, now);
+    return {
+      id,
+      title,
+      notes,
+      status: "open",
+      priority,
+      dueDate,
+      sourceEventId: input.sourceEventId ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  getTask(id: string): TaskItem | null {
+    const r = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.hydrateTask(r) : null;
+  }
+
+  private hydrateTask(r: Record<string, unknown>): TaskItem {
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      notes: String(r.notes ?? ""),
+      status: r.status as TaskItem["status"],
+      priority: r.priority as TaskItem["priority"],
+      dueDate: r.due_date ? String(r.due_date) : null,
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listTasks(status?: TaskItem["status"]): TaskItem[] {
+    const rows = status
+      ? (this.db.prepare("SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC LIMIT 100").all(status) as Record<string, unknown>[])
+      : (this.db.prepare("SELECT * FROM tasks ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, updated_at DESC LIMIT 100").all() as Record<string, unknown>[]);
+    return rows.map((r) => this.hydrateTask(r));
+  }
+
+  updateTask(id: string, patch: Partial<Pick<TaskItem, "title" | "notes" | "status" | "priority" | "dueDate">>): TaskItem | null {
+    const cur = this.getTask(id);
+    if (!cur) return null;
+    const next: TaskItem = {
+      ...cur,
+      title: patch.title !== undefined ? redactSecrets(patch.title.trim().slice(0, 200)) : cur.title,
+      notes: patch.notes !== undefined ? redactSecrets(patch.notes.trim().slice(0, 2000)) : cur.notes,
+      status: patch.status ?? cur.status,
+      priority: patch.priority ?? cur.priority,
+      dueDate: patch.dueDate !== undefined ? patch.dueDate : cur.dueDate,
+      updatedAt: Date.now(),
+    };
+    this.db
+      .prepare("UPDATE tasks SET title = ?, notes = ?, status = ?, priority = ?, due_date = ?, updated_at = ? WHERE id = ?")
+      .run(next.title, next.notes, next.status, next.priority, next.dueDate, next.updatedAt, id);
+    return next;
+  }
+
+  deleteTask(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM tasks WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // ─── Approvals (Action Gate Cards) ───────────────────────────────────────
+  createApproval(input: {
+    origin: EventOrigin;
+    toolName: string;
+    actionKind: ActionKind;
+    summary: string;
+    payloadJson: string;
+    payloadHash: string;
+    turnId?: string | null;
+    jobId?: string | null;
+  }): ApprovalCard {
+    const id = `apr_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO approvals (id, origin, tool_name, action_kind, summary, payload_json, payload_hash, status, turn_id, job_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.origin,
+        input.toolName,
+        input.actionKind,
+        redactSecrets(input.summary),
+        redactSecrets(input.payloadJson),
+        input.payloadHash,
+        input.turnId ?? null,
+        input.jobId ?? null,
+        now,
+      );
+    return this.getApproval(id)!;
+  }
+
+  private hydrateApproval(r: Record<string, unknown>): ApprovalCard {
+    return {
+      id: String(r.id),
+      origin: r.origin as EventOrigin,
+      toolName: String(r.tool_name),
+      actionKind: r.action_kind as ActionKind,
+      summary: String(r.summary),
+      payloadJson: String(r.payload_json),
+      payloadHash: String(r.payload_hash),
+      status: r.status as ApprovalCard["status"],
+      resultSummary: r.result_summary ? String(r.result_summary) : null,
+      turnId: r.turn_id ? String(r.turn_id) : null,
+      jobId: r.job_id ? String(r.job_id) : null,
+      createdAt: Number(r.created_at),
+      decidedAt: r.decided_at ? Number(r.decided_at) : null,
+    };
+  }
+
+  getApproval(id: string): ApprovalCard | null {
+    const r = this.db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.hydrateApproval(r) : null;
+  }
+
+  listApprovals(opts: { origin?: EventOrigin; status?: ApprovalCard["status"]; limit?: number } = {}): ApprovalCard[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts.origin) {
+      clauses.push("origin = ?");
+      params.push(opts.origin);
+    }
+    if (opts.status) {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM approvals ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params, opts.limit ?? 50) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateApproval(r));
+  }
+
+  setApprovalStatus(id: string, status: ApprovalCard["status"], resultSummary?: string): ApprovalCard | null {
+    this.db
+      .prepare("UPDATE approvals SET status = ?, result_summary = COALESCE(?, result_summary), decided_at = ? WHERE id = ?")
+      .run(status, resultSummary ?? null, Date.now(), id);
+    return this.getApproval(id);
+  }
+
+  // ─── Undo Snapshots ──────────────────────────────────────────────────────
+  createUndoSnapshot(input: {
+    label: string;
+    kind: UndoSnapshot["kind"];
+    target: string;
+    beforeJson: string | null;
+  }): UndoSnapshot {
+    const id = `und_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    this.db
+      .prepare("INSERT INTO undo_snapshots (id, label, kind, target, before_json, undone, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)")
+      .run(id, input.label, input.kind, input.target, input.beforeJson, now);
+    return { id, label: input.label, kind: input.kind, target: input.target, beforeJson: input.beforeJson, undone: false, createdAt: now };
+  }
+
+  getUndoSnapshot(id: string): UndoSnapshot | null {
+    const r = this.db.prepare("SELECT * FROM undo_snapshots WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      label: String(r.label),
+      kind: r.kind as UndoSnapshot["kind"],
+      target: String(r.target),
+      beforeJson: r.before_json ? String(r.before_json) : null,
+      undone: Number(r.undone) === 1,
+      createdAt: Number(r.created_at),
+    };
+  }
+
+  markUndoDone(id: string): void {
+    this.db.prepare("UPDATE undo_snapshots SET undone = 1 WHERE id = ?").run(id);
+  }
+
+  // ─── Deliverables Index ──────────────────────────────────────────────────
+  recordDeliverable(input: {
+    name: string;
+    path: string;
+    kind: string;
+    sizeBytes: number;
+    summary: string;
+    sourceTurnId?: string | null;
+  }): DeliverableItem {
+    const id = `del_${randomBytes(4).toString("hex")}`;
+    const now = Date.now();
+    // Deduplicate by path (update latest metadata if overwritten)
+    this.db.prepare("DELETE FROM deliverables WHERE path = ?").run(input.path);
+    this.db
+      .prepare("INSERT INTO deliverables (id, name, path, kind, size_bytes, summary, source_turn_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, input.name, input.path, input.kind, input.sizeBytes, redactSecrets(input.summary), input.sourceTurnId ?? null, now);
+    return { id, name: input.name, path: input.path, kind: input.kind, sizeBytes: input.sizeBytes, summary: input.summary, sourceTurnId: input.sourceTurnId ?? null, createdAt: now };
+  }
+
+  listDeliverables(query?: string, limit = 50): DeliverableItem[] {
+    const rows = query?.trim()
+      ? (this.db
+          .prepare("SELECT * FROM deliverables WHERE name LIKE ? OR summary LIKE ? OR path LIKE ? ORDER BY created_at DESC LIMIT ?")
+          .all(`%${query.trim()}%`, `%${query.trim()}%`, `%${query.trim()}%`, limit) as Record<string, unknown>[])
+      : (this.db.prepare("SELECT * FROM deliverables ORDER BY created_at DESC LIMIT ?").all(limit) as Record<string, unknown>[]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      path: String(r.path),
+      kind: String(r.kind),
+      sizeBytes: Number(r.size_bytes ?? 0),
+      summary: String(r.summary ?? ""),
+      sourceTurnId: r.source_turn_id ? String(r.source_turn_id) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  deleteDeliverableByPath(filePath: string): void {
+    this.db.prepare("DELETE FROM deliverables WHERE path = ?").run(filePath);
+  }
+
+  // ─── Durable Async Jobs & Leases ─────────────────────────────────────────
+  createJob(input: {
+    title: string;
+    prompt: string;
+    origin: EventOrigin;
+    runnerId: RunnerId;
+    model: string;
+    maxSteps?: number;
+    maxDurationMs?: number;
+    maxSpendUsd?: number;
+    parentTurnId?: string | null;
+  }): AsyncJob {
+    const id = `job_${randomBytes(4).toString("hex")}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO jobs (id, title, prompt, origin, runner_id, model, status, step_count, max_steps, max_duration_ms, max_spend_usd, spend_usd, progress_text, logs_json, parent_turn_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, 0, 'Queued', '[]', ?, ?)`,
+      )
+      .run(
+        id,
+        redactSecrets(input.title.slice(0, 120)),
+        redactSecrets(input.prompt),
+        input.origin,
+        input.runnerId,
+        input.model,
+        input.maxSteps ?? 30,
+        input.maxDurationMs ?? 15 * 60_000,
+        input.maxSpendUsd ?? 0.5,
+        input.parentTurnId ?? null,
+        now,
+      );
+    return this.getJob(id)!;
+  }
+
+  private hydrateJob(r: Record<string, unknown>): AsyncJob {
+    let logs: string[] = [];
+    try {
+      logs = JSON.parse(String(r.logs_json ?? "[]")) as string[];
+    } catch {
+      logs = [];
+    }
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      prompt: String(r.prompt),
+      origin: r.origin as EventOrigin,
+      runnerId: r.runner_id as RunnerId,
+      model: String(r.model),
+      status: r.status as AsyncJob["status"],
+      stepCount: Number(r.step_count ?? 0),
+      maxSteps: Number(r.max_steps ?? 30),
+      maxDurationMs: Number(r.max_duration_ms ?? 900_000),
+      maxSpendUsd: Number(r.max_spend_usd ?? 0.5),
+      spendUsd: Number(r.spend_usd ?? 0),
+      progressText: String(r.progress_text ?? ""),
+      resultText: r.result_text ? String(r.result_text) : null,
+      logs,
+      parentTurnId: r.parent_turn_id ? String(r.parent_turn_id) : null,
+      createdAt: Number(r.created_at),
+      startedAt: r.started_at ? Number(r.started_at) : null,
+      finishedAt: r.finished_at ? Number(r.finished_at) : null,
+    };
+  }
+
+  getJob(id: string): AsyncJob | null {
+    const r = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.hydrateJob(r) : null;
+  }
+
+  listJobs(opts: { origin?: EventOrigin; limit?: number } = {}): AsyncJob[] {
+    const rows = opts.origin
+      ? (this.db.prepare("SELECT * FROM jobs WHERE origin = ? ORDER BY created_at DESC LIMIT ?").all(opts.origin, opts.limit ?? 40) as Record<string, unknown>[])
+      : (this.db.prepare("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?").all(opts.limit ?? 40) as Record<string, unknown>[]);
+    return rows.map((r) => this.hydrateJob(r));
+  }
+
+  updateJob(
+    id: string,
+    patch: Partial<{
+      status: AsyncJob["status"];
+      stepCount: number;
+      maxSteps: number;
+      spendUsd: number;
+      progressText: string;
+      resultText: string | null;
+      appendLog: string;
+      startedAt: number | null;
+      finishedAt: number | null;
+      leaseOwner: string | null;
+      leaseUntil: number | null;
+    }>,
+  ): AsyncJob | null {
+    const cur = this.getJob(id);
+    if (!cur) return null;
+    const logs = patch.appendLog ? [...cur.logs.slice(-79), redactSecrets(patch.appendLog)] : cur.logs;
+    this.db
+      .prepare(
+        `UPDATE jobs SET
+          status = ?, step_count = ?, max_steps = ?, spend_usd = ?, progress_text = ?,
+          result_text = ?, logs_json = ?, started_at = ?, finished_at = ?, lease_owner = ?, lease_until = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? cur.status,
+        patch.stepCount ?? cur.stepCount,
+        patch.maxSteps ?? cur.maxSteps,
+        patch.spendUsd ?? cur.spendUsd,
+        patch.progressText ?? cur.progressText,
+        patch.resultText !== undefined ? patch.resultText : cur.resultText,
+        JSON.stringify(logs),
+        patch.startedAt !== undefined ? patch.startedAt : cur.startedAt,
+        patch.finishedAt !== undefined ? patch.finishedAt : cur.finishedAt,
+        patch.leaseOwner !== undefined ? patch.leaseOwner : null,
+        patch.leaseUntil !== undefined ? patch.leaseUntil : null,
+        id,
+      );
+    return this.getJob(id);
+  }
+
+  /** Crash recovery on daemon boot: mark stale running jobs as `interrupted` so founder can Resume cleanly. */
+  reconcileOrphanedJobs(): number {
+    const info = this.db
+      .prepare("UPDATE jobs SET status = 'interrupted', progress_text = 'Interrupted by daemon restart — click Resume' WHERE status IN ('running', 'queued')")
+      .run();
+    return Number(info.changes ?? 0);
+  }
+
+  // ─── Memories & Nightly Sleep Runs ───────────────────────────────────────
+  addMemory(input: {
+    content: string;
+    category?: string;
+    permanence?: MemoryPermanence;
+    entities?: string[];
+    sourceEventId?: string | null;
+    sourceQuote?: string | null;
+    sleepRunId?: string | null;
+  }): MemoryFact {
+    const id = `mem_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    const content = redactSecrets(input.content.trim().slice(0, 600));
+    const category = input.category ?? "fact";
+    const permanence = input.permanence ?? "long";
+    const entities = input.entities ?? [];
+    const quote = input.sourceQuote ? redactSecrets(input.sourceQuote.slice(0, 220)) : null;
+    this.db
+      .prepare(
+        `INSERT INTO memories (id, content, category, permanence, entities_json, source_event_id, source_quote, archived, sleep_run_id, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      )
+      .run(id, content, category, permanence, JSON.stringify(entities), input.sourceEventId ?? null, quote, input.sleepRunId ?? null, now, now);
+    return this.getMemory(id)!;
+  }
+
+  private hydrateMemory(r: Record<string, unknown>): MemoryFact {
+    let entities: string[] = [];
+    try {
+      entities = JSON.parse(String(r.entities_json ?? "[]")) as string[];
+    } catch {
+      entities = [];
+    }
+    return {
+      id: String(r.id),
+      content: String(r.content),
+      category: String(r.category),
+      permanence: r.permanence as MemoryPermanence,
+      entities,
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      sourceQuote: r.source_quote ? String(r.source_quote) : null,
+      validUntil: r.valid_until ? Number(r.valid_until) : null,
+      archived: Number(r.archived) === 1,
+      sleepRunId: r.sleep_run_id ? String(r.sleep_run_id) : null,
+      createdAt: Number(r.created_at),
+      lastUsedAt: Number(r.last_used_at),
+    };
+  }
+
+  getMemory(id: string): MemoryFact | null {
+    const r = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.hydrateMemory(r) : null;
+  }
+
+  listMemories(opts: { includeArchived?: boolean; limit?: number } = {}): MemoryFact[] {
+    const where = opts.includeArchived ? "" : "WHERE archived = 0 AND valid_until IS NULL";
+    const rows = this.db
+      .prepare(`SELECT * FROM memories ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(opts.limit ?? 100) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateMemory(r));
+  }
+
+  searchMemories(query: string, limit = 20): MemoryFact[] {
+    const clean = query.trim().replace(/['"]/g, " ");
+    if (!clean) return this.listMemories({ limit });
+    const ftsQuery = clean.split(/\s+/).filter(Boolean).map((w) => `"${w}"*`).join(" OR ");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT m.* FROM memories_fts f JOIN memories m ON m.rowid = f.rowid
+           WHERE memories_fts MATCH ? AND m.archived = 0 AND m.valid_until IS NULL
+           ORDER BY m.last_used_at DESC LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateMemory(r));
+    } catch {
+      const like = `%${clean}%`;
+      const rows = this.db
+        .prepare("SELECT * FROM memories WHERE content LIKE ? AND archived = 0 AND valid_until IS NULL ORDER BY last_used_at DESC LIMIT ?")
+        .all(like, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateMemory(r));
+    }
+  }
+
+  supersedeMemory(id: string): void {
+    this.db.prepare("UPDATE memories SET valid_until = ? WHERE id = ?").run(Date.now(), id);
+  }
+
+  archiveMemory(id: string): void {
+    this.db.prepare("UPDATE memories SET archived = 1 WHERE id = ?").run(id);
+  }
+
+  deleteMemory(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  /** Atomic Purge: wipe all memories AND timeline events matching a keyword across SQLite + FTS5. */
+  purgeEverythingAbout(keyword: string): { memoriesDeleted: number; eventsDeleted: number } {
+    const like = `%${keyword.trim()}%`;
+    if (!keyword.trim()) return { memoriesDeleted: 0, eventsDeleted: 0 };
+    const m = this.db.prepare("DELETE FROM memories WHERE content LIKE ? OR entities_json LIKE ?").run(like, like);
+    const e = this.db.prepare("DELETE FROM events WHERE content LIKE ?").run(like);
+    return {
+      memoriesDeleted: Number(m.changes ?? 0),
+      eventsDeleted: Number(e.changes ?? 0),
+    };
+  }
+
+  recordSleepRun(input: Omit<SleepRunSummary, "id" | "undone">): SleepRunSummary {
+    const id = `slp_${randomBytes(4).toString("hex")}`;
+    this.db
+      .prepare(
+        "INSERT INTO sleep_runs (id, ran_at, turns_scanned, facts_added, facts_decayed, profile_updated, undone, notes) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+      )
+      .run(id, input.ranAt, input.turnsScanned, input.factsAdded, input.factsDecayed, input.profileUpdated ? 1 : 0, input.notes);
+    return { id, ...input, undone: false };
+  }
+
+  listSleepRuns(limit = 10): SleepRunSummary[] {
+    const rows = this.db.prepare("SELECT * FROM sleep_runs ORDER BY ran_at DESC LIMIT ?").all(limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      ranAt: Number(r.ran_at),
+      turnsScanned: Number(r.turns_scanned),
+      factsAdded: Number(r.facts_added),
+      factsDecayed: Number(r.facts_decayed),
+      profileUpdated: Number(r.profile_updated) === 1,
+      undone: Number(r.undone) === 1,
+      notes: String(r.notes ?? ""),
+    }));
+  }
+
+  undoSleepRun(sleepRunId: string): number {
+    const info = this.db.prepare("DELETE FROM memories WHERE sleep_run_id = ?").run(sleepRunId);
+    this.db.prepare("UPDATE sleep_runs SET undone = 1 WHERE id = ?").run(sleepRunId);
+    return Number(info.changes ?? 0);
   }
 }

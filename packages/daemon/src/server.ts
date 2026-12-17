@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { extname, join, normalize, resolve } from "node:path";
+import { delimiter, dirname, extname, join, normalize, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import {
   AgentIdentitySchema,
@@ -18,6 +19,10 @@ import { createStubBrowserDevice, type BrowserDevice } from "@neev/browser";
 import { assembleContext } from "./context.ts";
 import { CredentialStore } from "./credentials.ts";
 import { EventBroker } from "./events-bus.ts";
+import { ActionGate } from "./gate.ts";
+import { JobManager } from "./jobs.ts";
+import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
+import { runSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
 import {
   bootstrapNeevHome,
   loadConfig,
@@ -30,6 +35,7 @@ import {
 import { RunnerRegistry } from "./runners/registry.ts";
 import { InProcessNodeTransport } from "./sandbox.ts";
 import { NeevStore } from "./store.ts";
+import { ToolRegistry } from "./tools/registry.ts";
 
 export interface NeevDaemonOptions {
   host?: string;
@@ -91,15 +97,21 @@ export class NeevDaemon {
   readonly store: NeevStore;
   readonly creds: CredentialStore;
   readonly broker: EventBroker;
+  readonly gate: ActionGate;
+  readonly tools: ToolRegistry;
+  readonly jobs: JobManager;
   readonly runners: RunnerRegistry;
   readonly nodeTransport: InProcessNodeTransport;
   readonly browser: BrowserDevice;
   readonly safeMode: boolean;
   readonly replayMode: boolean;
   private webDistDir: string | null;
+  private binDir: string;
+  private listenUrl = "http://127.0.0.1:4747";
   private config: NeevConfig;
   private identity: AgentIdentity;
   private server: Server | null = null;
+  private stopping = false;
   private activeTurn: {
     state: ActiveTurnState;
     abort: AbortController;
@@ -114,11 +126,30 @@ export class NeevDaemon {
     this.safeMode = Boolean(opts.safeMode);
     this.replayMode = Boolean(opts.replayMode || process.env.NEEV_REPLAY === "1");
     this.webDistDir = opts.webDistDir ?? null;
+    this.binDir = resolve(dirname(fileURLToPath(import.meta.url)), "../bin");
     this.store = new NeevStore(this.paths.dbPath);
+    this.store.reconcileOrphanedJobs();
     this.creds = new CredentialStore(this.paths.secretsPath);
     this.broker = new EventBroker();
+    this.gate = new ActionGate(this.store, this.broker);
     this.runners = new RunnerRegistry(this.store, this.creds);
     this.nodeTransport = new InProcessNodeTransport(this.paths.filesDir);
+    this.tools = new ToolRegistry({
+      paths: this.paths,
+      store: this.store,
+      gate: this.gate,
+      broker: this.broker,
+      nodeTransport: this.nodeTransport,
+    });
+    this.jobs = new JobManager({
+      store: this.store,
+      broker: this.broker,
+      runners: this.runners,
+      paths: this.paths,
+      getIdentity: () => this.identity,
+      getToolGuide: () => this.tools.renderCliGuide(),
+      getRuntimeEnv: (origin, jobId) => this.runnerEnv(origin, null, jobId),
+    });
     this.browser = createStubBrowserDevice();
     this.config = loadConfig(this.paths);
     this.identity = loadIdentity(this.paths);
@@ -136,18 +167,34 @@ export class NeevDaemon {
     }
   }
 
+  private runnerEnv(origin: EventOrigin, turnId: string | null, jobId: string | null): Record<string, string> {
+    return {
+      PATH: `${this.binDir}${delimiter}${process.env.PATH ?? ""}`,
+      NEEV_API_URL: this.listenUrl,
+      NEEV_ORIGIN: origin,
+      ...(turnId ? { NEEV_TURN_ID: turnId } : {}),
+      ...(jobId ? { NEEV_JOB_ID: jobId } : {}),
+    };
+  }
+
   private async refreshNodeCapabilities(): Promise<void> {
-    const doctor = await this.runners.runDoctor();
-    const caps: NodeCapability[] = ["local-shell", "home-ip"];
-    for (const r of doctor) {
-      if (r.installed && r.authenticated) {
-        if (r.id === "agy") caps.push("byos-agy");
-        if (r.id === "codex") caps.push("byos-codex");
-        if (r.id === "claude") caps.push("byos-claude");
+    if (this.stopping) return;
+    try {
+      const doctor = await this.runners.runDoctor();
+      if (this.stopping) return;
+      const caps: NodeCapability[] = ["local-shell", "home-ip"];
+      for (const r of doctor) {
+        if (r.installed && r.authenticated) {
+          if (r.id === "agy") caps.push("byos-agy");
+          if (r.id === "codex") caps.push("byos-codex");
+          if (r.id === "claude") caps.push("byos-claude");
+        }
       }
+      this.nodeTransport.updateCapabilities(caps);
+      this.broker.publish({ type: "doctor_updated", runners: doctor });
+    } catch {
+      // ignore if daemon is shutting down
     }
-    this.nodeTransport.updateCapabilities(caps);
-    this.broker.publish({ type: "doctor_updated", runners: doctor });
   }
 
   private async handleChatTurn(body: Record<string, unknown>, res: ServerResponse): Promise<void> {
@@ -248,6 +295,8 @@ export class NeevDaemon {
       userMessage: userText,
       offRecord,
       steers,
+      toolsGuide: this.tools.renderCliGuide(),
+      memories: this.store.listMemories({ limit: 14 }),
     });
 
     const adapter = this.runners.get(runnerId);
@@ -261,6 +310,7 @@ export class NeevDaemon {
         model,
         cwd: this.paths.filesDir,
         signal: active.abort.signal,
+        env: this.runnerEnv(origin, turnId, null),
       },
       {
         onDelta: (delta) => {
@@ -281,6 +331,8 @@ export class NeevDaemon {
         },
       },
     );
+
+    if (this.stopping) return;
 
     if (result.rateLimited) {
       // Set a 10-minute cooldown window for the rate-limited runner
@@ -443,7 +495,7 @@ export class NeevDaemon {
           ? this.runners.cachedDoctor
           : await this.runners.runDoctor();
         sendJson(res, 200, {
-          version: "0.1.0-m1",
+          version: "0.1.0-m2",
           safeMode: this.safeMode,
           replayMode: this.replayMode,
           neevHome: this.paths.home,
@@ -459,6 +511,14 @@ export class NeevDaemon {
           activityEvents: this.store.listEvents({ origin: "autonomous", limit: 80 }),
           activeTurn: this.activeTurn?.state ?? null,
           outboundAudit: this.store.listOutboundAudit(30),
+          tasks: this.store.listTasks(),
+          approvals: this.store.listApprovals({ limit: 40 }),
+          deliverables: this.store.listDeliverables(undefined, 40),
+          jobs: this.store.listJobs({ limit: 30 }),
+          memories: this.store.listMemories({ limit: 60 }),
+          knowhow: listKnowHow(this.paths),
+          sleepRuns: this.store.listSleepRuns(6),
+          tools: this.tools.listDefinitions(),
         });
         return;
       }
@@ -592,6 +652,289 @@ export class NeevDaemon {
         return;
       }
 
+      // ─── Stage 2: Tools, Action Gate, Undo, Tasks, Deliverables, Jobs, Memory & Sleep ───
+      if (p === "/api/tools" && method === "GET") {
+        sendJson(res, 200, { tools: this.tools.listDefinitions() });
+        return;
+      }
+
+      if (p === "/api/tools/invoke" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = String(body.name ?? "");
+        const origin: EventOrigin = body.origin === "autonomous" ? "autonomous" : "interactive";
+        const out = await this.tools.invoke(name, body.args ?? {}, {
+          origin,
+          turnId: typeof body.turnId === "string" ? body.turnId : null,
+          jobId: typeof body.jobId === "string" ? body.jobId : null,
+          waitForApproval: body.waitForApproval === true,
+        });
+        sendJson(res, out.ok || out.status === "waiting_approval" ? 200 : 400, out);
+        return;
+      }
+
+      if (p === "/api/approvals" && method === "GET") {
+        const originParam = url.searchParams.get("origin");
+        const origin = originParam === "interactive" || originParam === "autonomous" ? originParam : undefined;
+        sendJson(res, 200, { approvals: this.store.listApprovals({ origin, limit: 50 }) });
+        return;
+      }
+
+      const approvalMatch = /^\/api\/approvals\/([^/]+)\/decide$/.exec(p);
+      if (approvalMatch && method === "POST") {
+        const body = await readJsonBody(req);
+        const approve = body.approve === true;
+        const out = await this.tools.decideApproval(approvalMatch[1]!, approve);
+        sendJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      const undoMatch = /^\/api\/undo\/([^/]+)$/.exec(p);
+      if (undoMatch && method === "POST") {
+        const out = await this.tools.undoSnapshot(undoMatch[1]!);
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (p === "/api/tasks" && method === "GET") {
+        sendJson(res, 200, { tasks: this.store.listTasks() });
+        return;
+      }
+
+      if (p === "/api/tasks" && method === "POST") {
+        const body = await readJsonBody(req);
+        const title = String(body.title ?? "").trim();
+        if (!title) {
+          sendJson(res, 400, { error: "Task title is required" });
+          return;
+        }
+        const task = this.store.createTask({
+          title,
+          notes: typeof body.notes === "string" ? body.notes : "",
+          priority: body.priority === "high" || body.priority === "low" ? body.priority : "medium",
+          dueDate: typeof body.dueDate === "string" ? body.dueDate : null,
+        });
+        this.broker.publish({ type: "tasks_changed" });
+        sendJson(res, 201, { ok: true, task });
+        return;
+      }
+
+      const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(p);
+      if (taskMatch && method === "PATCH") {
+        const body = await readJsonBody(req);
+        const updated = this.store.updateTask(taskMatch[1]!, {
+          ...(typeof body.title === "string" ? { title: body.title } : {}),
+          ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+          ...(body.status === "open" || body.status === "in_progress" || body.status === "done"
+            ? { status: body.status }
+            : {}),
+          ...(body.priority === "low" || body.priority === "medium" || body.priority === "high"
+            ? { priority: body.priority }
+            : {}),
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        this.broker.publish({ type: "tasks_changed" });
+        sendJson(res, 200, { ok: true, task: updated });
+        return;
+      }
+
+      if (taskMatch && method === "DELETE") {
+        const deleted = this.store.deleteTask(taskMatch[1]!);
+        this.broker.publish({ type: "tasks_changed" });
+        sendJson(res, 200, { ok: deleted });
+        return;
+      }
+
+      if (p === "/api/deliverables" && method === "GET") {
+        const q = url.searchParams.get("q") ?? undefined;
+        sendJson(res, 200, { deliverables: this.store.listDeliverables(q, 50) });
+        return;
+      }
+
+      if (p === "/api/jobs" && method === "GET") {
+        sendJson(res, 200, { jobs: this.store.listJobs({ limit: 40 }) });
+        return;
+      }
+
+      if (p === "/api/jobs" && method === "POST") {
+        const body = await readJsonBody(req);
+        const prompt = String(body.prompt ?? "").trim();
+        if (!prompt) {
+          sendJson(res, 400, { error: "Job prompt is required" });
+          return;
+        }
+        const origin: EventOrigin = body.origin === "autonomous" ? "autonomous" : "interactive";
+        if (origin === "autonomous" && (this.safeMode || this.config.autonomousPaused)) {
+          sendJson(res, 423, { error: "Autonomous execution is paused." });
+          return;
+        }
+        const parsedRunner = RunnerIdSchema.safeParse(body.runnerId ?? this.config.activeRunner);
+        const runnerId: RunnerId = parsedRunner.success ? parsedRunner.data : this.config.activeRunner;
+        const model = String(body.model ?? this.config.activeModel ?? "");
+        const job = this.jobs.enqueue({
+          title: typeof body.title === "string" ? body.title : undefined,
+          prompt,
+          origin,
+          runnerId,
+          model,
+          maxSteps: typeof body.maxSteps === "number" ? body.maxSteps : 30,
+          maxSpendUsd: typeof body.maxSpendUsd === "number" ? body.maxSpendUsd : 0.5,
+        });
+        sendJson(res, 202, { ok: true, job });
+        return;
+      }
+
+      const jobActMatch = /^\/api\/jobs\/([^/]+)\/(steer|pause|kill|resume)$/.exec(p);
+      if (jobActMatch && method === "POST") {
+        const [, jobId, action] = jobActMatch;
+        const body = await readJsonBody(req);
+        if (action === "steer") {
+          const ok = this.jobs.steer(jobId!, String(body.note ?? ""));
+          sendJson(res, ok ? 200 : 404, { ok });
+          return;
+        }
+        if (action === "pause") {
+          sendJson(res, 200, { ok: true, job: this.jobs.pause(jobId!) });
+          return;
+        }
+        if (action === "kill") {
+          sendJson(res, 200, { ok: true, job: this.jobs.kill(jobId!) });
+          return;
+        }
+        if (action === "resume") {
+          const extra = typeof body.extraSteps === "number" ? body.extraSteps : 0;
+          sendJson(res, 200, { ok: true, job: this.jobs.resume(jobId!, extra) });
+          return;
+        }
+      }
+
+      // Cross-Runner "Second Opinion" (Pattern #27)
+      if (p === "/api/second-opinion" && method === "POST") {
+        const body = await readJsonBody(req);
+        const content = String(body.content ?? "").trim();
+        const originalRunner = String(body.originalRunner ?? this.config.activeRunner);
+        if (!content) {
+          sendJson(res, 400, { error: "Content to critique is required" });
+          return;
+        }
+        const doctor = this.runners.cachedDoctor.length ? this.runners.cachedDoctor : await this.runners.runDoctor();
+        const requested = RunnerIdSchema.safeParse(body.runnerId);
+        const alt = requested.success
+          ? doctor.find((r) => r.id === requested.data)
+          : doctor.find((r) => r.id !== originalRunner && r.id !== "replay" && r.installed && r.authenticated) ??
+            doctor.find((r) => r.id !== originalRunner && r.installed && r.authenticated);
+        if (!alt) {
+          sendJson(res, 400, { error: "No alternative authenticated runner available for Second Opinion." });
+          return;
+        }
+        const job = this.jobs.enqueue({
+          title: `Second Opinion (${alt.id} reviewing ${originalRunner})`,
+          prompt: [
+            `A founder asked for a crisp SECOND OPINION critiquing the following response from ${originalRunner}.`,
+            "Do NOT repeat what you agree with. Highlight ONLY:",
+            "1. Concrete blind spots, risks, or mistakes",
+            "2. Where you would take a different approach and why",
+            "Keep it tight (under 12 lines).",
+            "",
+            "--- ORIGINAL RESPONSE ---",
+            content.slice(0, 6000),
+          ].join("\n"),
+          origin: "interactive",
+          runnerId: alt.id,
+          model: alt.models[0]?.id ?? "",
+          maxSteps: 5,
+        });
+        sendJson(res, 202, { ok: true, job, reviewer: alt.id });
+        return;
+      }
+
+      // Harness-Agnostic Memory, Know-How & Nightly Sleep Consolidation
+      if (p === "/api/memory" && method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        sendJson(res, 200, {
+          memories: q ? this.store.searchMemories(q, 30) : this.store.listMemories({ limit: 80 }),
+          knowhow: listKnowHow(this.paths),
+          sleepRuns: this.store.listSleepRuns(8),
+        });
+        return;
+      }
+
+      if (p === "/api/memory" && method === "POST") {
+        const body = await readJsonBody(req);
+        const content = String(body.content ?? "").trim();
+        if (!content) {
+          sendJson(res, 400, { error: "Memory content is required" });
+          return;
+        }
+        const mem = this.store.addMemory({
+          content,
+          category: typeof body.category === "string" ? body.category : "fact",
+          permanence:
+            body.permanence === "immutable" || body.permanence === "long" || body.permanence === "medium" || body.permanence === "short"
+              ? body.permanence
+              : "long",
+          entities: Array.isArray(body.entities) ? body.entities.map(String) : [],
+        });
+        syncMemoryMarkdown(this.paths, this.store);
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 201, { ok: true, memory: mem });
+        return;
+      }
+
+      if (p === "/api/memory/purge" && method === "POST") {
+        const body = await readJsonBody(req);
+        const keyword = String(body.keyword ?? "").trim();
+        if (!keyword) {
+          sendJson(res, 400, { error: "Keyword is required" });
+          return;
+        }
+        const purged = this.store.purgeEverythingAbout(keyword);
+        syncMemoryMarkdown(this.paths, this.store);
+        this.broker.publish({ type: "memory_changed" });
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        sendJson(res, 200, { ok: true, ...purged });
+        return;
+      }
+
+      const memMatch = /^\/api\/memory\/([^/]+)$/.exec(p);
+      if (memMatch && method === "DELETE") {
+        const ok = this.store.deleteMemory(memMatch[1]!);
+        syncMemoryMarkdown(this.paths, this.store);
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok });
+        return;
+      }
+
+      if (p === "/api/knowhow" && method === "POST") {
+        const body = await readJsonBody(req);
+        const out = addKnowHowEntry(this.paths, String(body.target ?? "rules"), String(body.lesson ?? ""), "founder");
+        if (!out.ok) {
+          sendJson(res, 400, out);
+          return;
+        }
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 201, out);
+        return;
+      }
+
+      if (p === "/api/sleep/run" && method === "POST") {
+        const run = runSleepConsolidation(this.paths, this.store);
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, run });
+        return;
+      }
+
+      const sleepUndoMatch = /^\/api\/sleep\/([^/]+)\/undo$/.exec(p);
+      if (sleepUndoMatch && method === "POST") {
+        const removed = this.store.undoSleepRun(sleepUndoMatch[1]!);
+        syncMemoryMarkdown(this.paths, this.store);
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, removed });
+        return;
+      }
+
       if (!p.startsWith("/api/") && this.serveStatic(res, p)) {
         return;
       }
@@ -620,14 +963,17 @@ export class NeevDaemon {
 
     const addr = this.server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
-    return { host, port: actualPort, url: `http://${host}:${actualPort}` };
+    this.listenUrl = `http://${host}:${actualPort}`;
+    return { host, port: actualPort, url: this.listenUrl };
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     if (this.activeTurn) {
       this.activeTurn.abort.abort();
       this.activeTurn = null;
     }
+    this.jobs.killAll();
     this.nodeTransport.reapAll();
     await this.browser.closeAll();
     this.broker.close();

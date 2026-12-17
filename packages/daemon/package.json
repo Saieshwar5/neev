@@ -13,6 +13,7 @@
   "dependencies": {
     "@earendil-works/pi-ai": "^0.87.1",
     "@neev/browser": "workspace:*",
-    "@neev/core": "workspace:*"
+    "@neev/core": "workspace:*",
+    "zod": "^3.24.2"
   }
 }

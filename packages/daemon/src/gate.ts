@@ -1,0 +1,135 @@
+/**
+ * Unified Action Gate (Pattern #13, inspired by `ocean-v1` browser/gate.ts).
+ *
+ * - Exact SHA-256 payload hash for every gated action
+ * - Server-side approval Cards (the model has NO verb to approve its own card)
+ * - 20-action-per-turn runaway burst cap
+ * - Event-driven waiters so `neev-tool` / MCP / `pi` pause cleanly until founder clicks Approve or Decline
+ */
+import { createHash } from "node:crypto";
+import type { ActionKind, ApprovalCard, AskMode, EventOrigin } from "@neev/core";
+import type { EventBroker } from "./events-bus.ts";
+import type { NeevStore } from "./store.ts";
+
+export const BURST_CAP_PER_TURN = 20;
+
+export const DEFAULT_GATE_MODES: Record<ActionKind, AskMode> = {
+  read: "never",
+  write: "never",
+  delete: "ask",
+  send: "ask",
+  money: "ask",
+  shell_external: "ask",
+};
+
+export function hashPayload(payloadJson: string): string {
+  return createHash("sha256").update(payloadJson).digest("hex").slice(0, 16);
+}
+
+export class ActionGate {
+  private store: NeevStore;
+  private broker: EventBroker;
+  private burstCounts = new Map<string, number>();
+  private waiters = new Map<string, ((card: ApprovalCard) => void)[]>();
+
+  constructor(store: NeevStore, broker: EventBroker) {
+    this.store = store;
+    this.broker = broker;
+  }
+
+  resetTurn(turnKey: string): void {
+    this.burstCounts.delete(turnKey);
+  }
+
+  private bumpBurst(turnKey: string): number {
+    const next = (this.burstCounts.get(turnKey) ?? 0) + 1;
+    this.burstCounts.set(turnKey, next);
+    return next;
+  }
+
+  requiresApproval(actionKind: ActionKind, turnKey: string): { needs: boolean; reason?: string } {
+    const count = this.bumpBurst(turnKey);
+    if (count > BURST_CAP_PER_TURN) {
+      return {
+        needs: true,
+        reason: `Burst guard triggered (${count} actions in one turn, cap=${BURST_CAP_PER_TURN})`,
+      };
+    }
+    const mode = DEFAULT_GATE_MODES[actionKind] ?? "ask";
+    if (mode === "ask") {
+      return { needs: true, reason: `Consequential action (${actionKind}) requires founder approval` };
+    }
+    return { needs: false };
+  }
+
+  hold(input: {
+    origin: EventOrigin;
+    toolName: string;
+    actionKind: ActionKind;
+    summary: string;
+    payload: unknown;
+    turnId?: string | null;
+    jobId?: string | null;
+  }): ApprovalCard {
+    const payloadJson = JSON.stringify(input.payload, null, 2);
+    const payloadHash = hashPayload(payloadJson);
+    const card = this.store.createApproval({
+      origin: input.origin,
+      toolName: input.toolName,
+      actionKind: input.actionKind,
+      summary: input.summary,
+      payloadJson,
+      payloadHash,
+      turnId: input.turnId,
+      jobId: input.jobId,
+    });
+    this.broker.publish({ type: "approval_changed", approvalId: card.id, status: "waiting" });
+    return card;
+  }
+
+  decide(id: string, approve: boolean, resultSummary?: string): ApprovalCard | null {
+    const cur = this.store.getApproval(id);
+    if (!cur || cur.status !== "waiting") return cur;
+    const status = approve ? "approved" : "declined";
+    const updated = this.store.setApprovalStatus(id, status, resultSummary);
+    if (!updated) return null;
+    this.broker.publish({ type: "approval_changed", approvalId: updated.id, status: updated.status });
+    const list = this.waiters.get(id);
+    if (list) {
+      this.waiters.delete(id);
+      for (const fn of list) fn(updated);
+    }
+    return updated;
+  }
+
+  waitForDecision(id: string, timeoutMs = 5 * 60_000): Promise<ApprovalCard | null> {
+    const cur = this.store.getApproval(id);
+    if (!cur) return Promise.resolve(null);
+    if (cur.status !== "waiting") return Promise.resolve(cur);
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const list = this.waiters.get(id);
+        if (list) {
+          const idx = list.indexOf(onDecide);
+          if (idx >= 0) list.splice(idx, 1);
+          if (!list.length) this.waiters.delete(id);
+        }
+        const expired = this.store.setApprovalStatus(id, "expired", "Approval timed out");
+        if (expired) {
+          this.broker.publish({ type: "approval_changed", approvalId: id, status: "expired" });
+        }
+        resolve(expired);
+      }, timeoutMs);
+      timer.unref();
+
+      const onDecide = (card: ApprovalCard) => {
+        clearTimeout(timer);
+        resolve(card);
+      };
+      const list = this.waiters.get(id) ?? [];
+      list.push(onDecide);
+      this.waiters.set(id, list);
+    });
+  }
+}

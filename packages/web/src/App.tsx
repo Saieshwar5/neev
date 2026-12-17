@@ -117,7 +117,12 @@ export function App() {
         notice.type === "config_changed" ||
         notice.type === "identity_changed" ||
         notice.type === "doctor_updated" ||
-        notice.type === "kill_switch_changed"
+        notice.type === "kill_switch_changed" ||
+        notice.type === "approval_changed" ||
+        notice.type === "tasks_changed" ||
+        notice.type === "deliverables_changed" ||
+        notice.type === "jobs_changed" ||
+        notice.type === "memory_changed"
       ) {
         void reload();
       }
@@ -317,6 +322,9 @@ export function App() {
             spend={data.spend}
             credentials={data.credentials}
             node={data.node}
+            memories={data.memories}
+            knowhow={data.knowhow}
+            sleepRuns={data.sleepRuns}
             safeMode={data.safeMode}
             onClose={() => setLeftShutterOpen(false)}
             onRefresh={() => void reload()}
@@ -328,6 +336,8 @@ export function App() {
           config={data.config}
           runners={data.runners}
           topics={data.topics}
+          approvals={data.approvals}
+          jobs={data.jobs}
           chatEvents={data.chatEvents}
           activityEvents={data.activityEvents}
           activeTurn={data.activeTurn}
@@ -420,6 +430,11 @@ export function App() {
           identity={data.identity}
           config={data.config}
           runners={data.runners}
+          tasks={data.tasks}
+          deliverables={data.deliverables}
+          jobs={data.jobs}
+          toolCount={data.tools.length}
+          memoryCount={data.memories.length}
           spend={data.spend}
           node={data.node}
           neevHome={data.neevHome}
@@ -481,6 +496,8 @@ export function App() {
                   config={data.config}
                   runners={data.runners}
                   topics={data.topics}
+                  approvals={data.approvals}
+                  jobs={data.jobs}
                   chatEvents={data.chatEvents}
                   activityEvents={data.activityEvents}
                   activeTurn={data.activeTurn}

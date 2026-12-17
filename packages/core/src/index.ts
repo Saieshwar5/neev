@@ -22,8 +22,118 @@ export type PigmentId = z.infer<typeof PigmentIdSchema>;
 export const EventOriginSchema = z.enum(["interactive", "autonomous"]);
 export type EventOrigin = z.infer<typeof EventOriginSchema>;
 
-export const EventRoleSchema = z.enum(["user", "assistant", "system", "tool", "approval", "steer"]);
+export const EventRoleSchema = z.enum(["user", "assistant", "system", "tool", "approval", "steer", "job", "opinion"]);
 export type EventRole = z.infer<typeof EventRoleSchema>;
+
+export type ActionKind = "money" | "delete" | "send" | "shell_external" | "write" | "read";
+export type AskMode = "ask" | "told" | "never";
+
+export interface ApprovalCard {
+  id: string;
+  origin: EventOrigin;
+  toolName: string;
+  actionKind: ActionKind;
+  summary: string;
+  payloadJson: string;
+  payloadHash: string;
+  status: "waiting" | "approved" | "declined" | "expired";
+  resultSummary?: string | null;
+  turnId?: string | null;
+  jobId?: string | null;
+  createdAt: number;
+  decidedAt?: number | null;
+}
+
+export interface UndoSnapshot {
+  id: string;
+  label: string;
+  kind: "file_write" | "task_create" | "task_update" | "memory_add" | "decision_add";
+  target: string;
+  beforeJson: string | null;
+  undone: boolean;
+  createdAt: number;
+}
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  notes: string;
+  status: "open" | "in_progress" | "done";
+  priority: "low" | "medium" | "high";
+  dueDate: string | null;
+  sourceEventId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DeliverableItem {
+  id: string;
+  name: string;
+  path: string;
+  kind: string;
+  sizeBytes: number;
+  summary: string;
+  sourceTurnId: string | null;
+  createdAt: number;
+}
+
+export interface AsyncJob {
+  id: string;
+  title: string;
+  prompt: string;
+  origin: EventOrigin;
+  runnerId: RunnerId;
+  model: string;
+  status: "queued" | "running" | "paused" | "needs_approval" | "done" | "failed" | "killed" | "interrupted";
+  stepCount: number;
+  maxSteps: number;
+  maxDurationMs: number;
+  maxSpendUsd: number;
+  spendUsd: number;
+  progressText: string;
+  resultText: string | null;
+  logs: string[];
+  parentTurnId: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+export type MemoryPermanence = "immutable" | "long" | "medium" | "short";
+
+export interface MemoryFact {
+  id: string;
+  content: string;
+  category: string;
+  permanence: MemoryPermanence;
+  entities: string[];
+  sourceEventId: string | null;
+  sourceQuote: string | null;
+  validUntil: number | null;
+  archived: boolean;
+  sleepRunId: string | null;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
+export interface SleepRunSummary {
+  id: string;
+  ranAt: number;
+  turnsScanned: number;
+  factsAdded: number;
+  factsDecayed: number;
+  profileUpdated: boolean;
+  undone: boolean;
+  notes: string;
+}
+
+export interface KnowHowEntry {
+  id: string;
+  file: string;
+  line: string;
+  date: string;
+  source: string;
+}
 
 export interface AgentIdentity {
   name: string;
@@ -153,7 +263,12 @@ export type ServerNotice =
   | { type: "config_changed" }
   | { type: "identity_changed" }
   | { type: "doctor_updated"; runners: RunnerHealth[] }
-  | { type: "kill_switch_changed"; paused: boolean };
+  | { type: "kill_switch_changed"; paused: boolean }
+  | { type: "approval_changed"; approvalId: string; status: ApprovalCard["status"] }
+  | { type: "tasks_changed" }
+  | { type: "deliverables_changed" }
+  | { type: "jobs_changed"; jobId?: string }
+  | { type: "memory_changed" };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";

@@ -114,6 +114,7 @@ export class AgyRunner implements RunnerAdapter {
         cwd: req.cwd,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...(req.env ?? {}) },
       });
 
       const onAbort = () => killProcessGroup(child, 500);

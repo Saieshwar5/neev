@@ -6,6 +6,7 @@ export interface RunnerRunRequest {
   model: string;
   cwd: string;
   signal: AbortSignal;
+  env?: Record<string, string>;
 }
 
 export interface RunnerCallbacks {

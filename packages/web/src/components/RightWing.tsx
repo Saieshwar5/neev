@@ -1,5 +1,16 @@
 import React, { useState } from "react";
-import type { AgentIdentity, DailySpendSummary, NeevConfig, NodeDescriptor, RunnerHealth, RunnerId, ShellExecResult } from "@neev/core";
+import type {
+  AgentIdentity,
+  AsyncJob,
+  DailySpendSummary,
+  DeliverableItem,
+  NeevConfig,
+  NodeDescriptor,
+  RunnerHealth,
+  RunnerId,
+  ShellExecResult,
+  TaskItem,
+} from "@neev/core";
 import { SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api } from "../api.ts";
 import type { LayoutMode } from "./RightShutter.tsx";
@@ -11,6 +22,11 @@ interface Props {
   identity: AgentIdentity;
   config: NeevConfig;
   runners: RunnerHealth[];
+  tasks: TaskItem[];
+  deliverables: DeliverableItem[];
+  jobs: AsyncJob[];
+  toolCount: number;
+  memoryCount: number;
   spend: DailySpendSummary;
   node: NodeDescriptor;
   neevHome: string;
@@ -24,6 +40,7 @@ export function RightWing(props: Props) {
   const [sandboxCmd, setSandboxCmd] = useState("pwd && uname -s && echo 'isolated in bwrap'");
   const [sandboxOut, setSandboxOut] = useState<ShellExecResult | null>(null);
   const [sandboxBusy, setSandboxBusy] = useState(false);
+  const [newTaskTitle, setNewTaskTitle] = useState("");
 
   async function runSandboxTest() {
     setSandboxBusy(true);
@@ -156,7 +173,7 @@ export function RightWing(props: Props) {
     <div className="right-viewport">
       <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
         <div>
-          <SectionLabel>Founder Courtyard · Neev v0.1 (Milestone 1 Live)</SectionLabel>
+          <SectionLabel>Founder Courtyard · Neev v0.1 (Stage 2 Live · {props.toolCount} Tools · {props.memoryCount} Memories)</SectionLabel>
           <h1 style={{ margin: 0, fontSize: 24, fontWeight: 800, letterSpacing: "-0.02em" }}>
             {props.identity.name} is ready.
           </h1>
@@ -220,6 +237,118 @@ export function RightWing(props: Props) {
           </div>
         </div>
       </div>
+
+      <div className="neev-card-quiet" style={{ padding: 14 }}>
+        <SectionLabel>Company Tasks Ledger ({props.tasks.filter((t) => t.status !== "done").length} open)</SectionLabel>
+        <form
+          style={{ display: "flex", gap: 8, marginBottom: 10 }}
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!newTaskTitle.trim()) return;
+            await api.createTask(newTaskTitle.trim(), "medium");
+            setNewTaskTitle("");
+            props.onRefresh();
+          }}
+        >
+          <input
+            className="neev-input"
+            placeholder="Add a company task (or ask Kiran in CHAT)…"
+            value={newTaskTitle}
+            onChange={(e) => setNewTaskTitle(e.target.value)}
+          />
+          <button type="submit" className="neev-btn neev-btn-accent" disabled={!newTaskTitle.trim()}>
+            Add Task
+          </button>
+        </form>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          {props.tasks.slice(0, 8).map((t) => (
+            <div
+              key={t.id}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "6px 8px",
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+                borderRadius: 3,
+              }}
+            >
+              <button
+                type="button"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: t.status === "done" ? "var(--ink-muted)" : "var(--ink-primary)",
+                  textDecoration: t.status === "done" ? "line-through" : "none",
+                  fontFamily: "var(--font-sans)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  textAlign: "left",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+                onClick={async () => {
+                  const next = t.status === "done" ? "open" : "done";
+                  await api.updateTask(t.id, { status: next });
+                  props.onRefresh();
+                }}
+              >
+                <span>{t.status === "done" ? "☑" : "☐"}</span>
+                <span>{t.title}</span>
+              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>{t.priority}</span>
+                <button
+                  type="button"
+                  className="micro-action-btn"
+                  onClick={async () => {
+                    await api.deleteTask(t.id);
+                    props.onRefresh();
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          ))}
+          {props.tasks.length === 0 && (
+            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+              No tasks yet — add one above or ask Kiran to create tasks for your week.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {props.deliverables.length > 0 && (
+        <div className="neev-card-quiet" style={{ padding: 14 }}>
+          <SectionLabel>Deliverables Shelf ({props.deliverables.length} files in ~/neev/files/)</SectionLabel>
+          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+            {props.deliverables.slice(0, 6).map((d) => (
+              <div
+                key={d.id}
+                className="tabular"
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: 11.5,
+                  padding: "5px 8px",
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  borderRadius: 3,
+                }}
+              >
+                <span><b>{d.name}</b> — {d.summary}</span>
+                <span style={{ color: "var(--ink-muted)" }}>{d.sizeBytes} B</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="neev-card-quiet" style={{ padding: 14 }}>
         <SectionLabel>bwrap Command Sandbox Live Verification</SectionLabel>

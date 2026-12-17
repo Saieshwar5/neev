@@ -5,7 +5,8 @@
  * so LLM prompt caches hit cleanly across turns, and appends dynamic timeline history
  * + active steering notes AFTER the cache breakpoint.
  */
-import type { AgentIdentity, ContextSlice, TimelineEvent } from "@neev/core";
+import type { AgentIdentity, ContextSlice, MemoryFact, TimelineEvent } from "@neev/core";
+import { renderKnowHowForPrompt } from "./memory/knowhow.ts";
 import { readOptionalText, renderIdentityMarkdown, type NeevPaths } from "./paths.ts";
 
 export interface AssembledPrompt {
@@ -28,11 +29,19 @@ export function assembleContext(opts: {
   userMessage: string;
   offRecord: boolean;
   steers?: string[];
+  toolsGuide?: string;
+  memories?: MemoryFact[];
+  turnNote?: string;
 }): AssembledPrompt {
   const identityBlock = renderIdentityMarkdown(opts.identity);
   const profileBlock = readOptionalText(opts.paths.profileMdPath, 4_000).trim();
   const companyBlock = readOptionalText(opts.paths.companyMdPath, 4_000).trim();
   const memoryBlock = readOptionalText(opts.paths.memoryMdPath, 3_000).trim();
+  const knowhowBlock = renderKnowHowForPrompt(opts.paths, 2_000).trim();
+  const liveMemories = (opts.memories ?? [])
+    .slice(0, 12)
+    .map((m) => `- [${m.permanence}] ${m.content}`)
+    .join("\n");
 
   const securityRule = [
     "SECURITY INVARIANT:",
@@ -43,9 +52,13 @@ export function assembleContext(opts: {
   const systemSections = [
     identityBlock,
     securityRule,
+    opts.toolsGuide ? `--- AVAILABLE TOOLS ---\n${opts.toolsGuide}` : "",
     profileBlock ? `--- FOUNDER PROFILE ---\n${profileBlock}` : "",
     companyBlock ? `--- COMPANY TRUTH ---\n${companyBlock}` : "",
+    knowhowBlock ? `--- PROCEDURAL KNOW-HOW ---\n${knowhowBlock}` : "",
     memoryBlock ? `--- LONG-TERM MEMORY ---\n${memoryBlock}` : "",
+    liveMemories ? `--- RECENT DURABLE FACTS ---\n${liveMemories}` : "",
+    opts.turnNote ? `--- PINNED TURN NOTE ---\n${opts.turnNote}` : "",
   ].filter(Boolean);
 
   const systemPrefix = systemSections.join("\n\n");

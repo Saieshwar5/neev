@@ -1,5 +1,17 @@
 import React, { useState } from "react";
-import type { AgentIdentity, DailySpendSummary, NeevConfig, NodeDescriptor, PigmentId, RunnerHealth, RunnerId } from "@neev/core";
+import type {
+  AgentIdentity,
+  DailySpendSummary,
+  KnowHowEntry,
+  MemoryFact,
+  MemoryPermanence,
+  NeevConfig,
+  NodeDescriptor,
+  PigmentId,
+  RunnerHealth,
+  RunnerId,
+  SleepRunSummary,
+} from "@neev/core";
 import { PIGMENT_OPTIONS, PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, type CredentialStatus } from "../api.ts";
 
@@ -10,18 +22,26 @@ interface Props {
   spend: DailySpendSummary;
   credentials: CredentialStatus[];
   node: NodeDescriptor;
+  memories: MemoryFact[];
+  knowhow: { file: string; entries: KnowHowEntry[] }[];
+  sleepRuns: SleepRunSummary[];
   safeMode: boolean;
   onClose: () => void;
   onRefresh: () => void;
 }
 
 export function LeftShutter(props: Props) {
-  const [tab, setTab] = useState<"identity" | "runners" | "safety">("identity");
+  const [tab, setTab] = useState<"identity" | "runners" | "memory" | "safety">("identity");
   const [draft, setDraft] = useState<AgentIdentity>(props.identity);
   const [saving, setSaving] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [keyInput, setKeyInput] = useState("");
   const [keyName, setKeyName] = useState("OPENROUTER_API_KEY");
+  const [memText, setMemText] = useState("");
+  const [memPerm, setMemPerm] = useState<MemoryPermanence>("long");
+  const [khTarget, setKhTarget] = useState("rules");
+  const [khText, setKhText] = useState("");
+  const [purgeWord, setPurgeWord] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
 
   async function saveIdentity() {
@@ -70,8 +90,9 @@ export function LeftShutter(props: Props) {
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
         <div className="segmented">
           <button className={tab === "identity" ? "active" : ""} onClick={() => setTab("identity")}>Identity</button>
-          <button className={tab === "runners" ? "active" : ""} onClick={() => setTab("runners")}>Runners & Doctor</button>
-          <button className={tab === "safety" ? "active" : ""} onClick={() => setTab("safety")}>Safety & Spend</button>
+          <button className={tab === "runners" ? "active" : ""} onClick={() => setTab("runners")}>Runners</button>
+          <button className={tab === "memory" ? "active" : ""} onClick={() => setTab("memory")}>Memory</button>
+          <button className={tab === "safety" ? "active" : ""} onClick={() => setTab("safety")}>Safety</button>
         </div>
         <button className="neev-btn neev-btn-ghost" onClick={props.onClose}>Esc ✕</button>
       </div>
@@ -251,6 +272,198 @@ export function LeftShutter(props: Props) {
                   {c.key}: {c.configured ? `${c.hint} (${c.source})` : "unset"}
                 </span>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === "memory" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="neev-card-quiet" style={{ padding: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div>
+                <SectionLabel>Nightly Sleep Consolidation (High-Trust Only)</SectionLabel>
+                <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                  Reads only founder messages &amp; declined approvals; updates MEMORY.md with source quotes.
+                </div>
+              </div>
+              <button
+                className="neev-btn neev-btn-accent"
+                onClick={async () => {
+                  const res = await api.runSleep();
+                  setNotice(res.run.notes);
+                  props.onRefresh();
+                }}
+              >
+                Run Sleep Now
+              </button>
+            </div>
+            {props.sleepRuns.length > 0 && (
+              <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 4 }}>
+                {props.sleepRuns.slice(0, 3).map((r) => (
+                  <div
+                    key={r.id}
+                    className="tabular"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      fontSize: 11,
+                      padding: "4px 6px",
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      borderRadius: 2,
+                    }}
+                  >
+                    <span>
+                      {new Date(r.ranAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · +{r.factsAdded} facts · {r.factsDecayed} decayed {r.undone ? "(undone)" : ""}
+                    </span>
+                    {!r.undone && r.factsAdded > 0 && (
+                      <button
+                        className="micro-action-btn"
+                        onClick={async () => {
+                          const u = await api.undoSleep(r.id);
+                          setNotice(`Undid sleep run (removed ${u.removed} memories).`);
+                          props.onRefresh();
+                        }}
+                      >
+                        ✕ Undo
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <SectionLabel>Add Durable Memory ({props.memories.length} active)</SectionLabel>
+            <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+              <input
+                className="neev-input"
+                placeholder="e.g. Primary steel supplier is Rajkot Precision Steel…"
+                value={memText}
+                onChange={(e) => setMemText(e.target.value)}
+              />
+              <select
+                className="neev-select"
+                style={{ width: 120 }}
+                value={memPerm}
+                onChange={(e) => setMemPerm(e.target.value as MemoryPermanence)}
+              >
+                <option value="immutable">Immutable ∞</option>
+                <option value="long">Long</option>
+                <option value="medium">Medium</option>
+                <option value="short">Short</option>
+              </select>
+              <button
+                className="neev-btn neev-btn-accent"
+                onClick={async () => {
+                  if (!memText.trim()) return;
+                  await api.addMemory(memText.trim(), memPerm);
+                  setMemText("");
+                  setNotice("Saved durable memory & synced MEMORY.md.");
+                  props.onRefresh();
+                }}
+              >
+                Save
+              </button>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 150, overflowY: "auto" }}>
+              {props.memories.map((m) => (
+                <div
+                  key={m.id}
+                  className="neev-card-quiet"
+                  style={{ padding: "6px 8px", display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>{m.content}</div>
+                    <div className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)", marginTop: 2 }}>
+                      [{m.permanence}] · {m.category}
+                      {m.sourceQuote ? ` · source: "${m.sourceQuote.slice(0, 60)}"` : ""}
+                    </div>
+                  </div>
+                  <button
+                    className="micro-action-btn"
+                    title="Permanently delete memory"
+                    onClick={async () => {
+                      await api.deleteMemory(m.id);
+                      props.onRefresh();
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+              {props.memories.length === 0 && (
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>No memories stored yet.</div>
+              )}
+            </div>
+          </div>
+
+          <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+            <SectionLabel>Procedural Know-How Notebooks (~/neev/knowhow/)</SectionLabel>
+            <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+              <select className="neev-select" style={{ width: 110 }} value={khTarget} onChange={(e) => setKhTarget(e.target.value)}>
+                <option value="rules">rules.md</option>
+                <option value="pitfalls">pitfalls.md</option>
+                <option value="apis">apis.md</option>
+                <option value="playbook">playbook.md</option>
+              </select>
+              <input
+                className="neev-input"
+                placeholder="Concise 1-line operational lesson…"
+                value={khText}
+                onChange={(e) => setKhText(e.target.value)}
+              />
+              <button
+                className="neev-btn"
+                onClick={async () => {
+                  if (!khText.trim()) return;
+                  try {
+                    await api.addKnowHow(khTarget, khText.trim());
+                    setKhText("");
+                    setNotice(`Added lesson to knowhow/${khTarget}.md.`);
+                    props.onRefresh();
+                  } catch (e) {
+                    setNotice(e instanceof Error ? e.message : String(e));
+                  }
+                }}
+              >
+                Add
+              </button>
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {props.knowhow.map((nb) => (
+                <span key={nb.file} className="neev-badge tabular">
+                  {nb.file}: {nb.entries.length}
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+            <SectionLabel>Atomic Purge ("Forget Everything About X")</SectionLabel>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="neev-input"
+                placeholder="Keyword to wipe across SQLite, FTS5 & MEMORY.md…"
+                value={purgeWord}
+                onChange={(e) => setPurgeWord(e.target.value)}
+              />
+              <button
+                className="neev-btn neev-btn-danger"
+                onClick={async () => {
+                  if (!purgeWord.trim()) return;
+                  const res = await api.purgeMemory(purgeWord.trim());
+                  setPurgeWord("");
+                  setNotice(`Purged ${res.memoriesDeleted} memories & ${res.eventsDeleted} timeline events.`);
+                  props.onRefresh();
+                }}
+              >
+                Purge
+              </button>
             </div>
           </div>
         </div>
