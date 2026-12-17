@@ -6,16 +6,16 @@
 
 ---
 
-## Why Splitting the Left Wing Into `CHAT` vs. `ACTIVITY` Works
+## The Crisp Boundary Between `CHAT` and `ACTIVITY`
 
-Almost every AI app dumps **human conversation**, **40 raw tool logs**, **permission popups**, **cron alerts**, and **subagent traces** into one single chat scroll. Separating the Left Wing into two crisp modes keeps both calm and legible:
+Powered by **one unified SQLite `events` stream** (`origin: 'interactive' | 'autonomous'`), the Left Wing separates active co-working from 24/7 autonomous background operations cleanly — so you **never** have to bounce between views while actively working with your agent:
 
-| Mode | Purpose | What Lives Here |
+| Mode | Triggered By | What Lives Here |
 | :--- | :--- | :--- |
-| **`CHAT` View** | **Human ↔ Co-Founder Dialogue** | Clean Infinite Timeline, strategy discussions, crisp 1-line summary chips (`✓ Checked 3 suppliers · Open in Activity →`), and an always-unblocked composer. Zero tool-log spam. |
-| **`ACTIVITY` View** | **Autonomous Ops (Zero Chatting Required)** | 1. **`NEEDS PERMISSION`** (Vermilion top deck — 1-click `Approve / Edit / Reject`)<br>2. **`NEEDS INPUT`** (paused background job quick clarifications)<br>3. **`WORKING NOW`** (live async jobs & subagents with `Peek / Steer / Pause / Kill` + `Raw CLI` toggle + `Interrupted` Resume)<br>4. **`EVENT TRIGGERS & AUTO-DONE`** (webhooks, cron briefings, auto-executed safe receipts with `Undo`) |
-| **Left Top Shutter (`Alt+1`)** | **Agent Customization Studio** | Custom Name, Avatar/Pigment, Personality Dials & `IDENTITY.md`, Runner Switcher (`claude`/`agy`/`codex`/`pi`), Rate-Limit Failover, Subagent Caps, MCP & Encrypted Secrets, Skills Review Drawer, and the **Memory Inspector**. |
-| **Slim Far-Left Sidebar** | **Instant Search & Auto-Topics** | Quick `Search history... ⌘K`, read-only auto-organized Topic Chapters with vibrant pigment dots, and a bottom `LIVE WORKERS` strip that only lights up while background jobs/subagents run. |
+| **`CHAT` View** *(Interactive Co-Working)* | **You + Agent working together** | Clean Infinite Timeline, inline live progress for jobs *you* kicked off, **inline Vermilion Approvals & `Needs Input` clarifications** (so you never leave Chat to approve what you asked for!), `◌ Off-Record` throwaway toggle, and an always-unblocked composer. |
+| **`ACTIVITY` View** *(24/7 Autonomous Ops)* | **Schedules, Webhooks, File Watchers, Heartbeats & Nightly Sleep** | Strictly autonomous background work when you aren't chatting:<br>1. **`NEEDS PERMISSION` & `NEEDS INPUT`** (triggered by autonomous jobs only — exact payload hash preview)<br>2. **`WORKING NOW`** (live scheduled/triggered workers + `Interrupted` Resume)<br>3. **`EVENT TRIGGERS & AUTO-DONE`** (webhooks, cron briefings, Heartbeat prep with real 1-click `Undo`, and Sleep Consolidation receipts) |
+| **Left Top Shutter (`Alt+1`)** | **On-Demand Customization** | Custom Name, Avatar/Pigment (subtly tinting active UI accents), Personality Dials & `IDENTITY.md`, Runner Switcher (`claude`/`agy`/`codex`/`pi`), **`Doctor` Health Check**, 1-line **BYOS vs. API Spend** counter, Subagent Caps, MCP & Encrypted Secrets, Skills Review Drawer, and the **Memory Inspector** (with Morning Memory `✕ Undo`). |
+| **Slim Far-Left Sidebar** | **Instant Search & Lookup** | Quick `Search history... ⌘K`, read-only auto-organized Topic Chapters with vibrant pigment dots, and a bottom `LIVE WORKERS` strip that only lights up while background jobs run. |
 
 ---
 

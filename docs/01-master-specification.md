@@ -1,6 +1,6 @@
-# Neev (नींव) — Master Specification & Technical Architecture (v3.1)
+# Neev (नींव) — Master Specification & Technical Architecture (v3.2)
 
-> **Status:** Locked Master Spec v3.1 — Ready for Milestone 1 Implementation  
+> **Status:** Final Locked Master Spec v3.2 — Ready for Milestone 1 Implementation  
 > **Core Concept:** **"T3 Code for General Work & Running a Solo Company"** — a personal, customizable, 24/7 BYOS (Bring Your Own Subscription) + `pi` API control plane with a single harness-agnostic memory, non-blocking async job engine, and a living Right-Side software/app platform.  
 > **Rollout:** Linux Desktop MVP (`v0.1`) → Linux Server Web + Cloud Browser Streaming + Vectors + Worktrees (`v0.2`) → Maker Viewports & Mobile App (`v0.3–v1.0`)
 
@@ -34,14 +34,15 @@ Existing AI tools trap solo founders in three broken constraints:
 │            │   │ Left Top Shutter     │   │ [HOME] │       │ Right Top Shutter    │       │
 │ AUTO       │   │ (Alt+1 · Customize)  │   │        │       │ (Alt+2 · Apps/Theme) │       │
 │ TOPICS     │   └──────────────────────┘   │ [WEB ] │       └──────────────────────┘       │
-│ (Read-only)│   [ CHAT | ACTIVITY • 2 ]    │        │                                      │
+│ (Read-only)│   [ CHAT | ACTIVITY • 1 ]    │        │                                      │
 │ • Sourcing │                              │ [MAIL] │  Full-Height Interactive Software:   │
-│ • Webhook  │  CHAT: Clean Infinite Stream │        │  • Home Courtyard (Pulse/Proposals)  │
-│ • Pricing  │  ACTIVITY: Permissions,      │ [+APP] │  • Live Mini Browser (Tabs/TakeOver) │
-│            │   Needs Input, Live Jobs,    │        │  • AI-Built Custom Apps (Mail, CRM)  │
-│ ────────── │   Events & ⚡ Queue Bar      │        │  • Pinned Web/Localhost URLs         │
-│ LIVE JOBS  │                              │        │                                      │
-│ ⚡ job-1   │  [Always-Unblocked Composer] │        │                                      │
+│ • Webhook  │  CHAT (Co-Working):          │        │  • Home Courtyard (Pulse/Proposals)  │
+│ • Pricing  │   Infinite Stream + Inline   │ [+APP] │  • Live Mini Browser (Tabs/TakeOver) │
+│            │   Jobs, Approvals & Inputs   │        │  • AI-Built Custom Apps (Mail, CRM)  │
+│ ────────── │  ACTIVITY (Autonomous 24/7): │        │  • Pinned Web/Localhost URLs         │
+│ LIVE JOBS  │   Cron, Webhooks, Watchers,  │        │                                      │
+│ ⚡ job-1   │   Heartbeats & Sleep Logs    │        │                                      │
+│            │  [Always-Unblocked Composer] │        │                                      │
 └────────────┴──────────────────────────────┴────────┴──────────────────────────────────────┘
 ```
 
@@ -73,15 +74,22 @@ Grounded in **Charles Correa architectural color-blocking, stepped *baoli* depth
 | **80% Ground** | Warm matte canvas for 10-hour daily use | `#EFECE4` Ground · `#F7F4ED` Left · `#EAE6DC` Right | `#101215` Ground · `#15181D` Left · `#111317` Right |
 | **Elevated Surfaces** | Stepped cards (`1.5px` line + `3px 3px 0` shadow) | `#FDFCF9` Card · `#E6E1D6` Soft | `#1C2027` Card · `#252A33` Soft |
 | **15% Structure** | Dark stone rails & structural hairlines | Left Rail `#16181E` · Spine `#1C221F` · Line `#CFC9BC` · Strong `#151412` | Left Rail `#0A0B0E` · Spine `#0D1210` · Line `#303540` · Strong `#586070` |
-| **Typography** | Clean grotesque sans + tabular monospace | Primary `#151412` · Muted `#5C574E` | Primary `#F3EFE6` · Muted `#A29D93` |
+| **Typography** | **`Plus Jakarta Sans` / `Space Grotesk`** (human prose) + **`JetBrains Mono`** (`tabular-nums` for zero-jitter telemetry) | Primary `#151412` · Muted `#5C574E` | Primary `#F3EFE6` · Muted `#A29D93` |
 | **5% Functional Pigments** | Identity, spatial territories & live signals | Terracotta `#D94E28` · Indian Cobalt `#1E4DD8` · Tulsi Emerald `#137A4B` · Turmeric `#E59A0B` · Kumkum Vermilion `#C92A2A` · Neel Indigo `#4638B5` | Luminous variants: `#F0623A`, `#4E7EFF`, `#26A86C`, `#F4B41A`, `#EF4747`, `#8172FF` |
+
+### Visual & Motion Craft Rules
+* **Strict Spatial Grid & Radii:** Locked to a `4px / 8px` spacing grid with consistent radii (`8px` cards, `6px` controls, `10px` shutter tabs) across the OS and `packages/ui-kit`.
+* **Tactile Mechanical Motion:** Single physical motion curve (`cubic-bezier(0.2, 0.9, 0.25, 1)`, `180–250ms`) for weighted shutters, smooth Maximize transitions, and calm pigment-pulse progress bars (no generic spinners).
+* **Personal Pigment Reflection:** Your agent's chosen pigment (Terracotta, Cobalt, Emerald, or Indigo) subtly tints active borders, composer send button, and Floating Agent ring — while **Kumkum Vermilion** stays strictly reserved for Tier-2 permissions and urgent alerts.
 
 ---
 
 ## 4. Technical Architecture (Headless Server-Client TypeScript Monorepo)
 
 Inspired by **T3 Code's** clean server-client separation, extended for **general work, async jobs, memory, and custom apps**:
-* **One Headless Node/TS Daemon (`packages/daemon`)** runs identically on **your personal Linux laptop** OR **a cloud Linux VPS** (secured via your own Tailscale / Cloudflare Tunnel / Caddy HTTPS + built-in daemon bearer token).
+* **Single Process, Single Port (`neevd` on `127.0.0.1:4747`):** One headless Node/TS daemon serves **everything** on one port — HTTP API (`/api/*`), WebSocket event bus (`/ws`), local Memory & Tool MCP server (`/mcp`), Webhook receiver (`/webhooks/*`), and the compiled React Web UI. Launching Neev on your **personal Linux laptop** OR a **cloud Linux VPS** is literally one command (`neev start`), secured remotely via Tailscale / Cloudflare Tunnel / Caddy HTTPS + built-in bearer token.
+* **Single Unified `events` Stream (`origin: 'interactive' | 'autonomous'`):** Every chat turn, async job update, permission card, clarification, webhook, cron run, and heartbeat writes to **one append-only SQLite `events` table** (SQLite **`WAL` mode**). `CHAT` (`origin = 'interactive'`) and `ACTIVITY` (`origin = 'autonomous'`) are simply two crisp filtered views over the exact same stream — zero sync drift.
+* **Define Every Tool Once (Zod → `pi` + MCP):** Every Neev tool (`memory.*`, `tasks.*`, `browser.*`, `app.*`) is defined once using Zod schemas and auto-registered natively into `pi` AND over local MCP for `claude`, `agy`, and `codex`.
 * **Desktop App (Linux Electron)**, **Web App (React/Vite)**, and **future Mobile App** are pure thin clients connecting to your chosen server URL over HTTP + WebSockets.
 
 ```mermaid
@@ -153,20 +161,20 @@ neev/
 
 ## 5. Deep Specification of Core Subsystems
 
-### A. Non-Blocking Asynchronous Job Engine (Zero Chat Freezing)
-1. **Smart Auto-Offload:** Quick answers/lookups return inline in `CHAT`. Any multi-step or slow request (> ~10s, browsing, coding, scraping, building custom apps) is **immediately promoted to an Async Background Job (`job-id`)**, confirming in ~2s so Chat unlocks instantaneously.
-2. **Non-Intrusive Delivery:** When a job finishes while you're chatting about something else, it delivers a subtle completion toast + full result card in `ACTIVITY` & `Home` + a compact collapsed chip under its original Topic in the Infinite Timeline.
-3. **Interactive Job States in `ACTIVITY` View:**
-   * **`NEEDS PERMISSION` (Vermilion):** Tier-2 gates (external emails/messages, payments, publishing, destructive shell, spawning 4+ parallel workers).
-   * **`NEEDS INPUT` (Turmeric):** If a background job needs a quick clarification mid-run, it pauses *only that job* and shows a 1-line inline reply card right at the top of `ACTIVITY` — answer in 3 seconds and it immediately resumes without interrupting your main `CHAT`.
-   * **`WORKING NOW` (Cobalt):** Live progress bars, runner tag, `WATCH TAB →` (for browser jobs), `Peek`, `Steer`, `Pause`, and `Kill`.
-   * **`INTERRUPTED` (Crash Recovery):** If your laptop sleeps/reboots or server restarts mid-job, incomplete jobs cleanly mark `Interrupted` with their saved checkpoint and a 1-click **`Resume`** or **`Discard`** button.
-4. **Concurrency & Safety Caps (Left Top Shutter):** Default max **4 concurrent workers** (v0.1: max 1 write/coding job + N parallel read/browser jobs; auto git worktrees added in v0.2), **10-minute timeout**, and **per-task API dollar cap** (with 1-click Extend).
-5. **Real 1-Click `Undo` Action Snapshots:** Before any autonomous job mutates local workspace files or custom apps, the daemon records a lightweight snapshot (local git commit/stash or SQLite checkpoint) so the **`Undo`** button on every `ACTIVITY` Auto-Done receipt performs a real, instant rollback.
+### A. Non-Blocking Asynchronous Job Engine & Clean `CHAT` vs. `ACTIVITY` Boundary
+1. **Strict Ownership Boundary (`interactive` vs. `autonomous`):**
+   * **`CHAT` View (`origin = 'interactive'`):** Everything you and the agent work on **together**. Even when a task detaches into an Async Background Job, needs a **Tier-2 Vermilion Permission**, or asks a **Needs Input** clarification, **its live progress, approval buttons, and results appear right inline in `CHAT`** — you never have to switch to `ACTIVITY` to approve or monitor something you yourself asked the agent to do.
+   * **`ACTIVITY` View (`origin = 'autonomous'`):** Strictly reserved for **24/7 autonomous background work** — Cron schedules, HTTP Webhooks, Filesystem Watchers, Heartbeat Reflections, Nightly Sleep Consolidation logs, and any Tier-2 permission triggered autonomously while you weren't chatting (with 1-click **`Discuss in Chat ↗`** whenever you want to pull an autonomous item into conversation).
+2. **Smart Auto-Offload:** Quick answers/lookups return inline in `CHAT`. Any multi-step or slow request (> ~10s, browsing, coding, scraping, building custom apps) is **immediately promoted to an Async Background Job (`job-id`)**, confirming in ~2s so Chat unlocks instantaneously while the job's compact live progress & approval card updates in place.
+3. **Exact Payload Hash Verification on Vermilion Approvals:** Every Tier-2 Vermilion approval card renders the **exact payload** about to execute (exact recipient + email body, exact shell command, exact amount) and binds approval to a cryptographic hash of that exact payload so nothing can be altered after you click Approve.
+4. **Crash-Safe `WAL` Checkpoints & Linux Process-Group Reaping:** SQLite runs in **`WAL` mode** flushing job state at every tool-step boundary. If a laptop reboots or daemon restarts mid-job, incomplete jobs cleanly mark **`Interrupted`** with a 1-click **`Resume`** or **`Discard`**. Every spawned CLI/job executes in its own Linux process group (`detached: true`, terminated via `-pid`) with an automatic zombie reaper so clicking **`Kill`** or shutting down never leaks orphan processes.
+5. **Concurrency & Safety Caps (Left Top Shutter):** Default max **4 concurrent workers** (v0.1: max 1 write/coding job + N parallel read/browser jobs; auto git worktrees added in v0.2), **10-minute timeout**, and **per-task API dollar cap** (with 1-click Extend).
+6. **Real 1-Click `Undo` Action Snapshots:** Before any autonomous job mutates local workspace files or custom apps, the daemon records a lightweight snapshot (local git commit/stash or SQLite checkpoint) so the **`Undo`** button on Auto-Done receipts performs a real, instant rollback.
 
-### B. BYOS + `pi` Runner Layer, Health Doctor & Smart Failover
+### B. BYOS + `pi` Runner Layer, Health Doctor, Cost Ledger & Smart Failover
 * **First-Launch Auto-Detection & `Health Check / Doctor`:** On boot, the daemon detects installed & authenticated CLIs (`claude`, `agy`, `codex`, `pi`) and exposes a 1-click **`Doctor / Health Check`** inside the Left Top Shutter verifying binary presence, login status, and response latency for every runner in ~2 seconds, with 1-click guided login and OpenRouter key entry.
 * **Isolated CLI Drivers + Graceful PTY Fallback:** Each external CLI (`claude`, `agy`, `codex`) runs behind a tiny isolated driver module. Clean normalized streaming is used by default (with a 1-click **`RAW CLI`** toggle), and if an upstream CLI update ever changes flags or breaks structured JSON parsing, the driver automatically falls back to raw `node-pty` mode so Neev never breaks completely.
+* **1-Line `Subscriptions vs. API Spend` Counter:** Inside the Left Top Shutter, a crisp tabular monospace readout tracks daily hybrid economics at a glance (e.g., `Today: 14 CLI turns (\$0) · 9 pi/OpenRouter jobs (\$0.18)`).
 * **Manual Mid-Thread Switching & Rate-Limit Failover:** Because the daemon owns the canonical timeline, you can switch runners mid-conversation seamlessly. If a CLI hits its rolling quota limit, an instant **1-click failover banner** appears (*"Claude CLI hit limit — switch to agy CLI or pi/OpenRouter?"*), with an optional **auto-failover priority chain** toggle.
 * **Smart Hybrid Subagent Routing:** Main Agent runs on your primary runner; background jobs/subagents default to a fast/cheap runner (`pi`/OpenRouter Flash or `codex` CLI).
 
@@ -214,8 +222,8 @@ Stored cleanly inside `~/neev/` (100% local-first, 1-click Git sync / export bac
 
 | Milestone | Scope & Deliverable | What You Can Run & Test Immediately |
 | :--- | :--- | :--- |
-| **M1 — Foundation, UI Shell & Hybrid Runners** | • Scaffold `pnpm` monorepo (`core`, `daemon`, `web`, `desktop`, `ui-kit`)<br>• Zero-header 4-column Modernist Indian UI (Limestone/Basalt, `Alt+1`/`Alt+2` Top Shutters, Symmetric Maximize `Alt+M`/`Alt+L`, Floating Agent `Alt+Space`, `CHAT` vs `ACTIVITY` views, `◌ Off-Record` toggle)<br>• Headless Fastify/WS daemon + isolated CLI drivers (`claude`, `agy`, `codex`) with PTY fallback & `Doctor` health check + `pi` (OpenRouter) runner + mid-thread switching + rate-limit failover banner | Open the Linux Electron app (or web browser), customize your Agent's Name/Avatar/Personality, chat seamlessly across `pi` & your subscription CLIs, and toggle Split / Maximize Left / Maximize Right + Floating Agent. |
-| **M2 — Non-Blocking Async Jobs, Memory & Auto-Topics** | • Persistent SQLite Async Job Queue + smart auto-offload (<2s non-blocking Front-Desk) + real 1-click `Undo` action snapshots<br>• Ephemeral Subagent Pool (Peek / Steer / Pause / Kill, `Needs Input`, `Interrupted` crash recovery, safety caps, Tier-2 Vermilion Approvals)<br>• Infinite Timeline + Read-only Auto-Topic Sidebar + `⌘K` Lookup + Structured SQLite Operational Ledger (`tasks`, `schedules`, `proposals`, `approvals`)<br>• Harness-Agnostic Memory MCP + CLI (SQLite FTS5 + `[[wikilink]]` graph + Daytime Compaction + Nightly Sleep Consolidation with Source Quote Links & Morning `✕ Undo` strip + Left Shutter Memory Inspector + Skill Review Drawer) | Fire off slow background tasks without ever blocking Chat, undo auto-executed edits cleanly, approve permissions in `ACTIVITY`, inspect/delete memories in the Left Shutter, and switch runners while keeping 100% shared memory. |
+| **M1 — Foundation, UI Shell & Hybrid Runners** | • Scaffold `pnpm` monorepo (`core`, `daemon`, `web`, `desktop`, `ui-kit`) with single-port `neevd` (`127.0.0.1:4747`) & SQLite `WAL` unified `events` table<br>• Zero-header 4-column Modernist Indian UI (Limestone/Basalt, `Plus Jakarta Sans` + `JetBrains Mono` `tabular-nums`, physical shutter motion, personal pigment tinting, `Alt+1`/`Alt+2` Top Shutters, Symmetric Maximize `Alt+M`/`Alt+L`, Floating Agent `Alt+Space`, `CHAT` [interactive] vs `ACTIVITY` [autonomous], `◌ Off-Record` toggle)<br>• Isolated CLI drivers (`claude`, `agy`, `codex`) in Linux process groups with PTY fallback, zombie reaper & `Doctor` health check + `pi` (OpenRouter) runner + mid-thread switching + rate-limit failover banner + 1-line BYOS vs API cost counter | Open the Linux Electron app (or web browser on `:4747`), customize your Agent's Name/Avatar/Pigment/Personality, chat seamlessly across `pi` & your subscription CLIs with live inline approvals, and toggle Split / Maximize Left / Maximize Right + Floating Agent. |
+| **M2 — Non-Blocking Async Jobs, Memory & Auto-Topics** | • Persistent SQLite Async Job Queue + smart auto-offload (<2s non-blocking Front-Desk) + per-step `WAL` checkpoints + exact-payload-hash Vermilion Approvals + real 1-click `Undo` action snapshots<br>• Ephemeral Subagent Pool (inline Peek / Steer / Pause / Kill / `Needs Input` / `Interrupted` Resume right in `CHAT` for interactive work, and in `ACTIVITY` for autonomous work)<br>• Single Zod tool registry auto-exposing to both `pi` & local MCP<br>• Infinite Timeline + Read-only Auto-Topic Sidebar + `⌘K` Lookup + Structured SQLite Operational Ledger (`tasks`, `schedules`, `proposals`, `approvals`)<br>• Harness-Agnostic Memory MCP + CLI (SQLite FTS5 + `[[wikilink]]` graph + Daytime Compaction + Nightly Sleep Consolidation with Source Quote Links & Morning `✕ Undo` strip + Left Shutter Memory Inspector + Skill Review Drawer) | Fire off slow background tasks without ever blocking Chat, approve exact payloads inline in Chat without switching tabs, undo auto-executed edits cleanly, inspect/delete memories in the Left Shutter, and switch runners while keeping 100% shared memory. |
 | **M3 — Right App Platform (`Home`, Mini Browser, Custom Apps & MCP)** | • `Home` Courtyard backed by structured SQLite tables (pulse, approvals, proposals, live triggers)<br>• Live Embedded Mini Browser (native Electron `<webview>` + Playwright control + background subagent tab pills + `Take Over`)<br>• Standard MCP Connector Hub + encrypted local secrets vault<br>• Lean `<iframe sandbox="allow-scripts">` Custom Right App Sandbox (`manifest.json` + `App.tsx`, `postMessage` `neevBridge`, esbuild async build job, LRU Keep-Alive, Error Boundary + Git Rollback) + Pin any URL | Browse live websites alongside your agent, plug in Gmail/Stripe/GitHub MCPs, and ask your agent to build & mount a real working custom **Mail App** or **Tracker** on the Right Side. |
 | **M4 — 24/7 Proactive Engine & Packaging** | • Heartbeat Reflection Loop (Proactive `Proposals` & self-proposed schedules)<br>• Cron Scheduler + HTTP Webhooks + Filesystem Watchers (`chokidar`) + **3 Circuit Breakers** (loop auto-pause, daily autonomous spend cap, Quiet Hours)<br>• High-signal native Linux desktop notifications + 1-click Git Sync / Export Backup + Linux desktop packaging & Cloud VPS run script | Leave it running 24/7 on your Linux laptop or cloud VPS — waking up safely to consolidated memory, morning briefings, quiet Co-Founder Proposals, and live webhook reactions. |
 
