@@ -23,6 +23,7 @@ import type { ActionGate } from "../gate.ts";
 import { addKnowHowEntry } from "../memory/knowhow.ts";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
+import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
 import { buildConnectorTools } from "./connector-tools.ts";
 
 export interface ToolContext {
@@ -96,6 +97,7 @@ function listFilesRecursive(root: string, base = root, depth = 0): { path: strin
 
 export class ToolRegistry {
   private tools = new Map<string, ToolDef>();
+  private upstreamProxy: UpstreamMcpProxy | null = null;
   private deps: {
     paths: NeevPaths;
     store: NeevStore;
@@ -115,6 +117,10 @@ export class ToolRegistry {
   }) {
     this.deps = deps;
     this.registerBuiltins();
+  }
+
+  setUpstreamProxy(proxy: UpstreamMcpProxy): void {
+    this.upstreamProxy = proxy;
   }
 
   private register<T extends z.ZodTypeAny>(def: ToolDef<T>): void {
@@ -557,7 +563,7 @@ export class ToolRegistry {
   listDefinitions(
     includeDisabled = false,
   ): { name: string; description: string; actionKind: ActionKind; pack?: ConnectorPackId; jsonSchema: Record<string, unknown> }[] {
-    return [...this.tools.values()]
+    const local = [...this.tools.values()]
       .filter((t) => {
         if (includeDisabled || !t.pack || !this.deps.connectors) return true;
         return this.deps.connectors.isPackEnabled(t.pack);
@@ -569,6 +575,13 @@ export class ToolRegistry {
         pack: t.pack,
         jsonSchema: t.jsonSchema,
       }));
+    const federated = (this.upstreamProxy?.listFederatedTools() ?? []).map((ft) => ({
+      name: ft.name,
+      description: ft.description,
+      actionKind: ft.actionKind,
+      jsonSchema: ft.jsonSchema,
+    }));
+    return [...local, ...federated];
   }
 
   renderCliGuide(): string {
@@ -593,6 +606,13 @@ export class ToolRegistry {
   ): Promise<ToolInvokeResult> {
     const def = this.tools.get(name);
     if (!def) {
+      if (this.upstreamProxy && name.includes("__")) {
+        return await this.upstreamProxy.invokeQualifiedTool(
+          name,
+          (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as Record<string, unknown>,
+          opts,
+        );
+      }
       return { ok: false, toolName: name, summary: `Unknown tool: ${name}`, status: "error", error: `Unknown tool: ${name}` };
     }
     if (def.pack && this.deps.connectors && !this.deps.connectors.isPackEnabled(def.pack)) {

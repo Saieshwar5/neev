@@ -29,6 +29,10 @@ import type {
   TaskItem,
   TimelineEvent,
   TopicChapter,
+  UpstreamMcpAuthSource,
+  UpstreamMcpPolicy,
+  UpstreamMcpServerStatus,
+  UpstreamMcpTransport,
 } from "@neev/core";
 
 export interface CredentialStatus {
@@ -275,6 +279,39 @@ export const api = {
       "/api/connectors/google/expand-scopes",
       { method: "POST", body: JSON.stringify({ services }) },
     ),
+  addUpstreamMcp: (payload: {
+    presetId?: string;
+    name?: string;
+    transport?: UpstreamMcpTransport;
+    url?: string;
+    command?: string;
+    args?: string[];
+    authSource?: UpstreamMcpAuthSource;
+    vaultKey?: string;
+    policy?: UpstreamMcpPolicy;
+    maxTools?: number;
+  }) =>
+    req<{ ok: boolean; server: UpstreamMcpServerStatus; mcp: McpStatusSnapshot }>("/api/mcp/upstream", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateUpstreamMcp: (
+    id: string,
+    patch: { enabled?: boolean; policy?: UpstreamMcpPolicy; maxTools?: number },
+  ) =>
+    req<{ ok: boolean; server: UpstreamMcpServerStatus; mcp: McpStatusSnapshot }>(
+      `/api/mcp/upstream/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    ),
+  syncUpstreamMcp: (id: string) =>
+    req<{ ok: boolean; server: UpstreamMcpServerStatus; mcp: McpStatusSnapshot }>(
+      `/api/mcp/upstream/${encodeURIComponent(id)}/sync`,
+      { method: "POST" },
+    ),
+  removeUpstreamMcp: (id: string) =>
+    req<{ ok: boolean; mcp: McpStatusSnapshot }>(`/api/mcp/upstream/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

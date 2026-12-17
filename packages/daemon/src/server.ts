@@ -25,6 +25,7 @@ import { EventBroker } from "./events-bus.ts";
 import { ActionGate } from "./gate.ts";
 import { JobManager } from "./jobs.ts";
 import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
+import { OFFICIAL_MCP_PRESETS, UpstreamMcpProxy } from "./mcp/upstream-proxy.ts";
 import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
 import { runSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
 import {
@@ -105,6 +106,7 @@ export class NeevDaemon {
   readonly liveEngine: LiveConnectorEngine;
   readonly gate: ActionGate;
   readonly tools: ToolRegistry;
+  readonly upstreamMcp: UpstreamMcpProxy;
   readonly mcp: NeevMcpGateway;
   readonly jobs: JobManager;
   readonly runners: RunnerRegistry;
@@ -152,11 +154,19 @@ export class NeevDaemon {
       nodeTransport: this.nodeTransport,
       connectors: this.connectors,
     });
+    this.upstreamMcp = new UpstreamMcpProxy({
+      store: this.store,
+      creds: this.creds,
+      gate: this.gate,
+      broker: this.broker,
+    });
+    this.tools.setUpstreamProxy(this.upstreamMcp);
     const mcpStdioPath = resolve(dirname(fileURLToPath(import.meta.url)), "mcp/neev-mcp-stdio.ts");
     this.mcp = new NeevMcpGateway({
       tools: this.tools,
       connectors: this.connectors,
       liveEngine: this.liveEngine,
+      upstream: this.upstreamMcp,
       store: this.store,
       broker: this.broker,
       stdioScriptPath: mcpStdioPath,
@@ -1237,6 +1247,86 @@ export class NeevDaemon {
         return;
       }
 
+      if (p === "/api/mcp/upstream" && method === "GET") {
+        sendJson(res, 200, {
+          servers: this.upstreamMcp.listStatuses(),
+          presets: OFFICIAL_MCP_PRESETS,
+        });
+        return;
+      }
+
+      if (p === "/api/mcp/upstream" && method === "POST") {
+        const body = await readJsonBody(req);
+        const presetId = typeof body.presetId === "string" ? body.presetId.trim() : "";
+        const preset = presetId ? OFFICIAL_MCP_PRESETS.find((pr) => pr.id === presetId) : undefined;
+        const name = String(body.name ?? preset?.name ?? "").trim();
+        const transport =
+          body.transport === "stdio" ? "stdio" : body.transport === "http" ? "http" : (preset?.transport ?? "http");
+        if (!name) {
+          sendJson(res, 400, { error: "Server name or valid presetId is required." });
+          return;
+        }
+        const serverStatus = await this.upstreamMcp.addOrUpdateServer({
+          id: typeof body.id === "string" ? body.id : preset?.id,
+          presetId: preset?.id,
+          name,
+          transport,
+          url: typeof body.url === "string" ? body.url : preset?.url,
+          command: typeof body.command === "string" ? body.command : preset?.command,
+          args: Array.isArray(body.args) ? body.args.map(String) : preset?.args,
+          authSource:
+            body.authSource === "gh-token" ||
+            body.authSource === "google-token" ||
+            body.authSource === "vault" ||
+            body.authSource === "none"
+              ? body.authSource
+              : (preset?.authSource ?? "none"),
+          vaultKey: typeof body.vaultKey === "string" ? body.vaultKey : preset?.vaultKey,
+          policy:
+            body.policy === "readonly" || body.policy === "trusted" || body.policy === "gated"
+              ? body.policy
+              : (preset?.defaultPolicy ?? "gated"),
+          enabled: body.enabled !== false,
+          maxTools: typeof body.maxTools === "number" ? body.maxTools : 40,
+        });
+        sendJson(res, 201, { ok: true, server: serverStatus, mcp: this.mcp.getStatusSnapshot() });
+        return;
+      }
+
+      const upstreamSyncMatch = /^\/api\/mcp\/upstream\/([^/]+)\/sync$/.exec(p);
+      if (upstreamSyncMatch && method === "POST") {
+        const id = decodeURIComponent(upstreamSyncMatch[1]!);
+        const serverStatus = await this.upstreamMcp.syncServer(id);
+        sendJson(res, 200, { ok: true, server: serverStatus, mcp: this.mcp.getStatusSnapshot() });
+        return;
+      }
+
+      const upstreamIdMatch = /^\/api\/mcp\/upstream\/([^/]+)$/.exec(p);
+      if (upstreamIdMatch && method === "PATCH") {
+        const id = decodeURIComponent(upstreamIdMatch[1]!);
+        const body = await readJsonBody(req);
+        const updated = await this.upstreamMcp.updateServer(id, {
+          ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+          ...(body.policy === "gated" || body.policy === "readonly" || body.policy === "trusted"
+            ? { policy: body.policy }
+            : {}),
+          ...(typeof body.maxTools === "number" ? { maxTools: body.maxTools } : {}),
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: "Upstream MCP server not found." });
+          return;
+        }
+        sendJson(res, 200, { ok: true, server: updated, mcp: this.mcp.getStatusSnapshot() });
+        return;
+      }
+
+      if (upstreamIdMatch && method === "DELETE") {
+        const id = decodeURIComponent(upstreamIdMatch[1]!);
+        const removed = this.upstreamMcp.removeServer(id);
+        sendJson(res, removed ? 200 : 404, { ok: removed, mcp: this.mcp.getStatusSnapshot() });
+        return;
+      }
+
       if (p === "/api/mcp/poll" && method === "POST") {
         const out = await this.liveEngine.pollOnce();
         sendJson(res, 200, {
@@ -1318,6 +1408,7 @@ export class NeevDaemon {
         }
       });
       this.liveEngine.start(45_000);
+      void this.upstreamMcp.syncAllEnabled();
       this.connectorPollTimer = setInterval(() => {
         if (this.stopping) return;
         for (const c of this.connectors.lastStatuses) {
@@ -1336,6 +1427,7 @@ export class NeevDaemon {
   async stop(): Promise<void> {
     this.stopping = true;
     this.liveEngine.stop();
+    this.upstreamMcp.close();
     this.connectors.close();
     this.mcp.close();
     if (this.connectorPollTimer) {

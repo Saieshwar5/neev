@@ -24,6 +24,7 @@ import type { LiveConnectorEngine } from "../connectors/live-engine.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { NeevStore } from "../store.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
+import { OFFICIAL_MCP_PRESETS, type UpstreamMcpProxy } from "./upstream-proxy.ts";
 
 export const MCP_RESOURCES: McpResourceDescriptor[] = [
   {
@@ -93,6 +94,7 @@ export class NeevMcpGateway {
   private tools: ToolRegistry;
   private connectors: ConnectorHub;
   private liveEngine: LiveConnectorEngine;
+  private upstream: UpstreamMcpProxy;
   private store: NeevStore;
   private broker: EventBroker;
   private sessions = new Set<SseSession>();
@@ -104,6 +106,7 @@ export class NeevMcpGateway {
     tools: ToolRegistry;
     connectors: ConnectorHub;
     liveEngine: LiveConnectorEngine;
+    upstream: UpstreamMcpProxy;
     store: NeevStore;
     broker: EventBroker;
     stdioScriptPath: string;
@@ -112,6 +115,7 @@ export class NeevMcpGateway {
     this.tools = deps.tools;
     this.connectors = deps.connectors;
     this.liveEngine = deps.liveEngine;
+    this.upstream = deps.upstream;
     this.store = deps.store;
     this.broker = deps.broker;
     this.stdioScriptPath = deps.stdioScriptPath;
@@ -476,6 +480,8 @@ export class NeevMcpGateway {
       googleWorkspaceOrgDetected: scopes.some((s) => s.includes("chat") || s.includes("admin")),
       packs,
       resources: MCP_RESOURCES,
+      upstreamServers: this.upstream.listStatuses(),
+      officialPresets: OFFICIAL_MCP_PRESETS,
       liveEngineRunning: this.liveEngine.isRunning,
       liveEventsCount: this.store.listConnectorEvents(50).length,
       activeHttpSubscribers: this.sessions.size,

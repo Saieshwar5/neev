@@ -247,6 +247,62 @@ export interface McpPackSummary {
   note?: string;
 }
 
+export type UpstreamMcpTransport = "http" | "stdio";
+export type UpstreamMcpAuthSource = "none" | "gh-token" | "google-token" | "vault";
+export type UpstreamMcpPolicy = "gated" | "readonly" | "trusted";
+
+export interface UpstreamMcpToolInfo {
+  name: string;
+  qualifiedName: string;
+  description: string;
+  actionKind: "read" | "write" | "send" | "delete" | "money";
+  readOnly: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface UpstreamMcpServerConfig {
+  id: string;
+  name: string;
+  transport: UpstreamMcpTransport;
+  url?: string;
+  command?: string;
+  args?: string[];
+  authSource: UpstreamMcpAuthSource;
+  vaultKey?: string;
+  headers?: Record<string, string>;
+  policy: UpstreamMcpPolicy;
+  enabled: boolean;
+  presetId?: string;
+  /** Optional cap on tools exposed to LLMs to avoid context bloat (default 40). */
+  maxTools?: number;
+}
+
+export interface UpstreamMcpServerStatus extends UpstreamMcpServerConfig {
+  connected: boolean;
+  toolCount: number;
+  readOnlyToolCount: number;
+  gatedToolCount: number;
+  tools: UpstreamMcpToolInfo[];
+  latencyMs: number | null;
+  lastSyncedAt: number | null;
+  error?: string;
+}
+
+export interface OfficialMcpPreset {
+  id: string;
+  name: string;
+  provider: string;
+  description: string;
+  transport: UpstreamMcpTransport;
+  url?: string;
+  command?: string;
+  args?: string[];
+  authSource: UpstreamMcpAuthSource;
+  vaultKey?: string;
+  defaultPolicy: UpstreamMcpPolicy;
+  docsNote: string;
+}
+
 export interface McpStatusSnapshot {
   httpEndpoint: string;
   stdioCommand: string;
@@ -255,6 +311,8 @@ export interface McpStatusSnapshot {
   googleWorkspaceOrgDetected: boolean;
   packs: McpPackSummary[];
   resources: McpResourceDescriptor[];
+  upstreamServers: UpstreamMcpServerStatus[];
+  officialPresets: OfficialMcpPreset[];
   liveEngineRunning: boolean;
   liveEventsCount: number;
   activeHttpSubscribers: number;
