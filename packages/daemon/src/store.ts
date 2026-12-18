@@ -744,6 +744,24 @@ export class NeevStore {
     this.db.prepare("UPDATE undo_snapshots SET undone = 1 WHERE id = ?").run(id);
   }
 
+  getLatestUndoForTarget(kind: UndoSnapshot["kind"], target: string): UndoSnapshot | null {
+    const r = this.db
+      .prepare(
+        "SELECT * FROM undo_snapshots WHERE kind = ? AND target = ? AND undone = 0 ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(kind, target) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      label: String(r.label),
+      kind: r.kind as UndoSnapshot["kind"],
+      target: String(r.target),
+      beforeJson: r.before_json ? String(r.before_json) : null,
+      undone: Number(r.undone) === 1,
+      createdAt: Number(r.created_at),
+    };
+  }
+
   // ─── Deliverables Index ──────────────────────────────────────────────────
   recordDeliverable(input: {
     name: string;

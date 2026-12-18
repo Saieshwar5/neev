@@ -56,6 +56,15 @@ export interface BrowserStatus {
   error?: string;
 }
 
+export interface BrowserInspectedElement {
+  found: boolean;
+  tag?: string;
+  role?: string;
+  text?: string;
+  selector?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+}
+
 export interface BrowserDevice {
   readonly engine: "chromium" | "electron";
   status(): BrowserStatus;
@@ -84,6 +93,7 @@ export interface BrowserDevice {
   captureScreenshot(tabId?: string): Promise<BrowserFrame>;
   subscribeFrames(listener: (frame: BrowserFrame) => void): () => void;
   readPage(tabId?: string, caller?: "user" | "agent"): Promise<BrowserPageSnapshot>;
+  inspectPoint(tabId: string | undefined, x: number, y: number): Promise<BrowserInspectedElement>;
   clickByQuery(tabId: string, query: string, caller?: "user" | "agent"): Promise<{ clicked: string; x: number; y: number }>;
   closeAll(): Promise<void>;
 }
@@ -664,6 +674,38 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     return { tabId: tab.targetId, ...val };
   }
 
+  async inspectPoint(tabId: string | undefined, x: number, y: number): Promise<BrowserInspectedElement> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    if (tab.private) return { found: false };
+    const expr = `((px, py) => {
+      const el = document.elementFromPoint(px, py);
+      if (!el) return { found: false };
+      const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+      const tag = el.tagName.toLowerCase();
+      const id = el.id ? '#' + el.id : '';
+      const cls = typeof el.className === 'string' && el.className.trim()
+        ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+        : '';
+      const rect = el.getBoundingClientRect();
+      const text = clean(el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || el.getAttribute('title') || '').slice(0, 120);
+      return {
+        found: true,
+        tag,
+        role: el.getAttribute('role') || tag,
+        text,
+        selector: tag + id + cls,
+        rect: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
+      };
+    })(${Math.round(x)}, ${Math.round(y)})`;
+    const res = await this.launched!.cdp.send<{ result?: { value?: BrowserInspectedElement } }>(
+      "Runtime.evaluate",
+      { expression: expr, returnByValue: true },
+      tab.sessionId,
+    );
+    return res.result?.value ?? { found: false };
+  }
+
   async clickByQuery(
     tabId: string,
     query: string,
@@ -737,6 +779,7 @@ export function createStubBrowserDevice(): BrowserDevice {
     readPage: async () => {
       throw new Error("Stub browser unavailable");
     },
+    inspectPoint: async () => ({ found: false }),
     clickByQuery: async () => {
       throw new Error("Stub browser unavailable");
     },

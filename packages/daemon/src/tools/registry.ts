@@ -27,6 +27,7 @@ import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
 import { buildConnectorTools } from "./connector-tools.ts";
+import { annotateOrFillPdf, createPdfFromText, mergeOrSplitPdf, readPdfPages } from "./pdf.ts";
 
 export interface ToolContext {
   paths: NeevPaths;
@@ -582,6 +583,16 @@ export class ToolRegistry {
           args.newTab || !st.activeTabId
             ? await ctx.browser.openTab(args.url, { driver: "agent" })
             : await ctx.browser.navigate(st.activeTabId, args.url, "agent");
+        ctx.broker.publish({
+          type: "browser_action",
+          action: {
+            id: `act_${Date.now()}`,
+            kind: "navigate",
+            label: `Navigating to ${tab.url.slice(0, 60)}`,
+            tabId: tab.id,
+            timestamp: Date.now(),
+          },
+        });
         return { data: tab, summary: `Opened ${tab.url} in Shared Browser` };
       },
     });
@@ -596,6 +607,16 @@ export class ToolRegistry {
       execute: async (args, ctx) => {
         if (!ctx.browser) throw new Error("Shared browser unavailable");
         const snap = await ctx.browser.readPage(args.tabId, "agent");
+        ctx.broker.publish({
+          type: "browser_action",
+          action: {
+            id: `act_${Date.now()}`,
+            kind: "read",
+            label: `Reading "${snap.title.slice(0, 48)}"`,
+            tabId: snap.tabId,
+            timestamp: Date.now(),
+          },
+        });
         return {
           data: {
             tabId: snap.tabId,
@@ -635,9 +656,39 @@ export class ToolRegistry {
         if (!tabId) throw new Error("No active browser tab");
         if (args.query) {
           const out = await ctx.browser.clickByQuery(tabId, args.query, "agent");
+          const vp = ctx.browser.status().viewport;
+          ctx.broker.publish({
+            type: "browser_action",
+            action: {
+              id: `act_${Date.now()}`,
+              kind: "click",
+              x: out.x,
+              y: out.y,
+              viewportWidth: vp.width,
+              viewportHeight: vp.height,
+              label: `Clicked "${out.clicked.slice(0, 36)}"`,
+              tabId,
+              timestamp: Date.now(),
+            },
+          });
           return { data: out, summary: `Clicked "${out.clicked}" at (${out.x}, ${out.y})` };
         }
         if (typeof args.x === "number" && typeof args.y === "number") {
+          const vp = ctx.browser.status().viewport;
+          ctx.broker.publish({
+            type: "browser_action",
+            action: {
+              id: `act_${Date.now()}`,
+              kind: "click",
+              x: args.x,
+              y: args.y,
+              viewportWidth: vp.width,
+              viewportHeight: vp.height,
+              label: `Clicking (${Math.round(args.x)}, ${Math.round(args.y)})`,
+              tabId,
+              timestamp: Date.now(),
+            },
+          });
           await ctx.browser.mouseEvent(tabId, { type: "mousePressed", x: args.x, y: args.y, button: "left", clickCount: 1 }, "agent");
           await ctx.browser.mouseEvent(tabId, { type: "mouseReleased", x: args.x, y: args.y, button: "left", clickCount: 1 }, "agent");
           return { data: { x: args.x, y: args.y }, summary: `Clicked (${args.x}, ${args.y})` };
@@ -666,6 +717,16 @@ export class ToolRegistry {
         const tabId = args.tabId || ctx.browser.status().activeTabId || "";
         if (!tabId) throw new Error("No active browser tab");
         await ctx.browser.insertText(tabId, args.text, "agent");
+        ctx.broker.publish({
+          type: "browser_action",
+          action: {
+            id: `act_${Date.now()}`,
+            kind: "type",
+            label: `Typed "${args.text.slice(0, 32)}"`,
+            tabId,
+            timestamp: Date.now(),
+          },
+        });
         if (args.pressEnter) {
           await ctx.browser.keyEvent(tabId, { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, "agent");
           await ctx.browser.keyEvent(tabId, { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, "agent");
@@ -710,6 +771,179 @@ export class ToolRegistry {
         const manifest = ctx.apps.saveApp(args);
         ctx.broker.publish({ type: "deliverables_changed" });
         return { data: manifest, summary: `Built & mounted custom app "${manifest.name}" in APPS (${manifest.id})` };
+      },
+    });
+
+    // Pass 4A: PDF Workbench Tools (`pdf_read_pages`, `pdf_annotate_or_fill`, `pdf_merge_split`, `pdf_create`)
+    this.register({
+      name: "pdf_read_pages",
+      description: "Extract structured text page-by-page from a PDF inside ~/neev/files/ (wrapped in untrusted_data).",
+      actionKind: "read",
+      schema: z.object({
+        path: z.string().min(1),
+        startPage: z.number().int().min(1).optional(),
+        endPage: z.number().int().min(1).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string" },
+          startPage: { type: "number" },
+          endPage: { type: "number" },
+        },
+      },
+      summarize: (a) => `Read PDF pages from ~/neev/files/${a.path}`,
+      execute: async (args, ctx) => {
+        const { abs, rel } = resolveSafeFile(ctx.paths, args.path);
+        if (!existsSync(abs)) throw new Error(`PDF not found: ${rel}`);
+        const res = await readPdfPages(abs, { startPage: args.startPage, endPage: args.endPage });
+        return {
+          data: {
+            path: rel,
+            pageCount: res.pageCount,
+            pages: res.pages.map((pg) => ({
+              page: pg.page,
+              text: wrapUntrustedData(`pdf:${rel}#p${pg.page}`, pg.text),
+            })),
+          },
+          summary: `Read ${res.pages.length} of ${res.pageCount} PDF page(s) from ${rel}`,
+        };
+      },
+    });
+
+    this.register({
+      name: "pdf_annotate_or_fill",
+      description:
+        "Add text stamps, highlight boxes, or fill AcroForm fields on a PDF inside ~/neev/files/ (supports normalized 0..1 top-left coordinates from STUDIO pins).",
+      actionKind: "write",
+      schema: z.object({
+        path: z.string().min(1),
+        outputPath: z.string().optional(),
+        operations: z
+          .array(
+            z.object({
+              kind: z.enum(["text", "highlight", "form_field"]),
+              page: z.number().int().min(1).optional(),
+              x: z.number().optional(),
+              y: z.number().optional(),
+              width: z.number().optional(),
+              height: z.number().optional(),
+              text: z.string().optional(),
+              fontSize: z.number().optional(),
+              color: z.enum(["terracotta", "ink", "emerald", "yellow", "red"]).optional(),
+              fieldName: z.string().optional(),
+              value: z.string().optional(),
+            }),
+          )
+          .min(1),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["path", "operations"],
+        properties: {
+          path: { type: "string" },
+          outputPath: { type: "string" },
+          operations: { type: "array", items: { type: "object" } },
+        },
+      },
+      summarize: (a) => `Annotate PDF ~/neev/files/${a.path} (${a.operations.length} op(s))`,
+      execute: async (args, ctx) => {
+        const src = resolveSafeFile(ctx.paths, args.path);
+        if (!existsSync(src.abs)) throw new Error(`PDF not found: ${src.rel}`);
+        const dst = resolveSafeFile(ctx.paths, args.outputPath || args.path);
+        const out = await annotateOrFillPdf(src.abs, dst.abs, args.operations);
+        const sizeBytes = readFileSync(dst.abs).byteLength;
+        ctx.store.recordDeliverable({
+          name: dst.rel.split("/").pop() ?? dst.rel,
+          path: dst.rel,
+          kind: "pdf",
+          sizeBytes,
+          summary: `Annotated PDF (${out.applied} edit(s), ${out.pageCount}p)`,
+          sourceTurnId: ctx.turnId ?? null,
+        });
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return {
+          data: { path: dst.rel, ...out, sizeBytes },
+          summary: `Applied ${out.applied} PDF annotation(s) to ~/neev/files/${dst.rel}`,
+        };
+      },
+    });
+
+    this.register({
+      name: "pdf_merge_split",
+      description: "Merge multiple PDFs or extract specific 1-based page numbers from a PDF into a new file inside ~/neev/files/.",
+      actionKind: "write",
+      schema: z.object({
+        inputs: z.array(z.string().min(1)).min(1),
+        outputPath: z.string().min(1),
+        pages: z.array(z.number().int().min(1)).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["inputs", "outputPath"],
+        properties: {
+          inputs: { type: "array", items: { type: "string" } },
+          outputPath: { type: "string" },
+          pages: { type: "array", items: { type: "number" } },
+        },
+      },
+      summarize: (a) => `Write merged/split PDF ~/neev/files/${a.outputPath}`,
+      execute: async (args, ctx) => {
+        const inputPaths = args.inputs.map((inp) => {
+          const r = resolveSafeFile(ctx.paths, inp);
+          if (!existsSync(r.abs)) throw new Error(`PDF not found: ${r.rel}`);
+          return r.abs;
+        });
+        const dst = resolveSafeFile(ctx.paths, args.outputPath);
+        const out = await mergeOrSplitPdf(inputPaths, dst.abs, args.pages);
+        const sizeBytes = readFileSync(dst.abs).byteLength;
+        ctx.store.recordDeliverable({
+          name: dst.rel.split("/").pop() ?? dst.rel,
+          path: dst.rel,
+          kind: "pdf",
+          sizeBytes,
+          summary: `PDF (${out.pageCount} pages)`,
+          sourceTurnId: ctx.turnId ?? null,
+        });
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return { data: { path: dst.rel, ...out, sizeBytes }, summary: `Saved ~/neev/files/${dst.rel} (${out.pageCount} page(s))` };
+      },
+    });
+
+    this.register({
+      name: "pdf_create",
+      description: "Create a clean multi-page PDF document inside ~/neev/files/ from structured title and page text.",
+      actionKind: "write",
+      schema: z.object({
+        path: z.string().min(1),
+        title: z.string().min(1),
+        pages: z.array(z.string()).min(1),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["path", "title", "pages"],
+        properties: {
+          path: { type: "string" },
+          title: { type: "string" },
+          pages: { type: "array", items: { type: "string" } },
+        },
+      },
+      summarize: (a) => `Create PDF ~/neev/files/${a.path}`,
+      execute: async (args, ctx) => {
+        const dst = resolveSafeFile(ctx.paths, args.path.endsWith(".pdf") ? args.path : `${args.path}.pdf`);
+        const out = await createPdfFromText(dst.abs, args.title, args.pages);
+        const sizeBytes = readFileSync(dst.abs).byteLength;
+        ctx.store.recordDeliverable({
+          name: dst.rel.split("/").pop() ?? dst.rel,
+          path: dst.rel,
+          kind: "pdf",
+          sizeBytes,
+          summary: `Created PDF: ${args.title} (${out.pageCount}p)`,
+          sourceTurnId: ctx.turnId ?? null,
+        });
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return { data: { path: dst.rel, ...out, sizeBytes }, summary: `Created PDF ~/neev/files/${dst.rel} (${out.pageCount} page(s))` };
       },
     });
   }

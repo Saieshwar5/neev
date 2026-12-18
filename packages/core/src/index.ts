@@ -254,6 +254,60 @@ export interface ActiveTurnState {
   error?: string;
 }
 
+export interface VisualPin {
+  index: number;
+  kind: "point" | "box";
+  /** Normalized 0..1 coordinates relative to the visual viewport/page */
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  note?: string;
+  page?: number;
+  elementTag?: string;
+  elementText?: string;
+  elementSelector?: string;
+}
+
+export interface RightWingContext {
+  eyeSync: boolean;
+  activeApp: "home" | "browser" | "studio" | "apps";
+  updatedAt: number;
+  web?: {
+    url: string;
+    title: string;
+    private: boolean;
+    tabCount: number;
+  };
+  studio?: {
+    path: string;
+    ext: string;
+    page?: number;
+    totalPages?: number;
+    selectedRows?: number[];
+    selectionSnippet?: string;
+  };
+  apps?: {
+    appId: string;
+    name: string;
+    stateSummary?: string;
+  };
+  pins?: VisualPin[];
+}
+
+export interface BrowserAgentAction {
+  id: string;
+  kind: "click" | "type" | "navigate" | "read";
+  /** Viewport pixels (0..viewport.width, 0..viewport.height) */
+  x?: number;
+  y?: number;
+  viewportWidth?: number;
+  viewportHeight?: number;
+  label: string;
+  tabId?: string;
+  timestamp: number;
+}
+
 export type ServerNotice =
   | { type: "hello"; safeMode: boolean; autonomousPaused: boolean; version: string }
   | { type: "timeline_changed"; latestSeq: number }
@@ -273,7 +327,9 @@ export type ServerNotice =
   | { type: "connectors_changed"; connectorId?: string }
   | { type: "connector_event"; event: LiveConnectorEvent }
   | { type: "mcp_changed" }
-  | { type: "browser_changed" };
+  | { type: "browser_changed" }
+  | { type: "browser_action"; action: BrowserAgentAction }
+  | { type: "workspace_context_changed"; context: RightWingContext };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";

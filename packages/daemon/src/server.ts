@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, extname, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -14,6 +14,7 @@ import {
   type EventOrigin,
   type NeevConfig,
   type NodeCapability,
+  type RightWingContext,
   type RunnerId,
 } from "@neev/core";
 import { createStubBrowserDevice, RealChromiumBrowserDevice, type BrowserDevice } from "@neev/browser";
@@ -125,6 +126,11 @@ export class NeevDaemon {
   private server: Server | null = null;
   private connectorPollTimer: NodeJS.Timeout | null = null;
   private stopping = false;
+  private rightWingContext: RightWingContext = {
+    eyeSync: true,
+    activeApp: "home",
+    updatedAt: Date.now(),
+  };
   private activeTurn: {
     state: ActiveTurnState;
     abort: AbortController;
@@ -340,6 +346,7 @@ export class NeevDaemon {
       steers,
       toolsGuide: this.tools.renderCliGuide(),
       memories: this.store.listMemories({ limit: 14 }),
+      rightWingContext: this.rightWingContext,
     });
 
     const adapter = this.runners.get(runnerId);
@@ -571,6 +578,7 @@ export class NeevDaemon {
           mcp: this.mcp.getStatusSnapshot(),
           liveEvents: this.store.listConnectorEvents(30),
           customApps: this.apps.listApps(),
+          rightWingContext: this.rightWingContext,
         });
         return;
       }
@@ -998,6 +1006,7 @@ export class NeevDaemon {
           mcp: this.mcp.getStatusSnapshot(),
           liveEvents: this.store.listConnectorEvents(30),
           customApps: this.apps.listApps(),
+          rightWingContext: this.rightWingContext,
         });
         return;
       }
@@ -1736,6 +1745,90 @@ export class NeevDaemon {
           this.broker.publish({ type: "deliverables_changed" });
         }
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (p === "/api/studio/diff" && method === "GET") {
+        const relParam = url.searchParams.get("path") ?? "";
+        const { abs, rel } = resolveStudioSafe(relParam);
+        const snap = this.store.getLatestUndoForTarget("file_write", rel);
+        const current = existsSync(abs) && statSync(abs).isFile() ? readFileSync(abs, "utf8") : "";
+        let before: string | null = null;
+        let existed = false;
+        if (snap?.beforeJson) {
+          try {
+            const parsed = JSON.parse(snap.beforeJson) as { existed?: boolean; content?: string | null };
+            existed = Boolean(parsed.existed);
+            before = typeof parsed.content === "string" ? parsed.content : "";
+          } catch {
+            // ignore
+          }
+        }
+        sendJson(res, 200, {
+          ok: true,
+          path: rel,
+          hasDiff: Boolean(snap && before !== null && before !== current),
+          undoId: snap?.id ?? null,
+          label: snap?.label ?? null,
+          createdAt: snap?.createdAt ?? null,
+          existed,
+          before: before ?? "",
+          current,
+        });
+        return;
+      }
+
+      // ─── Pass 4A: Eye Sync Context, CDP Pin Inspector & Visual Annotations ───
+      if (p === "/api/workspace/context" && method === "GET") {
+        sendJson(res, 200, { ok: true, context: this.rightWingContext });
+        return;
+      }
+
+      if (p === "/api/workspace/context" && method === "POST") {
+        const body = await readJsonBody(req);
+        const activeApp =
+          body.activeApp === "browser" || body.activeApp === "studio" || body.activeApp === "apps"
+            ? body.activeApp
+            : "home";
+        this.rightWingContext = {
+          eyeSync: typeof body.eyeSync === "boolean" ? body.eyeSync : this.rightWingContext.eyeSync,
+          activeApp,
+          updatedAt: Date.now(),
+          web: body.web && typeof body.web === "object" ? (body.web as RightWingContext["web"]) : undefined,
+          studio: body.studio && typeof body.studio === "object" ? (body.studio as RightWingContext["studio"]) : undefined,
+          apps: body.apps && typeof body.apps === "object" ? (body.apps as RightWingContext["apps"]) : undefined,
+          pins: Array.isArray(body.pins) ? (body.pins as RightWingContext["pins"]) : undefined,
+        };
+        this.broker.publish({ type: "workspace_context_changed", context: this.rightWingContext });
+        sendJson(res, 200, { ok: true, context: this.rightWingContext });
+        return;
+      }
+
+      if (p === "/api/browser/inspect-point" && method === "POST") {
+        const body = await readJsonBody(req);
+        const x = Number(body.x ?? 0);
+        const y = Number(body.y ?? 0);
+        const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
+        const element = await this.browser.inspectPoint(tabId, x, y);
+        sendJson(res, 200, { ok: true, element });
+        return;
+      }
+
+      if (p === "/api/annotations/save" && method === "POST") {
+        const body = await readJsonBody(req);
+        const dataUrl = String(body.dataUrl ?? "");
+        const match = /^data:image\/(png|jpeg|webp);base64,(.+)$/.exec(dataUrl);
+        if (!match) {
+          sendJson(res, 400, { error: "Expected base64 image dataUrl" });
+          return;
+        }
+        const ext = match[1] === "jpeg" ? "jpg" : match[1]!;
+        const name = `pin-${Date.now()}.${ext}`;
+        const relPath = `.annotations/${name}`;
+        const abs = resolve(this.paths.filesDir, relPath);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, Buffer.from(match[2]!, "base64"));
+        sendJson(res, 200, { ok: true, relPath, path: abs });
         return;
       }
 

@@ -5,7 +5,7 @@
  * so LLM prompt caches hit cleanly across turns, and appends dynamic timeline history
  * + active steering notes AFTER the cache breakpoint.
  */
-import type { AgentIdentity, ContextSlice, MemoryFact, TimelineEvent } from "@neev/core";
+import type { AgentIdentity, ContextSlice, MemoryFact, RightWingContext, TimelineEvent } from "@neev/core";
 import { renderKnowHowForPrompt } from "./memory/knowhow.ts";
 import { readOptionalText, renderIdentityMarkdown, type NeevPaths } from "./paths.ts";
 
@@ -32,6 +32,7 @@ export function assembleContext(opts: {
   toolsGuide?: string;
   memories?: MemoryFact[];
   turnNote?: string;
+  rightWingContext?: RightWingContext | null;
 }): AssembledPrompt {
   const identityBlock = renderIdentityMarkdown(opts.identity);
   const profileBlock = readOptionalText(opts.paths.profileMdPath, 4_000).trim();
@@ -74,6 +75,10 @@ export function assembleContext(opts: {
   }));
 
   let finalUserText = opts.userMessage;
+  const rwBlock = formatRightWingContext(opts.rightWingContext);
+  if (rwBlock) {
+    finalUserText = `${rwBlock}\n\n${finalUserText}`;
+  }
   if (opts.steers && opts.steers.length > 0) {
     finalUserText += `\n\n[Founder mid-turn steering notes:\n${opts.steers.map((s) => `- ${s}`).join("\n")}\n]`;
   }
@@ -104,4 +109,51 @@ export function assembleContext(opts: {
   ];
 
   return { systemPrefix, cliPrompt, messages, slices };
+}
+
+function formatRightWingContext(ctx?: RightWingContext | null): string {
+  if (!ctx || !ctx.eyeSync) return "";
+  const lines: string[] = [`[ACTIVE RIGHT-WING VIEW · Eye Sync ON · Surface: ${ctx.activeApp.toUpperCase()}]`];
+  if (ctx.activeApp === "browser" && ctx.web) {
+    if (ctx.web.private) {
+      lines.push("- Shared Browser tab is protected by Private Tab Shield (URL and content hidden).");
+    } else {
+      lines.push(`- Active URL: ${ctx.web.url}`);
+      if (ctx.web.title) lines.push(`- Page Title: ${ctx.web.title}`);
+      lines.push(`- Open Tabs: ${ctx.web.tabCount}`);
+    }
+  } else if (ctx.activeApp === "studio" && ctx.studio) {
+    lines.push(`- Active File: ~/neev/files/${ctx.studio.path} (${ctx.studio.ext || "text"})`);
+    if (ctx.studio.page) {
+      lines.push(`- PDF Page: ${ctx.studio.page}${ctx.studio.totalPages ? ` / ${ctx.studio.totalPages}` : ""}`);
+    }
+    if (ctx.studio.selectedRows && ctx.studio.selectedRows.length > 0) {
+      lines.push(`- Selected Spreadsheet Rows: ${ctx.studio.selectedRows.join(", ")}`);
+    }
+    if (ctx.studio.selectionSnippet) {
+      lines.push(`- Highlighted Snippet: ${ctx.studio.selectionSnippet.slice(0, 400)}`);
+    }
+  } else if (ctx.activeApp === "apps" && ctx.apps) {
+    lines.push(`- Active Custom App: ${ctx.apps.name} (id: ${ctx.apps.appId})`);
+    if (ctx.apps.stateSummary) lines.push(`- Current App State: ${ctx.apps.stateSummary.slice(0, 400)}`);
+  }
+  if (ctx.pins && ctx.pins.length > 0) {
+    lines.push("- Founder Spatial Pins:");
+    for (const p of ctx.pins.slice(0, 8)) {
+      const loc =
+        p.kind === "box"
+          ? `box(${Math.round(p.x * 100)}%,${Math.round(p.y * 100)}% ${Math.round((p.w ?? 0) * 100)}%x${Math.round((p.h ?? 0) * 100)}%)`
+          : `point(${Math.round(p.x * 100)}%,${Math.round(p.y * 100)}%)`;
+      const extra = [
+        p.page ? `page ${p.page}` : "",
+        p.elementSelector ? `el=${p.elementSelector}` : "",
+        p.elementText ? `"${p.elementText.slice(0, 60)}"` : "",
+        p.note ? `note="${p.note}"` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      lines.push(`  #${p.index} ${loc}${extra ? ` · ${extra}` : ""}`);
+    }
+  }
+  return lines.length > 1 ? lines.join("\n") : "";
 }

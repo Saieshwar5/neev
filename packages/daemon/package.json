@@ -15,6 +15,8 @@
     "@neev/browser": "workspace:*",
     "@neev/core": "workspace:*",
     "esbuild": "^0.25.12",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.5.438",
     "zod": "^3.24.2"
   }
 }

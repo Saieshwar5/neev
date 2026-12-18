@@ -2,14 +2,17 @@ import React, { useState } from "react";
 import type {
   AgentIdentity,
   AsyncJob,
+  BrowserAgentAction,
   ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
   NeevConfig,
   NodeDescriptor,
+  RightWingContext,
   RunnerHealth,
   ShellExecResult,
   TaskItem,
+  VisualPin,
 } from "@neev/core";
 import { SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, type BrowserStatusPayload, type CustomAppManifestPayload } from "../api.ts";
@@ -34,6 +37,7 @@ interface Props {
   memoryCount: number;
   connectors: ConnectorStatus[];
   browser: BrowserStatusPayload;
+  lastBrowserAction: BrowserAgentAction | null;
   pendingBrowserUrl: { id: number; url: string } | null;
   pendingStudioFile: { id: number; path: string } | null;
   spend: DailySpendSummary;
@@ -46,6 +50,8 @@ interface Props {
   onOpenLeftShutter: (tab: LeftShutterTab) => void;
   onOpenInBrowser: (url: string) => void;
   onOpenInStudio: (path: string) => void;
+  onStudioContextChange: (studio: RightWingContext["studio"], pins?: VisualPin[]) => void;
+  onWebPinsChange: (pins: VisualPin[]) => void;
   onDraftToChat: (prompt: string) => void;
   onRefresh: () => void;
 }
@@ -71,6 +77,8 @@ export function RightWing(props: Props) {
       <WebBrowserApp
         browser={props.browser}
         pendingUrl={props.pendingBrowserUrl}
+        lastAgentAction={props.lastBrowserAction}
+        onSyncPins={props.onWebPinsChange}
         onDraftToChat={props.onDraftToChat}
         onRefresh={props.onRefresh}
       />
@@ -83,6 +91,7 @@ export function RightWing(props: Props) {
         neevHome={props.neevHome}
         deliverableCount={props.deliverables.length}
         initialFilePath={props.pendingStudioFile}
+        onStudioContextChange={props.onStudioContextChange}
         onDraftToChat={props.onDraftToChat}
         onRefresh={props.onRefresh}
       />

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { ActiveTurnState, ServerNotice, TimelineEvent } from "@neev/core";
+import type { ActiveTurnState, BrowserAgentAction, RightWingContext, ServerNotice, TimelineEvent, VisualPin } from "@neev/core";
 import { PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
 import { LeftShutter, type LeftShutterTab } from "./components/LeftShutter.tsx";
@@ -26,6 +26,10 @@ export function App() {
   const [draftFromApp, setDraftFromApp] = useState<{ id: number; text: string } | null>(null);
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<{ id: number; url: string } | null>(null);
   const [pendingStudioFile, setPendingStudioFile] = useState<{ id: number; path: string } | null>(null);
+  const [eyeSync, setEyeSync] = useState(true);
+  const [lastBrowserAction, setLastBrowserAction] = useState<BrowserAgentAction | null>(null);
+  const studioCtxRef = useRef<RightWingContext["studio"]>(undefined);
+  const pinsRef = useRef<VisualPin[]>([]);
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("neev:splitRatio"));
@@ -115,6 +119,8 @@ export function App() {
             activeTurn: { ...prev.activeTurn, steersQueued: prev.activeTurn.steersQueued + 1 },
           };
         });
+      } else if (notice.type === "browser_action") {
+        setLastBrowserAction(notice.action);
       } else if (notice.type === "connector_event") {
         setData((prev) =>
           prev
@@ -220,6 +226,58 @@ export function App() {
     setRightShutterOpen(false);
     if (layout === "max-right") setLayout("split");
   }, [layout]);
+
+  const pushEyeSync = useCallback(
+    (overrides?: { eyeSync?: boolean; studio?: RightWingContext["studio"]; pins?: VisualPin[] }) => {
+      if (!data) return;
+      const syncOn = overrides?.eyeSync ?? eyeSync;
+      const activeTab =
+        data.browser.tabs.find((t) => t.id === data.browser.activeTabId) ?? data.browser.tabs[0];
+      const firstCustomApp = data.customApps[0];
+      const payload: Partial<RightWingContext> = {
+        eyeSync: syncOn,
+        activeApp: rightApp,
+        web:
+          rightApp === "browser" && activeTab
+            ? {
+                url: activeTab.private ? "" : activeTab.url,
+                title: activeTab.private ? "Private Tab" : activeTab.title,
+                private: activeTab.private,
+                tabCount: data.browser.tabs.length,
+              }
+            : undefined,
+        studio: rightApp === "studio" ? (overrides?.studio !== undefined ? overrides.studio : studioCtxRef.current) : undefined,
+        apps:
+          rightApp === "apps" && firstCustomApp
+            ? { appId: firstCustomApp.id, name: firstCustomApp.name }
+            : undefined,
+        pins: overrides?.pins !== undefined ? overrides.pins : pinsRef.current,
+      };
+      void api.updateWorkspaceContext(payload).catch(() => {});
+    },
+    [data, eyeSync, rightApp],
+  );
+
+  useEffect(() => {
+    pushEyeSync();
+  }, [rightApp, eyeSync, data?.browser.activeTabId, data?.browser.tabs.length]);
+
+  const handleStudioContextChange = useCallback(
+    (studio: RightWingContext["studio"], pins?: VisualPin[]) => {
+      studioCtxRef.current = studio;
+      if (pins !== undefined) pinsRef.current = pins;
+      pushEyeSync({ studio, ...(pins !== undefined ? { pins } : {}) });
+    },
+    [pushEyeSync],
+  );
+
+  const handleWebPinsChange = useCallback(
+    (pins: VisualPin[]) => {
+      pinsRef.current = pins;
+      pushEyeSync({ pins });
+    },
+    [pushEyeSync],
+  );
 
   if (loadError) {
     return (
@@ -450,17 +508,49 @@ export function App() {
 
       {/* 4. RIGHT APP VIEWPORT */}
       <main className="col-right-wing">
-        <button
-          className="shutter-tab"
-          onClick={() => {
-            setRightShutterOpen((v) => !v);
-            setLeftShutterOpen(false);
+        <div
+          style={{
+            position: "absolute",
+            top: 0,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 30,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
           }}
         >
-          <StatusDot tone="emerald" />
-          <span>{rightApp.toUpperCase()} · {data.config.theme === "limestone" ? "Limestone" : "Basalt"}</span>
-          <span className="tabular" style={{ opacity: 0.65 }}>· Alt+2 ▾</span>
-        </button>
+          <button
+            className="shutter-tab"
+            style={{ position: "static", transform: "none" }}
+            onClick={() => {
+              setRightShutterOpen((v) => !v);
+              setLeftShutterOpen(false);
+            }}
+          >
+            <StatusDot tone="emerald" />
+            <span>{rightApp.toUpperCase()} · {data.config.theme === "limestone" ? "Limestone" : "Basalt"}</span>
+            <span className="tabular" style={{ opacity: 0.65 }}>· Alt+2 ▾</span>
+          </button>
+          <button
+            type="button"
+            className="shutter-tab"
+            style={{
+              position: "static",
+              transform: "none",
+              background: eyeSync ? "var(--bg-elevated)" : "var(--ink-primary)",
+              color: eyeSync ? "var(--ink-primary)" : "var(--ink-inverse)",
+            }}
+            onClick={() => setEyeSync((v) => !v)}
+            title={
+              eyeSync
+                ? "Eye Sync ON: Kiran automatically knows what file/page/app you are viewing on the Right Wing (click to hide)"
+                : "Eye Sync OFF: Kiran cannot see your active Right Wing surface"
+            }
+          >
+            <span>{eyeSync ? "👁 Sync" : "🔒 Blind"}</span>
+          </button>
+        </div>
 
         {rightShutterOpen && (
           <RightShutter
@@ -485,6 +575,7 @@ export function App() {
           memoryCount={data.memories.length}
           connectors={data.connectors}
           browser={data.browser}
+          lastBrowserAction={lastBrowserAction}
           pendingBrowserUrl={pendingBrowserUrl}
           pendingStudioFile={pendingStudioFile}
           spend={data.spend}
@@ -497,6 +588,8 @@ export function App() {
           onOpenLeftShutter={handleOpenLeftShutter}
           onOpenInBrowser={handleOpenInBrowser}
           onOpenInStudio={handleOpenInStudio}
+          onStudioContextChange={handleStudioContextChange}
+          onWebPinsChange={handleWebPinsChange}
           onDraftToChat={handleDraftToChat}
           onRefresh={() => void reload()}
         />

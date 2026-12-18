@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
+import type { BrowserAgentAction, VisualPin } from "@neev/core";
 import { SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, type BrowserFramePayload, type BrowserStatusPayload } from "../../api.ts";
+import { PinOverlay } from "../PinOverlay.tsx";
 
 interface Props {
   browser: BrowserStatusPayload;
   pendingUrl?: { id: number; url: string } | null;
+  lastAgentAction?: BrowserAgentAction | null;
+  onSyncPins?: (pins: VisualPin[]) => void;
   onDraftToChat: (prompt: string) => void;
   onRefresh: () => void;
 }
@@ -44,6 +48,22 @@ export function WebBrowserApp(props: Props) {
   const [launching, setLaunching] = useState(false);
   const [askingKiran, setAskingKiran] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pinMode, setPinMode] = useState(false);
+  const [pins, setPins] = useState<VisualPin[]>([]);
+  const [visibleAction, setVisibleAction] = useState<BrowserAgentAction | null>(null);
+
+  useEffect(() => {
+    if (!props.lastAgentAction) return;
+    setVisibleAction(props.lastAgentAction);
+    const t = setTimeout(() => setVisibleAction(null), 3600);
+    return () => clearTimeout(t);
+  }, [props.lastAgentAction?.id]);
+
+  // Clear pins when switching tabs or navigating
+  useEffect(() => {
+    setPins([]);
+    props.onSyncPins?.([]);
+  }, [activeTab?.id, activeTab?.url]);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -457,6 +477,22 @@ export function WebBrowserApp(props: Props) {
                 </button>
                 <button
                   type="button"
+                  className={`micro-action-btn ${pinMode ? "neev-btn-accent" : ""}`}
+                  style={{
+                    border: pinMode ? "1.5px solid var(--border-strong)" : "1px solid var(--border-subtle)",
+                    padding: "4px 8px",
+                    background: pinMode ? "var(--agent-accent)" : undefined,
+                    color: pinMode ? "#FAF7F1" : undefined,
+                    fontWeight: pinMode ? 800 : undefined,
+                  }}
+                  disabled={activeTab.private}
+                  onClick={() => setPinMode((v) => !v)}
+                  title="Pin Mode: click or drag boxes on the live webpage to point Kiran to exact UI elements"
+                >
+                  {pinMode ? `🎯 Pinning (${pins.length})` : "🎯 Pin"}
+                </button>
+                <button
+                  type="button"
                   className="micro-action-btn"
                   style={{ border: "1px solid var(--border-subtle)", padding: "4px 8px" }}
                   disabled={askingKiran || activeTab.private}
@@ -491,24 +527,116 @@ export function WebBrowserApp(props: Props) {
             }}
           >
             {frame ? (
-              <img
-                ref={imgRef}
-                src={`data:image/jpeg;base64,${frame.dataBase64}`}
-                alt={activeTab?.title ?? "Shared Browser"}
-                draggable={false}
-                onMouseDown={handleMouseDown}
-                onMouseUp={handleMouseUp}
-                onMouseMove={handleMouseMove}
-                onWheel={handleWheel}
-                style={{
-                  width: "100%",
-                  height: "100%",
-                  objectFit: "contain",
-                  display: "block",
-                  cursor: "pointer",
-                  userSelect: "none",
-                }}
-              />
+              <div style={{ position: "relative", width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <img
+                  ref={imgRef}
+                  src={`data:image/jpeg;base64,${frame.dataBase64}`}
+                  alt={activeTab?.title ?? "Shared Browser"}
+                  draggable={false}
+                  onMouseDown={pinMode ? undefined : handleMouseDown}
+                  onMouseUp={pinMode ? undefined : handleMouseUp}
+                  onMouseMove={pinMode ? undefined : handleMouseMove}
+                  onWheel={pinMode ? undefined : handleWheel}
+                  style={{
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "contain",
+                    display: "block",
+                    cursor: pinMode ? "crosshair" : "pointer",
+                    userSelect: "none",
+                  }}
+                />
+
+                {/* Universal Point, Circle & Speak Overlay */}
+                <PinOverlay
+                  active={pinMode && !activeTab?.private}
+                  pins={pins}
+                  sourceLabel={`Shared Browser (${activeTab?.title || activeTab?.url || "active tab"})`}
+                  captureBaseElement={() => imgRef.current}
+                  onInspectPoint={async (nx, ny) => {
+                    const vw = frame.width || props.browser.viewport.width || 1280;
+                    const vh = frame.height || props.browser.viewport.height || 800;
+                    const res = await api.browserInspectPoint(nx * vw, ny * vh, activeTab?.id);
+                    if (!res.element?.found) return null;
+                    return {
+                      tag: res.element.tag,
+                      text: res.element.text,
+                      selector: res.element.selector,
+                    };
+                  }}
+                  onChangePins={(next) => {
+                    setPins(next);
+                    props.onSyncPins?.(next);
+                  }}
+                  onSendToKiran={(prompt) => {
+                    props.onDraftToChat(prompt);
+                    setPinMode(false);
+                  }}
+                  onExit={() => setPinMode(false)}
+                />
+
+                {/* Live Agent Cursor & Click Ripple */}
+                {visibleAction && visibleAction.kind === "click" && typeof visibleAction.x === "number" && typeof visibleAction.y === "number" && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      left: `${(visibleAction.x / (visibleAction.viewportWidth || frame.width || 1280)) * 100}%`,
+                      top: `${(visibleAction.y / (visibleAction.viewportHeight || frame.height || 800)) * 100}%`,
+                      pointerEvents: "none",
+                      zIndex: 20,
+                      transform: "translate(-50%, -50%)",
+                    }}
+                  >
+                    <div className="agent-click-ripple" />
+                    <div
+                      style={{
+                        position: "relative",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        padding: "3px 8px",
+                        borderRadius: 999,
+                        background: "var(--agent-accent)",
+                        color: "#FAF7F1",
+                        border: "1.5px solid #1A1614",
+                        boxShadow: "0 2px 0 #1A1614",
+                        fontSize: 10.5,
+                        fontWeight: 800,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <span>K</span>
+                      <span>{visibleAction.label}</span>
+                    </div>
+                  </div>
+                )}
+
+                {visibleAction && visibleAction.kind !== "click" && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      top: 10,
+                      right: 10,
+                      zIndex: 20,
+                      pointerEvents: "none",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: "4px 10px",
+                      borderRadius: 4,
+                      background: "var(--agent-accent)",
+                      color: "#FAF7F1",
+                      border: "1.5px solid #1A1614",
+                      boxShadow: "0 2px 0 #1A1614",
+                      fontSize: 11,
+                      fontWeight: 800,
+                    }}
+                  >
+                    <span>● Kiran:</span>
+                    <span>{visibleAction.label}</span>
+                  </div>
+                )}
+              </div>
             ) : (
               <div className="tabular" style={{ color: "#FAF7F1", fontSize: 12.5, opacity: 0.8 }}>
                 Rendering live Chromium frame…

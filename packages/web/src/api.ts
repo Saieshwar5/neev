@@ -22,6 +22,7 @@ import type {
   MemoryPermanence,
   NeevConfig,
   NodeDescriptor,
+  RightWingContext,
   RunnerHealth,
   RunnerId,
   ServerNotice,
@@ -34,6 +35,7 @@ import type {
   UpstreamMcpPolicy,
   UpstreamMcpServerStatus,
   UpstreamMcpTransport,
+  VisualPin,
 } from "@neev/core";
 
 export interface CredentialStatus {
@@ -76,6 +78,27 @@ export interface StudioFileSummary {
   ext: string;
   sizeBytes: number;
   modifiedAt: number;
+}
+
+export interface StudioDiffPayload {
+  ok: boolean;
+  path: string;
+  hasDiff: boolean;
+  undoId: string | null;
+  label: string | null;
+  createdAt: number | null;
+  existed: boolean;
+  before: string;
+  current: string;
+}
+
+export interface BrowserInspectedElementPayload {
+  found: boolean;
+  tag?: string;
+  role?: string;
+  text?: string;
+  selector?: string;
+  rect?: { x: number; y: number; width: number; height: number };
 }
 
 export interface CustomAppManifestPayload {
@@ -122,6 +145,7 @@ export interface BootstrapPayload {
   mcp: McpStatusSnapshot;
   liveEvents: LiveConnectorEvent[];
   customApps: CustomAppManifestPayload[];
+  rightWingContext: RightWingContext;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -484,6 +508,25 @@ export const api = {
     }),
   studioDeleteFile: (path: string) =>
     req<{ ok: boolean }>(`/api/studio/file?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
+  studioDiff: (path: string) =>
+    req<StudioDiffPayload>(`/api/studio/diff?path=${encodeURIComponent(path)}`),
+
+  // Pass 4A: Eye Sync Context, CDP Pin Inspector & Visual Annotations
+  updateWorkspaceContext: (ctx: Partial<RightWingContext>) =>
+    req<{ ok: boolean; context: RightWingContext }>("/api/workspace/context", {
+      method: "POST",
+      body: JSON.stringify(ctx),
+    }),
+  browserInspectPoint: (x: number, y: number, tabId?: string) =>
+    req<{ ok: boolean; element: BrowserInspectedElementPayload }>("/api/browser/inspect-point", {
+      method: "POST",
+      body: JSON.stringify({ x, y, ...(tabId ? { tabId } : {}) }),
+    }),
+  saveAnnotationImage: (dataUrl: string) =>
+    req<{ ok: boolean; relPath: string; path: string }>("/api/annotations/save", {
+      method: "POST",
+      body: JSON.stringify({ dataUrl }),
+    }),
 
   // Pass 3C: Living Custom Apps Runtime (`~/neev/apps/`)
   appsList: () => req<{ ok: boolean; apps: CustomAppManifestPayload[] }>("/api/apps"),
