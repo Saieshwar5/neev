@@ -8,7 +8,7 @@
  *                process, one turn per stdin line (one process per session).
  *   3. spawn   — legacy spawn-per-turn RunnerAdapter (always works; also used by the replay runner).
  */
-import { spawn, type ChildProcessWithoutNullStreams, execFileSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -468,6 +468,7 @@ export class SessionManager {
   private deps: SessionManagerDeps;
   private transportCache = new Map<RunnerId, { transport: SessionTransport; bin?: string; args?: string[] }>();
   private hosts = new Map<string, AcpHost>();
+  private noToolsSessions = new Set<string>();
   private stopped = false;
 
   constructor(deps: SessionManagerDeps) {
@@ -484,13 +485,9 @@ export class SessionManager {
         const bin = cand.bin === "agy" ? resolveWorkingBinary("agy")?.path ?? null : onPath(cand.bin);
         if (!bin) continue;
         if (cand.bin === "agy") {
-          try {
-            const help = execFileSync(bin, ["acp", "--help"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
-            if (!/Agent Client Protocol/i.test(help)) continue;
-          } catch (e) {
-            const out = String((e as { stdout?: string }).stdout ?? "");
-            if (!/Agent Client Protocol/i.test(out)) continue;
-          }
+          const probe = spawnSync(bin, ["acp", "--help"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
+          const combined = `${probe.stdout ?? ""}\n${probe.stderr ?? ""}`;
+          if (!/Agent Client Protocol/i.test(combined)) continue;
         }
         found = { transport: "acp", bin, args: cand.args };
         break;
@@ -532,12 +529,16 @@ export class SessionManager {
     const h = host;
     const args = [...(det.args ?? [])];
     for (const d of this.deps.addDirs()) args.push("--add-dir", d);
+    const basePolicy = neevPermissionPolicy(this.deps.permissionMode ?? "allowlist");
     const conn = new AcpConnection({
       command: det.bin,
       args,
       cwd: this.deps.cwd,
       env: this.deps.env(origin),
-      onPermission: neevPermissionPolicy(this.deps.permissionMode ?? "allowlist"),
+      onPermission: (req) => {
+        if (this.noToolsSessions.has(String(req.sessionId))) return null;
+        return basePolicy(req);
+      },
       onExit: (code) => {
         this.deps.log?.(`[acp] ${key} exited code=${code}`);
         h.lastFailureAt = Date.now();
@@ -581,13 +582,13 @@ export class SessionManager {
    * Get a worker session for a task. Uses a pre-warmed idle ACP session when available.
    * Falls back ACP → stream-json → spawn.
    */
-  async acquire(providerId: RunnerId, opts: { origin: "interactive" | "autonomous"; model: string; resumeSessionId?: string | null; systemPromptAppend?: string }): Promise<AgentSession> {
+  async acquire(providerId: RunnerId, opts: { origin: "interactive" | "autonomous"; model: string; resumeSessionId?: string | null; systemPromptAppend?: string; noTools?: boolean }): Promise<AgentSession> {
     const det = this.detectTransport(providerId);
     const env = this.deps.env(opts.origin);
     if (det.transport === "acp") {
       try {
         const host = this.hosts.get(this.hostKey(providerId, opts.origin));
-        if (!opts.systemPromptAppend && host?.conn?.alive) {
+        if (!opts.systemPromptAppend && !opts.noTools && host?.conn?.alive) {
           while (host.idle.length > 0) {
             const s = host.idle.shift()!;
             if (s.isAlive()) {
@@ -597,6 +598,7 @@ export class SessionManager {
           }
         }
         const s = await this.newAcpSession(providerId, opts.origin, opts.systemPromptAppend, opts.model);
+        if (opts.noTools) this.noToolsSessions.add(s.sessionId);
         void this.prewarm(providerId, opts.origin, 1);
         return s;
       } catch (e) {
@@ -607,7 +609,9 @@ export class SessionManager {
       const bin = resolveWorkingBinary("agy")?.path;
       if (bin) {
         const extra: string[] = [];
-        for (const d of this.deps.addDirs()) extra.push("--add-dir", d);
+        if (!opts.noTools) {
+          for (const d of this.deps.addDirs()) extra.push("--add-dir", d);
+        }
         const s = new StreamJsonSession(bin, this.deps.cwd, env, opts.model, extra, opts.resumeSessionId ?? null);
         s.start();
         return s;

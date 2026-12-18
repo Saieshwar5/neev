@@ -136,10 +136,13 @@ export class FrontDeskRuntime {
   }
 
   private frontDeskModel(runnerId: RunnerId, requested: string): string {
-    if (requested) return requested;
     const cfg = this.deps.getConfig();
-    if (cfg.frontDeskModel && runnerId === cfg.activeRunner) return cfg.frontDeskModel;
-    if (cfg.tiers.fast.runner === runnerId) return cfg.tiers.fast.model;
+    // Always keep the Front Desk on the fast model when the user didn't pick a custom override
+    if (!requested || (runnerId === cfg.activeRunner && requested === cfg.activeModel)) {
+      if (cfg.frontDeskModel && runnerId === cfg.activeRunner) return cfg.frontDeskModel;
+      if (cfg.tiers.fast.runner === runnerId && cfg.tiers.fast.model) return cfg.tiers.fast.model;
+    }
+    if (requested) return requested;
     return runnerId === cfg.activeRunner ? cfg.activeModel : "";
   }
 
@@ -156,7 +159,12 @@ export class FrontDeskRuntime {
       return cached.session;
     }
     cached?.session.close();
-    const session = await this.deps.sessions.acquire(runnerId, { origin: "interactive", model });
+    const session = await this.deps.sessions.acquire(runnerId, {
+      origin: "interactive",
+      model,
+      noTools: true,
+      systemPromptAppend: FRONT_DESK_PROTOCOL,
+    });
     this.sessionsByProvider.set(runnerId, { session, key, createdAt: Date.now() });
     return session;
   }
@@ -339,7 +347,7 @@ export class FrontDeskRuntime {
         text: forceAnswer ? `${incremental}\n(Answer directly: ROUTE: answer.)` : incremental,
         buildFullPrompt: () => {
           const recent = this.deps.store
-            .listEvents({ origin: msg.origin, limit: 24 })
+            .listEvents({ origin: msg.origin, limit: 8 })
             .filter((e) => e.role !== "steer" && e.id !== msg.userEvent.id);
           return assembleContext({
             paths: this.deps.paths,
@@ -348,7 +356,7 @@ export class FrontDeskRuntime {
             userMessage: userText,
             offRecord: msg.offRecord,
             steers,
-            toolsGuide: this.deps.getToolGuide(),
+            toolsGuide: "",
             memories: this.deps.getMemories(),
             turnNote: `${protocol}\n\n${tasksBlock}`,
             rightWingContext: this.deps.getRightWingContext(),

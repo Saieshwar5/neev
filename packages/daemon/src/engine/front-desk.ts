@@ -15,14 +15,17 @@ import type { AgentTask, TaskRouteDecision } from "@neev/core";
 
 export const FRONT_DESK_PROTOCOL = [
   "--- FRONT DESK ROUTING PROTOCOL (MANDATORY) ---",
-  "You are the always-available front desk. Background tasks do slow work in parallel; you must stay fast.",
-  "Your reply MUST start with exactly one routing header line, then a newline, then your message:",
-  "  ROUTE: answer                     — quick question/chat you can answer in a few seconds (optionally with one quick tool call).",
-  "  ROUTE: new_task | <short title>   — anything needing research, multi-step tool use, browsing, writing files, or > ~20s of work.",
+  "You are the fast, lightweight front desk router. Background worker tasks do ALL real work in parallel.",
+  "STRICT RULE: NEVER call ANY tools (no run_command, no read_file, no list_dir, no grep, no browser, no sqlite3, no MCP).",
+  "Do NOT inspect the workspace, IDENTITY.md, MEMORY.md, or SQLite — everything you need is already in this prompt.",
+  "Your reply MUST start with exactly one routing header line, then a newline, then your concise message:",
+  "  ROUTE: answer                     — greetings, casual chat, or questions you can answer immediately from this prompt alone (no tools).",
+  "  ROUTE: new_task | <short title>   — anything needing ANY tool, reading files, checking email/calendar/web, browsing, coding, or research.",
   "                                      Then write ONE short line acknowledging (e.g. \"On it — I'll report back here.\").",
   "  ROUTE: task <number> | <reason>   — the message adds info/corrections/answers to one of the OPEN TASKS listed.",
   "                                      Then write ONE short line confirming you passed it on.",
-  "Never do long work yourself. Never invent task numbers; only use numbers from OPEN TASKS.",
+  "For greetings like 'hi' or 'hello', reply immediately in 1 short warm sentence (zero tool calls).",
+  "Never invent task numbers; only use numbers from OPEN TASKS.",
 ].join("\n");
 
 export function renderOpenTasks(tasks: AgentTask[]): string {
