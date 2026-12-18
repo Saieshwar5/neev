@@ -119,14 +119,40 @@ function formatTokens(n: number): string {
 
 function formatClock(ms: number): string {
   try {
-    return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   } catch {
     return "";
   }
 }
 
-function UserMessageCard(props: { ev: TimelineEvent; onExpandFolio: () => void }) {
-  const { ev } = props;
+function getDayKey(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function formatDayLabel(ms: number): string {
+  const d = new Date(ms);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return "Today";
+  const yest = new Date(now);
+  yest.setDate(now.getDate() - 1);
+  if (d.toDateString() === yest.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}),
+  });
+}
+
+type TickState = "sent" | "delivered" | "read";
+
+function UserMessageCard(props: {
+  ev: TimelineEvent;
+  grouped?: boolean;
+  tick: TickState;
+  onExpandFolio: () => void;
+}) {
+  const { ev, grouped, tick } = props;
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [needsClamp, setNeedsClamp] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -156,15 +182,27 @@ function UserMessageCard(props: { ev: TimelineEvent; onExpandFolio: () => void }
   }
 
   return (
-    <div className={`msg-bubble role-${ev.role} ${ev.offRecord ? "off-record" : ""}`}>
+    <div className={`msg-bubble role-${ev.role} msg-human ${grouped ? "is-grouped" : ""} ${ev.offRecord ? "off-record" : ""}`}>
       {ev.role === "steer" && (
-        <div className="tabular" style={{ fontSize: 10, fontWeight: 700, color: "var(--pigment-turmeric)", marginBottom: 2 }}>
-          ↳ Mid-Turn Steer
+        <div className="tabular" style={{ fontSize: 10.5, fontWeight: 700, color: "var(--pigment-turmeric)", marginBottom: 2 }}>
+          ↳ Note
         </div>
       )}
 
       <div className={`folio-clamp-wrap ${needsClamp ? "is-user-clamped" : ""}`} ref={contentRef}>
-        <div className="msg-body">{ev.content}</div>
+        <div className="msg-body">
+          {ev.content}
+          <span className="msg-inline-meta tabular">
+            {ev.offRecord ? "◌ " : ""}
+            {formatClock(ev.createdAt)}
+            <span
+              className={`msg-ticks is-${tick}`}
+              title={tick === "sent" ? "Sent" : tick === "delivered" ? "Delivered" : "Read & handled"}
+            >
+              {tick === "sent" ? "✓" : "✓✓"}
+            </span>
+          </span>
+        </div>
         {needsClamp && <div className="folio-fade-veil is-user-veil" />}
       </div>
 
@@ -175,28 +213,25 @@ function UserMessageCard(props: { ev: TimelineEvent; onExpandFolio: () => void }
         </button>
       )}
 
-      <div className="msg-user-hover-row">
-        <button
-          type="button"
-          className="micro-action-btn"
-          style={{ padding: "0 4px", fontSize: 10 }}
-          onClick={handleCopy}
-        >
-          {copied ? "Copied ✓" : "Copy"}
-        </button>
-        <span>
-          {ev.offRecord ? "◌ Off-Record · " : ""}
-          {formatClock(ev.createdAt)}
-        </span>
-      </div>
+      <button
+        type="button"
+        className="msg-user-copy-btn"
+        onClick={handleCopy}
+        title="Copy message"
+      >
+        {copied ? "✓" : "📋"}
+      </button>
     </div>
   );
 }
 
 interface AssistantCardProps {
   ev: TimelineEvent;
-  identity: AgentIdentity;
-  avatarId: AgentAvatarId;
+  grouped?: boolean;
+  progressNote?: boolean;
+  menuOpen: boolean;
+  onToggleMenu: () => void;
+  onCloseMenu: () => void;
   onExpandFolio: () => void;
   onQuote: (text: string) => void;
   onSecondOpinion: () => void;
@@ -205,7 +240,7 @@ interface AssistantCardProps {
 }
 
 function AssistantMessageCard(props: AssistantCardProps) {
-  const { ev, identity, avatarId } = props;
+  const { ev, grouped, progressNote, menuOpen } = props;
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [needsClamp, setNeedsClamp] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -231,30 +266,25 @@ function AssistantMessageCard(props: AssistantCardProps) {
     try {
       await navigator.clipboard.writeText(ev.content);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      setTimeout(() => setCopied(false), 1400);
     } catch {
       // ignore
     }
+    props.onCloseMenu();
   }
 
-  return (
-    <div className={`msg-bubble role-assistant ${ev.offRecord ? "off-record" : ""}`}>
-      <div className="msg-head-quiet">
-        <div className="msg-head-left">
-          <AgentAvatar3D avatarId={avatarId} size={22} live3d={false} />
-          <span style={{ fontWeight: 700, fontSize: 12.5 }}>{identity.name}</span>
-          {ev.runnerId && (
-            <span className="msg-model-quiet">
-              {ev.runnerId}{ev.model ? ` · ${ev.model}` : ""}
-            </span>
-          )}
-          {ev.offRecord && <span className="neev-badge" style={{ fontSize: 10 }}>◌ Off-Record</span>}
-        </div>
-        <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-          {formatClock(ev.createdAt)}
-        </span>
-      </div>
+  const metaParts: string[] = [];
+  if (ev.runnerId) metaParts.push(ev.runnerId);
+  if (ev.model) metaParts.push(ev.model);
+  if (ev.durationMs > 0) metaParts.push(`${(ev.durationMs / 1000).toFixed(1)}s`);
+  if (ev.inputTokens > 0 || ev.outputTokens > 0) metaParts.push(formatTokens(ev.inputTokens + ev.outputTokens));
+  if (ev.costUsd > 0) metaParts.push(`$${ev.costUsd.toFixed(4)}`);
+  if (ev.offRecord) metaParts.push("◌ Off-Record");
 
+  return (
+    <div
+      className={`msg-bubble role-assistant msg-human ${grouped ? "is-grouped" : ""} ${progressNote ? "is-progress-note" : ""} ${ev.offRecord ? "off-record" : ""}`}
+    >
       <div className={`folio-clamp-wrap ${needsClamp ? "is-clamped" : ""}`} ref={contentRef}>
         {segments.map((seg, idx) =>
           seg.type === "widget" && seg.widget ? (
@@ -278,36 +308,68 @@ function AssistantMessageCard(props: AssistantCardProps) {
         </button>
       )}
 
-      <div className="msg-footer-quiet">
-        <div className="tabular" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          {ev.durationMs > 0 && <span>{(ev.durationMs / 1000).toFixed(1)}s</span>}
-          {(ev.inputTokens > 0 || ev.outputTokens > 0) && (
-            <span>{formatTokens(ev.inputTokens + ev.outputTokens)}</span>
-          )}
-          {ev.costUsd > 0 && <span>${ev.costUsd.toFixed(4)}</span>}
-        </div>
-
-        <div className="msg-actions-quiet">
-          <button type="button" className="micro-action-btn" onClick={handleCopy}>
-            {copied ? "Copied ✓" : "Copy"}
-          </button>
-          <button
-            type="button"
-            className="micro-action-btn"
-            onClick={() => props.onQuote(ev.content.slice(0, 180))}
-          >
-            Quote ↳
-          </button>
-          <button
-            type="button"
-            className="micro-action-btn"
-            onClick={props.onSecondOpinion}
-            title="Ask a different runner to critique blind spots"
-          >
-            2nd Opinion
-          </button>
-        </div>
+      <div className="msg-agent-time tabular">
+        {ev.offRecord ? "◌ " : ""}
+        {formatClock(ev.createdAt)}
       </div>
+
+      <button
+        type="button"
+        className={`msg-dots-btn ${menuOpen ? "is-open" : ""}`}
+        aria-label="Message actions"
+        title="More"
+        onClick={(e) => {
+          e.stopPropagation();
+          props.onToggleMenu();
+        }}
+      >
+        ⋯
+      </button>
+
+      {menuOpen && (
+        <div className="msg-more-menu" onClick={(e) => e.stopPropagation()}>
+          <button type="button" className="msg-more-item" onClick={() => void handleCopy()}>
+            <span>{copied ? "✓" : "📋"}</span>
+            <span>{copied ? "Copied" : "Copy message"}</span>
+          </button>
+          <button
+            type="button"
+            className="msg-more-item"
+            onClick={() => {
+              props.onQuote(ev.content.slice(0, 180));
+              props.onCloseMenu();
+            }}
+          >
+            <span>↩</span>
+            <span>Reply / Quote</span>
+          </button>
+          <button
+            type="button"
+            className="msg-more-item"
+            onClick={() => {
+              props.onSecondOpinion();
+              props.onCloseMenu();
+            }}
+          >
+            <span>✨</span>
+            <span>Ask 2nd opinion</span>
+          </button>
+          <button
+            type="button"
+            className="msg-more-item"
+            onClick={() => {
+              props.onExpandFolio();
+              props.onCloseMenu();
+            }}
+          >
+            <span>⤢</span>
+            <span>Reading view</span>
+          </button>
+          {metaParts.length > 0 && (
+            <div className="msg-more-meta tabular">{metaParts.join(" · ")}</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -359,6 +421,14 @@ export function LeftWing(props: Props) {
   const [peekingJobId, setPeekingJobId] = useState<string | null>(null);
   const [undoneIds, setUndoneIds] = useState<Set<string>>(() => new Set());
   const [reroutingEventId, setReroutingEventId] = useState<string | null>(null);
+  const [openMenuEventId, setOpenMenuEventId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!openMenuEventId) return;
+    const close = () => setOpenMenuEventId(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [openMenuEventId]);
   const agentTaskMap = useMemo(() => {
     const m = new Map<string, AgentTask>();
     for (const t of props.agentTasks ?? []) m.set(t.id, t);
@@ -766,49 +836,73 @@ export function LeftWing(props: Props) {
               </div>
             )}
 
-            {props.chatEvents.map((ev) => {
-              let chapterBanner: React.ReactNode = null;
-              if (!props.activeTopicTitle && ev.topicId && ev.topicId !== lastSeenTopicId) {
-                lastSeenTopicId = ev.topicId;
-                chapterCounter += 1;
-                const topic = topicMap.get(ev.topicId);
-                if (topic) {
-                  chapterBanner = (
-                    <div className="chapter-divider" key={`ch-${ev.id}`}>
-                      <span className="chapter-label">
-                        <span className="chapter-num">{String(chapterCounter).padStart(2, "0")}</span>
-                        <span>· {topic.title}</span>
-                      </span>
-                      <span>{formatClock(ev.createdAt)}</span>
+            {(() => {
+              let lastDayKey: string | null = null;
+              let lastSender: "user" | "agent" | null = null;
+              let lastTs = 0;
+              const lastAssistantIdx = (() => {
+                for (let i = props.chatEvents.length - 1; i >= 0; i -= 1) {
+                  if (props.chatEvents[i]?.role === "assistant") return i;
+                }
+                return -1;
+              })();
+              const runningAgentTasks = (props.agentTasks ?? []).filter((t) => t.status === "running");
+
+              return props.chatEvents.map((ev, evIdx) => {
+                let dateDivider: React.ReactNode = null;
+                const dayKey = getDayKey(ev.createdAt);
+                if (dayKey !== lastDayKey) {
+                  lastDayKey = dayKey;
+                  lastSender = null;
+                  dateDivider = (
+                    <div className="chat-date-divider" key={`day-${ev.id}`}>
+                      <span className="chat-date-pill">{formatDayLabel(ev.createdAt)}</span>
                     </div>
                   );
                 }
-              }
 
-              if (ev.role === "assistant") {
-                return (
-                  <React.Fragment key={ev.id}>
-                    {chapterBanner}
-                    <AssistantMessageCard
-                      ev={ev}
-                      identity={props.identity}
-                      avatarId={props.avatarId}
-                      onExpandFolio={() => setFocusedEventId(ev.id)}
-                      onQuote={handleQuote}
-                      onSendAction={(prompt) => void handleDirectActionPrompt(prompt)}
-                      onStageTarget={props.onStageTarget}
-                      onSecondOpinion={async () => {
-                        try {
-                          await api.secondOpinion(ev.content, ev.runnerId ?? props.config.activeRunner);
-                          props.onRefresh();
-                        } catch (e) {
-                          setErrorMsg(e instanceof Error ? e.message : String(e));
-                        }
-                      }}
-                    />
-                  </React.Fragment>
-                );
-              }
+                const sender: "user" | "agent" | null =
+                  ev.role === "user" || ev.role === "steer"
+                    ? "user"
+                    : ev.role === "assistant"
+                      ? "agent"
+                      : null;
+                const grouped =
+                  sender !== null &&
+                  sender === lastSender &&
+                  ev.createdAt - lastTs < 5 * 60_000;
+                lastSender = sender;
+                lastTs = ev.createdAt;
+                const chapterBanner = dateDivider;
+
+                if (ev.role === "assistant") {
+                  const isProgressNote = ev.meta?.taskEvent === "progress";
+                  return (
+                    <React.Fragment key={ev.id}>
+                      {chapterBanner}
+                      <AssistantMessageCard
+                        ev={ev}
+                        grouped={grouped}
+                        progressNote={isProgressNote}
+                        menuOpen={openMenuEventId === ev.id}
+                        onToggleMenu={() => setOpenMenuEventId((cur) => (cur === ev.id ? null : ev.id))}
+                        onCloseMenu={() => setOpenMenuEventId(null)}
+                        onExpandFolio={() => setFocusedEventId(ev.id)}
+                        onQuote={handleQuote}
+                        onSendAction={(prompt) => void handleDirectActionPrompt(prompt)}
+                        onStageTarget={props.onStageTarget}
+                        onSecondOpinion={async () => {
+                          try {
+                            await api.secondOpinion(ev.content, ev.runnerId ?? props.config.activeRunner);
+                            props.onRefresh();
+                          } catch (e) {
+                            setErrorMsg(e instanceof Error ? e.message : String(e));
+                          }
+                        }}
+                      />
+                    </React.Fragment>
+                  );
+                }
 
               // Inline Tool Receipt + real 1-click Undo button
               if (ev.role === "tool") {
@@ -1081,10 +1175,17 @@ export function LeftWing(props: Props) {
                   : null;
               const routedTask = routedTaskId ? agentTaskMap.get(routedTaskId) : undefined;
 
+              const tick: TickState =
+                evIdx < lastAssistantIdx || Boolean(ev.meta?.route) || runningAgentTasks.length > 0
+                  ? "read"
+                  : isRunning && evIdx === props.chatEvents.length - 1 && (props.activeTurn?.queuedMessages ?? 0) > 0
+                    ? "sent"
+                    : "delivered";
+
               return (
                 <React.Fragment key={ev.id}>
                   {chapterBanner}
-                  <UserMessageCard ev={ev} onExpandFolio={() => setFocusedEventId(ev.id)} />
+                  <UserMessageCard ev={ev} grouped={grouped} tick={tick} onExpandFolio={() => setFocusedEventId(ev.id)} />
                   {routedTaskId && (
                     <div className="route-chip-row">
                       <span className="route-chip">
@@ -1111,53 +1212,45 @@ export function LeftWing(props: Props) {
                   )}
                 </React.Fragment>
               );
-            })}
+            });
+            })()}
 
-            {isRunning && props.activeTurn && (
-              <div className="msg-bubble role-assistant is-streaming">
-                <div className="msg-head-quiet">
-                  <div className="msg-head-left">
-                    <AgentAvatar3D avatarId={props.avatarId} state="working" size={22} live3d={false} />
-                    <span style={{ fontWeight: 700, fontSize: 12.5 }}>{props.identity.name}</span>
-                    <span className="msg-model-quiet">
-                      {props.activeTurn.kind === "frontdesk"
-                        ? "front desk"
-                        : `${props.activeTurn.runnerId} · ${props.activeTurn.model || "default"}`}
-                    </span>
-                    {(props.activeTurn.queuedMessages ?? 0) > 0 && (
-                      <span className="neev-badge" style={{ fontSize: 10 }}>
-                        {props.activeTurn.queuedMessages} queued
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--pigment-turmeric)", fontWeight: 700 }}>
-                      {elapsedSec.toFixed(1)}s
-                    </span>
+            {/* Quiet typing / working presence line replaces the giant request-response streaming box */}
+            {(() => {
+              const runningTasks = (props.agentTasks ?? []).filter((t) => t.status === "running");
+              let label: string | null = null;
+              if (isRunning && props.activeTurn) {
+                label =
+                  (props.activeTurn.queuedMessages ?? 0) > 0
+                    ? `${props.identity.name} is reading your messages…`
+                    : `${props.identity.name} is typing…`;
+              } else if (runningTasks.length === 1) {
+                const t = runningTasks[0]!;
+                label = `${props.identity.name} is working on "${t.title}"…`;
+              } else if (runningTasks.length > 1) {
+                label = `${props.identity.name} is working on ${runningTasks.length} tasks…`;
+              }
+              if (!label) return null;
+              return (
+                <div className="chat-presence-strip">
+                  <span className="chat-typing-dots" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span>{label}</span>
+                  {isRunning && (
                     <button
-                      className="neev-btn neev-btn-danger"
-                      style={{ padding: "2px 8px", fontSize: 10.5 }}
-                      onClick={() => api.abortChat()}
+                      type="button"
+                      className="chat-presence-stop"
+                      onClick={() => void api.abortChat()}
                     >
                       Stop
                     </button>
-                  </div>
+                  )}
                 </div>
-
-                {props.activeTurn.text ? (
-                  <MarkdownView content={props.activeTurn.text} />
-                ) : (
-                  <div className="thinking-strip">
-                    <span className="pulse-dot" />
-                    <span>
-                      {elapsedSec < 2
-                        ? `Connecting to ${props.activeTurn.runnerId}…`
-                        : `Reasoning with ${props.activeTurn.model || props.activeTurn.runnerId}…`}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
+              );
+            })()}
 
             {showRateLimitBanner && failoverSuggestions.length > 0 && (
               <div
@@ -1293,8 +1386,8 @@ export function LeftWing(props: Props) {
                 rows={1}
                 placeholder={
                   offRecord
-                    ? "◌ Off-Record ephemeral message (not saved to memory)…"
-                    : `Message ${props.identity.name} — keep typing, you never have to wait…`
+                    ? "◌ Off-Record message (not saved to memory)…"
+                    : `Message ${props.identity.name}…`
                 }
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -1363,18 +1456,6 @@ export function LeftWing(props: Props) {
                 </div>
 
                 <div className="command-bar-send" style={{ gap: 5 }}>
-                  {!isRunning && (
-                    <button
-                      type="button"
-                      className="micro-action-btn"
-                      style={{ border: "1px solid var(--border-subtle)", padding: "4px 7px", fontSize: 11 }}
-                      disabled={!input.trim() && !hasAttachments}
-                      onClick={() => void handleQueueJob()}
-                      title="Queue as non-blocking background Async Job (CHAT stays free)"
-                    >
-                      ⚡ Queue
-                    </button>
-                  )}
                   <button
                     type="submit"
                     className="neev-btn neev-btn-accent"
