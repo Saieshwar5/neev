@@ -2,11 +2,13 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import type {
   ActiveTurnState,
   AgentIdentity,
+  AgentTask,
   ApprovalCard,
   AsyncJob,
   NeevConfig,
   RunnerHealth,
   RunnerId,
+  TaskRouteDecision,
   TimelineEvent,
   TopicChapter,
   UiFeedbackChip,
@@ -324,6 +326,7 @@ interface Props {
   topics: TopicChapter[];
   approvals: ApprovalCard[];
   jobs: AsyncJob[];
+  agentTasks?: AgentTask[];
   chatEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
   activeTopicTitle: string | null;
@@ -355,6 +358,12 @@ export function LeftWing(props: Props) {
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [peekingJobId, setPeekingJobId] = useState<string | null>(null);
   const [undoneIds, setUndoneIds] = useState<Set<string>>(() => new Set());
+  const [reroutingEventId, setReroutingEventId] = useState<string | null>(null);
+  const agentTaskMap = useMemo(() => {
+    const m = new Map<string, AgentTask>();
+    for (const t of props.agentTasks ?? []) m.set(t.id, t);
+    return m;
+  }, [props.agentTasks]);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [uploadingDrop, setUploadingDrop] = useState(false);
   const [isListening, setIsListening] = useState(false);
@@ -621,17 +630,13 @@ export function LeftWing(props: Props) {
     setErrorMsg(null);
     setUserScrolledUp(false);
     try {
-      if (isRunning) {
-        await api.steerChat(trimmed);
-      } else {
-        await api.sendChat({
-          text: trimmed,
-          runnerId: props.config.activeRunner,
-          model: props.config.activeModel,
-          offRecord,
-          origin: "interactive",
-        });
-      }
+      await api.sendChat({
+        text: trimmed,
+        runnerId: props.config.activeRunner,
+        model: props.config.activeModel,
+        offRecord,
+        origin: "interactive",
+      });
       props.onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -649,20 +654,16 @@ export function LeftWing(props: Props) {
     setUserScrolledUp(false);
 
     try {
-      if (isRunning) {
-        await api.steerChat(outgoingText);
-        clearAllAttachments();
-      } else {
-        await api.sendChat({
-          text: outgoingText,
-          runnerId: props.config.activeRunner,
-          model: props.config.activeModel,
-          offRecord,
-          origin: "interactive",
-          ...(chipsToSend ? { feedbackChips: chipsToSend } : {}),
-        });
-        clearAllAttachments();
-      }
+      // Async Front Desk: POST /api/chat never blocks or returns 409 — send freely in a row!
+      await api.sendChat({
+        text: outgoingText,
+        runnerId: props.config.activeRunner,
+        model: props.config.activeModel,
+        offRecord,
+        origin: "interactive",
+        ...(chipsToSend ? { feedbackChips: chipsToSend } : {}),
+      });
+      clearAllAttachments();
       props.onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -909,6 +910,82 @@ export function LeftWing(props: Props) {
                 );
               }
 
+              // Inline Non-Blocking AgentTask Card (from Async Agent Engine)
+              if (ev.role === "job" && typeof ev.meta?.taskId === "string") {
+                const taskId = ev.meta.taskId;
+                const task = agentTaskMap.get(taskId);
+                const taskEvent = typeof ev.meta?.taskEvent === "string" ? ev.meta.taskEvent : "created";
+                const taskNo = task?.number ?? (typeof ev.meta?.taskNumber === "number" ? ev.meta.taskNumber : "");
+                if (taskEvent === "finished") {
+                  return (
+                    <React.Fragment key={ev.id}>
+                      {chapterBanner}
+                      <div className="msg-bubble role-assistant" style={{ borderLeft: "3px solid var(--pigment-emerald)" }}>
+                        <div className="msg-head-quiet">
+                          <span style={{ fontWeight: 700, fontSize: 12, color: "var(--pigment-emerald)" }}>
+                            ✓ Task #{taskNo} finished
+                          </span>
+                          <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                            {task?.providerId ?? ""}
+                          </span>
+                        </div>
+                        <MarkdownView content={ev.content} />
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+                const status = task?.status ?? (typeof ev.meta?.status === "string" ? ev.meta.status : "running");
+                const isLive = status === "running";
+                const isQueued = status === "queued";
+                const pct = typeof task?.progressPct === "number" ? Math.max(8, Math.min(98, Math.round(task.progressPct))) : isLive ? 38 : isQueued ? 0 : 100;
+                const statusColor = isLive ? "var(--agent-accent)" : isQueued ? "var(--pigment-turmeric)" : status === "done" ? "var(--pigment-emerald)" : "var(--ink-muted)";
+                return (
+                  <React.Fragment key={ev.id}>
+                    {chapterBanner}
+                    <div className="inline-task-card">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ fontWeight: 700, fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          #{taskNo} · {task?.title ?? ev.content}
+                        </span>
+                        <span className="tabular" style={{ fontSize: 11, fontWeight: 700, color: statusColor, flexShrink: 0, textTransform: "capitalize" }}>
+                          {isLive ? "● Running" : status.replace("_", " ")}
+                        </span>
+                      </div>
+                      {status !== "cancelled" && (
+                        <div className={`async-bar ${isLive ? "is-live" : ""}`}>
+                          <i style={{ width: `${pct}%`, background: statusColor }} />
+                        </div>
+                      )}
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11, color: "var(--ink-muted)" }}>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {isQueued
+                            ? "Waiting for a free slot"
+                            : status === "done"
+                              ? "Finished"
+                              : task?.lastProgress || "Working…"}
+                        </span>
+                        <span style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {task?.providerId && <span className="neev-badge tabular">{task.providerId}</span>}
+                          {(isLive || isQueued) && task && (
+                            <button
+                              type="button"
+                              className="micro-action-btn"
+                              style={{ border: "1px solid var(--border-subtle)", padding: "2px 8px" }}
+                              onClick={async () => {
+                                await api.cancelAgentTask(task.id);
+                                props.onRefresh();
+                              }}
+                            >
+                              Stop
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </React.Fragment>
+                );
+              }
+
               // Inline Non-Blocking Async Job Card
               if (ev.role === "job") {
                 const jobId = typeof ev.meta?.jobId === "string" ? ev.meta.jobId : "";
@@ -997,10 +1074,41 @@ export function LeftWing(props: Props) {
                 );
               }
 
+              const routeMeta = ev.meta?.route as TaskRouteDecision | undefined;
+              const routedTaskId =
+                routeMeta?.kind === "route_to_task" && typeof (routeMeta.taskId ?? ev.meta?.taskId) === "string"
+                  ? (routeMeta.taskId ?? (ev.meta?.taskId as string))
+                  : null;
+              const routedTask = routedTaskId ? agentTaskMap.get(routedTaskId) : undefined;
+
               return (
                 <React.Fragment key={ev.id}>
                   {chapterBanner}
                   <UserMessageCard ev={ev} onExpandFolio={() => setFocusedEventId(ev.id)} />
+                  {routedTaskId && (
+                    <div className="route-chip-row">
+                      <span className="route-chip">
+                        ↳ added to Task #{routedTask?.number ?? ""}{routedTask?.title ? `: ${routedTask.title}` : ""}
+                      </span>
+                      <button
+                        type="button"
+                        className="micro-action-btn"
+                        style={{ border: "1px solid var(--border-subtle)", padding: "2px 8px", borderRadius: 999, fontSize: 11 }}
+                        disabled={reroutingEventId === ev.id}
+                        onClick={async () => {
+                          setReroutingEventId(ev.id);
+                          try {
+                            await api.rerouteAgentTask(routedTaskId, ev.id);
+                            props.onRefresh();
+                          } finally {
+                            setReroutingEventId(null);
+                          }
+                        }}
+                      >
+                        {reroutingEventId === ev.id ? "Moving…" : "Make it a new task"}
+                      </button>
+                    </div>
+                  )}
                 </React.Fragment>
               );
             })}
@@ -1012,11 +1120,13 @@ export function LeftWing(props: Props) {
                     <AgentAvatar3D avatarId={props.avatarId} state="working" size={22} live3d={false} />
                     <span style={{ fontWeight: 700, fontSize: 12.5 }}>{props.identity.name}</span>
                     <span className="msg-model-quiet">
-                      {props.activeTurn.runnerId} · {props.activeTurn.model || "default"}
+                      {props.activeTurn.kind === "frontdesk"
+                        ? "front desk"
+                        : `${props.activeTurn.runnerId} · ${props.activeTurn.model || "default"}`}
                     </span>
-                    {props.activeTurn.steersQueued > 0 && (
+                    {(props.activeTurn.queuedMessages ?? 0) > 0 && (
                       <span className="neev-badge" style={{ fontSize: 10 }}>
-                        {props.activeTurn.steersQueued} steer queued
+                        {props.activeTurn.queuedMessages} queued
                       </span>
                     )}
                   </div>
@@ -1182,11 +1292,9 @@ export function LeftWing(props: Props) {
                 className="command-textarea"
                 rows={1}
                 placeholder={
-                  isRunning
-                    ? "Type a mid-turn steering note (queues without aborting)…"
-                    : offRecord
-                      ? "◌ Off-Record ephemeral turn (not saved to topics or memory)…"
-                      : `Talk to ${props.identity.name}… (Enter to send, Shift+Enter for newline)`
+                  offRecord
+                    ? "◌ Off-Record ephemeral message (not saved to memory)…"
+                    : `Message ${props.identity.name} — keep typing, you never have to wait…`
                 }
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -1269,15 +1377,14 @@ export function LeftWing(props: Props) {
                   )}
                   <button
                     type="submit"
-                    className={`neev-btn ${isRunning ? "" : "neev-btn-accent"}`}
+                    className="neev-btn neev-btn-accent"
                     style={{
-                      padding: "4px 11px",
+                      padding: "4px 12px",
                       fontSize: 11.5,
-                      ...(isRunning ? { background: "var(--pigment-turmeric)", color: "#1A1715" } : {}),
                     }}
                     disabled={!input.trim() && !hasAttachments}
                   >
-                    {isRunning ? "Steer ↳" : "Send ↵"}
+                    Send ↵
                   </button>
                 </div>
               </div>

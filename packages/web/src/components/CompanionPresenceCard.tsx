@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import type {
   ActiveTurnState,
   AgentIdentity,
+  AgentTask,
   AutonomySnapshot,
   NeedsMeItem,
   TimelineEvent,
@@ -17,6 +18,7 @@ export interface CompanionPresenceCardProps {
   identity: AgentIdentity;
   presenceState: AgentPresenceState;
   activeTurn: ActiveTurnState | null;
+  agentTasks: AgentTask[];
   chatEvents: TimelineEvent[];
   needsMe: NeedsMeItem[];
   autonomy: AutonomySnapshot;
@@ -127,7 +129,12 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
   const [busyNeedId, setBusyNeedId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const isWorking = props.activeTurn?.status === "running" || props.presenceState === "working";
+  const runningTasks = props.agentTasks.filter((t) => t.status === "running");
+  const queuedTasks = props.agentTasks.filter((t) => t.status === "queued");
+  const isWorking =
+    runningTasks.length > 0 ||
+    props.activeTurn?.status === "running" ||
+    props.presenceState === "working";
   const topNeed = props.needsMe[0] ?? null;
 
   useEffect(() => {
@@ -167,15 +174,17 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
           : "idle";
 
   const statusPillLabel =
-    cardState === "working"
-      ? "Working"
-      : cardState === "listening"
-        ? "Listening"
-        : cardState === "needs"
-          ? `${props.needsMe.length} Needs Me`
-          : cardState === "heartbeat"
-            ? "Heartbeat"
-            : "Ready";
+    runningTasks.length > 0
+      ? `${runningTasks.length} running`
+      : cardState === "working"
+        ? "Working"
+        : cardState === "listening"
+          ? "Listening"
+          : cardState === "needs"
+            ? `${props.needsMe.length} Needs Me`
+            : cardState === "heartbeat"
+              ? "Heartbeat"
+              : "Ready";
 
   const taskTitle = deriveActiveTaskTitle(props.activeTurn, props.chatEvents, props.quietBrowsing);
   const workProgress = deriveWorkingWhisper(props.activeTurn, props.quietBrowsing, elapsedSec);
@@ -199,22 +208,20 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
   }
 
   function handleCardClick() {
-    if (cardState === "needs") {
-      props.onOpenAgentOs("needs");
-    } else if (cardState === "working") {
-      props.onOpenAgentOs("tasks");
-    } else if (cardState === "heartbeat") {
-      props.onOpenAgentOs("automations");
+    if (cardState === "heartbeat") {
+      props.onOpenAgentOs("schedules");
     } else {
-      props.onOpenAgentOs();
+      props.onOpenAgentOs("now");
     }
   }
 
   // ─── FOLDED COMPACT TOP BAR (Auto-used in Split Mode or narrow viewports — zero overlap!) ───
   if (props.mode === "folded") {
     const foldedDetail =
-      cardState === "working"
-        ? `${workProgress.whisper} · ${workProgress.pct}%`
+      runningTasks.length > 0
+        ? `#${runningTasks[0]!.number} ${runningTasks[0]!.title}${runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : ""}${queuedTasks.length > 0 ? ` · ${queuedTasks.length} queued` : ""}`
+        : cardState === "working"
+          ? `${workProgress.whisper} · ${workProgress.pct}%`
         : cardState === "needs" && topNeed
           ? `${props.needsMe.length} Needs Me · ${topNeed.title}`
           : cardState === "listening"
@@ -310,42 +317,75 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
 
       {/* 2. CONTEXT-AWARE LOWER MINI-UI TRAY */}
       <div className="companion-tray">
-        {/* STATE A: TASK RUNNING LIVE MINI-UI */}
+        {/* STATE A: TASK RUNNING LIVE MINI-UI (shows up to 3 parallel AgentTasks!) */}
         {cardState === "working" && (
           <div className="companion-tray-stack">
-            <div className="companion-tray-row">
-              <span className="companion-tray-title" title={taskTitle}>
-                {taskTitle}
-              </span>
-              <span className="companion-eq" aria-hidden="true">
-                <span style={{ animationDelay: "0ms" }} />
-                <span style={{ animationDelay: "180ms" }} />
-                <span style={{ animationDelay: "360ms" }} />
-              </span>
-            </div>
+            {runningTasks.length > 0 ? (
+              <>
+                {runningTasks.slice(0, 3).map((t) => {
+                  const pct =
+                    typeof t.progressPct === "number"
+                      ? Math.max(8, Math.min(98, Math.round(t.progressPct)))
+                      : 42;
+                  return (
+                    <div key={t.id} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      <div className="companion-tray-row">
+                        <span className="companion-tray-title" style={{ fontSize: 11.2 }} title={t.title}>
+                          #{t.number} {t.title}
+                        </span>
+                        <span className="tabular" style={{ fontSize: 10.5, fontWeight: 700, color: "var(--agent-accent)", flexShrink: 0 }}>
+                          {pct}%
+                        </span>
+                      </div>
+                      <div className="async-bar is-live">
+                        <i style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+                {queuedTasks.length > 0 && (
+                  <div className="tabular" style={{ fontSize: 10.5, color: "var(--pigment-turmeric)", fontWeight: 600 }}>
+                    +{queuedTasks.length} queued
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="companion-tray-row">
+                  <span className="companion-tray-title" title={taskTitle}>
+                    {taskTitle}
+                  </span>
+                  <span className="companion-eq" aria-hidden="true">
+                    <span style={{ animationDelay: "0ms" }} />
+                    <span style={{ animationDelay: "180ms" }} />
+                    <span style={{ animationDelay: "360ms" }} />
+                  </span>
+                </div>
 
-            {/* 4-segment liquid progress rail */}
-            <div className="companion-step-rail" aria-hidden="true">
-              {[0, 1, 2, 3].map((step) => (
-                <span
-                  key={step}
-                  className={`companion-step-seg ${
-                    step < workProgress.stepIndex
-                      ? "is-done"
-                      : step === workProgress.stepIndex
-                        ? "is-active"
-                        : ""
-                  }`}
-                />
-              ))}
-            </div>
+                {/* 4-segment liquid progress rail */}
+                <div className="companion-step-rail" aria-hidden="true">
+                  {[0, 1, 2, 3].map((step) => (
+                    <span
+                      key={step}
+                      className={`companion-step-seg ${
+                        step < workProgress.stepIndex
+                          ? "is-done"
+                          : step === workProgress.stepIndex
+                            ? "is-active"
+                            : ""
+                      }`}
+                    />
+                  ))}
+                </div>
 
-            <div className="companion-tray-row tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-              <span className="companion-tray-truncate">{workProgress.whisper}</span>
-              <span style={{ fontWeight: 700, color: "var(--agent-accent)", flexShrink: 0 }}>
-                {elapsedSec > 0 ? `${elapsedSec}s` : `${workProgress.pct}%`}
-              </span>
-            </div>
+                <div className="companion-tray-row tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                  <span className="companion-tray-truncate">{workProgress.whisper}</span>
+                  <span style={{ fontWeight: 700, color: "var(--agent-accent)", flexShrink: 0 }}>
+                    {elapsedSec > 0 ? `${elapsedSec}s` : `${workProgress.pct}%`}
+                  </span>
+                </div>
+              </>
+            )}
 
             <div className="companion-tray-actions">
               {(props.quietBrowsing || props.stageTabCount > 0) && (
@@ -365,10 +405,10 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
                 className="companion-mini-btn"
                 onClick={(e) => {
                   e.stopPropagation();
-                  props.onOpenAgentOs("tasks");
+                  props.onOpenAgentOs("now");
                 }}
               >
-                Tasks
+                Now
               </button>
             </div>
           </div>
@@ -404,7 +444,7 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
                 className="companion-mini-btn"
                 onClick={(e) => {
                   e.stopPropagation();
-                  props.onOpenAgentOs("needs");
+                  props.onOpenAgentOs("now");
                 }}
               >
                 {props.needsMe.length > 1 ? `All (${props.needsMe.length})` : "Open"}
@@ -466,7 +506,7 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
                     : "All clear · Ready"}
               </div>
             </div>
-            <span className="companion-hub-chip">Hub ↗</span>
+            <span className="companion-hub-chip">Open ↗</span>
           </div>
         )}
       </div>

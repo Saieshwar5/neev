@@ -14,6 +14,7 @@ import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
 import { getStoredAvatarId, setStoredAvatarId, type AgentAvatarId } from "./avatars/catalog.ts";
 import { AgentAvatar3D, type AgentPresenceState } from "./components/AgentAvatar3D.tsx";
 import { AgentOsModal, type AgentOsTab } from "./components/AgentOsModal.tsx";
+import { CommandSearchModal } from "./components/CommandSearchModal.tsx";
 import { CompanionPresenceCard } from "./components/CompanionPresenceCard.tsx";
 import { LeftWing, type AttachedChatFile } from "./components/LeftWing.tsx";
 import { UnifiedBrowserStage } from "./components/UnifiedBrowserStage.tsx";
@@ -86,7 +87,8 @@ export function App() {
 
   // Centered Blurred Liquid Glass Agent OS Modal (opens in the middle when clicking Kiran!)
   const [agentOsOpen, setAgentOsOpen] = useState(false);
-  const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("needs");
+  const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("now");
+  const [searchOpen, setSearchOpen] = useState(false);
 
   // Dynamic On-Demand Right Agent Surface (empty at rest!)
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -158,15 +160,10 @@ export function App() {
   }, []);
 
   const openAgentOs = useCallback((tab?: AgentOsTab) => {
-    if (tab) {
-      setAgentOsTab(tab);
-    } else if ((data?.needsMe.length ?? 0) > 0) {
-      setAgentOsTab("needs");
-    } else {
-      setAgentOsTab("tasks");
-    }
+    setAgentOsTab(tab ?? "now");
+    setSearchOpen(false);
     setAgentOsOpen(true);
-  }, [data?.needsMe.length]);
+  }, []);
 
   const reload = useCallback(
     async (topicOverride?: string | null) => {
@@ -301,6 +298,47 @@ export function App() {
               }
             : prev,
         );
+      } else if (notice.type === "frontdesk_delta") {
+        setData((prev) => {
+          if (!prev?.activeTurn || prev.activeTurn.turnId !== notice.turnId) return prev;
+          return {
+            ...prev,
+            activeTurn: {
+              ...prev.activeTurn,
+              ...(notice.decision ? { decision: notice.decision } : {}),
+            },
+          };
+        });
+      } else if (notice.type === "task_created" || notice.type === "task_updated" || notice.type === "task_finished") {
+        setData((prev) => {
+          if (!prev) return prev;
+          const existing = prev.agentTasks ?? [];
+          const next = [notice.task, ...existing.filter((t) => t.id !== notice.task.id)].sort(
+            (a, b) => b.createdAt - a.createdAt,
+          );
+          return { ...prev, agentTasks: next };
+        });
+        if (notice.type === "task_created" || notice.type === "task_finished") {
+          void reload();
+        }
+      } else if (notice.type === "task_progress") {
+        setData((prev) => {
+          if (!prev?.agentTasks) return prev;
+          return {
+            ...prev,
+            agentTasks: prev.agentTasks.map((t) =>
+              t.id === notice.taskId
+                ? {
+                    ...t,
+                    lastProgress: notice.progress,
+                    ...(notice.progressPct !== undefined ? { progressPct: notice.progressPct } : {}),
+                  }
+                : t,
+            ),
+          };
+        });
+      } else if (notice.type === "task_routed") {
+        void reload();
       } else if (
         notice.type === "turn_finished" ||
         notice.type === "timeline_changed" ||
@@ -365,13 +403,14 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setAgentOsOpen(false);
+        setSearchOpen(false);
         setFloatingOpen(false);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setAgentOsTab("tasks");
-        setAgentOsOpen((v) => !v);
+        setAgentOsOpen(false);
+        setSearchOpen((v) => !v);
         return;
       }
       if (!e.altKey) return;
@@ -580,7 +619,9 @@ export function App() {
     ? data.topics.find((t) => t.id === selectedTopicId)?.title ?? null
     : null;
 
-  const isRunning = data.activeTurn?.status === "running";
+  const isRunning =
+    data.activeTurn?.status === "running" ||
+    (data.agentTasks ?? []).some((t) => t.status === "running");
   const presenceState: AgentPresenceState = isRunning
     ? "working"
     : voiceListening
@@ -600,7 +641,7 @@ export function App() {
 
   const tabCount = Math.max(stageTabCount, data.browser.tabs.length);
   const autoOpenMode: BrowserAutoOpenMode = data.config.browserAutoOpen ?? "smart";
-  const suspendedForOverlay = agentOsOpen || (browserMaximized && floatingOpen);
+  const suspendedForOverlay = agentOsOpen || searchOpen || (browserMaximized && floatingOpen);
 
   const shellModeClass = !browserOpen
     ? "living-mode-rest"
@@ -632,6 +673,7 @@ export function App() {
               identity={data.identity}
               presenceState={presenceState}
               activeTurn={data.activeTurn}
+              agentTasks={data.agentTasks ?? []}
               chatEvents={data.chatEvents}
               needsMe={data.needsMe}
               autonomy={data.autonomy}
@@ -712,6 +754,7 @@ export function App() {
                 identity={data.identity}
                 presenceState={presenceState}
                 activeTurn={data.activeTurn}
+                agentTasks={data.agentTasks ?? []}
                 chatEvents={data.chatEvents}
                 needsMe={data.needsMe}
                 autonomy={data.autonomy}
@@ -750,6 +793,7 @@ export function App() {
             topics={data.topics}
             approvals={data.approvals}
             jobs={data.jobs}
+            agentTasks={data.agentTasks ?? []}
             chatEvents={data.chatEvents}
             activeTurn={data.activeTurn}
             activeTopicTitle={activeTopicTitle}
@@ -772,7 +816,7 @@ export function App() {
             onStageTarget={handleStageTarget}
             onListeningChange={setVoiceListening}
             focusSignal={focusComposerSignal}
-            enableTypeAnywhere={!browserMaximized && !agentOsOpen}
+            enableTypeAnywhere={!browserMaximized && !agentOsOpen && !searchOpen}
             draftFromApp={draftFromApp}
             onRefresh={() => void reload()}
           />
@@ -922,7 +966,7 @@ export function App() {
         </div>
       )}
 
-      {/* 6. CENTERED LIQUID GLASS AGENT OS SHEET (Opens in the middle & blurs workspace behind!) */}
+      {/* 6. CENTERED LIQUID GLASS AGENT OS SHEET (4-tab decluttered prototype) */}
       <AgentOsModal
         open={agentOsOpen}
         initialTab={agentOsTab}
@@ -930,6 +974,8 @@ export function App() {
         onSelectAvatar={handleSelectAvatar}
         presenceState={presenceState}
         activeTurn={data.activeTurn}
+        agentTasks={data.agentTasks ?? []}
+        engine={data.engine}
         identity={data.identity}
         config={data.config}
         runners={data.runners}
@@ -937,15 +983,34 @@ export function App() {
         credentials={data.credentials}
         node={data.node}
         memories={data.memories}
-        knowhow={data.knowhow}
-        sleepRuns={data.sleepRuns}
         mcp={data.mcp}
         autonomy={data.autonomy}
         liveEvents={data.liveEvents}
         toolCount={data.tools.length}
         safeMode={data.safeMode}
         needsMe={data.needsMe}
+        driveRoots={data.driveRoots ?? []}
+        mounts={data.mounts ?? []}
+        filesRefreshSeq={filesRefreshSeq}
+        vaultStatus={data.vaultStatus}
+        vaultRefreshSeq={vaultRefreshSeq}
+        onOpenFileInBrowser={handleOpenFileInBrowser}
+        onAttachFileToChat={handleAttachFileToChat}
+        onOpenRightTarget={handleOpenRightTarget}
+        onOpenSearch={() => setSearchOpen(true)}
+        onOpenTvashter={() => void handleOpenTvashter()}
+        tvashterStarting={tvashterStarting}
+        onDraftToChat={handleDraftToChat}
+        onToggleTheme={() => void handleToggleTheme()}
+        onClose={() => setAgentOsOpen(false)}
+        onRefresh={() => void reload()}
+      />
+
+      {/* 7. ⌘K QUICK SEARCH MODAL (Past conversations & tasks) */}
+      <CommandSearchModal
+        open={searchOpen}
         topics={data.topics}
+        agentTasks={data.agentTasks ?? []}
         selectedTopicId={selectedTopicId}
         onSelectTopic={(topicId) => {
           setSelectedTopicId(topicId);
@@ -956,24 +1021,8 @@ export function App() {
           setFocusComposerSignal((n) => n + 1);
           void reload(null);
         }}
-        driveRoots={data.driveRoots ?? []}
-        mounts={data.mounts ?? []}
-        filesRefreshSeq={filesRefreshSeq}
-        vaultStatus={data.vaultStatus}
-        vaultRefreshSeq={vaultRefreshSeq}
-        onOpenFileInBrowser={handleOpenFileInBrowser}
-        onAttachFileToChat={handleAttachFileToChat}
-        onOpenRightTarget={handleOpenRightTarget}
-        onWatchStage={() => {
-          setBrowserOpen(true);
-          setQuietBrowsing(null);
-        }}
-        onOpenTvashter={() => void handleOpenTvashter()}
-        tvashterStarting={tvashterStarting}
-        onDraftToChat={handleDraftToChat}
-        onToggleTheme={() => void handleToggleTheme()}
-        onClose={() => setAgentOsOpen(false)}
-        onRefresh={() => void reload()}
+        onOpenNow={() => openAgentOs("now")}
+        onClose={() => setSearchOpen(false)}
       />
     </div>
   );
