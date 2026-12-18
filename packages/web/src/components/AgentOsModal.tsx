@@ -77,6 +77,7 @@ export interface AgentOsModalProps {
 export function AgentOsModal(props: AgentOsModalProps) {
   const [mounted, setMounted] = useState(props.open);
   const [shown, setShown] = useState(false);
+  const [settled, setSettled] = useState(false);
   const [tab, setTab] = useState<AgentOsTab>(props.initialTab);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
@@ -84,26 +85,32 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [avatarSubTab, setAvatarSubTab] = useState<"studio" | "memory" | "safety">("studio");
   const [brainSubTab, setBrainSubTab] = useState<"connectors" | "runners">("connectors");
 
-  // Two-phase mount/reveal lifecycle so BOTH opening Liquid Morph AND reverse-close collapse animate cleanly
+  // 3-stage GPU-native lifecycle: mount -> 280ms pure-GPU glide -> boot live WebGL 3D after settle (zero mid-flight jank!)
   useEffect(() => {
     if (props.open) {
       setMounted(true);
+      setSettled(false);
       let raf2 = 0;
       const raf1 = requestAnimationFrame(() => {
         raf2 = requestAnimationFrame(() => {
           setShown(true);
         });
       });
+      const settleTimer = window.setTimeout(() => {
+        setSettled(true);
+      }, 310);
       return () => {
         cancelAnimationFrame(raf1);
         cancelAnimationFrame(raf2);
+        window.clearTimeout(settleTimer);
       };
     }
     setShown(false);
-    const timer = window.setTimeout(() => {
+    setSettled(false);
+    const unmountTimer = window.setTimeout(() => {
       setMounted(false);
-    }, 390);
-    return () => window.clearTimeout(timer);
+    }, 240);
+    return () => window.clearTimeout(unmountTimer);
   }, [props.open]);
 
   // Identity / Memory / Runner form states
@@ -368,7 +375,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 avatarId={props.avatarId}
                 state={companionState}
                 size={84}
-                live3d={shown && !bigStudioActive}
+                live3d={settled && !bigStudioActive}
               />
               <div style={{ fontWeight: 700, fontSize: 12.5, lineHeight: 1.15 }}>
                 {activePreset.name}
@@ -759,7 +766,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             size={230}
                             shape="stage"
                             bust
-                            live3d
+                            live3d={settled}
                             interactiveOrbit
                           />
                           <div
