@@ -40,6 +40,75 @@ const SPECIAL_KEY_CODES: Record<string, number> = {
   Delete: 46,
 };
 
+interface BrowserNetEntry {
+  method?: string;
+  status?: number | string;
+  url?: string;
+  type?: string;
+  durationMs?: number;
+}
+
+interface BrowserCmdResponse {
+  ok?: boolean;
+  text?: string;
+  error?: string;
+  path?: string;
+  imagePath?: string;
+  filePath?: string;
+  entries?: BrowserNetEntry[];
+  requests?: BrowserNetEntry[];
+  data?: {
+    path?: string;
+    imagePath?: string;
+    filePath?: string;
+    entries?: BrowserNetEntry[];
+    requests?: BrowserNetEntry[];
+  };
+}
+
+async function postBrowserCmd(
+  verb: string,
+  args: Record<string, unknown> = {},
+  tabId?: string,
+): Promise<BrowserCmdResponse> {
+  const res = await fetch("/api/browser/cmd", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ verb, args, ...(tabId ? { tabId } : {}) }),
+  });
+  const data = (await res.json().catch(() => ({}))) as BrowserCmdResponse;
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || data.text || `Browser command "${verb}" failed (${res.status})`);
+  }
+  return data;
+}
+
+function extractScreenshotPath(res: BrowserCmdResponse): string | null {
+  const direct =
+    res.path ||
+    res.imagePath ||
+    res.filePath ||
+    res.data?.path ||
+    res.data?.imagePath ||
+    res.data?.filePath;
+  if (typeof direct === "string" && direct.trim()) return direct.trim();
+  if (typeof res.text === "string") {
+    const match = res.text.match(/(\/[^\s"'`<>]+\.(?:png|jpe?g|webp))/i);
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+function statusCodeColor(code: number | string | undefined): string {
+  const n = typeof code === "number" ? code : Number(code);
+  if (!Number.isFinite(n)) return "var(--ink-muted)";
+  if (n >= 500) return "var(--danger-crimson)";
+  if (n >= 400) return "var(--pigment-turmeric)";
+  if (n >= 300) return "var(--ink-secondary)";
+  if (n >= 200) return "var(--pigment-emerald)";
+  return "var(--ink-muted)";
+}
+
 export function WebBrowserApp(props: Props) {
   const activeTab = props.browser.tabs.find((t) => t.id === props.browser.activeTabId) ?? props.browser.tabs[0] ?? null;
 
@@ -51,19 +120,47 @@ export function WebBrowserApp(props: Props) {
   const [pinMode, setPinMode] = useState(false);
   const [pins, setPins] = useState<VisualPin[]>([]);
   const [visibleAction, setVisibleAction] = useState<BrowserAgentAction | null>(null);
+  const [clickCursor, setClickCursor] = useState<BrowserAgentAction | null>(null);
+  const [clickCursorVisible, setClickCursorVisible] = useState(false);
+  const [lastActionSummary, setLastActionSummary] = useState<string | null>(null);
+  const [cmdBusy, setCmdBusy] = useState<"dismiss" | "marks" | "net" | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [marksCapture, setMarksCapture] = useState<{ path: string | null; text: string } | null>(null);
+  const [netOpen, setNetOpen] = useState(false);
+  const [netEntries, setNetEntries] = useState<BrowserNetEntry[]>([]);
+  const [netRawText, setNetRawText] = useState<string>("");
 
   useEffect(() => {
     if (!props.lastAgentAction) return;
-    setVisibleAction(props.lastAgentAction);
-    const t = setTimeout(() => setVisibleAction(null), 3600);
+    const action = props.lastAgentAction;
+    setVisibleAction(action);
+    setLastActionSummary(action.label || action.kind);
+    if (action.kind === "click" && typeof action.x === "number" && typeof action.y === "number") {
+      setClickCursor(action);
+      setClickCursorVisible(true);
+    }
+    const t = setTimeout(() => {
+      setVisibleAction(null);
+      setClickCursorVisible(false);
+    }, 3600);
     return () => clearTimeout(t);
   }, [props.lastAgentAction?.id]);
 
-  // Clear pins when switching tabs or navigating
+  // Clear pins & transient captures when switching tabs or navigating
   useEffect(() => {
     setPins([]);
     props.onSyncPins?.([]);
-  }, [activeTab?.id, activeTab?.url]);
+    setMarksCapture(null);
+    if (activeTab?.private) {
+      setNetOpen(false);
+    }
+  }, [activeTab?.id, activeTab?.url, activeTab?.private]);
+
+  useEffect(() => {
+    if (!statusNotice) return;
+    const t = setTimeout(() => setStatusNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [statusNotice]);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -248,6 +345,75 @@ export function WebBrowserApp(props: Props) {
     } finally {
       setAskingKiran(false);
     }
+  }
+
+  async function handleDismissPopup() {
+    if (!activeTab || activeTab.private) return;
+    setCmdBusy("dismiss");
+    setErrorMsg(null);
+    try {
+      const res = await postBrowserCmd("dismiss", {}, activeTab.id);
+      const summary = ((res.text || "Popup dismissed").split("\n")[0] ?? "Popup dismissed").slice(0, 80);
+      setStatusNotice(summary);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCmdBusy(null);
+    }
+  }
+
+  async function handleCaptureMarks() {
+    if (!activeTab || activeTab.private) return;
+    setCmdBusy("marks");
+    setErrorMsg(null);
+    try {
+      const res = await postBrowserCmd("see", { marks: true }, activeTab.id);
+      const imgPath = extractScreenshotPath(res);
+      setMarksCapture({
+        path: imgPath,
+        text: res.text || (imgPath ? `Set-of-Marks saved: ${imgPath}` : "Captured Set-of-Marks screenshot"),
+      });
+      setStatusNotice(imgPath ? "Captured Set-of-Marks screenshot" : "Marks ready");
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCmdBusy(null);
+    }
+  }
+
+  async function fetchNetLog() {
+    if (!activeTab || activeTab.private) return;
+    setCmdBusy("net");
+    setErrorMsg(null);
+    try {
+      const res = await postBrowserCmd("net", { limit: 20 }, activeTab.id);
+      const entries = res.entries ?? res.requests ?? res.data?.entries ?? res.data?.requests ?? [];
+      setNetEntries(Array.isArray(entries) ? entries : []);
+      setNetRawText(res.text || "");
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCmdBusy(null);
+    }
+  }
+
+  async function handleToggleNetLog() {
+    if (!activeTab || activeTab.private) return;
+    const next = !netOpen;
+    setNetOpen(next);
+    if (next) {
+      await fetchNetLog();
+    }
+  }
+
+  function handleSendMarksToChat() {
+    if (!marksCapture) return;
+    const pageLabel = activeTab?.title || activeTab?.url || "the current webpage";
+    const prompt = marksCapture.path
+      ? `I captured an annotated Set-of-Marks screenshot of "${pageLabel}" (${activeTab?.url ?? ""}).\nImage path: ${marksCapture.path}\n\nInspect the numbered marks and let me know the next action or element ref (eN) to use.`
+      : `I captured a Set-of-Marks view of "${pageLabel}" (${activeTab?.url ?? ""}):\n\n${marksCapture.text.slice(0, 1200)}`;
+    props.onDraftToChat(prompt);
+    setMarksCapture(null);
   }
 
   return (
@@ -575,19 +741,22 @@ export function WebBrowserApp(props: Props) {
                   onExit={() => setPinMode(false)}
                 />
 
-                {/* Live Agent Cursor & Click Ripple */}
-                {visibleAction && visibleAction.kind === "click" && typeof visibleAction.x === "number" && typeof visibleAction.y === "number" && (
+                {/* Live Agent Cursor & Click Ripple (smoothly glides across sequential clicks) */}
+                {clickCursor && typeof clickCursor.x === "number" && typeof clickCursor.y === "number" && (
                   <div
                     style={{
                       position: "absolute",
-                      left: `${(visibleAction.x / (visibleAction.viewportWidth || frame.width || 1280)) * 100}%`,
-                      top: `${(visibleAction.y / (visibleAction.viewportHeight || frame.height || 800)) * 100}%`,
+                      left: `${(clickCursor.x / (clickCursor.viewportWidth || frame.width || 1280)) * 100}%`,
+                      top: `${(clickCursor.y / (clickCursor.viewportHeight || frame.height || 800)) * 100}%`,
                       pointerEvents: "none",
                       zIndex: 20,
                       transform: "translate(-50%, -50%)",
+                      opacity: clickCursorVisible ? 1 : 0,
+                      transition:
+                        "left 240ms cubic-bezier(0.22, 1, 0.36, 1), top 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease",
                     }}
                   >
-                    <div className="agent-click-ripple" />
+                    <div key={clickCursor.id} className="agent-click-ripple" />
                     <div
                       style={{
                         position: "relative",
@@ -605,8 +774,10 @@ export function WebBrowserApp(props: Props) {
                         whiteSpace: "nowrap",
                       }}
                     >
-                      <span>K</span>
-                      <span>{visibleAction.label}</span>
+                      <span>K · Kiran</span>
+                      {clickCursor.label && (
+                        <span style={{ fontWeight: 700, opacity: 0.92 }}>{clickCursor.label}</span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -642,6 +813,271 @@ export function WebBrowserApp(props: Props) {
                 Rendering live Chromium frame…
               </div>
             )}
+          </div>
+
+          {/* SET-OF-MARKS CAPTURE BAR (drops annotated image path into Kiran's chat) */}
+          {marksCapture && (
+            <div
+              className="neev-card-quiet"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "4px 8px",
+                fontSize: 11,
+                flexShrink: 0,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                <span style={{ fontWeight: 800, color: "var(--agent-accent)", flexShrink: 0 }}>📸 Marks</span>
+                <span
+                  className="tabular"
+                  title={marksCapture.path || marksCapture.text}
+                  style={{
+                    fontFamily: "var(--font-mono)",
+                    fontSize: 10.5,
+                    color: "var(--ink-secondary)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {marksCapture.path || marksCapture.text}
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="neev-btn neev-btn-accent"
+                  style={{ padding: "2px 8px", fontSize: 10.5 }}
+                  onClick={handleSendMarksToChat}
+                >
+                  Drop into Kiran Chat ↳
+                </button>
+                <button
+                  type="button"
+                  className="micro-action-btn"
+                  style={{ padding: "2px 5px", fontSize: 10 }}
+                  onClick={() => setMarksCapture(null)}
+                  title="Dismiss"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* COLLAPSIBLE NET LOG DRAWER */}
+          {netOpen && (
+            <div
+              className="neev-card-quiet"
+              style={{
+                flexShrink: 0,
+                maxHeight: 142,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "3px 8px",
+                  borderBottom: "1px solid var(--border-subtle)",
+                  background: "var(--bg-rail)",
+                  fontSize: 10.5,
+                  fontWeight: 800,
+                }}
+              >
+                <span className="tabular" style={{ color: "var(--ink-secondary)" }}>
+                  XHR / FETCH NETWORK LOG
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <button
+                    type="button"
+                    className="micro-action-btn"
+                    style={{ padding: "1px 6px", fontSize: 10 }}
+                    disabled={cmdBusy === "net"}
+                    onClick={() => void fetchNetLog()}
+                  >
+                    {cmdBusy === "net" ? "…" : "↻ Refresh"}
+                  </button>
+                  <button
+                    type="button"
+                    className="micro-action-btn"
+                    style={{ padding: "1px 5px", fontSize: 10 }}
+                    onClick={() => setNetOpen(false)}
+                    title="Close Net Log"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              <div
+                style={{
+                  overflowY: "auto",
+                  padding: "4px 8px",
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 10.5,
+                  lineHeight: 1.45,
+                  background: "var(--bg-inset)",
+                }}
+              >
+                {netEntries.length > 0 ? (
+                  netEntries.map((entry, idx) => (
+                    <div
+                      key={`${entry.url ?? idx}-${idx}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        padding: "1px 0",
+                        borderBottom: idx < netEntries.length - 1 ? "1px solid var(--border-subtle)" : "none",
+                      }}
+                    >
+                      <span
+                        className="tabular"
+                        style={{
+                          fontWeight: 800,
+                          minWidth: 30,
+                          color: statusCodeColor(entry.status),
+                        }}
+                      >
+                        {entry.status ?? "—"}
+                      </span>
+                      <span style={{ fontWeight: 700, minWidth: 38, color: "var(--ink-primary)" }}>
+                        {(entry.method || "GET").toUpperCase()}
+                      </span>
+                      <span
+                        title={entry.url}
+                        style={{
+                          flex: 1,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          color: "var(--ink-secondary)",
+                        }}
+                      >
+                        {entry.url || "(unknown)"}
+                      </span>
+                      {typeof entry.durationMs === "number" && (
+                        <span className="tabular" style={{ color: "var(--ink-muted)", flexShrink: 0 }}>
+                          {Math.round(entry.durationMs)}ms
+                        </span>
+                      )}
+                    </div>
+                  ))
+                ) : netRawText.trim() ? (
+                  netRawText
+                    .trim()
+                    .split("\n")
+                    .map((line, idx) => {
+                      const codeMatch = line.match(/\b([1-5]\d\d)\b/);
+                      return (
+                        <div
+                          key={idx}
+                          style={{
+                            color: codeMatch ? statusCodeColor(codeMatch[1]) : "var(--ink-secondary)",
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-all",
+                          }}
+                        >
+                          {line}
+                        </div>
+                      );
+                    })
+                ) : (
+                  <div style={{ color: "var(--ink-muted)" }}>
+                    {cmdBusy === "net" ? "Loading recent XHR/fetch requests…" : "No recent XHR/fetch requests recorded yet."}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* COMPACT AGENT ACTION / CO-PILOT STATUS BAR (28px footer) */}
+          <div
+            style={{
+              height: 28,
+              minHeight: 28,
+              flexShrink: 0,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "0 8px",
+              borderRadius: 4,
+              border: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface)",
+              fontSize: 11,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+              <StatusDot tone={visibleAction ? "vermilion" : activeTab?.private ? "turmeric" : "emerald"} />
+              <span
+                className="tabular"
+                style={{
+                  color: visibleAction || statusNotice ? "var(--ink-primary)" : "var(--ink-secondary)",
+                  fontWeight: visibleAction || statusNotice ? 700 : 600,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {statusNotice
+                  ? statusNotice
+                  : lastActionSummary
+                    ? `Kiran: ${lastActionSummary}`
+                    : "Ready · neev-browser CLI connected"}
+              </span>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="micro-action-btn"
+                style={{ border: "1px solid var(--border-subtle)", padding: "1px 7px", fontSize: 10.5 }}
+                disabled={!activeTab || activeTab.private || cmdBusy !== null}
+                onClick={() => void handleDismissPopup()}
+                title="Auto-dismiss cookie banners, modals, and popups"
+              >
+                {cmdBusy === "dismiss" ? "Dismissing…" : "Dismiss Popup"}
+              </button>
+              <button
+                type="button"
+                className="micro-action-btn"
+                style={{
+                  border: marksCapture ? "1px solid var(--agent-accent)" : "1px solid var(--border-subtle)",
+                  padding: "1px 7px",
+                  fontSize: 10.5,
+                  color: marksCapture ? "var(--agent-accent)" : undefined,
+                }}
+                disabled={!activeTab || activeTab.private || cmdBusy !== null}
+                onClick={() => void handleCaptureMarks()}
+                title="Capture Set-of-Marks annotated screenshot to drop into Kiran's chat"
+              >
+                {cmdBusy === "marks" ? "Capturing…" : "📸 Marks"}
+              </button>
+              <button
+                type="button"
+                className="micro-action-btn"
+                style={{
+                  border: netOpen ? "1px solid var(--border-strong)" : "1px solid var(--border-subtle)",
+                  background: netOpen ? "var(--bg-elevated)" : undefined,
+                  fontWeight: netOpen ? 800 : undefined,
+                  padding: "1px 7px",
+                  fontSize: 10.5,
+                }}
+                disabled={!activeTab || activeTab.private}
+                onClick={() => void handleToggleNetLog()}
+                title="Toggle recent XHR/fetch network log drawer"
+              >
+                {netOpen ? "Net Log ▾" : "Net Log"}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -1088,6 +1088,53 @@ export class ToolRegistry {
         return { data: { item }, summary: `Raised Needs Me item: "${item.title}"` };
       },
     });
+
+    // Pass 5: Unified high-reliability browser_cmd tool (mirrors `neev-browser` CLI)
+    this.register({
+      name: "browser_cmd",
+      description:
+        "Drive Neev's live Right-Wing Shared Chromium browser using reliable viewport AXTree refs (e1, e2...), post-action diffs, human Bézier hands, overlay dismiss, forms, Set-of-Marks (`see`), uploads, downloads & net log. Verbs: open, read, click, type, select, scroll, form, find, extract, dismiss, see, upload, downloads, net, tabs, tab, back, forward, reload, wait.",
+      actionKind: "write",
+      schema: z.object({
+        verb: z.string().min(1),
+        args: z.record(z.unknown()).optional(),
+        tabId: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["verb"],
+        properties: {
+          verb: { type: "string" },
+          args: { type: "object" },
+          tabId: { type: "string" },
+        },
+      },
+      summarize: (a) => `Browser ${a.verb} ${a.args ? JSON.stringify(a.args).slice(0, 60) : ""}`,
+      execute: async (args, ctx) => {
+        if (!ctx.browser) throw new Error("Shared browser unavailable");
+        const res = await ctx.browser.execCommand({
+          verb: args.verb,
+          args: args.args,
+          tabId: args.tabId,
+          caller: "agent",
+        });
+        if (!res.ok) throw new Error(res.error || res.text);
+        if (res.challenge?.detected) {
+          const item = ctx.store.createNeedsMeItem({
+            category: "blocked_job",
+            severity: "high",
+            title: `Browser needs you (${(res.challenge.wall ?? "verification").toUpperCase()}): ${res.challenge.reason}`,
+            impact: "Kiran paused browser automation and handed control to you in WEB.",
+            recommendation: res.challenge.handoffPrompt || "Complete verification in WEB, then click Hand to Kiran.",
+            primaryLabel: "Done — Resume Kiran",
+            secondaryLabel: "Dismiss",
+            rightTarget: { app: "browser", label: "Open in WEB" },
+          });
+          ctx.broker.publish({ type: "needs_me_changed", itemId: item.id });
+        }
+        return { data: res, summary: res.text.slice(0, 180) };
+      },
+    });
   }
 
   countToolsInPack(pack: ConnectorPackId): number {
@@ -1124,9 +1171,21 @@ export class ToolRegistry {
 
   renderCliGuide(): string {
     const lines = [
+      "NEEV SHARED BROWSER CLI (live on PATH via `neev-browser`, executes live inside the founder's Right-Wing `WEB` Chromium tab):",
+      "  neev-browser open <url> [--new-tab]         # open page & get compact viewport refs (e1, e2...)",
+      "  neev-browser read [--full | --diff]         # viewport AXTree, full page, or 3-line post-action diff",
+      "  neev-browser click <eN | \"label\" | x,y>     # human Bézier click + auto diff + overlay/submit guard",
+      "  neev-browser type <eN> \"text\" [--enter] [--clear]  # React-safe typing",
+      "  neev-browser select <eN> \"Option\"           # native <select> & custom ARIA dropdowns",
+      "  neev-browser scroll <up|down> [--in eN]     # scroll page or nested scrollable container",
+      "  neev-browser form | find <q> | extract [text|links|tables|markdown] | dismiss",
+      "  neev-browser see [--marks] [--zoom x,y,w,h] # Set-of-Marks screenshot saved to ~/neev/files/.annotations/",
+      "  neev-browser upload <eN> <file> | downloads | net | tabs | tab <id>",
+      "Always use `neev-browser` (NOT headless curl/scraping) whenever the founder asks you to browse, inspect, or act on any website.",
+      "",
       "NEEV TOOLS (live on PATH via `neev-tool <tool_name> '<json>'`, or fallback `curl -sS -X POST http://127.0.0.1:4747/api/tools/invoke -H 'Content-Type: application/json' -d '{\"name\":\"<tool>\",\"args\":{...},\"waitForApproval\":true}'`):",
       ...this.listDefinitions().map((t) => `- ${t.name} (${t.actionKind}): ${t.description}`),
-      "Use `neev-tool` (or the HTTP fallback) whenever the founder asks to use connected MCP tools (Vercel, GitHub, Notion, Linear, Google Suite, Shared Browser), read/write ~/neev/files/, manage tasks, log decisions, search/save memory, or record know-how. Gated actions automatically pause for the founder's approval card.",
+      "Use `neev-tool` / `neev-browser` whenever the founder asks to use connected MCP tools, the live Shared Browser, read/write ~/neev/files/, manage HOME panels (`home_panel_create`/`home_panel_update`), raise `Needs Me` cards (`needs_me_raise`), manage tasks, log decisions, or search/save memory.",
     ];
     return lines.join("\n");
   }

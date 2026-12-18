@@ -9,9 +9,44 @@
  * - Co-working Handover (`driver: "user" | "agent"`) + Private Tab shield
  * - Structured DOM extraction & action primitives for Kiran
  */
+import { join } from "node:path";
 import { findChromium, launchChromium, type LaunchedChromium } from "./chromium.ts";
+import {
+  executeBrowserCommand,
+  type BrowserCommandActionEvent,
+  type BrowserCommandRequest,
+  type BrowserCommandResult,
+  type DriverHost,
+  type DriverTabRuntime,
+} from "./driver.ts";
+import { createSnapshotMemory, NetLog, resetSnapshotMemory } from "./read/index.ts";
+import { DialogTracker, DownloadTracker } from "./act/index.ts";
 
 export { findChromium };
+export type { BrowserCommandActionEvent, BrowserCommandRequest, BrowserCommandResult };
+export * from "./read/index.ts";
+export {
+  DialogTracker,
+  DownloadTracker,
+  PACE,
+  Rhythm,
+  captureScene,
+  curvedPath,
+  describeSceneChanges,
+  detectBlockingOverlay,
+  dismissBlockingOverlay,
+  formatDialogNotes,
+  formatFileSize,
+  landingPoint,
+  looksLikeSubmission,
+  moveAndClick,
+  pressKey,
+  scrollSmooth,
+  selectOption,
+  typeHuman,
+  uploadFilesToInput,
+  type Pace,
+} from "./act/index.ts";
 
 export interface BrowserTabSummary {
   id: string;
@@ -95,17 +130,13 @@ export interface BrowserDevice {
   readPage(tabId?: string, caller?: "user" | "agent"): Promise<BrowserPageSnapshot>;
   inspectPoint(tabId: string | undefined, x: number, y: number): Promise<BrowserInspectedElement>;
   clickByQuery(tabId: string, query: string, caller?: "user" | "agent"): Promise<{ clicked: string; x: number; y: number }>;
+  execCommand(req: BrowserCommandRequest): Promise<BrowserCommandResult>;
   closeAll(): Promise<void>;
 }
 
-interface TabRecord {
-  targetId: string;
-  sessionId: string;
-  url: string;
-  title: string;
-  driver: "user" | "agent";
-  private: boolean;
+interface TabRecord extends DriverTabRuntime {
   screencastActive: boolean;
+  detachNetLog?: () => void;
 }
 
 function normalizeUrl(raw: string): string {
@@ -121,6 +152,7 @@ function normalizeUrl(raw: string): string {
 export class RealChromiumBrowserDevice implements BrowserDevice {
   readonly engine = "chromium" as const;
   private profileDir: string;
+  private filesRootDir: string;
   private launched: LaunchedChromium | null = null;
   private startPromise: Promise<void> | null = null;
   private tabs = new Map<string, TabRecord>();
@@ -128,12 +160,21 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   private viewport = { width: 1280, height: 800 };
   private frameListeners = new Set<(frame: BrowserFrame) => void>();
   private lastFrameByTab = new Map<string, BrowserFrame>();
+  private downloads: DownloadTracker | null = null;
   private lastError?: string;
   private onStateChange?: () => void;
+  private onAgentAction?: (ev: BrowserCommandActionEvent) => void;
 
-  constructor(opts: { profileDir: string; onStateChange?: () => void }) {
+  constructor(opts: {
+    profileDir: string;
+    filesRootDir?: string;
+    onStateChange?: () => void;
+    onAgentAction?: (ev: BrowserCommandActionEvent) => void;
+  }) {
     this.profileDir = opts.profileDir;
+    this.filesRootDir = opts.filesRootDir ?? join(opts.profileDir, "..", "files");
     this.onStateChange = opts.onStateChange;
+    this.onAgentAction = opts.onAgentAction;
   }
 
   status(): BrowserStatus {
@@ -188,6 +229,8 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
 
     const launched = launchChromium(this.profileDir, { headless: true });
     this.launched = launched;
+    this.downloads = new DownloadTracker(launched.cdp, join(this.filesRootDir, "downloads"));
+    await this.downloads.enable().catch(() => {});
 
     // Listen to live screencast frames & target lifecycle across all attached tabs
     launched.cdp.on("Page.screencastFrame", (params, sessionId) => {
@@ -221,8 +264,43 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       if (frame?.parentId) return;
       const tab = [...this.tabs.values()].find((t) => t.sessionId === sessionId);
       if (tab && frame?.url) {
+        if (tab.url !== frame.url) {
+          resetSnapshotMemory(tab.memory);
+          tab.netLog.clear();
+          tab.lastShot = undefined;
+        }
         tab.url = frame.url;
         this.emitChange();
+      }
+    });
+
+    // Track OOPIF child iframes attached under a tab session
+    launched.cdp.on("Target.attachedToTarget", (params, parentSessionId) => {
+      const info = params.targetInfo as { targetId?: string; type?: string; url?: string } | undefined;
+      const childSessionId = String(params.sessionId ?? "");
+      if (!info || info.type !== "iframe" || !childSessionId || !parentSessionId) return;
+      const tab = [...this.tabs.values()].find((t) => t.sessionId === parentSessionId);
+      if (tab) {
+        tab.attachedFrames = [
+          ...tab.attachedFrames.filter((f) => f.sessionId !== childSessionId),
+          {
+            frameId: String(info.targetId ?? childSessionId),
+            sessionId: childSessionId,
+            parentSessionId,
+            url: info.url ?? "",
+          },
+        ];
+        void launched.cdp.send("DOM.enable", {}, childSessionId).catch(() => {});
+        void launched.cdp.send("Accessibility.enable", {}, childSessionId).catch(() => {});
+      }
+    });
+
+    launched.cdp.on("Target.detachedFromTarget", (params, parentSessionId) => {
+      const childSessionId = String(params.sessionId ?? "");
+      if (!childSessionId || !parentSessionId) return;
+      const tab = [...this.tabs.values()].find((t) => t.sessionId === parentSessionId);
+      if (tab) {
+        tab.attachedFrames = tab.attachedFrames.filter((f) => f.sessionId !== childSessionId);
       }
     });
 
@@ -244,7 +322,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
 
     launched.cdp.on("Target.targetDestroyed", (params) => {
       const tid = String(params.targetId ?? "");
-      if (tid && this.tabs.has(tid)) {
+      const old = tid ? this.tabs.get(tid) : undefined;
+      if (old) {
+        old.detachNetLog?.();
+        old.dialogs.detach();
         this.tabs.delete(tid);
         if (this.activeTabId === tid) {
           this.activeTabId = this.tabs.keys().next().value ?? null;
@@ -280,6 +361,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       targetId,
       flatten: true,
     });
+    const netLog = new NetLog();
+    const detachNetLog = netLog.attach(cdp, sessionId);
+    const dialogs = new DialogTracker(cdp, sessionId);
+
     const rec: TabRecord = {
       targetId,
       sessionId,
@@ -288,12 +373,24 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       driver,
       private: isPrivate,
       screencastActive: false,
+      memory: createSnapshotMemory(),
+      pointer: { x: 140, y: 140 },
+      netLog,
+      detachNetLog,
+      dialogs,
+      attachedFrames: [],
     };
     this.tabs.set(targetId, rec);
 
     await Promise.all([
       cdp.send("Page.enable", {}, sessionId),
       cdp.send("Runtime.enable", {}, sessionId),
+      cdp.send("DOM.enable", {}, sessionId).catch(() => {}),
+      cdp.send("Accessibility.enable", {}, sessionId).catch(() => {}),
+      cdp.send("Network.enable", {}, sessionId).catch(() => {}),
+      cdp
+        .send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId)
+        .catch(() => {}),
       cdp.send(
         "Emulation.setDeviceMetricsOverride",
         {
@@ -726,9 +823,64 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     return { clicked: match.label, x: match.x, y: match.y };
   }
 
+  async execCommand(req: BrowserCommandRequest): Promise<BrowserCommandResult> {
+    if (req.verb === "help") {
+      return executeBrowserCommand({} as DriverHost, req);
+    }
+    await this.ensureStarted();
+    const cdp = this.launched!.cdp;
+    const downloads = this.downloads ?? new DownloadTracker(cdp, join(this.filesRootDir, "downloads"));
+    const host: DriverHost = {
+      cdp,
+      viewport: this.viewport,
+      filesRootDir: this.filesRootDir,
+      downloads,
+      listTabs: () => this.status().tabs,
+      getTab: (tabId?: string) => this.getTabOrThrow(tabId),
+      openTab: async (url, opts) => {
+        const summary = await this.openTab(url, opts);
+        return this.getTabOrThrow(summary.id);
+      },
+      selectTab: async (tabId) => {
+        await this.selectTab(tabId);
+        return this.getTabOrThrow(tabId);
+      },
+      navigateTab: async (tabId, url, caller) => {
+        await this.navigate(tabId, url, caller);
+        return this.getTabOrThrow(tabId);
+      },
+      navBack: (tabId) => this.back(tabId),
+      navForward: (tabId) => this.forward(tabId),
+      navReload: (tabId) => this.reload(tabId),
+      assertAllowed: (tab, caller, action) => this.assertCallerAllowed(tab as TabRecord, caller, action),
+      setDriver: (tabId, driver) => {
+        this.setDriver(tabId, driver);
+      },
+      emitAction: (ev) => {
+        try {
+          this.onAgentAction?.(ev);
+        } catch {
+          // ignore
+        }
+      },
+    };
+    try {
+      return await executeBrowserCommand(host, req);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return { ok: false, verb: req.verb, text: msg, error: msg };
+    }
+  }
+
   async closeAll(): Promise<void> {
     const cur = this.launched;
     this.launched = null;
+    for (const tab of this.tabs.values()) {
+      tab.detachNetLog?.();
+      tab.dialogs.detach();
+    }
+    this.downloads?.detach();
+    this.downloads = null;
     this.tabs.clear();
     this.activeTabId = null;
     this.lastFrameByTab.clear();
@@ -783,6 +935,12 @@ export function createStubBrowserDevice(): BrowserDevice {
     clickByQuery: async () => {
       throw new Error("Stub browser unavailable");
     },
+    execCommand: async (req) => ({
+      ok: false,
+      verb: req.verb,
+      text: "Stub browser unavailable in replay mode",
+      error: "Stub browser unavailable in replay mode",
+    }),
     closeAll: async () => {},
   };
 }

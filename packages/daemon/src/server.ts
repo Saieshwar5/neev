@@ -52,6 +52,7 @@ export interface NeevDaemonOptions {
   webDistDir?: string;
   safeMode?: boolean;
   replayMode?: boolean;
+  enableRealBrowser?: boolean;
 }
 
 const MIME: Record<string, string> = {
@@ -155,11 +156,22 @@ export class NeevDaemon {
     this.gate = new ActionGate(this.store, this.broker);
     this.runners = new RunnerRegistry(this.store, this.creds);
     this.nodeTransport = new InProcessNodeTransport(this.paths.filesDir);
-    this.browser = this.replayMode
-      ? createStubBrowserDevice()
-      : new RealChromiumBrowserDevice({
+    this.browser =
+      this.replayMode && !opts.enableRealBrowser
+        ? createStubBrowserDevice()
+        : new RealChromiumBrowserDevice({
           profileDir: join(this.paths.home, "browser-profile"),
+          filesRootDir: this.paths.filesDir,
           onStateChange: () => this.broker.publish({ type: "browser_changed" }),
+          onAgentAction: (ev) =>
+            this.broker.publish({
+              type: "browser_action",
+              action: {
+                id: `bact_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                ...ev,
+                timestamp: Date.now(),
+              },
+            }),
         });
     this.apps = new CustomAppPlatform(this.paths, this.store);
     this.tools = new ToolRegistry({
@@ -1815,6 +1827,35 @@ export class NeevDaemon {
         const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
         const element = await this.browser.inspectPoint(tabId, x, y);
         sendJson(res, 200, { ok: true, element });
+        return;
+      }
+
+      // ─── Pass 5: Unified `neev-browser` CLI & Agent Driver Endpoint ───
+      if (p === "/api/browser/cmd" && method === "POST") {
+        const body = await readJsonBody(req);
+        const verb = String(body.verb ?? "").trim();
+        const args = body.args && typeof body.args === "object" ? (body.args as Record<string, unknown>) : {};
+        const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
+        const caller = body.caller === "user" ? "user" : "agent";
+        const out = await this.browser.execCommand({ verb, args, tabId, caller });
+
+        // Automatic Human Handoff: if a CAPTCHA / 2FA / Sign-in wall is detected, raise a Needs Me card!
+        if (out.challenge?.detected) {
+          const item = this.store.createNeedsMeItem({
+            category: "blocked_job",
+            severity: "high",
+            title: `Browser needs you (${(out.challenge.wall ?? "verification").toUpperCase()}): ${out.challenge.reason}`,
+            impact: "Kiran paused browser automation and switched the tab to You Driving.",
+            recommendation: out.challenge.handoffPrompt || "Complete sign-in or verification in WEB, then click Hand to Kiran.",
+            primaryLabel: "Done — Resume Kiran",
+            secondaryLabel: "Dismiss",
+            rightTarget: { app: "browser", label: "Open in WEB" },
+          });
+          this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+          this.broker.publish({ type: "browser_changed" });
+        }
+
+        sendJson(res, out.ok ? 200 : 400, out);
         return;
       }
 

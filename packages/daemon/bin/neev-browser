@@ -1,0 +1,357 @@
+#!/usr/bin/env node
+/**
+ * neev-browser — Zero-dependency ergonomic CLI for Neev's Shared Chromium (Pass 5A).
+ * Talks to POST ${NEEV_API_URL || "http://127.0.0.1:4747"}/api/browser/cmd.
+ */
+import path from "node:path";
+
+const VALUE_FLAGS = new Set(["pace", "in", "amount", "zoom", "limit", "tab"]);
+const BOOL_FLAGS = new Set(["new-tab", "full", "diff", "double", "enter", "clear", "marks", "json", "help", "h"]);
+
+const HELP_TEXT = `neev-browser — Shared Real Chromium CLI for AI agents
+
+USAGE
+  neev-browser <command> [args] [flags]
+
+NAVIGATION & TABS
+  open <url> [--new-tab]             Open or navigate active tab (or open a new tab)
+  tabs                               List open tabs with IDs, titles, URLs, and driver
+  tab <id>                           Switch active tab by ID
+  back | forward | reload            History & reload actions on active tab
+  wait [ms]                          Wait for page settle or fixed ms (default 1000)
+
+OBSERVE & EXTRACT
+  read [--full] [--diff]             Read compact interactive ref tree (e1, e2, ...)
+  form                               Inspect form fields, values, labels, and state
+  find <query>                       Find matching elements/text on the page
+  extract [text|links|tables|markdown]
+                                     Extract structured page content (default: text)
+  see [--marks] [--zoom x,y,w,h]     Capture screenshot (with Set-of-Marks or crop)
+
+INTERACT
+  click <target> [--pace fast|natural|careful] [--double]
+                                     Click ref (e7), label ("Sign In"), or coords (x,y)
+  type <target> <text> [--enter] [--clear]
+                                     Type text into target ref/label/coords
+  select <target> <option>           Select dropdown option by label or value
+  scroll <up|down|left|right> [--in <eN>] [--amount <px>]
+                                     Scroll viewport or scrollable container ref
+  upload <target> <filePath>         Attach local file to a file input
+  dismiss                            Dismiss cookie banners, popups, and modals
+
+INSPECT
+  downloads                          List recent browser downloads
+  net [--limit N]                    Show recent XHR/fetch network requests & status
+
+GLOBAL FLAGS
+  --tab <id>                         Target a specific tab ID (or NEEV_BROWSER_TAB_ID)
+  --json                             Output raw JSON response
+  help, -h, --help                   Show this cheatsheet`;
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {};
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (afterDoubleDash) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (arg === "-h") {
+      flags.help = true;
+      continue;
+    }
+    if (arg.startsWith("--") && arg.length > 2) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx !== -1) {
+        const key = arg.slice(2, eqIdx);
+        const val = arg.slice(eqIdx + 1);
+        flags[key] = val;
+      } else {
+        const key = arg.slice(2);
+        if (VALUE_FLAGS.has(key)) {
+          if (i + 1 >= argv.length) {
+            fail(`Missing value for --${key}`);
+          }
+          flags[key] = argv[++i];
+        } else if (BOOL_FLAGS.has(key)) {
+          flags[key] = true;
+        } else {
+          // Unknown flag: treat as boolean unless followed by a non-flag value? Safer to reject clearly.
+          fail(`Unknown flag: --${key}. Run "neev-browser help" for usage.`);
+        }
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  return { positionals, flags };
+}
+
+function fail(message) {
+  console.error(`neev-browser: ${message}`);
+  process.exit(1);
+}
+
+function parsePositiveInt(raw, flagName) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0 || !Number.isInteger(n)) {
+    fail(`--${flagName} must be a positive integer (got "${raw}")`);
+  }
+  return n;
+}
+
+function buildCommand(rawVerb, pos, flags) {
+  let verb = rawVerb;
+  if (verb === "goto" || verb === "nav") verb = "open";
+  if (verb === "snapshot" || verb === "snap") verb = "read";
+  if (verb === "fill") verb = "type";
+
+  switch (verb) {
+    case "open": {
+      const url = pos[0];
+      if (!url) fail('Usage: neev-browser open <url> [--new-tab]');
+      return {
+        verb: "open",
+        args: {
+          url,
+          ...(flags["new-tab"] ? { newTab: true } : {}),
+        },
+      };
+    }
+
+    case "read": {
+      return {
+        verb: "read",
+        args: {
+          ...(flags.full ? { full: true } : {}),
+          ...(flags.diff ? { diff: true } : {}),
+        },
+      };
+    }
+
+    case "click": {
+      const target = pos.join(" ").trim();
+      if (!target) fail('Usage: neev-browser click <target> [--pace fast|natural|careful] [--double]');
+      const pace = flags.pace;
+      if (pace && !["fast", "natural", "careful"].includes(pace)) {
+        fail(`Invalid --pace "${pace}". Expected: fast, natural, or careful.`);
+      }
+      return {
+        verb: "click",
+        args: {
+          target,
+          ...(pace ? { pace } : {}),
+          ...(flags.double ? { double: true } : {}),
+        },
+      };
+    }
+
+    case "type": {
+      const target = pos[0];
+      const text = pos.slice(1).join(" ");
+      if (!target || pos.length < 2) {
+        fail('Usage: neev-browser type <target> <text> [--enter] [--clear]');
+      }
+      return {
+        verb: "type",
+        args: {
+          target,
+          text,
+          ...(flags.enter ? { enter: true } : {}),
+          ...(flags.clear ? { clear: true } : {}),
+        },
+      };
+    }
+
+    case "select": {
+      const target = pos[0];
+      const option = pos.slice(1).join(" ");
+      if (!target || !option) {
+        fail("Usage: neev-browser select <target> <option>");
+      }
+      return {
+        verb: "select",
+        args: { target, option },
+      };
+    }
+
+    case "scroll": {
+      const direction = (pos[0] || "down").toLowerCase();
+      if (!["up", "down", "left", "right"].includes(direction)) {
+        fail(`Invalid scroll direction "${direction}". Expected: up, down, left, or right.`);
+      }
+      const args = { direction };
+      if (flags.in) args.in = flags.in;
+      if (flags.amount !== undefined) {
+        args.amount = parsePositiveInt(flags.amount, "amount");
+      }
+      return { verb: "scroll", args };
+    }
+
+    case "form":
+      return { verb: "form", args: {} };
+
+    case "find": {
+      const query = pos.join(" ").trim();
+      if (!query) fail("Usage: neev-browser find <query>");
+      return { verb: "find", args: { query } };
+    }
+
+    case "extract": {
+      const mode = (pos[0] || "text").toLowerCase();
+      if (!["text", "links", "tables", "markdown"].includes(mode)) {
+        fail(`Invalid extract mode "${mode}". Expected: text, links, tables, or markdown.`);
+      }
+      return { verb: "extract", args: { mode } };
+    }
+
+    case "dismiss":
+      return { verb: "dismiss", args: {} };
+
+    case "see": {
+      const args = {};
+      if (flags.marks) args.marks = true;
+      if (flags.zoom !== undefined) {
+        const parts = String(flags.zoom)
+          .split(",")
+          .map((s) => Number(s.trim()));
+        if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+          fail(`Invalid --zoom "${flags.zoom}". Expected x,y,w,h (four numbers).`);
+        }
+        args.zoom = parts.join(",");
+      }
+      return { verb: "see", args };
+    }
+
+    case "upload": {
+      const target = pos[0];
+      const filePath = pos[1];
+      if (!target || !filePath) {
+        fail("Usage: neev-browser upload <target> <filePath>");
+      }
+      return {
+        verb: "upload",
+        args: { target, filePath: path.resolve(filePath) },
+      };
+    }
+
+    case "downloads":
+      return { verb: "downloads", args: {} };
+
+    case "net": {
+      const args = {};
+      if (flags.limit !== undefined) {
+        args.limit = parsePositiveInt(flags.limit, "limit");
+      }
+      return { verb: "net", args };
+    }
+
+    case "tabs":
+      return { verb: "tabs", args: {} };
+
+    case "tab": {
+      const id = pos[0];
+      if (!id) fail("Usage: neev-browser tab <id>");
+      return { verb: "tab", args: { id }, tabIdOverride: id };
+    }
+
+    case "back":
+      return { verb: "back", args: {} };
+
+    case "forward":
+      return { verb: "forward", args: {} };
+
+    case "reload":
+      return { verb: "reload", args: {} };
+
+    case "wait": {
+      const args = {};
+      if (pos[0] !== undefined) {
+        const ms = Number(pos[0]);
+        if (!Number.isFinite(ms) || ms < 0) {
+          fail(`Invalid wait duration "${pos[0]}". Expected milliseconds >= 0.`);
+        }
+        args.ms = Math.round(ms);
+      }
+      return { verb: "wait", args };
+    }
+
+    default:
+      fail(`Unknown command "${rawVerb}". Run "neev-browser help" for usage.`);
+  }
+}
+
+const rawArgs = process.argv.slice(2);
+if (rawArgs.length === 0 || rawArgs[0] === "help" || rawArgs[0] === "--help" || rawArgs[0] === "-h") {
+  console.log(HELP_TEXT);
+  process.exit(0);
+}
+
+const { positionals, flags } = parseArgs(rawArgs);
+if (flags.help || positionals.length === 0 || positionals[0] === "help") {
+  console.log(HELP_TEXT);
+  process.exit(0);
+}
+
+const [rawVerb, ...restPos] = positionals;
+const cmd = buildCommand(rawVerb, restPos, flags);
+const tabId = flags.tab || cmd.tabIdOverride || process.env.NEEV_BROWSER_TAB_ID || undefined;
+const baseUrl = (process.env.NEEV_API_URL || "http://127.0.0.1:4747").replace(/\/+$/, "");
+
+try {
+  const res = await fetch(`${baseUrl}/api/browser/cmd`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      verb: cmd.verb,
+      args: cmd.args,
+      ...(tabId ? { tabId } : {}),
+    }),
+  });
+
+  const rawText = await res.text();
+  let data = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    // Non-JSON response
+  }
+
+  if (flags.json) {
+    console.log(data !== null ? JSON.stringify(data, null, 2) : rawText);
+    process.exit(res.ok && (!data || data.ok !== false) ? 0 : 1);
+  }
+
+  if (data && typeof data === "object") {
+    if (data.ok) {
+      if (typeof data.text === "string") {
+        if (data.text.length > 0) console.log(data.text);
+      } else {
+        console.log(JSON.stringify(data, null, 2));
+      }
+      process.exit(0);
+    }
+    const errText = data.error || data.text || `Command failed (HTTP ${res.status})`;
+    console.error(errText);
+    process.exit(1);
+  }
+
+  if (!res.ok) {
+    console.error(`neev-browser: HTTP ${res.status}${rawText ? ` — ${rawText.slice(0, 240)}` : ""}`);
+    process.exit(1);
+  }
+
+  if (rawText) console.log(rawText);
+  process.exit(0);
+} catch (err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`neev-browser: failed to reach ${baseUrl}/api/browser/cmd (${msg})`);
+  process.exit(1);
+}
