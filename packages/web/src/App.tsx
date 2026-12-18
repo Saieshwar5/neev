@@ -14,6 +14,7 @@ import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
 import { getStoredAvatarId, setStoredAvatarId, type AgentAvatarId } from "./avatars/catalog.ts";
 import { AgentAvatar3D, type AgentPresenceState } from "./components/AgentAvatar3D.tsx";
 import { AgentOsModal, type AgentOsTab } from "./components/AgentOsModal.tsx";
+import { CompanionPresenceCard } from "./components/CompanionPresenceCard.tsx";
 import { LeftWing, type AttachedChatFile } from "./components/LeftWing.tsx";
 import { UnifiedBrowserStage } from "./components/UnifiedBrowserStage.tsx";
 
@@ -71,6 +72,17 @@ export function App() {
   // Selected 3D Companion Avatar (5 real-time CC0 VRM companions)
   const [avatarId, setAvatarId] = useState<AgentAvatarId>(() => getStoredAvatarId());
   const [voiceListening, setVoiceListening] = useState(false);
+
+  // Responsive width tracker: shows Vertical Companion Card on spacious desktop left margin, auto-folds on narrow/split!
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   // Centered Blurred Liquid Glass Agent OS Modal (opens in the middle when clicking Kiran!)
   const [agentOsOpen, setAgentOsOpen] = useState(false);
@@ -151,7 +163,7 @@ export function App() {
     } else if ((data?.needsMe.length ?? 0) > 0) {
       setAgentOsTab("needs");
     } else {
-      setAgentOsTab("sessions");
+      setAgentOsTab("tasks");
     }
     setAgentOsOpen(true);
   }, [data?.needsMe.length]);
@@ -358,7 +370,7 @@ export function App() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setAgentOsTab("sessions");
+        setAgentOsTab("tasks");
         setAgentOsOpen((v) => !v);
         return;
       }
@@ -611,63 +623,32 @@ export function App() {
         style={shellStyle}
         className={`living-workspace-shell ${shellModeClass} ${agentOsOpen ? "is-blurred" : ""}`}
       >
-        {/* 1. FLOATING TOP-LEFT 3D LIVING AGENT PORTAL (Open air in Rest Mode; clean top slot in Split Mode) */}
-        {!browserMaximized && !browserOpen && (
+        {/* 1. VERTICAL LIVING LIQUID GLASS COMPANION CARD (Open left margin in Rest Mode on desktop >= 1080px) */}
+        {!browserMaximized && !browserOpen && viewportWidth >= 1080 && (
           <div className={`living-agent-portal-anchor ${agentOsOpen ? "is-morphed-away" : ""}`}>
-            <button
-              type="button"
-              className="living-agent-portal"
-              onClick={() => openAgentOs()}
-              title={`Open ${data.identity.name} Agent OS (Alt+1 · ⌘K)`}
-            >
-              <AgentAvatar3D
-                avatarId={avatarId}
-                state={presenceState}
-                size={44}
-                live3d={!browserMaximized}
-                paused={agentOsOpen}
-              />
-              <div style={{ textAlign: "left", minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ fontWeight: 700, fontSize: 13.5, letterSpacing: "-0.01em", lineHeight: 1.1 }}>
-                    {data.identity.name}
-                  </span>
-                  {data.needsMe.length > 0 && (
-                    <span
-                      className="tabular"
-                      style={{
-                        padding: "1px 6px",
-                        borderRadius: 999,
-                        fontSize: 10.5,
-                        fontWeight: 700,
-                        background: "var(--vermilion-soft)",
-                        color: "var(--pigment-vermilion)",
-                      }}
-                    >
-                      🔔 {data.needsMe.length}
-                    </span>
-                  )}
-                </div>
-                <div
-                  className="tabular"
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 600,
-                    marginTop: 2,
-                    color:
-                      presenceState === "working"
-                        ? "var(--agent-accent)"
-                        : presenceState === "listening"
-                          ? "var(--pigment-emerald)"
-                          : presenceState === "away"
-                            ? "var(--pigment-vermilion)"
-                            : "var(--ink-muted)",
-                  }}
-                >
-                  {presenceLabel} · OS
-                </div>
-              </div>
-            </button>
+            <CompanionPresenceCard
+              mode="vertical"
+              avatarId={avatarId}
+              identity={data.identity}
+              presenceState={presenceState}
+              activeTurn={data.activeTurn}
+              chatEvents={data.chatEvents}
+              needsMe={data.needsMe}
+              autonomy={data.autonomy}
+              autonomousPaused={data.config.autonomousPaused}
+              quietBrowsing={quietBrowsing}
+              stageTabCount={tabCount}
+              live3d={!browserMaximized}
+              paused3d={agentOsOpen}
+              onOpenAgentOs={openAgentOs}
+              onWatchStage={() => {
+                setBrowserOpen(true);
+                setQuietBrowsing(null);
+              }}
+              onOpenRightTarget={handleOpenRightTarget}
+              onRefresh={() => void reload()}
+              onToast={setShellToast}
+            />
           </div>
         )}
 
@@ -722,63 +703,32 @@ export function App() {
 
         {/* 3. CENTERED / LEFT CO-WORK STREAM */}
         <section className="living-stream-col">
-          {/* In Split Mode, keep Kiran's 3D Portal cleanly docked above the scroll container so messages never overlap it */}
-          {browserOpen && !browserMaximized && (
+          {/* Auto-Folded Compact Companion Bar (Split Mode or narrow windows < 1080px — zero message overlap!) */}
+          {!browserMaximized && (browserOpen || viewportWidth < 1080) && (
             <div className={`living-split-portal-row ${agentOsOpen ? "is-morphed-away" : ""}`}>
-              <button
-                type="button"
-                className="living-agent-portal"
-                onClick={() => openAgentOs()}
-                title={`Open ${data.identity.name} Agent OS (Alt+1 · ⌘K)`}
-              >
-                <AgentAvatar3D
-                  avatarId={avatarId}
-                  state={presenceState}
-                  size={38}
-                  live3d={!browserMaximized}
-                  paused={agentOsOpen}
-                />
-                <div style={{ textAlign: "left", minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span style={{ fontWeight: 700, fontSize: 13, letterSpacing: "-0.01em", lineHeight: 1.1 }}>
-                      {data.identity.name}
-                    </span>
-                    {data.needsMe.length > 0 && (
-                      <span
-                        className="tabular"
-                        style={{
-                          padding: "1px 6px",
-                          borderRadius: 999,
-                          fontSize: 10,
-                          fontWeight: 700,
-                          background: "var(--vermilion-soft)",
-                          color: "var(--pigment-vermilion)",
-                        }}
-                      >
-                        🔔 {data.needsMe.length}
-                      </span>
-                    )}
-                  </div>
-                  <div
-                    className="tabular"
-                    style={{
-                      fontSize: 10.5,
-                      fontWeight: 600,
-                      marginTop: 1,
-                      color:
-                        presenceState === "working"
-                          ? "var(--agent-accent)"
-                          : presenceState === "listening"
-                            ? "var(--pigment-emerald)"
-                            : presenceState === "away"
-                              ? "var(--pigment-vermilion)"
-                              : "var(--ink-muted)",
-                    }}
-                  >
-                    {presenceLabel} · OS
-                  </div>
-                </div>
-              </button>
+              <CompanionPresenceCard
+                mode="folded"
+                avatarId={avatarId}
+                identity={data.identity}
+                presenceState={presenceState}
+                activeTurn={data.activeTurn}
+                chatEvents={data.chatEvents}
+                needsMe={data.needsMe}
+                autonomy={data.autonomy}
+                autonomousPaused={data.config.autonomousPaused}
+                quietBrowsing={quietBrowsing}
+                stageTabCount={tabCount}
+                live3d={!browserMaximized}
+                paused3d={agentOsOpen}
+                onOpenAgentOs={openAgentOs}
+                onWatchStage={() => {
+                  setBrowserOpen(true);
+                  setQuietBrowsing(null);
+                }}
+                onOpenRightTarget={handleOpenRightTarget}
+                onRefresh={() => void reload()}
+                onToast={setShellToast}
+              />
             </div>
           )}
 
@@ -979,6 +929,7 @@ export function App() {
         avatarId={avatarId}
         onSelectAvatar={handleSelectAvatar}
         presenceState={presenceState}
+        activeTurn={data.activeTurn}
         identity={data.identity}
         config={data.config}
         runners={data.runners}
@@ -1013,6 +964,10 @@ export function App() {
         onOpenFileInBrowser={handleOpenFileInBrowser}
         onAttachFileToChat={handleAttachFileToChat}
         onOpenRightTarget={handleOpenRightTarget}
+        onWatchStage={() => {
+          setBrowserOpen(true);
+          setQuietBrowsing(null);
+        }}
         onOpenTvashter={() => void handleOpenTvashter()}
         tvashterStarting={tvashterStarting}
         onDraftToChat={handleDraftToChat}

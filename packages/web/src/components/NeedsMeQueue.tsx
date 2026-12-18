@@ -12,12 +12,23 @@ interface Props {
   onRefresh: () => void;
 }
 
-const CATEGORY_META: Record<NeedsMeItem["category"], { label: string; color: string }> = {
-  money_commitment: { label: "MONEY & COMMITMENT", color: "var(--pigment-vermilion)" },
-  blocked_job: { label: "BLOCKED JOB · DECISION", color: "var(--pigment-turmeric)" },
-  ops_exception: { label: "OPS EXCEPTION", color: "var(--agent-accent)" },
-  proactive_move: { label: "PROACTIVE MOVE", color: "var(--status-emerald)" },
+const CATEGORY_META: Record<NeedsMeItem["category"], { icon: string; label: string; color: string }> = {
+  money_commitment: { icon: "💳", label: "Confirm & Spend", color: "var(--pigment-vermilion)" },
+  blocked_job: { icon: "💬", label: "Needs Your Call", color: "var(--pigment-turmeric)" },
+  ops_exception: { icon: "🔑", label: "Action / Sign In", color: "var(--agent-accent)" },
+  proactive_move: { icon: "✨", label: "Review Suggestion", color: "var(--status-emerald)" },
 };
+
+function resolveFriendlyType(item: NeedsMeItem): { icon: string; label: string; color: string } {
+  const text = `${item.title} ${item.impact ?? ""}`.toLowerCase();
+  if (/sign in|login|cookie|captcha|session|oauth|auth/.test(text)) {
+    return { icon: "🔑", label: "Sign In", color: "var(--pigment-vermilion)" };
+  }
+  if (/question|\?|clarif|travel|prefer/.test(text)) {
+    return { icon: "💬", label: "Quick Question", color: "var(--pigment-turmeric)" };
+  }
+  return CATEGORY_META[item.category] ?? CATEGORY_META.blocked_job;
+}
 
 export function NeedsMeQueue(props: Props) {
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -70,17 +81,16 @@ export function NeedsMeQueue(props: Props) {
       )}
 
       {/* Decision Queue Body */}
-      <div style={{ flex: 1, overflowY: "auto", padding: "14px 16px", display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-          <b>Founder Decision Queue</b> — Your Right Wing stays untouched so you can verify contracts, webpages, or
-          numbers side-by-side while clearing decisions here.
+      <div style={{ flex: 1, overflowY: "auto", padding: props.embedded ? "2px 0" : "14px 16px", display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.5 }}>
+          Created only when your agent works on its own while you&apos;re away and needs an approval, a quick answer, or a sign-in.
         </div>
 
         {props.items.length === 0 ? (
           <div
             className="neev-card-quiet"
             style={{
-              padding: "28px 20px",
+              padding: "32px 20px",
               textAlign: "center",
               display: "flex",
               flexDirection: "column",
@@ -88,12 +98,12 @@ export function NeedsMeQueue(props: Props) {
               gap: 8,
             }}
           >
-            <div style={{ fontSize: 16, fontWeight: 800, color: "var(--status-emerald)" }}>
-              ✓ Inbox Zero — Nothing Blocking You
+            <div style={{ fontSize: 22 }}>🌿</div>
+            <div style={{ fontSize: 15, fontWeight: 700, color: "var(--status-emerald)" }}>
+              All Clear — Nothing Needs You
             </div>
-            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", maxWidth: 340, lineHeight: 1.55 }}>
-              All autonomous work is running smoothly. Routine completions and 1-click Undo receipts live on your{" "}
-              <b>HOME</b> Activity Board.
+            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", maxWidth: 380, lineHeight: 1.55 }}>
+              Whenever an autonomous task, heartbeat, or schedule needs your decision while you&apos;re away, it will show up cleanly here and on your left companion card.
             </div>
             <button
               type="button"
@@ -101,19 +111,19 @@ export function NeedsMeQueue(props: Props) {
               style={{ marginTop: 6 }}
               onClick={props.onBackToChat}
             >
-              Return to Chat
+              Back to Chat
             </button>
           </div>
         ) : (
           props.items.map((item) => {
-            const meta = CATEGORY_META[item.category] ?? CATEGORY_META.blocked_job;
+            const meta = resolveFriendlyType(item);
             const isDeclining = decliningId === item.id;
             return (
               <div
                 key={item.id}
                 className="neev-card-quiet"
                 style={{
-                  padding: "12px 14px",
+                  padding: "13px 15px",
                   borderLeft: `3.5px solid ${meta.color}`,
                   display: "flex",
                   flexDirection: "column",
@@ -121,8 +131,8 @@ export function NeedsMeQueue(props: Props) {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <span className="tabular" style={{ fontSize: 10, fontWeight: 800, color: meta.color, letterSpacing: "0.04em" }}>
-                    {meta.label}
+                  <span className="tabular" style={{ fontSize: 11, fontWeight: 700, color: meta.color }}>
+                    {meta.icon} {meta.label}
                   </span>
                   {item.rightTarget && (
                     <button

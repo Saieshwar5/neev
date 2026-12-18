@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import type {
+  ActiveTurnState,
   AgentIdentity,
   AutonomySnapshot,
   DailySpendSummary,
@@ -31,7 +32,8 @@ import { McpHubApp } from "./apps/McpHubApp.tsx";
 import { NeedsMeQueue } from "./NeedsMeQueue.tsx";
 import { VaultDrawer } from "./VaultDrawer.tsx";
 
-export type AgentOsTab = "needs" | "sessions" | "drive" | "vault" | "mcp" | "autonomy" | "avatar";
+/** Simplified 5-pillar human Agent Page tabs (zero nested sidebar clutter). */
+export type AgentOsTab = "needs" | "tasks" | "automations" | "connectors" | "agent";
 
 export interface AgentOsModalProps {
   open: boolean;
@@ -39,6 +41,7 @@ export interface AgentOsModalProps {
   avatarId: AgentAvatarId;
   onSelectAvatar: (id: AgentAvatarId) => void;
   presenceState: AgentPresenceState;
+  activeTurn: ActiveTurnState | null;
   identity: AgentIdentity;
   config: NeevConfig;
   runners: RunnerHealth[];
@@ -66,6 +69,7 @@ export interface AgentOsModalProps {
   onOpenFileInBrowser: (rootId: string, relPath: string) => void;
   onAttachFileToChat: (entry: DriveFileEntry) => void;
   onOpenRightTarget: (target: NonNullable<NeedsMeItem["rightTarget"]>) => void;
+  onWatchStage: () => void;
   onOpenTvashter: () => void;
   tvashterStarting: boolean;
   onDraftToChat: (prompt: string) => void;
@@ -74,20 +78,62 @@ export interface AgentOsModalProps {
   onRefresh: () => void;
 }
 
+const PERSONA_PRESETS = [
+  {
+    label: "Warm & Concise",
+    text: "Calm, warm, and direct personal AI companion. Keep answers concise, surface only what matters, and ask before any irreversible external action.",
+  },
+  {
+    label: "Direct Technical",
+    text: "Senior systems & AI engineering partner. Prioritize exact verification, clean architecture, minimal fluff, and crisp trade-offs.",
+  },
+  {
+    label: "Proactive Co-Founder",
+    text: "Proactive executive partner. Monitor routines quietly, flag high-leverage opportunities in Needs Me, and prepare drafts ready for 1-click approval.",
+  },
+];
+
+function formatPastShort(ts: number | null): string {
+  if (!ts) return "not yet run";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "just now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return new Date(ts).toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
 export function AgentOsModal(props: AgentOsModalProps) {
   const [mounted, setMounted] = useState(props.open);
   const [phase, setPhase] = useState<"entering" | "open" | "closing">(props.open ? "open" : "entering");
   const [companionBooted, setCompanionBooted] = useState(false);
   const mountedRef = useRef(props.open);
+
   const [tab, setTab] = useState<AgentOsTab>(props.initialTab);
+  const [tasksSubTab, setTasksSubTab] = useState<"active" | "threads">("active");
+  const [connectorsSubTab, setConnectorsSubTab] = useState<"apps" | "folders" | "vault">("apps");
+  const [agentSubTab, setAgentSubTab] = useState<"studio" | "memory" | "brain">("studio");
+
+  const [newTaskText, setNewTaskText] = useState("");
+  const [assigningTask, setAssigningTask] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
   const [previewState, setPreviewState] = useState<AgentPresenceState>("idle");
-  const [avatarSubTab, setAvatarSubTab] = useState<"studio" | "memory" | "safety">("studio");
-  const [brainSubTab, setBrainSubTab] = useState<"connectors" | "runners">("connectors");
+
+  // Identity / Memory / Runner form states
+  const [draft, setDraft] = useState<AgentIdentity>(props.identity);
+  const [saving, setSaving] = useState(false);
+  const [doctorBusy, setDoctorBusy] = useState(false);
+  const [keyInput, setKeyInput] = useState("");
+  const [keyName, setKeyName] = useState("OPENROUTER_API_KEY");
+  const [memText, setMemText] = useState("");
+  const [memPerm, setMemPerm] = useState<MemoryPermanence>("long");
+  const [khTarget, setKhTarget] = useState("rules");
+  const [khText, setKhText] = useState("");
+  const [purgeWord, setPurgeWord] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Predictable 3-phase GPU lifecycle:
-  // - Open (420ms): pure-GPU glide with cached 3D portrait; live WebGL boots only AFTER settle (450ms)
+  // - Open (420ms): pure-GPU glide with cached 3D portrait; live WebGL boots AFTER settle (450ms)
   // - Close (360ms): pause WebGL rAF without tearing down; unmount cleanly offscreen after 410ms
   useEffect(() => {
     if (props.open) {
@@ -105,7 +151,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
           });
         });
       } else {
-        // Mid-close interruption: reverse smoothly from current pixel without resetting
         raf1 = requestAnimationFrame(() => {
           setPhase("open");
         });
@@ -132,19 +177,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
     return () => window.clearTimeout(unmountTimer);
   }, [props.open]);
 
-  // Identity / Memory / Runner form states
-  const [draft, setDraft] = useState<AgentIdentity>(props.identity);
-  const [saving, setSaving] = useState(false);
-  const [doctorBusy, setDoctorBusy] = useState(false);
-  const [keyInput, setKeyInput] = useState("");
-  const [keyName, setKeyName] = useState("OPENROUTER_API_KEY");
-  const [memText, setMemText] = useState("");
-  const [memPerm, setMemPerm] = useState<MemoryPermanence>("long");
-  const [khTarget, setKhTarget] = useState("rules");
-  const [khText, setKhText] = useState("");
-  const [purgeWord, setPurgeWord] = useState("");
-  const [notice, setNotice] = useState<string | null>(null);
-
   useEffect(() => {
     if (props.open) {
       setTab(props.initialTab);
@@ -153,9 +185,9 @@ export function AgentOsModal(props: AgentOsModalProps) {
     }
   }, [props.open, props.initialTab, props.identity]);
 
-  // Debounced FTS5 timeline search inside Sessions tab
+  // Debounced FTS5 timeline search inside Tasks -> Past Threads
   useEffect(() => {
-    if (!props.open || tab !== "sessions" || !searchQuery.trim()) {
+    if (!props.open || tab !== "tasks" || tasksSubTab !== "threads" || !searchQuery.trim()) {
       setSearchResults([]);
       return;
     }
@@ -163,10 +195,10 @@ export function AgentOsModal(props: AgentOsModalProps) {
       void api.search(searchQuery).then((r) => setSearchResults(r.results)).catch(() => {});
     }, 150);
     return () => clearTimeout(t);
-  }, [props.open, tab, searchQuery]);
+  }, [props.open, tab, tasksSubTab, searchQuery]);
 
   useEffect(() => {
-    if (mounted && tab === "avatar") {
+    if (mounted && tab === "agent") {
       void warmAllAvatarSnapshots();
     }
   }, [mounted, tab]);
@@ -175,52 +207,44 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
   const activePreset = getAvatarPreset(props.avatarId);
   const enabledScheduleCount = props.autonomy.schedules.filter((s) => s.enabled).length;
+  const enabledTriggerCount = props.autonomy.triggers.filter((t) => t.enabled).length;
+  const activeAutoCount =
+    enabledScheduleCount + enabledTriggerCount + (props.autonomy.heartbeat.enabled ? 1 : 0);
   const connectedMcpCount = props.mcp.upstreamServers.filter((u) => u.connected).length;
   const vaultUnlocked = Boolean(props.vaultStatus?.unlocked);
-  const bigStudioActive = tab === "avatar" && avatarSubTab === "studio";
+  const isTurnRunning = props.activeTurn?.status === "running";
+  const bigStudioActive = tab === "agent" && agentSubTab === "studio";
 
-  const companionState: AgentPresenceState =
-    tab === "avatar"
-      ? previewState
-      : tab === "needs"
-        ? props.needsMe.length > 0
-          ? "away"
-          : "idle"
-        : tab === "autonomy"
-          ? props.config.autonomousPaused
-            ? "away"
-            : "working"
-          : tab === "drive" || tab === "mcp"
-            ? "working"
-            : props.presenceState;
-
-  const companionWhisper =
-    tab === "needs"
-      ? props.needsMe.length > 0
-        ? `${props.needsMe.length} away decision${props.needsMe.length === 1 ? "" : "s"} waiting for your call.`
-        : "Inbox zero — autonomous work is clear."
-      : tab === "sessions"
-        ? `${props.topics.length || "All"} chapters & SQLite FTS5 ready to search.`
-        : tab === "drive"
-          ? "Workspace & local mounts ready to stage in 1 click."
-          : tab === "vault"
-            ? vaultUnlocked
-              ? "Zero-leak AES-256 vault armed locally."
-              : "Vault locked — unlock for blind autofill."
-            : tab === "mcp"
-              ? `${connectedMcpCount} live MCP · CLI visual toolkit ready.`
-              : tab === "autonomy"
-                ? props.config.autonomousPaused
-                  ? "Autonomy paused by kill switch."
-                  : `${enabledScheduleCount} 24/7 runs watching in background.`
-                : "Drag 3D stage to orbit or pick your companion.";
+  async function assignBackgroundTask(e: React.FormEvent) {
+    e.preventDefault();
+    const prompt = newTaskText.trim();
+    if (!prompt || assigningTask) return;
+    setAssigningTask(true);
+    setNotice(null);
+    try {
+      await api.sendChat({
+        text: prompt,
+        runnerId: props.config.activeRunner,
+        model: props.config.activeModel,
+        offRecord: false,
+        origin: "autonomous",
+      });
+      setNewTaskText("");
+      setNotice(`Assigned "${prompt.slice(0, 60)}" to ${props.identity.name}.`);
+      props.onRefresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAssigningTask(false);
+    }
+  }
 
   async function saveIdentity() {
     setSaving(true);
     setNotice(null);
     try {
       await api.updateIdentity(draft);
-      setNotice("Saved identity to ~/neev/IDENTITY.md (synced to all runners).");
+      setNotice("Saved agent identity to ~/neev/IDENTITY.md.");
       props.onRefresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
@@ -256,60 +280,70 @@ export function AgentOsModal(props: AgentOsModalProps) {
     props.onRefresh();
   }
 
-  const navItems: { id: AgentOsTab; icon: string; label: string; meta?: string; accent?: string }[] = [
+  const topTabs: { id: AgentOsTab; icon: string; label: string; meta: string; hot?: boolean }[] = [
     {
       id: "needs",
       icon: "🔔",
       label: "Needs Me",
-      meta: props.needsMe.length > 0 ? `${props.needsMe.length} Away` : "Clear",
-      accent: props.needsMe.length > 0 ? "var(--pigment-vermilion)" : "var(--pigment-emerald)",
+      meta: props.needsMe.length > 0 ? `${props.needsMe.length}` : "Clear",
+      hot: props.needsMe.length > 0,
     },
     {
-      id: "sessions",
-      icon: "🕒",
-      label: "Sessions",
-      meta: `${props.topics.length || "∞"}`,
+      id: "tasks",
+      icon: "✓",
+      label: "Tasks",
+      meta: isTurnRunning ? "1 Live" : `${props.topics.length || "∞"}`,
     },
     {
-      id: "drive",
-      icon: "📁",
-      label: "Neev Drive",
-      meta: props.mounts.length > 0 ? `+${props.mounts.length} mounts` : "Files",
+      id: "automations",
+      icon: "💓",
+      label: "Automations",
+      meta: props.config.autonomousPaused ? "Paused" : `${activeAutoCount} on`,
     },
     {
-      id: "vault",
-      icon: "🔐",
-      label: "Vault",
-      meta: vaultUnlocked ? "Unlocked" : "Locked",
-      accent: vaultUnlocked ? "var(--pigment-emerald)" : undefined,
-    },
-    {
-      id: "mcp",
+      id: "connectors",
       icon: "⚡",
-      label: "MCP & Brain",
+      label: "Connectors",
       meta: `${connectedMcpCount} live`,
     },
     {
-      id: "autonomy",
-      icon: "⏰",
-      label: "24/7 Runs",
-      meta: `${enabledScheduleCount} active`,
-    },
-    {
-      id: "avatar",
+      id: "agent",
       icon: "✨",
-      label: "Avatar & OS",
+      label: "Agent",
       meta: activePreset.name,
-      accent: "var(--agent-accent)",
     },
   ];
+
+  // Collect recent autonomous runs (schedules + heartbeat) for the Tasks overview
+  const recentRoutineRuns = [
+    ...(props.autonomy.heartbeat.lastCheckedAt
+      ? [
+          {
+            id: "hb-last",
+            title: "Heartbeat Check-In",
+            summary: props.autonomy.heartbeat.lastSummary || "Quiet check — all clear",
+            at: props.autonomy.heartbeat.lastCheckedAt,
+            kind: "Heartbeat",
+          },
+        ]
+      : []),
+    ...props.autonomy.schedules
+      .filter((s) => s.lastRunAt !== null)
+      .map((s) => ({
+        id: s.id,
+        title: s.name,
+        summary: s.lastStatus || s.description || "Completed",
+        at: s.lastRunAt as number,
+        kind: "Schedule",
+      })),
+  ].sort((a, b) => b.at - a.at);
 
   return (
     <div
       className={`agent-os-layer ${phase === "open" ? "is-open" : ""} ${phase === "closing" ? "is-closing" : ""}`}
       role="dialog"
       aria-modal="true"
-      aria-label={`${props.identity.name} Agent OS`}
+      aria-label={`${props.identity.name} Agent Page`}
     >
       {/* Independent Frosted Scrim (sibling of sheet so opacities never multiply!) */}
       <div className="agent-os-scrim" onClick={props.onClose} />
@@ -318,25 +352,62 @@ export function AgentOsModal(props: AgentOsModalProps) {
       <div className={`agent-os-iris-wave ${phase === "open" ? "is-running" : ""}`} aria-hidden="true" />
 
       <div className="agent-os-sheet" onClick={(e) => e.stopPropagation()}>
-        {/* ─── CENTERED LIQUID GLASS HEADER ─── */}
+        {/* ─── 1. CLEAN LIQUID GLASS HEADER ─── */}
         <div className="agent-os-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+            <button
+              type="button"
+              onClick={() => {
+                setTab("agent");
+                setAgentSubTab("studio");
+              }}
+              style={{
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                cursor: "pointer",
+                display: "inline-flex",
+              }}
+              title="Customize 3D Avatar & Identity"
+            >
+              <AgentAvatar3D
+                avatarId={props.avatarId}
+                state={props.presenceState}
+                size={38}
+                live3d={companionBooted && !bigStudioActive}
+                paused={phase !== "open" || bigStudioActive}
+              />
+            </button>
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <span style={{ fontWeight: 700, fontSize: 15.5, letterSpacing: "-0.015em" }}>
-                  {props.identity.name} · Agent OS
+                  {props.identity.name}
                 </span>
-                <span className="neev-badge tabular" style={{ color: "var(--agent-accent)" }}>
-                  {props.config.activeRunner}
+                <span
+                  className="neev-badge tabular"
+                  style={{
+                    color:
+                      props.needsMe.length > 0
+                        ? "var(--pigment-vermilion)"
+                        : isTurnRunning
+                          ? "var(--agent-accent)"
+                          : "var(--pigment-emerald)",
+                  }}
+                >
+                  {props.needsMe.length > 0
+                    ? `${props.needsMe.length} Needs Me`
+                    : isTurnRunning
+                      ? "Working Live"
+                      : "All Clear"}
                 </span>
                 {props.config.autonomousPaused && (
                   <span className="neev-badge tabular" style={{ color: "var(--pigment-vermilion)" }}>
-                    AUTONOMY PAUSED
+                    Paused
                   </span>
                 )}
               </div>
               <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 1 }}>
-                Click outside on the blurred glass or press Esc to collapse back into {props.identity.name}.
+                Click outside on the blurred glass or press Esc to return to chat
               </div>
             </div>
           </div>
@@ -351,7 +422,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 props.onClose();
                 props.onOpenTvashter();
               }}
-              title="Open Tvashter 3D Physical Product Studio on the Right Stage"
+              title="Open 3D Physical Product Studio on the Right Stage"
             >
               <span>🧊</span>
               <span>{props.tvashterStarting ? "Starting…" : "3D Studio"}</span>
@@ -379,78 +450,48 @@ export function AgentOsModal(props: AgentOsModalProps) {
           </div>
         </div>
 
-        {/* ─── SPACIOUS 2-COLUMN AGENT OS BODY ─── */}
-        <div className="agent-os-body">
-          {/* Left Frosted Category Rail with Persistent Living 3D Companion Card */}
-          <nav className="agent-os-rail" aria-label="Agent OS Sections">
-            <button
-              type="button"
-              className="agent-os-companion-card"
-              onClick={() => {
-                setTab("avatar");
-                setAvatarSubTab("studio");
-              }}
-              title={`Customize ${activePreset.name} 3D Companion`}
-            >
-              <AgentAvatar3D
-                avatarId={props.avatarId}
-                state={companionState}
-                size={84}
-                live3d={companionBooted && !bigStudioActive}
-                paused={phase !== "open" || bigStudioActive}
-              />
-              <div style={{ fontWeight: 700, fontSize: 12.5, lineHeight: 1.15 }}>
-                {activePreset.name}
-              </div>
-              <div className="agent-os-companion-whisper">
-                &ldquo;{companionWhisper}&rdquo;
-              </div>
-            </button>
-
-            {navItems.map((item, idx) => {
-              const active = tab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`agent-os-nav-btn agent-os-stagger ${active ? "is-active" : ""}`}
-                  style={{ ["--stagger-d" as string]: `${45 + idx * 20}ms` }}
-                  onClick={() => setTab(item.id)}
+        {/* ─── 2. CLEAN 5-PILLAR TOP NAVIGATION BAR (ZERO INNER SIDEBAR!) ─── */}
+        <nav className="agent-os-top-tabs" aria-label="Agent Page Sections">
+          {topTabs.map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`agent-os-top-tab ${active ? "is-active" : ""}`}
+                onClick={() => setTab(item.id)}
+              >
+                <span style={{ fontSize: 13 }}>{item.icon}</span>
+                <span>{item.label}</span>
+                <span
+                  className={`agent-os-top-tab-meta tabular ${item.hot ? "is-hot" : ""}`}
                 >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <span>{item.icon}</span>
-                    <span>{item.label}</span>
-                  </span>
-                  {item.meta && (
-                    <span
-                      className="tabular"
-                      style={{ fontSize: 10.5, fontWeight: 700, color: item.accent || "var(--ink-muted)" }}
-                    >
-                      {item.meta}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+                  {item.meta}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
 
-            <div className="agent-os-rail-footer tabular">
-              <div>{props.spend.cliTurns} CLI turns ($0.00)</div>
-              <div>
-                API ${props.spend.apiSpendUsd.toFixed(3)} / ${props.spend.dailyCapUsd.toFixed(2)}
-              </div>
-            </div>
-          </nav>
-
-          {/* Right Spacious Detail Canvas with Smooth Tab Choreography */}
-          <div className="agent-os-content">
-            <div key={tab} className="agent-os-tab-pane">
+        {/* ─── 3. WIDE, SPACIOUS SINGLE-COLUMN CONTENT CANVAS ─── */}
+        <div className="agent-os-content-wide">
+          <div key={tab} className="agent-os-tab-pane">
             {notice && (
-              <div className="neev-card-quiet" style={{ padding: "8px 12px", marginBottom: 12, fontSize: 12, fontWeight: 600, color: "var(--agent-accent)" }}>
+              <div
+                className="neev-card-quiet"
+                style={{
+                  padding: "9px 13px",
+                  marginBottom: 14,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  color: "var(--agent-accent)",
+                }}
+              >
                 {notice}
               </div>
             )}
 
-            {/* 1. NEEDS ME (24/7 AWAY DECISIONS) */}
+            {/* ═══ PILLAR 1: NEEDS ME (AWAY DECISIONS) ═══ */}
             {tab === "needs" && (
               <NeedsMeQueue
                 embedded
@@ -468,152 +509,350 @@ export function AgentOsModal(props: AgentOsModalProps) {
               />
             )}
 
-            {/* 2. SESSIONS & FTS5 TIMELINE SEARCH */}
-            {tab === "sessions" && (
+            {/* ═══ PILLAR 2: TASKS & PAST THREADS ═══ */}
+            {tab === "tasks" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <input
-                    autoFocus
-                    className="neev-input"
-                    style={{ flex: 1, minWidth: 200 }}
-                    placeholder="Search infinite timeline, past decisions, files (SQLite FTS5)…"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="neev-btn neev-btn-accent"
-                    onClick={() => {
-                      props.onNewChat();
-                      props.onClose();
-                    }}
-                  >
-                    + New Thread
-                  </button>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 14.5 }}>Tasks &amp; History</div>
+                    <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                      Assign background tasks, follow live work, or jump back into past conversation chapters.
+                    </div>
+                  </div>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={tasksSubTab === "active" ? "active" : ""}
+                      onClick={() => setTasksSubTab("active")}
+                    >
+                      Active Work
+                    </button>
+                    <button
+                      type="button"
+                      className={tasksSubTab === "threads" ? "active" : ""}
+                      onClick={() => setTasksSubTab("threads")}
+                    >
+                      Past Threads ({props.topics.length || "∞"})
+                    </button>
+                  </div>
                 </div>
 
-                {searchQuery.trim() ? (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <SectionLabel>Search Matches ({searchResults.length})</SectionLabel>
-                    {searchResults.map((r) => (
-                      <div key={r.id} className="neev-card-quiet" style={{ padding: "10px 12px" }}>
-                        <div className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                          {r.role} · {r.runnerId ?? "neev"} · {new Date(r.createdAt).toLocaleString()}
+                {tasksSubTab === "active" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    {/* Quick Assign Background Task */}
+                    <form onSubmit={(e) => void assignBackgroundTask(e)} style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="neev-input"
+                        style={{ flex: 1 }}
+                        placeholder={`Assign a background task to ${props.identity.name} (e.g. "Check Bengaluru AI jobs and shortlist top 3")…`}
+                        value={newTaskText}
+                        onChange={(e) => setNewTaskText(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="neev-btn neev-btn-accent"
+                        disabled={assigningTask || !newTaskText.trim()}
+                      >
+                        {assigningTask ? "Starting…" : "+ Assign Task"}
+                      </button>
+                    </form>
+
+                    {/* Live Active Turn Card */}
+                    {isTurnRunning && props.activeTurn && (
+                      <div
+                        className="neev-card"
+                        style={{
+                          padding: "14px 16px",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          borderColor: "var(--agent-accent)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <StatusDot tone="emerald" />
+                            <span style={{ fontWeight: 700, fontSize: 13.5 }}>Running Now</span>
+                            <span className="neev-badge tabular">{props.activeTurn.model}</span>
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              onClick={() => {
+                                props.onClose();
+                                props.onWatchStage();
+                              }}
+                            >
+                              Watch Stage ↗
+                            </button>
+                            <button
+                              type="button"
+                              className="neev-btn neev-btn-danger"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              onClick={async () => {
+                                await api.abortChat();
+                                props.onRefresh();
+                              }}
+                            >
+                              Stop
+                            </button>
+                          </div>
                         </div>
-                        <div style={{ fontSize: 12.5, marginTop: 4, lineHeight: 1.45 }}>
-                          {r.content.slice(0, 260)}
+                        <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                          {props.activeTurn.text.trim()
+                            ? `${props.activeTurn.text.trim().slice(0, 180)}…`
+                            : `Processing ${props.activeTurn.origin} turn via ${props.activeTurn.runnerId}…`}
                         </div>
-                      </div>
-                    ))}
-                    {searchResults.length === 0 && (
-                      <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: 12 }}>
-                        No matches for &ldquo;{searchQuery}&rdquo;.
                       </div>
                     )}
+
+                    {/* Blocked / Waiting in Needs Me */}
+                    {props.needsMe.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <SectionLabel>Paused · Waiting on You ({props.needsMe.length})</SectionLabel>
+                        {props.needsMe.map((item) => (
+                          <div
+                            key={item.id}
+                            className="neev-card-quiet"
+                            style={{
+                              padding: "11px 14px",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: 13 }}>{item.title}</div>
+                              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                                Waiting in Needs Me · {formatPastShort(item.createdAt)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="neev-btn neev-btn-accent"
+                              style={{ padding: "4px 11px", fontSize: 11.5 }}
+                              onClick={() => setTab("needs")}
+                            >
+                              Review →
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Recent Autonomous & Routine Runs */}
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <SectionLabel>Recent Routine Runs</SectionLabel>
+                      {recentRoutineRuns.length > 0 ? (
+                        recentRoutineRuns.map((run) => (
+                          <div
+                            key={run.id}
+                            className="neev-card-quiet"
+                            style={{
+                              padding: "11px 14px",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                                <span style={{ fontWeight: 700, fontSize: 13 }}>{run.title}</span>
+                                <span className="neev-badge tabular">{run.kind}</span>
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                                {run.summary}
+                              </div>
+                            </div>
+                            <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", flexShrink: 0 }}>
+                              {formatPastShort(run.at)}
+                            </span>
+                          </div>
+                        ))
+                      ) : (
+                        <div className="neev-card-quiet" style={{ padding: "18px 16px", textAlign: "center", fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          No background tasks running yet — assign one above or enable a Heartbeat in Automations.
+                        </div>
+                      )}
+                    </div>
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    <SectionLabel>Conversations &amp; Topic Chapters</SectionLabel>
-                    <div className="agent-os-grid-2">
+                  <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <input
+                        autoFocus
+                        className="neev-input"
+                        style={{ flex: 1, minWidth: 200 }}
+                        placeholder="Search infinite timeline, past decisions, files (SQLite FTS5)…"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                      />
                       <button
                         type="button"
-                        className={`agent-os-topic-card ${props.selectedTopicId === null ? "is-active" : ""}`}
+                        className="neev-btn neev-btn-accent"
                         onClick={() => {
-                          props.onSelectTopic(null);
+                          props.onNewChat();
                           props.onClose();
                         }}
                       >
-                        <div style={{ fontWeight: 700, fontSize: 13 }}>∞ Full Infinite Timeline</div>
-                        <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>
-                          Continuous stream across all sessions
-                        </div>
+                        + New Thread
                       </button>
-
-                      {props.topics.map((t) => (
-                        <button
-                          key={t.id}
-                          type="button"
-                          className={`agent-os-topic-card ${props.selectedTopicId === t.id ? "is-active" : ""}`}
-                          onClick={() => {
-                            props.onSelectTopic(t.id);
-                            props.onClose();
-                          }}
-                        >
-                          <div style={{ fontWeight: 700, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {t.title}
-                          </div>
-                          <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>
-                            {t.eventCount} messages
-                          </div>
-                        </button>
-                      ))}
                     </div>
+
+                    {searchQuery.trim() ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <SectionLabel>Search Matches ({searchResults.length})</SectionLabel>
+                        {searchResults.map((r) => (
+                          <div key={r.id} className="neev-card-quiet" style={{ padding: "10px 12px" }}>
+                            <div className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                              {r.role} · {r.runnerId ?? "neev"} · {new Date(r.createdAt).toLocaleString()}
+                            </div>
+                            <div style={{ fontSize: 12.5, marginTop: 4, lineHeight: 1.45 }}>
+                              {r.content.slice(0, 260)}
+                            </div>
+                          </div>
+                        ))}
+                        {searchResults.length === 0 && (
+                          <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: 12 }}>
+                            No matches for &ldquo;{searchQuery}&rdquo;.
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        <SectionLabel>Conversations &amp; Topic Chapters</SectionLabel>
+                        <div className="agent-os-grid-2">
+                          <button
+                            type="button"
+                            className={`agent-os-topic-card ${props.selectedTopicId === null ? "is-active" : ""}`}
+                            onClick={() => {
+                              props.onSelectTopic(null);
+                              props.onClose();
+                            }}
+                          >
+                            <div style={{ fontWeight: 700, fontSize: 13 }}>∞ Full Infinite Timeline</div>
+                            <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>
+                              Continuous stream across all sessions
+                            </div>
+                          </button>
+
+                          {props.topics.map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              className={`agent-os-topic-card ${props.selectedTopicId === t.id ? "is-active" : ""}`}
+                              onClick={() => {
+                                props.onSelectTopic(t.id);
+                                props.onClose();
+                              }}
+                            >
+                              <div style={{ fontWeight: 700, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {t.title}
+                              </div>
+                              <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>
+                                {t.eventCount} messages
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             )}
 
-            {/* 3. NEEV DRIVE & MOUNTED FOLDERS */}
-            {tab === "drive" && (
-              <FileDrawer
-                open
-                embedded
-                sidebarCollapsed={false}
-                roots={props.driveRoots}
-                mounts={props.mounts}
-                refreshSeq={props.filesRefreshSeq}
-                onClose={props.onClose}
-                onOpenFileInBrowser={(rootId, relPath) => {
-                  props.onClose();
-                  props.onOpenFileInBrowser(rootId, relPath);
-                }}
-                onAttachFileToChat={(entry) => {
-                  props.onAttachFileToChat(entry);
-                  props.onClose();
-                }}
-                onRefreshBootstrap={props.onRefresh}
-              />
-            )}
-
-            {/* 4. ENCRYPTED PASSWORD VAULT */}
-            {tab === "vault" && (
-              <VaultDrawer
-                open
-                embedded
-                sidebarCollapsed={false}
-                vaultStatus={props.vaultStatus}
-                refreshSeq={props.vaultRefreshSeq}
-                onClose={props.onClose}
-                onRefreshBootstrap={props.onRefresh}
-              />
-            )}
-
-            {/* 5. MCP CONNECTORS & BRAIN RUNNERS */}
-            {tab === "mcp" && (
+            {/* ═══ PILLAR 3: AUTOMATIONS (SCHEDULES, HEARTBEATS & TRIGGERS) ═══ */}
+            {tab === "automations" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div
+                  className="neev-card-quiet"
+                  style={{
+                    padding: "11px 14px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                      Schedules, Heartbeats &amp; Triggers
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                      Your agent runs quietly in the background and only drops a card in Needs Me when your call is needed.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={`neev-btn ${props.config.autonomousPaused ? "neev-btn-accent" : ""}`}
+                    onClick={async () => {
+                      await api.setKillSwitch(!props.config.autonomousPaused);
+                      setNotice(
+                        props.config.autonomousPaused
+                          ? "Resumed all background automations."
+                          : "Paused all background automations (chat remains active).",
+                      );
+                      props.onRefresh();
+                    }}
+                  >
+                    {props.config.autonomousPaused ? "▶ Resume All" : "⏸ Pause All"}
+                  </button>
+                </div>
+
+                <AutonomyPanel
+                  autonomy={props.autonomy}
+                  autonomousPaused={props.config.autonomousPaused}
+                  onDraftToChat={(prompt) => {
+                    props.onDraftToChat(prompt);
+                    props.onClose();
+                  }}
+                  onRefresh={props.onRefresh}
+                />
+              </div>
+            )}
+
+            {/* ═══ PILLAR 4: CONNECTORS & ACCESS (CLOUD APPS + FOLDERS + SAVED LOGINS) ═══ */}
+            {tab === "connectors" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 13 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: 14.5 }}>Connectors &amp; Access</div>
+                    <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                      One place for every cloud app, local folder, and saved login {props.identity.name} can access.
+                    </div>
+                  </div>
                   <div className="segmented">
                     <button
                       type="button"
-                      className={brainSubTab === "connectors" ? "active" : ""}
-                      onClick={() => setBrainSubTab("connectors")}
+                      className={connectorsSubTab === "apps" ? "active" : ""}
+                      onClick={() => setConnectorsSubTab("apps")}
                     >
-                      MCP Connectors ({connectedMcpCount})
+                      Cloud Apps ({connectedMcpCount})
                     </button>
                     <button
                       type="button"
-                      className={brainSubTab === "runners" ? "active" : ""}
-                      onClick={() => setBrainSubTab("runners")}
+                      className={connectorsSubTab === "folders" ? "active" : ""}
+                      onClick={() => setConnectorsSubTab("folders")}
                     >
-                      Brain Runners &amp; Keys
+                      Local Folders ({props.mounts.length + 1})
+                    </button>
+                    <button
+                      type="button"
+                      className={connectorsSubTab === "vault" ? "active" : ""}
+                      onClick={() => setConnectorsSubTab("vault")}
+                    >
+                      Saved Logins ({vaultUnlocked ? "Unlocked" : "Locked"})
                     </button>
                   </div>
-                  <span className="neev-badge tabular" style={{ color: "var(--pigment-emerald)" }}>
-                    CLI-First · neev-browser / view / studio
-                  </span>
                 </div>
 
-                {brainSubTab === "connectors" ? (
+                {connectorsSubTab === "apps" && (
                   <McpHubApp
                     mcp={props.mcp}
                     liveEvents={props.liveEvents}
@@ -625,160 +864,77 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     }}
                     onRefresh={props.onRefresh}
                   />
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <SectionLabel>Installed BYOS CLIs &amp; API Adapters</SectionLabel>
-                      <button type="button" className="neev-btn" disabled={doctorBusy} onClick={() => void triggerDoctor()}>
-                        {doctorBusy ? "Probing…" : "Run Doctor"}
-                      </button>
-                    </div>
+                )}
 
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      {props.runners.map((r) => {
-                        const active = props.config.activeRunner === r.id;
-                        const tone = !r.installed ? "muted" : r.authenticated ? "emerald" : "turmeric";
-                        return (
-                          <div
-                            key={r.id}
-                            className="neev-card-quiet"
-                            style={{
-                              padding: "10px 12px",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                              borderColor: active ? "var(--agent-accent)" : undefined,
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 12.5 }}>
-                                <StatusDot tone={tone} />
-                                <span>{r.label}</span>
-                                <span className="neev-badge tabular">{r.billingKind.toUpperCase()}</span>
-                              </div>
-                              <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>
-                                {r.installed ? `${r.version ?? "ok"} · ${r.binaryPath ?? ""} · ${r.latencyMs ?? 0}ms` : r.error}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className={`neev-btn ${active ? "neev-btn-accent" : ""}`}
-                              onClick={() => void selectRunner(r.id)}
-                            >
-                              {active ? "Active" : "Use"}
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
+                {connectorsSubTab === "folders" && (
+                  <FileDrawer
+                    open
+                    embedded
+                    sidebarCollapsed={false}
+                    roots={props.driveRoots}
+                    mounts={props.mounts}
+                    refreshSeq={props.filesRefreshSeq}
+                    onClose={props.onClose}
+                    onOpenFileInBrowser={(rootId, relPath) => {
+                      props.onClose();
+                      props.onOpenFileInBrowser(rootId, relPath);
+                    }}
+                    onAttachFileToChat={(entry) => {
+                      props.onAttachFileToChat(entry);
+                      props.onClose();
+                    }}
+                    onRefreshBootstrap={props.onRefresh}
+                  />
+                )}
 
-                    {(() => {
-                      const activeRunnerInfo = props.runners.find((r) => r.id === props.config.activeRunner);
-                      if (!activeRunnerInfo || activeRunnerInfo.models.length === 0) return null;
-                      return (
-                        <div>
-                          <SectionLabel>Models for {activeRunnerInfo.label}</SectionLabel>
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            {activeRunnerInfo.models.slice(0, 12).map((m) => {
-                              const selected = props.config.activeModel === m.id;
-                              return (
-                                <button
-                                  key={m.id}
-                                  type="button"
-                                  className={`neev-btn ${selected ? "neev-btn-accent" : "neev-btn-ghost"}`}
-                                  style={{ padding: "4px 10px", fontSize: 11.5 }}
-                                  onClick={async () => {
-                                    await api.updateConfig({ activeRunner: activeRunnerInfo.id, activeModel: m.id });
-                                    props.onRefresh();
-                                  }}
-                                >
-                                  {m.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                    <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 12 }}>
-                      <SectionLabel>Write-Only API Key Vault (mode 0600)</SectionLabel>
-                      <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
-                        <select className="neev-select" style={{ width: 195 }} value={keyName} onChange={(e) => setKeyName(e.target.value)}>
-                          <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
-                          <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
-                          <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
-                        </select>
-                        <input
-                          className="neev-input"
-                          style={{ flex: 1, minWidth: 160 }}
-                          type="password"
-                          placeholder="Paste API key (write-only)…"
-                          value={keyInput}
-                          onChange={(e) => setKeyInput(e.target.value)}
-                        />
-                        <button type="button" className="neev-btn neev-btn-accent" onClick={() => void saveKey()}>
-                          Save Key
-                        </button>
-                      </div>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {props.credentials.map((c) => (
-                          <span key={c.key} className="neev-badge tabular">
-                            <StatusDot tone={c.configured ? "emerald" : "muted"} />
-                            {c.key}: {c.configured ? `${c.hint} (${c.source})` : "unset"}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
+                {connectorsSubTab === "vault" && (
+                  <VaultDrawer
+                    open
+                    embedded
+                    sidebarCollapsed={false}
+                    vaultStatus={props.vaultStatus}
+                    refreshSeq={props.vaultRefreshSeq}
+                    onClose={props.onClose}
+                    onRefreshBootstrap={props.onRefresh}
+                  />
                 )}
               </div>
             )}
 
-            {/* 6. 24/7 AUTONOMY SCHEDULES & TRIGGERS */}
-            {tab === "autonomy" && (
-              <AutonomyPanel
-                autonomy={props.autonomy}
-                autonomousPaused={props.config.autonomousPaused}
-                onDraftToChat={(prompt) => {
-                  props.onDraftToChat(prompt);
-                  props.onClose();
-                }}
-                onRefresh={props.onRefresh}
-              />
-            )}
-
-            {/* 7. 3D AVATAR STUDIO, IDENTITY, MEMORY & SAFETY */}
-            {tab === "avatar" && (
+            {/* ═══ PILLAR 5: AGENT (3D AVATAR, IDENTITY, MEMORY & BRAIN) ═══ */}
+            {tab === "agent" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                <div className="segmented" style={{ alignSelf: "flex-start" }}>
-                  <button
-                    type="button"
-                    className={avatarSubTab === "studio" ? "active" : ""}
-                    onClick={() => setAvatarSubTab("studio")}
-                  >
-                    3D Avatar Studio &amp; Identity
-                  </button>
-                  <button
-                    type="button"
-                    className={avatarSubTab === "memory" ? "active" : ""}
-                    onClick={() => setAvatarSubTab("memory")}
-                  >
-                    Memory ({props.memories.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={avatarSubTab === "safety" ? "active" : ""}
-                    onClick={() => setAvatarSubTab("safety")}
-                  >
-                    Safety &amp; Spend
-                  </button>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={agentSubTab === "studio" ? "active" : ""}
+                      onClick={() => setAgentSubTab("studio")}
+                    >
+                      3D Avatar &amp; Identity
+                    </button>
+                    <button
+                      type="button"
+                      className={agentSubTab === "memory" ? "active" : ""}
+                      onClick={() => setAgentSubTab("memory")}
+                    >
+                      Memory &amp; Rules ({props.memories.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={agentSubTab === "brain" ? "active" : ""}
+                      onClick={() => setAgentSubTab("brain")}
+                    >
+                      Brain &amp; Safety
+                    </button>
+                  </div>
+                  <span className="neev-badge tabular">
+                    {props.spend.cliTurns} CLI turns ($0.00) · API ${props.spend.apiSpendUsd.toFixed(3)}
+                  </span>
                 </div>
 
-                {avatarSubTab === "studio" && (
+                {agentSubTab === "studio" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                    {/* Interactive 3D Companion Stage + 5-Avatar Selector */}
                     <div className="avatar-studio-grid">
                       <div className="neev-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
                         <div style={{ position: "relative" }}>
@@ -835,7 +991,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       </div>
 
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                        <SectionLabel>Choose 3D Companion Avatar (5 Real-Time VRM Models)</SectionLabel>
+                        <SectionLabel>Choose 3D Companion Avatar</SectionLabel>
                         <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                           {AGENT_AVATARS.map((av) => {
                             const selected = av.id === props.avatarId;
@@ -870,7 +1026,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       </div>
                     </div>
 
-                    {/* Agent Name, Pigment & Persona */}
+                    {/* Name, Role, Soft Pigment & Personality */}
                     <div className="neev-card-quiet" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
                         <div>
@@ -892,7 +1048,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       </div>
 
                       <div>
-                        <SectionLabel>Personal Pigment (Soft Accent Tint)</SectionLabel>
+                        <SectionLabel>Accent Color</SectionLabel>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           {PIGMENT_OPTIONS.map((p) => (
                             <button
@@ -910,7 +1066,22 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       </div>
 
                       <div>
-                        <SectionLabel>Persona (~/neev/IDENTITY.md)</SectionLabel>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
+                          <SectionLabel>Personality &amp; Instructions</SectionLabel>
+                          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                            {PERSONA_PRESETS.map((p) => (
+                              <button
+                                key={p.label}
+                                type="button"
+                                className="micro-action-btn"
+                                style={{ border: "1px solid var(--border-subtle)", padding: "2px 8px", borderRadius: 999 }}
+                                onClick={() => setDraft({ ...draft, personaMarkdown: p.text })}
+                              >
+                                {p.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                         <textarea
                           className="neev-textarea"
                           rows={3}
@@ -928,13 +1099,13 @@ export function AgentOsModal(props: AgentOsModalProps) {
                   </div>
                 )}
 
-                {avatarSubTab === "memory" && (
+                {agentSubTab === "memory" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                     <div className="neev-card-quiet" style={{ padding: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                       <div>
-                        <SectionLabel>Nightly Sleep Consolidation</SectionLabel>
+                        <SectionLabel>Memory Consolidation</SectionLabel>
                         <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                          Consolidates founder messages &amp; boundaries into ~/neev/MEMORY.md with source quotes.
+                          Distills your preferences and rules into ~/neev/MEMORY.md cleanly.
                         </div>
                       </div>
                       <button
@@ -946,14 +1117,14 @@ export function AgentOsModal(props: AgentOsModalProps) {
                           props.onRefresh();
                         }}
                       >
-                        Run Sleep Now
+                        Consolidate Now
                       </button>
                     </div>
 
                     <div style={{ display: "flex", gap: 6 }}>
                       <input
                         className="neev-input"
-                        placeholder="Add durable memory fact…"
+                        placeholder="Add something your agent should always remember…"
                         value={memText}
                         onChange={(e) => setMemText(e.target.value)}
                       />
@@ -963,7 +1134,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                         value={memPerm}
                         onChange={(e) => setMemPerm(e.target.value as MemoryPermanence)}
                       >
-                        <option value="immutable">Immutable ∞</option>
+                        <option value="immutable">Always ∞</option>
                         <option value="long">Long</option>
                         <option value="medium">Medium</option>
                         <option value="short">Short</option>
@@ -975,7 +1146,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                           if (!memText.trim()) return;
                           await api.addMemory(memText.trim(), memPerm);
                           setMemText("");
-                          setNotice("Saved durable memory.");
+                          setNotice("Saved memory.");
                           props.onRefresh();
                         }}
                       >
@@ -983,7 +1154,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       </button>
                     </div>
 
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220, overflowY: "auto" }}>
                       {props.memories.map((m) => (
                         <div
                           key={m.id}
@@ -1011,7 +1182,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     </div>
 
                     <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-                      <SectionLabel>Procedural Know-How &amp; Atomic Purge</SectionLabel>
+                      <SectionLabel>Rules &amp; Forget Topic</SectionLabel>
                       <div style={{ display: "flex", gap: 6 }}>
                         <select className="neev-select" style={{ width: 120 }} value={khTarget} onChange={(e) => setKhTarget(e.target.value)}>
                           <option value="rules">rules.md</option>
@@ -1021,7 +1192,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                         </select>
                         <input
                           className="neev-input"
-                          placeholder="Add operational lesson…"
+                          placeholder="Add an Always / Never rule…"
                           value={khText}
                           onChange={(e) => setKhText(e.target.value)}
                         />
@@ -1057,62 +1228,127 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             props.onRefresh();
                           }}
                         >
-                          Purge
+                          Forget
                         </button>
                       </div>
                     </div>
                   </div>
                 )}
 
-                {avatarSubTab === "safety" && (
+                {agentSubTab === "brain" && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <SectionLabel>AI Brain Runners &amp; Models</SectionLabel>
+                      <button type="button" className="neev-btn" disabled={doctorBusy} onClick={() => void triggerDoctor()}>
+                        {doctorBusy ? "Checking…" : "Run Doctor"}
+                      </button>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      {props.runners.map((r) => {
+                        const active = props.config.activeRunner === r.id;
+                        const tone = !r.installed ? "muted" : r.authenticated ? "emerald" : "turmeric";
+                        return (
+                          <div
+                            key={r.id}
+                            className="neev-card-quiet"
+                            style={{
+                              padding: "10px 12px",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              borderColor: active ? "var(--agent-accent)" : undefined,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 12.5 }}>
+                                <StatusDot tone={tone} />
+                                <span>{r.label}</span>
+                                <span className="neev-badge tabular">{r.billingKind.toUpperCase()}</span>
+                              </div>
+                              <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>
+                                {r.installed ? `${r.version ?? "ok"} · ${r.latencyMs ?? 0}ms` : r.error}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className={`neev-btn ${active ? "neev-btn-accent" : ""}`}
+                              onClick={() => void selectRunner(r.id)}
+                            >
+                              {active ? "Active" : "Use"}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {(() => {
+                      const activeRunnerInfo = props.runners.find((r) => r.id === props.config.activeRunner);
+                      if (!activeRunnerInfo || activeRunnerInfo.models.length === 0) return null;
+                      return (
+                        <div>
+                          <SectionLabel>Models for {activeRunnerInfo.label}</SectionLabel>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {activeRunnerInfo.models.slice(0, 12).map((m) => {
+                              const selected = props.config.activeModel === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  className={`neev-btn ${selected ? "neev-btn-accent" : "neev-btn-ghost"}`}
+                                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                                  onClick={async () => {
+                                    await api.updateConfig({ activeRunner: activeRunnerInfo.id, activeModel: m.id });
+                                    props.onRefresh();
+                                  }}
+                                >
+                                  {m.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     <div className="neev-card-quiet" style={{ padding: 14 }}>
-                      <SectionLabel>Today&apos;s Hybrid Economics ({props.spend.date})</SectionLabel>
+                      <SectionLabel>Today&apos;s Usage ({props.spend.date})</SectionLabel>
                       <div className="tabular" style={{ fontSize: 13, fontWeight: 700, marginTop: 4 }}>
                         {props.spend.cliTurns} CLI turns ($0.00) · {props.spend.apiTurns} API turns ($
                         {props.spend.apiSpendUsd.toFixed(4)} / ${props.spend.dailyCapUsd.toFixed(2)} cap)
                       </div>
                       <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 4 }}>
-                        Tokens today: {props.spend.totalInputTokens.toLocaleString()} in ·{" "}
-                        {props.spend.totalOutputTokens.toLocaleString()} out
+                        Node: {props.node.label} · {props.safeMode ? "Safe Mode On" : "Standard Mode"}
                       </div>
                     </div>
 
-                    <div
-                      className="neev-card-quiet"
-                      style={{
-                        padding: 14,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        borderColor: props.config.autonomousPaused ? "var(--pigment-vermilion)" : undefined,
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 700, fontSize: 13.5 }}>Global Autonomous Kill Switch</div>
-                        <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-                          Pauses all 24/7 autonomous triggers while keeping live chat active.
-                          {props.safeMode ? " (Safe Mode enabled)" : ""}
-                        </div>
+                    <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 12 }}>
+                      <SectionLabel>Write-Only API Key Vault (mode 0600)</SectionLabel>
+                      <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
+                        <select className="neev-select" style={{ width: 195 }} value={keyName} onChange={(e) => setKeyName(e.target.value)}>
+                          <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
+                          <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
+                          <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
+                        </select>
+                        <input
+                          className="neev-input"
+                          style={{ flex: 1, minWidth: 160 }}
+                          type="password"
+                          placeholder="Paste API key (write-only)…"
+                          value={keyInput}
+                          onChange={(e) => setKeyInput(e.target.value)}
+                        />
+                        <button type="button" className="neev-btn neev-btn-accent" onClick={() => void saveKey()}>
+                          Save Key
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className={`neev-btn ${props.config.autonomousPaused ? "neev-btn-danger" : ""}`}
-                        onClick={async () => {
-                          await api.setKillSwitch(!props.config.autonomousPaused);
-                          props.onRefresh();
-                        }}
-                      >
-                        {props.config.autonomousPaused ? "PAUSED · Resume" : "Pause Autonomy"}
-                      </button>
-                    </div>
-
-                    <div className="neev-card-quiet" style={{ padding: 14 }}>
-                      <SectionLabel>Local Node Seam ({props.node.transport})</SectionLabel>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
-                        {props.node.capabilities.map((cap) => (
-                          <span key={cap} className="neev-badge tabular">{cap}</span>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {props.credentials.map((c) => (
+                          <span key={c.key} className="neev-badge tabular">
+                            <StatusDot tone={c.configured ? "emerald" : "muted"} />
+                            {c.key}: {c.configured ? `${c.hint} (${c.source})` : "unset"}
+                          </span>
                         ))}
                       </div>
                     </div>
@@ -1120,7 +1356,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 )}
               </div>
             )}
-            </div>
           </div>
         </div>
       </div>
