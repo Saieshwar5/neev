@@ -182,18 +182,21 @@ export function ArticleReaderModal(props: Props) {
           </div>
         </div>
 
-        <iframe
-          ref={iframeRef}
-          key={activeArticle.id}
-          src={src}
-          title={activeArticle.title}
-          sandbox="allow-scripts allow-modals allow-same-origin"
-          className="article-reader-frame"
-          onLoad={() => {
-            iframeRef.current?.contentWindow?.postMessage({ type: "neev-article-font", size: fontSize }, "*");
-            iframeRef.current?.contentWindow?.postMessage({ type: "neev-article-theme", theme: props.theme }, "*");
-          }}
-        />
+        <div className="article-reader-frame-wrap">
+          <iframe
+            ref={iframeRef}
+            key={activeArticle.id}
+            src={src}
+            title={activeArticle.title}
+            scrolling="yes"
+            sandbox="allow-scripts allow-modals allow-same-origin"
+            className="article-reader-frame"
+            onLoad={() => {
+              iframeRef.current?.contentWindow?.postMessage({ type: "neev-article-font", size: fontSize }, "*");
+              iframeRef.current?.contentWindow?.postMessage({ type: "neev-article-theme", theme: props.theme }, "*");
+            }}
+          />
+        </div>
       </div>
     </div>
   );

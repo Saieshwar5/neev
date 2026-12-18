@@ -4371,10 +4371,22 @@ html[data-theme="basalt"] {
 .article-chat-thumb {
   width: 124px;
   flex-shrink: 0;
-  padding: 12px;
+  padding: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
+  /* Provide article editorial CSS var aliases so agent-authored coverSvg renders in exact theme colors (not black!) */
+  --paper: var(--bg-surface);
+  --well: var(--glass-well);
+  --card: var(--bg-surface);
+  --rim: var(--glass-border-outer);
+  --ink: var(--ink-primary);
+  --ink2: var(--ink-secondary);
+  --muted: var(--ink-muted);
+  --accent: var(--agent-accent);
+  --accent-soft: var(--agent-accent-soft);
+  --sage: var(--pigment-emerald);
+  --sage-soft: var(--emerald-soft);
   background: linear-gradient(
     135deg,
     color-mix(in srgb, var(--agent-accent) 14%, transparent),
@@ -4493,7 +4505,8 @@ html[data-theme="basalt"] {
 
 .article-reader-layer.is-open .article-reader-sheet {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
+  transform: none;
+  will-change: auto;
   transition:
     transform 420ms cubic-bezier(0.22, 0.72, 0.22, 1),
     opacity 320ms cubic-bezier(0.22, 0.72, 0.22, 1);
@@ -4526,10 +4539,19 @@ html[data-theme="basalt"] {
   flex-wrap: wrap;
 }
 
-.article-reader-frame {
+.article-reader-frame-wrap {
+  position: relative;
   flex: 1;
-  width: 100%;
   min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.article-reader-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   border: none;
   background: transparent;
   display: block;

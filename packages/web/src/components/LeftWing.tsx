@@ -153,23 +153,7 @@ function UserMessageCard(props: {
   onExpandFolio: () => void;
 }) {
   const { ev, grouped, tick } = props;
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const [needsClamp, setNeedsClamp] = useState(false);
   const [copied, setCopied] = useState(false);
-
-  const summary = useMemo(() => summarizeUserMessage(ev.content), [ev.content]);
-
-  useLayoutEffect(() => {
-    const el = contentRef.current;
-    if (!el) return;
-    const measure = () => {
-      setNeedsClamp(el.scrollHeight > USER_CLAMP_HEIGHT_PX + 24);
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [ev.content]);
 
   async function handleCopy() {
     try {
@@ -189,29 +173,19 @@ function UserMessageCard(props: {
         </div>
       )}
 
-      <div className={`folio-clamp-wrap ${needsClamp ? "is-user-clamped" : ""}`} ref={contentRef}>
-        <div className="msg-body">
-          {ev.content}
-          <span className="msg-inline-meta tabular">
-            {ev.offRecord ? "◌ " : ""}
-            {formatClock(ev.createdAt)}
-            <span
-              className={`msg-ticks is-${tick}`}
-              title={tick === "sent" ? "Sent" : tick === "delivered" ? "Delivered" : "Read & handled"}
-            >
-              {tick === "sent" ? "✓" : "✓✓"}
-            </span>
+      <div className="msg-body">
+        {ev.content}
+        <span className="msg-inline-meta tabular">
+          {ev.offRecord ? "◌ " : ""}
+          {formatClock(ev.createdAt)}
+          <span
+            className={`msg-ticks is-${tick}`}
+            title={tick === "sent" ? "Sent" : tick === "delivered" ? "Delivered" : "Read & handled"}
+          >
+            {tick === "sent" ? "✓" : "✓✓"}
           </span>
-        </div>
-        {needsClamp && <div className="folio-fade-veil is-user-veil" />}
+        </span>
       </div>
-
-      {needsClamp && (
-        <button type="button" className="folio-expand-bar is-user-bar" onClick={props.onExpandFolio}>
-          <span>⤢ Expand to read</span>
-          <span className="folio-summary">{summary}</span>
-        </button>
-      )}
 
       <button
         type="button"
@@ -241,26 +215,9 @@ interface AssistantCardProps {
 
 function AssistantMessageCard(props: AssistantCardProps) {
   const { ev, grouped, progressNote, menuOpen } = props;
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const [needsClamp, setNeedsClamp] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  const summary = useMemo(() => summarizeStructure(ev.content), [ev.content]);
   const segments = useMemo(() => parseMessageWithWidgets(ev.content), [ev.content]);
-  const hasWidgets = useMemo(() => segments.some((s) => s.type === "widget"), [segments]);
-
-  useLayoutEffect(() => {
-    const el = contentRef.current;
-    if (!el) return;
-    const measure = () => {
-      // Never clamp messages containing interactive inline agent widgets so controls remain directly clickable
-      setNeedsClamp(!hasWidgets && el.scrollHeight > CLAMP_HEIGHT_PX + 28);
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [ev.content, hasWidgets]);
 
   async function handleCopy() {
     try {
@@ -285,7 +242,7 @@ function AssistantMessageCard(props: AssistantCardProps) {
     <div
       className={`msg-bubble role-assistant msg-human ${grouped ? "is-grouped" : ""} ${progressNote ? "is-progress-note" : ""} ${ev.offRecord ? "off-record" : ""}`}
     >
-      <div className={`folio-clamp-wrap ${needsClamp ? "is-clamped" : ""}`} ref={contentRef}>
+      <div>
         {segments.map((seg, idx) =>
           seg.type === "widget" && seg.widget ? (
             <InlineAgentWidgetView
@@ -298,15 +255,7 @@ function AssistantMessageCard(props: AssistantCardProps) {
             <MarkdownView key={`m-${idx}`} content={seg.markdown ?? ""} />
           ),
         )}
-        {needsClamp && <div className="folio-fade-veil" />}
       </div>
-
-      {needsClamp && (
-        <button type="button" className="folio-expand-bar" onClick={props.onExpandFolio}>
-          <span>⤢ Expand to read</span>
-          <span className="folio-summary">{summary}</span>
-        </button>
-      )}
 
       <div className="msg-agent-time tabular">
         {ev.offRecord ? "◌ " : ""}
@@ -958,8 +907,12 @@ export function LeftWing(props: Props) {
                   );
                 }
 
-              // Inline Tool Receipt + real 1-click Undo button
+              // Inline Tool Receipt + real 1-click Undo button (skip redundant write_article receipts since the Article card is right above!)
               if (ev.role === "tool") {
+                const tName = typeof ev.meta?.toolName === "string" ? ev.meta.toolName : "";
+                if (tName === "write_article" || tName === "update_article" || /^Published article "/.test(ev.content)) {
+                  return null;
+                }
                 const undoId = typeof ev.meta?.undoId === "string" ? ev.meta.undoId : null;
                 const alreadyUndone = Boolean(undoId && undoneIds.has(undoId));
                 return (

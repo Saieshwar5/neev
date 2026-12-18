@@ -140,9 +140,16 @@ export function renderArticleDocument(
     --vermilion: #D96B59;
     --vermilion-soft: rgba(217, 107, 89, 0.18);
   }
+  html {
+    height: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
   html, body {
     margin: 0;
     padding: 0;
+    min-height: 100%;
     background: var(--paper);
     color: var(--ink2);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
@@ -269,13 +276,15 @@ export function renderArticleDocument(
     (function() {
       function postProgress() {
         var d = document.documentElement;
+        var top = window.scrollY || d.scrollTop || document.body.scrollTop || 0;
         var max = Math.max(1, d.scrollHeight - d.clientHeight);
-        var pct = Math.min(100, Math.max(0, (window.scrollY / max) * 100));
+        var pct = Math.min(100, Math.max(0, (top / max) * 100));
         if (window.parent && window.parent !== window) {
           window.parent.postMessage({ type: 'neev-article-progress', pct: pct }, '*');
         }
       }
       window.addEventListener('scroll', postProgress, { passive: true });
+      document.addEventListener('scroll', postProgress, { passive: true });
       window.addEventListener('message', function(e) {
         if (!e.data || typeof e.data !== 'object') return;
         if (e.data.type === 'neev-article-theme') {
