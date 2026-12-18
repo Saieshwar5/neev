@@ -2,6 +2,8 @@ import type {
   ActionKind,
   ActiveTurnState,
   AgentIdentity,
+  AgentTask,
+  AgentTaskMessage,
   ApprovalCard,
   AsyncJob,
   AutonomySnapshot,
@@ -35,7 +37,10 @@ import type {
   RightWingContext,
   RunnerHealth,
   RunnerId,
+  ScheduleRule,
   ServerNotice,
+  TaskRouteDecision,
+  SessionTransport,
   ShellExecResult,
   SleepRunSummary,
   TaskItem,
@@ -182,6 +187,9 @@ export interface BootstrapPayload {
   activeTurn: ActiveTurnState | null;
   outboundAudit: { id: string; channel: string; target: string; summary: string; origin: string; createdAt: number }[];
   tasks: TaskItem[];
+  /** Async Agent Engine tasks (newest first). */
+  agentTasks?: AgentTask[];
+  engine?: EngineStatus;
   approvals: ApprovalCard[];
   deliverables: DeliverableItem[];
   jobs: AsyncJob[];
@@ -206,6 +214,23 @@ export interface BootstrapPayload {
   tvashter?: TvashterStatus;
   lockedUiElements?: LockedUiElement[];
 }
+
+export interface EngineStatus {
+  maxParallel: number;
+  running: number;
+  queued: number;
+  frontDeskBusy: boolean;
+  frontDeskQueue: number;
+  sessions: { providerId: RunnerId; origin: string; transport: SessionTransport; alive: boolean; pid?: number; idleWarm: number; restarts: number }[];
+  transports: Partial<Record<RunnerId, SessionTransport>>;
+  providerFallbackOrder: RunnerId[];
+  latency: {
+    frontDeskFirstTokenMs: { transport: string; ms: number; at: number }[];
+    taskFirstTokenMs: { taskId: string; transport: string; ms: number }[];
+  };
+}
+
+export type { AgentTask, AgentTaskMessage, TaskRouteDecision };
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -236,7 +261,29 @@ export const api = {
   },
   search: (q: string) => req<{ results: TimelineEvent[] }>(`/api/search?q=${encodeURIComponent(q)}`),
   sendChat: (payload: { text: string; runnerId: RunnerId; model: string; offRecord: boolean; origin?: "interactive" | "autonomous"; feedbackChips?: UiFeedbackChip[] }) =>
-    req<{ ok: boolean; turnId: string }>("/api/chat", { method: "POST", body: JSON.stringify(payload) }),
+    req<{ ok: boolean; turnId: string | null; userEvent?: TimelineEvent; queued?: boolean; position?: number }>("/api/chat", { method: "POST", body: JSON.stringify(payload) }),
+
+  // Async Agent Engine — tasks, routing undo, provider override, schedules in plain English
+  listAgentTasks: (limit = 60) => req<{ tasks: AgentTask[]; engine: EngineStatus }>(`/api/agent-tasks?limit=${limit}`),
+  getAgentTask: (id: string) => req<{ task: AgentTask; messages: AgentTaskMessage[] }>(`/api/agent-tasks/${encodeURIComponent(id)}`),
+  createAgentTask: (payload: { prompt: string; title?: string; providerId?: RunnerId; model?: string; eventId?: string }) =>
+    req<{ ok: boolean; task: AgentTask }>("/api/agent-tasks", { method: "POST", body: JSON.stringify(payload) }),
+  cancelAgentTask: (id: string) => req<{ ok: boolean; task: AgentTask }>(`/api/agent-tasks/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
+  /** 1-click "Make it a new task" undo for a routed message. `id` = task it was routed to, `eventId` = the user message. */
+  rerouteAgentTask: (id: string, eventId: string) =>
+    req<{ ok: boolean; task: AgentTask; previousTaskId: string; removedFromPrevious: boolean }>(`/api/agent-tasks/${encodeURIComponent(id)}/reroute`, {
+      method: "POST",
+      body: JSON.stringify({ eventId }),
+    }),
+  noteAgentTask: (id: string, text: string) =>
+    req<{ ok: boolean; task: AgentTask; event: TimelineEvent }>(`/api/agent-tasks/${encodeURIComponent(id)}/note`, { method: "POST", body: JSON.stringify({ text }) }),
+  updateAgentTask: (id: string, patch: { providerId?: RunnerId; model?: string; title?: string }) =>
+    req<{ ok: boolean; task: AgentTask }>(`/api/agent-tasks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  engineStatus: () => req<EngineStatus>("/api/engine"),
+  parseSchedule: (when: string) =>
+    req<{ ok: boolean; cronExpr: string; description: string; nextRunAt: number | null }>("/api/autonomy/schedules/parse", { method: "POST", body: JSON.stringify({ when }) }),
+  createScheduleNl: (payload: { name: string; prompt: string; when?: string; cronExpr?: string; enabled?: boolean }) =>
+    req<{ ok: boolean; schedule: ScheduleRule }>("/api/autonomy/schedules", { method: "POST", body: JSON.stringify(payload) }),
   steerChat: (text: string) =>
     req<{ ok: boolean; steered: boolean }>("/api/chat/steer", { method: "POST", body: JSON.stringify({ text }) }),
   abortChat: () => req<{ ok: boolean }>("/api/chat/abort", { method: "POST" }),
