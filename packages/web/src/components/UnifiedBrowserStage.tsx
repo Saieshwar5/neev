@@ -546,6 +546,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<{ text: string; tone?: "ok" | "warn" | "err" } | null>(null);
   const [vaultBusy, setVaultBusy] = useState(false);
+  const [signInBusy, setSignInBusy] = useState(false);
 
   // Handoff Banner state
   const [handoffBanner, setHandoffBanner] = useState<{ reason?: string; tabId?: string } | null>(null);
@@ -1219,6 +1220,55 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       props.onRefresh();
     }
     showNotice("✓ Handed control back to Kiran", "ok");
+  };
+
+  // ─── Clean Real Google Chrome Sign-In Handoff (Google / Apple / Passkeys / 2FA) ──────────────
+  const signInActive = Boolean(props.browser.signInSession?.active);
+
+  const isOAuthOrSignInPage = useMemo(() => {
+    const raw = (activeTab?.url || "").toLowerCase();
+    if (!raw || raw.startsWith("http://127.0.0.1:") || raw.startsWith("about:")) return false;
+    return (
+      raw.includes("accounts.google.com") ||
+      raw.includes("appleid.apple.com") ||
+      raw.includes("login.microsoftonline.com") ||
+      raw.includes("/login") ||
+      raw.includes("/signin") ||
+      raw.includes("/oauth")
+    );
+  }, [activeTab?.url]);
+
+  const handleOpenCleanSignIn = async (overrideUrl?: string) => {
+    setSignInBusy(true);
+    setErrorMsg(null);
+    try {
+      const target =
+        overrideUrl ||
+        (activeTab?.url && !activeTab.url.startsWith("http://127.0.0.1:") && activeTab.url !== "about:blank"
+          ? activeTab.url
+          : undefined);
+      await api.browserSignInChrome(target);
+      showNotice("🔑 Opened real Google Chrome — sign in and close Chrome to auto-resume!", "ok");
+      props.onRefresh();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Could not open real Chrome sign-in window");
+    } finally {
+      setSignInBusy(false);
+    }
+  };
+
+  const handleResumeAfterSignIn = async () => {
+    setSignInBusy(true);
+    setErrorMsg(null);
+    try {
+      await api.browserSignInResume();
+      showNotice("✓ Session synced — resumed inside Neev Browser!", "ok");
+      props.onRefresh();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : "Could not resume browser after sign-in");
+    } finally {
+      setSignInBusy(false);
+    }
   };
 
   // ─── Zero-Leak Vault Blind Autofill (🔐 Fill) ─────────────────────────────────────────────────
@@ -2002,6 +2052,30 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           <button
             type="button"
             className="micro-action-btn"
+            disabled={signInBusy}
+            onClick={() => void (signInActive ? handleResumeAfterSignIn() : handleOpenCleanSignIn())}
+            title="Sign in with Google, Apple, Passkeys, or 2FA in a genuine un-automated Chrome window on Neev's shared profile (auto-resumes on close)"
+            style={{
+              height: 27,
+              padding: "0 8px",
+              borderRadius: 3,
+              border: signInActive || isOAuthOrSignInPage ? "1.5px solid var(--agent-accent)" : "1px solid var(--border-subtle)",
+              background: signInActive
+                ? "var(--pigment-emerald)"
+                : isOAuthOrSignInPage
+                  ? "color-mix(in srgb, var(--agent-accent) 14%, var(--bg-elevated))"
+                  : "var(--bg-elevated)",
+              color: signInActive ? "#FAF7F1" : isOAuthOrSignInPage ? "var(--agent-accent)" : "var(--ink-primary)",
+              fontWeight: 800,
+              fontSize: 11,
+            }}
+          >
+            {signInBusy ? "🔑 …" : signInActive ? "✓ Resume" : "🔑 Sign In"}
+          </button>
+
+          <button
+            type="button"
+            className="micro-action-btn"
             disabled={!activeTab || activeTab.private}
             onClick={() => void handleToggleCoDesign()}
             title="Toggle 8-Tool Universal Co-Design Studio (Pick, Pin, Sketch, Region, Move Ghost, Tweak, Lock, Compare)"
@@ -2086,6 +2160,37 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         </div>
       )}
 
+      {/* ─── 🔑 GOOGLE / OAUTH CLEAN CHROME SIGN-IN CALLOUT ─── */}
+      {!signInActive && isOAuthOrSignInPage && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "6px 12px",
+            background: "color-mix(in srgb, var(--pigment-turmeric) 12%, var(--bg-elevated))",
+            borderBottom: "1px solid var(--border-subtle)",
+            borderLeft: "4px solid var(--pigment-turmeric)",
+            flexWrap: "wrap",
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-primary)", flex: 1, minWidth: 200 }}>
+            🔑 Using <b>Sign in with Google</b>, Apple, or Passkeys? Open a genuine Chrome window once on Neev&apos;s shared profile — Neev resumes automatically when you close it.
+          </span>
+          <button
+            type="button"
+            className="neev-btn neev-btn-accent"
+            disabled={signInBusy}
+            style={{ padding: "4px 10px", fontSize: 11 }}
+            onClick={() => void handleOpenCleanSignIn()}
+          >
+            {signInBusy ? "Opening Chrome…" : "🔑 Sign In in Real Chrome"}
+          </button>
+        </div>
+      )}
+
       {/* ─── 🧑‍💻 YOU DRIVING HANDOFF BANNER (2FA / CAPTCHA / CHECKOUT) ─── */}
       {handoffBanner && (
         <div
@@ -2144,8 +2249,60 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           justifyContent: "center",
         }}
       >
-        {/* QUICK LAUNCHER EMPTY STATE (when no tabs are open yet) */}
-        {!hasAnyTabs ? (
+        {/* ACTIVE REAL CHROME SIGN-IN HANDOFF STATE */}
+        {signInActive ? (
+          <div
+            className="neev-card"
+            style={{
+              maxWidth: 500,
+              width: "calc(100% - 32px)",
+              padding: "26px 24px",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              textAlign: "center",
+              gap: 14,
+              background: "var(--bg-elevated)",
+            }}
+          >
+            <SectionLabel>Shared Profile Sign-In · Genuine Google Chrome</SectionLabel>
+            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 800 }}>
+              🔑 Real Google Chrome Is Open on Your Desktop
+            </h2>
+            <p style={{ margin: 0, fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+              Complete your <b>Google OAuth</b>, <b>Passkey</b>, or <b>2FA</b> sign-in in the Chrome window that just opened.
+              The moment you close Chrome, Neev will automatically reconnect with your signed-in session — or click below to resume immediately.
+            </p>
+            {props.browser.signInSession?.url && (
+              <div
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  padding: "4px 10px",
+                  borderRadius: 4,
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                  color: "var(--ink-muted)",
+                  maxWidth: "100%",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {props.browser.signInSession.url}
+              </div>
+            )}
+            <button
+              type="button"
+              className="neev-btn neev-btn-accent"
+              disabled={signInBusy}
+              onClick={() => void handleResumeAfterSignIn()}
+              style={{ padding: "8px 16px", fontSize: 12.5 }}
+            >
+              {signInBusy ? "Resuming Neev Browser…" : "✓ I Signed In — Resume in Neev"}
+            </button>
+          </div>
+        ) : !hasAnyTabs ? (
           <div
             className="neev-card"
             style={{

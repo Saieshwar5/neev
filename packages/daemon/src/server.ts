@@ -2034,6 +2034,30 @@ export class NeevDaemon {
         return;
       }
 
+      if (p === "/api/browser/signin-chrome" && method === "POST") {
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+        const targetUrl = typeof body.url === "string" && body.url.trim() ? body.url.trim() : undefined;
+        const browser = await this.browser.openCleanSignInWindow(targetUrl);
+        this.broker.publish({ type: "browser_changed" });
+        sendJson(res, 200, {
+          ok: true,
+          browser,
+          message: "Opened genuine Google Chrome on Neev's shared profile. Close Chrome when finished to resume automatically.",
+        });
+        return;
+      }
+
+      if (p === "/api/browser/signin-resume" && method === "POST") {
+        const browser = await this.browser.resumeAfterCleanSignIn();
+        this.broker.publish({ type: "browser_changed" });
+        sendJson(res, 200, {
+          ok: true,
+          browser,
+          message: "Resumed Neev Browser with your authenticated session.",
+        });
+        return;
+      }
+
       // ─── Agent-First V2: Neev Drive, Vault, Tvashter & 8-Tool Co-Design APIs ───
       if (p === "/api/files/notify-download" && method === "POST") {
         this.broker.publish({ type: "files_changed", rootId: "workspace" });

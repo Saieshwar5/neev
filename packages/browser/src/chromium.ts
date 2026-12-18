@@ -15,7 +15,7 @@ import { delimiter, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { PipeConnection } from "./pipe.ts";
 
-const NAMES = ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome"];
+const NAMES = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"];
 
 const BEHIND: Record<string, string[]> = {
   chromium: ["usr/lib/chromium/chromium"],
@@ -124,6 +124,78 @@ function cleanStaleProfileLock(profileDir: string): void {
   } catch {
     // ignore
   }
+}
+
+export interface LaunchedCleanChrome {
+  proc: ChildProcess;
+  exe: string;
+  close: () => Promise<void>;
+}
+
+/**
+ * Launch a 100% genuine, visible, un-automated Google Chrome / Chromium window
+ * on Neev's shared persistent profile (`~/neev/browser-profile`).
+ *
+ * Intentionally passes ZERO `--headless`, ZERO `--remote-debugging-pipe`, and ZERO
+ * automation flags so Google OAuth (`accounts.google.com`), Apple ID, Microsoft SSO,
+ * Passkeys, and 2FA work natively under RFC 8252 with full OS keyring support.
+ */
+export function launchCleanSignInChrome(profileDir: string, urls: string[] = []): LaunchedCleanChrome {
+  const exe = findChromium();
+  if (!exe) {
+    throw new Error("No Google Chrome or Chromium binary found on PATH. Install Google Chrome or set NEEV_CHROMIUM.");
+  }
+  mkdirSync(profileDir, { recursive: true });
+  cleanStaleProfileLock(profileDir);
+
+  const targets = urls
+    .map((u) => u.trim())
+    .filter((u) => u.startsWith("http://") || u.startsWith("https://"));
+  if (targets.length === 0) {
+    targets.push("https://accounts.google.com/");
+  }
+
+  const args = [
+    `--user-data-dir=${profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--new-window",
+    ...targets.slice(0, 4),
+  ];
+
+  const proc = spawn(exe, args, {
+    env: cleanBrowserEnv(),
+    stdio: ["ignore", "ignore", "ignore"],
+  });
+
+  const close = async (): Promise<void> => {
+    if (proc.killed || proc.exitCode !== null) return;
+    await new Promise<void>((resolveClose) => {
+      const done = () => {
+        clearTimeout(killTimer);
+        resolveClose();
+      };
+      proc.once("exit", done);
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        done();
+        return;
+      }
+      const killTimer = setTimeout(() => {
+        if (!proc.killed && proc.exitCode === null) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        resolveClose();
+      }, 2500);
+    });
+  };
+
+  return { proc, exe, close };
 }
 
 export interface LaunchedChromium {

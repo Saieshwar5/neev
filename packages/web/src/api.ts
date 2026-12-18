@@ -76,6 +76,12 @@ export interface BrowserStatusPayload {
   activeTabId: string | null;
   viewport: { width: number; height: number };
   tabs: BrowserTabSummary[];
+  signInSession?: {
+    active: boolean;
+    url: string;
+    startedAt: number;
+    binaryPath: string;
+  } | null;
   error?: string;
 }
 
@@ -795,6 +801,16 @@ export const api = {
     req<{ ok: boolean; locks: LockedUiElement[] }>(`/api/codesign/locks/${encodeURIComponent(id)}`, { method: "DELETE" }),
   browserShow: (payload: { url?: string; reason?: string; handoffToUser?: boolean } = {}) =>
     req<{ ok: boolean; url?: string; tabId?: string }>("/api/browser/show", { method: "POST", body: JSON.stringify(payload) }),
+  browserSignInChrome: (url?: string) =>
+    req<{ ok: boolean; browser: BrowserStatusPayload; message: string }>("/api/browser/signin-chrome", {
+      method: "POST",
+      body: JSON.stringify(url ? { url } : {}),
+    }),
+  browserSignInResume: () =>
+    req<{ ok: boolean; browser: BrowserStatusPayload; message: string }>("/api/browser/signin-resume", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

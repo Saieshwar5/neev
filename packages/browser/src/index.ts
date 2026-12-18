@@ -11,7 +11,13 @@
  */
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { findChromium, launchChromium, type LaunchedChromium } from "./chromium.ts";
+import {
+  findChromium,
+  launchCleanSignInChrome,
+  launchChromium,
+  type LaunchedChromium,
+  type LaunchedCleanChrome,
+} from "./chromium.ts";
 import {
   applyLiveStylePreview,
   captureRegionWithElements,
@@ -93,6 +99,13 @@ export interface BrowserPageSnapshot {
   }[];
 }
 
+export interface SignInSessionInfo {
+  active: boolean;
+  url: string;
+  startedAt: number;
+  binaryPath: string;
+}
+
 export interface BrowserStatus {
   running: boolean;
   available: boolean;
@@ -100,7 +113,23 @@ export interface BrowserStatus {
   activeTabId: string | null;
   viewport: { width: number; height: number };
   tabs: BrowserTabSummary[];
+  signInSession?: SignInSessionInfo | null;
   error?: string;
+}
+
+export function isStrictOAuthUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    return (
+      h === "accounts.google.com" ||
+      h === "accounts.youtube.com" ||
+      h === "appleid.apple.com" ||
+      h === "login.microsoftonline.com"
+    );
+  } catch {
+    return false;
+  }
 }
 
 export interface BrowserInspectedElement {
@@ -158,6 +187,8 @@ export interface BrowserDevice {
   setDownloadDir(dir: string): Promise<void>;
   clickByQuery(tabId: string, query: string, caller?: "user" | "agent"): Promise<{ clicked: string; x: number; y: number }>;
   execCommand(req: BrowserCommandRequest): Promise<BrowserCommandResult>;
+  openCleanSignInWindow(url?: string): Promise<BrowserStatus>;
+  resumeAfterCleanSignIn(): Promise<BrowserStatus>;
   closeAll(): Promise<void>;
 }
 
@@ -190,6 +221,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   private lastFrameByTab = new Map<string, BrowserFrame>();
   private downloads: DownloadTracker | null = null;
   private lastError?: string;
+  private signInChrome: LaunchedCleanChrome | null = null;
+  private signInSession: SignInSessionInfo | null = null;
+  private signInRestoreUrls: string[] = [];
+  private resumingSignIn = false;
   private onStateChange?: () => void;
   private onAgentAction?: (ev: BrowserCommandActionEvent) => void;
 
@@ -222,6 +257,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         private: t.private,
         active: t.targetId === this.activeTabId,
       })),
+      signInSession: this.signInSession ? { ...this.signInSession } : null,
       error: this.lastError,
     };
   }
@@ -235,6 +271,11 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   }
 
   async ensureStarted(): Promise<BrowserStatus> {
+    if (this.signInSession?.active) {
+      throw new Error(
+        "Genuine Chrome sign-in window is currently open on Neev's shared profile. Finish signing in and close Chrome (or click Resume in Neev).",
+      );
+    }
     if (this.launched && !this.launched.cdp.closed) {
       if (this.tabs.size === 0) {
         await this.openTab("https://github.com", { driver: "user" });
@@ -979,7 +1020,94 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     }
   }
 
-  async closeAll(): Promise<void> {
+  /**
+   * Cleanly close automated CDP Chromium (releasing the profile lock), open a
+   * genuine un-automated visible Google Chrome window on the exact same
+   * `~/neev/browser-profile`, and automatically resume inside Neev the moment
+   * the user closes that Chrome window.
+   */
+  async openCleanSignInWindow(overrideUrl?: string): Promise<BrowserStatus> {
+    const activeTab = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    const rawPrimary = (overrideUrl?.trim() || activeTab?.url || "https://accounts.google.com/").trim();
+    const primaryUrl = rawPrimary.startsWith("http://") || rawPrimary.startsWith("https://")
+      ? rawPrimary
+      : "https://accounts.google.com/";
+
+    // Preserve up to 3 open external URLs so Neev restores them after sign-in
+    const otherUrls = [...this.tabs.values()]
+      .map((t) => t.url)
+      .filter((u) => u && u !== primaryUrl && (u.startsWith("http://") || u.startsWith("https://")) && !u.startsWith("http://127.0.0.1:"));
+    this.signInRestoreUrls = [primaryUrl, ...otherUrls].slice(0, 3);
+
+    // If a clean Chrome window is already open, just return current status
+    if (this.signInChrome && !this.signInChrome.proc.killed && this.signInChrome.proc.exitCode === null) {
+      return this.status();
+    }
+
+    // Release CDP Chromium lock & flush cookies before opening real Chrome
+    await this.closeAutomatedOnly();
+    await new Promise((r) => setTimeout(r, 250));
+
+    const launched = launchCleanSignInChrome(this.profileDir, [primaryUrl]);
+    this.signInChrome = launched;
+    this.signInSession = {
+      active: true,
+      url: primaryUrl,
+      startedAt: Date.now(),
+      binaryPath: launched.exe,
+    };
+    this.lastError = undefined;
+    this.emitChange();
+
+    // Auto-resume in Neev as soon as the user closes the real Chrome window!
+    launched.proc.once("exit", () => {
+      if (this.signInChrome !== launched) return;
+      this.signInChrome = null;
+      if (!this.resumingSignIn && this.signInSession?.active) {
+        void this.resumeAfterCleanSignIn().catch(() => {
+          this.signInSession = null;
+          this.emitChange();
+        });
+      }
+    });
+
+    return this.status();
+  }
+
+  async resumeAfterCleanSignIn(): Promise<BrowserStatus> {
+    if (this.resumingSignIn) return this.status();
+    this.resumingSignIn = true;
+    try {
+      const cleanProc = this.signInChrome;
+      this.signInChrome = null;
+      if (cleanProc) {
+        await cleanProc.close();
+        // Give Chrome a brief moment to flush SQLite cookie journal & release SingletonLock
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      this.signInSession = null;
+      this.emitChange();
+
+      await this.ensureStarted();
+      const restoreUrl = this.signInRestoreUrls[0];
+      this.signInRestoreUrls = [];
+      if (restoreUrl && this.activeTabId) {
+        try {
+          // If the saved URL was raw accounts.google.com, stay or open it cleanly;
+          // otherwise restore the original site (e.g. LinkedIn) which is now authenticated!
+          await this.navigate(this.activeTabId, restoreUrl, "user");
+        } catch {
+          // non-fatal
+        }
+      }
+      this.emitChange();
+      return this.status();
+    } finally {
+      this.resumingSignIn = false;
+    }
+  }
+
+  private async closeAutomatedOnly(): Promise<void> {
     const cur = this.launched;
     this.launched = null;
     for (const tab of this.tabs.values()) {
@@ -992,6 +1120,16 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     this.activeTabId = null;
     this.lastFrameByTab.clear();
     if (cur) await cur.close();
+  }
+
+  async closeAll(): Promise<void> {
+    this.signInSession = null;
+    const cleanProc = this.signInChrome;
+    this.signInChrome = null;
+    if (cleanProc) {
+      await cleanProc.close();
+    }
+    await this.closeAutomatedOnly();
   }
 }
 
@@ -1058,6 +1196,8 @@ export function createStubBrowserDevice(): BrowserDevice {
       text: "Stub browser unavailable in replay mode",
       error: "Stub browser unavailable in replay mode",
     }),
+    openCleanSignInWindow: async () => emptyStatus,
+    resumeAfterCleanSignIn: async () => emptyStatus,
     closeAll: async () => {},
   };
 }
