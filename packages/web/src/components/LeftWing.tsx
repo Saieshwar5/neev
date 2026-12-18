@@ -18,7 +18,6 @@ import type { AgentAvatarId } from "../avatars/catalog.ts";
 import { AgentAvatar3D } from "./AgentAvatar3D.tsx";
 import { InlineAgentWidgetView, parseMessageWithWidgets } from "./InlineAgentWidgets.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
-import { ModelPicker } from "./ModelPicker.tsx";
 
 interface BrowserSpeechRecognitionAlternative {
   transcript: string;
@@ -339,6 +338,7 @@ interface Props {
   jobs: AsyncJob[];
   agentTasks?: AgentTask[];
   onOpenArticle?: (articleId: string) => void;
+  onOpenBrain?: () => void;
   chatEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
   activeTopicTitle: string | null;
@@ -372,6 +372,8 @@ export function LeftWing(props: Props) {
   const [undoneIds, setUndoneIds] = useState<Set<string>>(() => new Set());
   const [reroutingEventId, setReroutingEventId] = useState<string | null>(null);
   const [openMenuEventId, setOpenMenuEventId] = useState<string | null>(null);
+  const [composerPop, setComposerPop] = useState<"plus" | "slash" | "hash" | null>(null);
+  const [targetTask, setTargetTask] = useState<AgentTask | null>(null);
 
   useEffect(() => {
     if (!openMenuEventId) return;
@@ -379,6 +381,31 @@ export function LeftWing(props: Props) {
     window.addEventListener("click", close);
     return () => window.removeEventListener("click", close);
   }, [openMenuEventId]);
+
+  useEffect(() => {
+    if (!composerPop) return;
+    const close = () => setComposerPop(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setComposerPop(null);
+      }
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [composerPop]);
+
+  const openAgentTasks = useMemo(
+    () =>
+      (props.agentTasks ?? []).filter(
+        (t) => t.status === "running" || t.status === "queued" || t.status === "waiting_on_you",
+      ),
+    [props.agentTasks],
+  );
   const agentTaskMap = useMemo(() => {
     const m = new Map<string, AgentTask>();
     for (const t of props.agentTasks ?? []) m.set(t.id, t);
@@ -390,6 +417,7 @@ export function LeftWing(props: Props) {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folioSheetRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
@@ -486,13 +514,13 @@ export function LeftWing(props: Props) {
     props.onListeningChange?.(isListening);
   }, [isListening, props.onListeningChange]);
 
-  // Auto-grow Command Slab textarea smoothly (1 to 6 lines)
+  // Auto-grow Pure Pill textarea smoothly (1 to 5 lines)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(Math.max(el.scrollHeight, 38), 148)}px`;
-  }, [input]);
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 24), 120)}px`;
+  }, [input, isListening]);
 
   // Type-anywhere composer focus (when no input, shutter, modal, or Reading Folio is open)
   useEffect(() => {
@@ -669,25 +697,33 @@ export function LeftWing(props: Props) {
     if (!raw.trim() && !hasAttachments) return;
     const outgoingText = buildOutgoingText(raw);
     const chipsToSend = feedbackChips.length > 0 ? [...feedbackChips] : undefined;
+    const prevTarget = targetTask;
     setErrorMsg(null);
     setInput("");
+    setComposerPop(null);
+    setTargetTask(null);
     setUserScrolledUp(false);
 
     try {
-      // Async Front Desk: POST /api/chat never blocks or returns 409 — send freely in a row!
-      await api.sendChat({
-        text: outgoingText,
-        runnerId: props.config.activeRunner,
-        model: props.config.activeModel,
-        offRecord,
-        origin: "interactive",
-        ...(chipsToSend ? { feedbackChips: chipsToSend } : {}),
-      });
+      if (prevTarget && !chipsToSend && !offRecord) {
+        await api.noteAgentTask(prevTarget.id, outgoingText);
+      } else {
+        // Async Front Desk: POST /api/chat never blocks or returns 409 — send freely in a row!
+        await api.sendChat({
+          text: prevTarget ? `#${prevTarget.number} ${outgoingText}` : outgoingText,
+          runnerId: props.config.activeRunner,
+          model: props.config.activeModel,
+          offRecord,
+          origin: "interactive",
+          ...(chipsToSend ? { feedbackChips: chipsToSend } : {}),
+        });
+      }
       clearAllAttachments();
       props.onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
       setInput(raw);
+      setTargetTask(prevTarget);
     }
   }
 
@@ -703,6 +739,42 @@ export function LeftWing(props: Props) {
   const failoverSuggestions = props.runners.filter(
     (r) => r.id !== props.config.activeRunner && r.installed && r.authenticated,
   );
+  const activeRunnerObj = props.runners.find((r) => r.id === props.config.activeRunner);
+  const activeModelLabel =
+    activeRunnerObj?.models.find((m) => m.id === props.config.activeModel)?.label ??
+    props.config.activeModel ??
+    "default";
+  const hasOffRecordEvents = props.chatEvents.some((e) => e.offRecord);
+  const hasDraft = input.trim().length > 0 || hasAttachments;
+
+  const slashCommands = [
+    { cmd: "/article", icon: "📄", desc: "visual guide", insert: "Write a visual article about " },
+    { cmd: "/task", icon: "⚡", desc: "run in background", insert: "/task " },
+    { cmd: "/ask", icon: "💬", desc: "quick direct reply", insert: "/ask " },
+    { cmd: "/schedule", icon: "⏰", desc: "recurring run", insert: "Every weekday at 8:30, " },
+  ];
+  const slashQuery = input.startsWith("/") && !input.includes(" ") ? input.slice(1).toLowerCase() : "";
+  const filteredSlash = slashCommands.filter(
+    (c) => !slashQuery || c.cmd.slice(1).includes(slashQuery) || c.desc.includes(slashQuery),
+  );
+  const hashQuery = input.startsWith("#") && !input.includes(" ") ? input.slice(1).toLowerCase() : "";
+  const filteredTasks = openAgentTasks.filter(
+    (t) =>
+      !hashQuery ||
+      String(t.number).includes(hashQuery) ||
+      (t.title ?? "").toLowerCase().includes(hashQuery),
+  );
+
+  function handleComposerInputChange(val: string) {
+    setInput(val);
+    if (val.startsWith("/") && !val.includes(" ")) {
+      setComposerPop("slash");
+    } else if (val.startsWith("#") && !val.includes(" ")) {
+      setComposerPop("hash");
+    } else if (composerPop === "slash" || composerPop === "hash") {
+      setComposerPop(null);
+    }
+  }
 
   // Track chapter numbers for inline editorial dividers
   let lastSeenTopicId: string | null = null;
@@ -1294,18 +1366,16 @@ export function LeftWing(props: Props) {
             </button>
           )}
 
-          {/* UNIFIED ARCHITECTURAL COMMAND SLAB COMPOSER */}
+          {/* PURE FLOATING PILL AGENT COMPOSER */}
           <form
             className={`composer-dock ${focusedEvent ? "is-unfocused" : ""} ${props.centeredMode ? "is-centered" : ""}`}
             onSubmit={handleSubmit}
           >
-            <div className={props.centeredMode ? "composer-inner-centered" : "composer-inner-fluid"}>
-            {errorMsg && (
-              <div style={{ fontSize: 12, color: "var(--pigment-vermilion)", fontWeight: 700, marginBottom: 6 }}>
-                {errorMsg}
-              </div>
-            )}
-            <div className={`command-slab ${offRecord ? "is-off-record" : ""} ${dragOverComposer ? "is-drag-over" : ""}`}>
+            <div className={`composer-wrap ${props.centeredMode ? "composer-inner-centered" : "composer-inner-fluid"}`}>
+              {errorMsg && (
+                <div className="composer-error-banner">{errorMsg}</div>
+              )}
+
               {dragOverComposer && (
                 <div className="composer-drop-hint">
                   📥 Drop file to upload into <b>inbox/</b> &amp; attach to {props.identity.name}
@@ -1318,14 +1388,47 @@ export function LeftWing(props: Props) {
                 </div>
               )}
 
-              {hasAttachments && (
-                <div className="composer-chip-strip" role="list" aria-label="Attached feedback and files">
+              {(offRecord || targetTask || hasAttachments) && (
+                <div className="composer-float-chips" role="list" aria-label="Active message context">
+                  {offRecord && (
+                    <span role="listitem" className="composer-float-chip is-accent">
+                      <span>◌ Off-record</span>
+                      <button
+                        type="button"
+                        onClick={() => setOffRecord(false)}
+                        aria-label="Turn off Off-record"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  )}
+
+                  {targetTask && (
+                    <span
+                      role="listitem"
+                      className="composer-float-chip is-accent"
+                      title={`Send directly to Task #${targetTask.number}: ${targetTask.title}`}
+                    >
+                      <span>
+                        ↳ #{targetTask.number}{" "}
+                        {targetTask.title.length > 28 ? `${targetTask.title.slice(0, 27)}…` : targetTask.title}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setTargetTask(null)}
+                        aria-label="Clear target task"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  )}
+
                   {feedbackChips.map((chip) => {
                     const kindLabel = formatChipKindLabel(chip);
                     const shortLabel =
                       chip.label && chip.label.toLowerCase() !== kindLabel.toLowerCase()
-                        ? chip.label.length > 26
-                          ? `${chip.label.slice(0, 25)}…`
+                        ? chip.label.length > 24
+                          ? `${chip.label.slice(0, 23)}…`
                           : chip.label
                         : "";
                     const tooltip = [
@@ -1340,14 +1443,15 @@ export function LeftWing(props: Props) {
                       <span
                         key={chip.id}
                         role="listitem"
-                        className={`feedback-chip kind-${chip.kind}`}
+                        className={`composer-float-chip kind-${chip.kind}`}
                         title={tooltip}
                       >
-                        <span className="feedback-chip-kind">{kindLabel}</span>
-                        {shortLabel && <span className="feedback-chip-label">{shortLabel}</span>}
+                        <span>
+                          {kindLabel}
+                          {shortLabel ? ` · ${shortLabel}` : ""}
+                        </span>
                         <button
                           type="button"
-                          className="feedback-chip-remove"
                           onClick={() => props.onRemoveFeedbackChip?.(chip.id)}
                           aria-label={`Remove ${kindLabel}`}
                         >
@@ -1361,13 +1465,12 @@ export function LeftWing(props: Props) {
                     <span
                       key={`${file.rootId}:${file.relPath}`}
                       role="listitem"
-                      className="feedback-chip feedback-chip-file"
+                      className="composer-float-chip"
                       title={`${file.rootId}/${file.relPath}`}
                     >
-                      <span className="feedback-chip-kind">📎 {file.name}</span>
+                      <span>📎 {file.name}</span>
                       <button
                         type="button"
-                        className="feedback-chip-remove"
                         onClick={() => props.onRemoveAttachedFile?.(file.relPath)}
                         aria-label={`Remove ${file.name}`}
                       >
@@ -1376,107 +1479,279 @@ export function LeftWing(props: Props) {
                     </span>
                   ))}
 
-                  <button
-                    type="button"
-                    className="composer-chip-clear"
-                    onClick={clearAllAttachments}
-                    title="Clear all attached chips and files"
-                  >
-                    Clear all
-                  </button>
+                  {feedbackChips.length + attachedFiles.length > 1 && (
+                    <button
+                      type="button"
+                      className="composer-float-clear"
+                      onClick={clearAllAttachments}
+                      title="Clear all attached chips and files"
+                    >
+                      Clear all
+                    </button>
+                  )}
                 </div>
               )}
 
-              <textarea
-                ref={textareaRef}
-                className="command-textarea"
-                rows={1}
-                placeholder={
-                  offRecord
-                    ? "◌ Off-Record message (not saved to memory)…"
-                    : `Message ${props.identity.name}…`
-                }
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void handleSubmit();
-                  }
-                }}
-              />
-
-              <div className="command-bar">
-                <ModelPicker
-                  runners={props.runners}
-                  activeRunner={props.config.activeRunner}
-                  activeModel={props.config.activeModel}
-                  onSelect={(r, m) => void selectRunnerAndModel(r, m)}
-                />
-
-                <div className="command-bar-mid">
+              {composerPop === "plus" && (
+                <div
+                  className="composer-popover"
+                  role="menu"
+                  aria-label="Composer actions"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   <button
                     type="button"
-                    className={`micro-action-btn mic-btn ${isListening ? "is-listening" : ""}`}
-                    disabled={!speechCtor}
-                    onClick={toggleVoiceMic}
-                    title={
-                      !speechCtor
-                        ? "Voice dictation unavailable in this browser"
-                        : isListening
-                          ? "Stop voice dictation"
-                          : "Push-to-talk voice dictation"
-                    }
-                    aria-label="Voice dictation"
+                    role="menuitem"
+                    className="composer-pop-item"
+                    disabled={!props.onDropUploadFile}
+                    onClick={() => {
+                      setComposerPop(null);
+                      fileInputRef.current?.click();
+                    }}
                   >
-                    <span>{isListening ? "⏹" : "🎙"}</span>
+                    <span>📎 Attach file or image</span>
+                    <span className="composer-pop-hint">Drop</span>
                   </button>
-
                   <button
                     type="button"
-                    className="micro-action-btn"
-                    style={
-                      offRecord
-                        ? { background: "var(--agent-accent)", color: "#FAF7F1", padding: "3px 7px" }
-                        : { padding: "3px 7px" }
-                    }
-                    onClick={() => setOffRecord(!offRecord)}
-                    title="Toggle ephemeral Off-Record mode (not saved to topics or memory)"
+                    role="menuitem"
+                    className="composer-pop-item"
+                    onClick={() => {
+                      setComposerPop(null);
+                      setInput("Write a visual article about ");
+                      textareaRef.current?.focus();
+                    }}
                   >
-                    <span>◌</span>
-                    <span className="off-record-label">Off-Record</span>
+                    <span>📄 Ask for visual article</span>
+                    <span className="composer-pop-hint">/article</span>
                   </button>
-
-                  {props.chatEvents.some((e) => e.offRecord) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="composer-pop-item"
+                    onClick={() => {
+                      setComposerPop(null);
+                      setInput("Every weekday at 8:30, ");
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <span>⏰ Set a schedule</span>
+                    <span className="composer-pop-hint">/schedule</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="composer-pop-item"
+                    onClick={() => {
+                      setOffRecord((v) => !v);
+                      setComposerPop(null);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    <span>◌ {offRecord ? "Turn off Off-record" : "Off-record message"}</span>
+                    <span className="composer-pop-hint">{offRecord ? "On" : "Private"}</span>
+                  </button>
+                  {hasOffRecordEvents && (
                     <button
                       type="button"
-                      className="micro-action-btn"
-                      title="Purge all Off-Record turns"
+                      role="menuitem"
+                      className="composer-pop-item is-danger"
                       onClick={async () => {
+                        setComposerPop(null);
                         await api.clearOffRecord();
                         props.onRefresh();
                       }}
                     >
-                      Purge ◌
+                      <span>🧹 Purge off-record</span>
+                      <span className="composer-pop-hint">Clear</span>
                     </button>
                   )}
-                </div>
-
-                <div className="command-bar-send" style={{ gap: 5 }}>
+                  <div className="composer-pop-divider" />
                   <button
-                    type="submit"
-                    className="neev-btn neev-btn-accent"
-                    style={{
-                      padding: "4px 12px",
-                      fontSize: 11.5,
+                    type="button"
+                    role="menuitem"
+                    className="composer-pop-item"
+                    onClick={() => {
+                      setComposerPop(null);
+                      props.onOpenBrain?.();
                     }}
-                    disabled={!input.trim() && !hasAttachments}
                   >
-                    Send ↵
+                    <span className="composer-pop-brain">
+                      🧠 Brain: {props.config.activeRunner} · {activeModelLabel}
+                    </span>
+                    <span className="composer-pop-accent">Change</span>
                   </button>
                 </div>
+              )}
+
+              {composerPop === "slash" && (
+                <div
+                  className="composer-popover is-wide"
+                  role="listbox"
+                  aria-label="Slash commands"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="composer-pop-label">Commands</div>
+                  {filteredSlash.length > 0 ? (
+                    filteredSlash.map((item) => (
+                      <button
+                        key={item.cmd}
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        className="composer-pop-item"
+                        onClick={() => {
+                          setInput(item.insert);
+                          setComposerPop(null);
+                          textareaRef.current?.focus();
+                        }}
+                      >
+                        <span>
+                          {item.icon} <strong>{item.cmd}</strong> — {item.desc}
+                        </span>
+                      </button>
+                    ))
+                  ) : (
+                    <div className="composer-pop-empty">No matching command</div>
+                  )}
+                </div>
+              )}
+
+              {composerPop === "hash" && (
+                <div
+                  className="composer-popover is-wide"
+                  role="listbox"
+                  aria-label="Send to active task"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="composer-pop-label">Send to open task</div>
+                  {filteredTasks.length > 0 ? (
+                    filteredTasks.map((task) => (
+                      <button
+                        key={task.id}
+                        type="button"
+                        role="option"
+                        aria-selected={targetTask?.id === task.id}
+                        className="composer-pop-item"
+                        onClick={() => {
+                          setTargetTask(task);
+                          setInput("");
+                          setComposerPop(null);
+                          textareaRef.current?.focus();
+                        }}
+                      >
+                        <span className="composer-pop-task-title">
+                          #{task.number} · {task.title}
+                        </span>
+                        <span className="composer-pop-accent">
+                          {task.status === "waiting_on_you"
+                            ? "Needs you"
+                            : task.status === "queued"
+                              ? "Queued"
+                              : "Running"}
+                        </span>
+                      </button>
+                    ))
+                  ) : (
+                    <div className="composer-pop-empty">No active tasks right now</div>
+                  )}
+                </div>
+              )}
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  e.target.value = "";
+                  if (files.length > 0) void handleDroppedFiles(files);
+                }}
+              />
+
+              <div className={`composer-pill ${offRecord ? "is-off-record" : ""} ${dragOverComposer ? "is-drag-over" : ""}`}>
+                <button
+                  type="button"
+                  className={`composer-plus-btn ${composerPop === "plus" ? "is-open" : ""}`}
+                  title="Attach, article, schedule, or brain"
+                  aria-label="More composer actions"
+                  aria-expanded={composerPop === "plus"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setComposerPop((p) => (p === "plus" ? null : "plus"));
+                  }}
+                >
+                  +
+                </button>
+
+                {isListening ? (
+                  <div className="composer-listening-row">
+                    <span className="composer-eq" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    <span>Listening… tap stop when done</span>
+                  </div>
+                ) : (
+                  <textarea
+                    ref={textareaRef}
+                    className="composer-pill-input"
+                    rows={1}
+                    placeholder={
+                      offRecord
+                        ? "◌ Off-record message (not saved)…"
+                        : targetTask
+                          ? `Note for Task #${targetTask.number}…`
+                          : `Message ${props.identity.name}…`
+                    }
+                    value={input}
+                    onChange={(e) => handleComposerInputChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleSubmit();
+                      }
+                    }}
+                  />
+                )}
+
+                {isListening ? (
+                  <button
+                    type="button"
+                    className="composer-action-btn is-rec"
+                    onClick={toggleVoiceMic}
+                    title="Stop voice dictation"
+                    aria-label="Stop voice dictation"
+                  >
+                    ■
+                  </button>
+                ) : hasDraft ? (
+                  <button
+                    type="submit"
+                    className="composer-action-btn is-send"
+                    title="Send (Enter)"
+                    aria-label="Send message"
+                  >
+                    ↑
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="composer-action-btn is-mic"
+                    disabled={!speechCtor}
+                    onClick={toggleVoiceMic}
+                    title={
+                      speechCtor ? "Voice message" : "Voice dictation unavailable in this browser"
+                    }
+                    aria-label="Voice dictation"
+                  >
+                    🎙
+                  </button>
+                )}
               </div>
-            </div>
             </div>
           </form>
 

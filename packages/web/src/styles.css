@@ -4556,3 +4556,403 @@ html[data-theme="basalt"] {
   background: transparent;
   display: block;
 }
+
+/* ============================================================
+   PURE FLOATING PILL AGENT COMPOSER (Design 1: Pure Pill + Morph)
+   ============================================================ */
+
+.composer-wrap {
+  position: relative;
+}
+
+.composer-error-banner {
+  font-size: 12px;
+  color: var(--pigment-vermilion);
+  font-weight: 700;
+  margin-bottom: 6px;
+  padding: 0 6px;
+}
+
+.composer-float-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 8px;
+}
+
+.composer-float-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--glass-strong-bg);
+  backdrop-filter: blur(20px) saturate(125%);
+  -webkit-backdrop-filter: blur(20px) saturate(125%);
+  border: 1px solid var(--glass-border);
+  color: var(--ink-secondary);
+  box-shadow: var(--glass-shadow), var(--glass-inner-rim);
+  max-width: 100%;
+}
+
+.composer-float-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-float-chip.is-accent {
+  color: var(--agent-accent);
+  border-color: color-mix(in srgb, var(--agent-accent) 32%, var(--glass-border));
+}
+
+.composer-float-chip button {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.composer-float-chip button:hover {
+  color: var(--ink-primary);
+}
+
+.composer-float-clear {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+
+.composer-float-clear:hover {
+  color: var(--ink-primary);
+  background: var(--glass-well);
+}
+
+@keyframes composerPopUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.composer-popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  z-index: 45;
+  min-width: 248px;
+  max-width: min(340px, calc(100vw - 40px));
+  background: rgba(252, 250, 246, 0.98);
+  backdrop-filter: blur(28px) saturate(135%);
+  -webkit-backdrop-filter: blur(28px) saturate(135%);
+  border: 1px solid var(--glass-border-outer);
+  border-radius: 16px;
+  box-shadow: var(--glass-modal-shadow), var(--glass-inner-rim);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  animation: composerPopUp 170ms cubic-bezier(0.22, 0.72, 0.22, 1);
+}
+
+html[data-theme="basalt"] .composer-popover {
+  background: rgba(31, 29, 27, 0.98);
+}
+
+.composer-popover.is-wide {
+  min-width: 272px;
+}
+
+.composer-pop-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  padding: 5px 10px 4px;
+}
+
+.composer-pop-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms ease;
+}
+
+.composer-pop-item:hover:not(:disabled) {
+  background: var(--glass-well);
+}
+
+.composer-pop-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-pop-item.is-danger {
+  color: var(--pigment-vermilion);
+}
+
+.composer-pop-hint {
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.composer-pop-accent {
+  color: var(--agent-accent);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.composer-pop-brain,
+.composer-pop-task-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.composer-pop-brain {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.composer-pop-divider {
+  border-top: 1px solid var(--glass-border-outer);
+  margin: 4px 2px;
+}
+
+.composer-pop-empty {
+  font-size: 12px;
+  color: var(--ink-muted);
+  padding: 8px 10px;
+}
+
+.composer-pill {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 26px;
+  background: var(--glass-strong-bg);
+  backdrop-filter: blur(26px) saturate(130%);
+  -webkit-backdrop-filter: blur(26px) saturate(130%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow), var(--glass-inner-rim);
+  transition: box-shadow 180ms ease, border-color 180ms ease;
+}
+
+.composer-pill:focus-within {
+  border-color: color-mix(in srgb, var(--agent-accent) 48%, var(--glass-border));
+  box-shadow: 0 0 0 3px var(--agent-accent-soft), var(--glass-shadow), var(--glass-inner-rim);
+}
+
+.composer-pill.is-off-record {
+  border-color: color-mix(in srgb, var(--agent-accent) 55%, var(--glass-border));
+  border-style: dashed;
+}
+
+.composer-pill.is-drag-over {
+  border-color: var(--agent-accent);
+  box-shadow: 0 0 0 3px var(--agent-accent-soft), var(--glass-shadow);
+}
+
+.composer-plus-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 19px;
+  font-weight: 400;
+  line-height: 1;
+  transition: background 140ms ease, color 140ms ease, transform 160ms cubic-bezier(0.22, 0.72, 0.22, 1);
+}
+
+.composer-plus-btn:hover {
+  background: var(--glass-well);
+  color: var(--ink-primary);
+}
+
+.composer-plus-btn:active {
+  transform: scale(0.93);
+}
+
+.composer-plus-btn.is-open {
+  background: var(--glass-well);
+  color: var(--ink-primary);
+  transform: rotate(45deg);
+}
+
+.composer-pill-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  resize: none;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--ink-primary);
+  min-height: 24px;
+  max-height: 120px;
+  padding: 5px 4px;
+  margin: 0;
+}
+
+.composer-pill-input::placeholder {
+  color: var(--ink-muted);
+}
+
+.composer-listening-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 6px;
+  min-height: 34px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+@keyframes composerEqBar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.composer-eq {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.composer-eq i {
+  display: block;
+  width: 3px;
+  height: 14px;
+  border-radius: 99px;
+  background: var(--pigment-vermilion);
+  animation: composerEqBar 0.9s ease-in-out infinite;
+}
+
+.composer-eq i:nth-child(2) {
+  animation-delay: 0.12s;
+}
+
+.composer-eq i:nth-child(3) {
+  animation-delay: 0.24s;
+}
+
+.composer-eq i:nth-child(4) {
+  animation-delay: 0.36s;
+}
+
+@keyframes composerRecPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(184, 74, 57, 0.45);
+  }
+  60% {
+    box-shadow: 0 0 0 9px rgba(184, 74, 57, 0);
+  }
+}
+
+.composer-action-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1;
+  transition: transform 150ms cubic-bezier(0.22, 0.72, 0.22, 1), background 160ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.composer-action-btn:hover:not(:disabled) {
+  transform: scale(1.05);
+}
+
+.composer-action-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.composer-action-btn.is-send {
+  background: var(--agent-accent);
+  color: #faf7f2;
+}
+
+.composer-action-btn.is-mic {
+  background: var(--glass-well);
+  color: var(--ink-secondary);
+  border: 1px solid var(--glass-border-outer);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.composer-action-btn.is-mic:hover:not(:disabled) {
+  color: var(--ink-primary);
+}
+
+.composer-action-btn.is-mic:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.composer-action-btn.is-rec {
+  background: var(--pigment-vermilion);
+  color: #faf7f2;
+  font-size: 12px;
+  animation: composerRecPulse 1.3s ease-in-out infinite;
+}

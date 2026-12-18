@@ -803,6 +803,7 @@ export function App() {
               setSearchOpen(false);
               setOpenArticleId(id);
             }}
+            onOpenBrain={() => openAgentOs("tony")}
             chatEvents={data.chatEvents}
             activeTurn={data.activeTurn}
             activeTopicTitle={activeTopicTitle}
@@ -946,6 +947,8 @@ export function App() {
                   topics={data.topics}
                   approvals={data.approvals}
                   jobs={data.jobs}
+                  agentTasks={data.agentTasks ?? []}
+                  onOpenBrain={() => openAgentOs("tony")}
                   chatEvents={data.chatEvents}
                   activeTurn={data.activeTurn}
                   activeTopicTitle={activeTopicTitle}
