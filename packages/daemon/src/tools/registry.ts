@@ -705,9 +705,9 @@ export class ToolRegistry {
 
   renderCliGuide(): string {
     const lines = [
-      "NEEV TOOLS (live on PATH via `neev-tool <tool_name> '<json>'` or Neev MCP):",
+      "NEEV TOOLS (live on PATH via `neev-tool <tool_name> '<json>'`, or fallback `curl -sS -X POST http://127.0.0.1:4747/api/tools/invoke -H 'Content-Type: application/json' -d '{\"name\":\"<tool>\",\"args\":{...},\"waitForApproval\":true}'`):",
       ...this.listDefinitions().map((t) => `- ${t.name} (${t.actionKind}): ${t.description}`),
-      "Use `neev-tool` whenever the founder asks to read/write ~/neev/files/, manage tasks, log decisions, search/save memory, record know-how, or send outbound messages. Gated actions automatically pause for the founder's approval card.",
+      "Use `neev-tool` (or the HTTP fallback) whenever the founder asks to use connected MCP tools (Vercel, GitHub, Notion, Linear, Google Suite, Shared Browser), read/write ~/neev/files/, manage tasks, log decisions, search/save memory, or record know-how. Gated actions automatically pause for the founder's approval card.",
     ];
     return lines.join("\n");
   }
