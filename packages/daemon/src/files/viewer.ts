@@ -11,6 +11,7 @@ export interface FileViewerOptions {
 }
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico", ".avif"]);
+const MESH_3D_EXTS = new Set([".stl", ".obj"]);
 const SHEET_EXTS = new Set([".csv", ".tsv"]);
 const TEXT_CODE_EXTS = new Set([
   ".md",
@@ -1614,6 +1615,486 @@ function renderMetadataCardViewer(opts: FileViewerOptions, theme: "limestone" | 
 </html>`;
 }
 
+function render3dMeshViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const title = `${opts.name} — Neev 3D Viewer`;
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .cad-stage {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      background: radial-gradient(circle at 50% 35%, #23201D 0%, #141210 100%);
+      overflow: hidden;
+      user-select: none;
+    }
+    #cad-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+    }
+    #cad-canvas:active { cursor: grabbing; }
+    .cad-hud-top {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .cad-pill-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      pointer-events: auto;
+    }
+    .cad-pill {
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(24, 21, 18, 0.82);
+      color: #F5EFE6;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+    }
+    .cad-pill:hover { border-color: #D95D24; }
+    .cad-pill.active { background: #D95D24; border-color: #D95D24; color: #fff; }
+    .cad-hud-bottom {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .cad-readout {
+      padding: 5px 10px;
+      border-radius: 4px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(24, 21, 18, 0.84);
+      color: #E5DDD2;
+      font-size: 11px;
+      pointer-events: auto;
+    }
+    .swatch {
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(255,255,255,0.5);
+      cursor: pointer;
+    }
+    .swatch.active { box-shadow: 0 0 0 2px #D95D24; }
+    .cad-loading {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #F5EFE6;
+      font-weight: 700;
+      font-size: 13px;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body data-viewer-kind="3d">
+  <div class="neev-shell">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      showSaveCopy: true,
+    })}
+    <main class="cad-stage">
+      <canvas id="cad-canvas"></canvas>
+      <div id="cad-loading" class="cad-loading mono">Loading 3D geometry…</div>
+      <div class="cad-hud-top">
+        <div class="cad-pill-group">
+          <button class="cad-pill" data-cam="iso">ISO</button>
+          <button class="cad-pill" data-cam="front">Front</button>
+          <button class="cad-pill" data-cam="top">Top</button>
+          <button class="cad-pill" data-cam="side">Side</button>
+          <button class="cad-pill" id="btn-wire">Wireframe</button>
+          <button class="cad-pill active" id="btn-spin">Auto-Spin</button>
+        </div>
+        <div class="cad-pill-group" style="background:rgba(24,21,18,0.82);padding:4px 8px;border-radius:999px;border:1px solid rgba(255,255,255,0.14);">
+          <button class="swatch active" data-mat="steel" title="Brushed 304 Steel" style="background:linear-gradient(135deg,#dce2e8,#7f8b96);"></button>
+          <button class="swatch" data-mat="charcoal" title="Matte Charcoal Powder Coat" style="background:#2f3337;"></button>
+          <button class="swatch" data-mat="terra" title="Terracotta Clay" style="background:#D95D24;"></button>
+          <button class="swatch" data-mat="emerald" title="Anodized Emerald" style="background:#157347;"></button>
+        </div>
+      </div>
+      <div class="cad-hud-bottom">
+        <div id="cad-dims" class="cad-readout mono">Drag to orbit · Scroll to zoom · Double-click to reset</div>
+        <div id="cad-tris" class="cad-readout mono">WebGL2 · 60 FPS</div>
+      </div>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (async function() {
+      const RAW_URL = ${safeJsonForScript(opts.rawUrl)};
+      const EXT = ${safeJsonForScript(opts.ext.toLowerCase())};
+      const canvas = document.getElementById("cad-canvas");
+      const loadingEl = document.getElementById("cad-loading");
+      const dimsEl = document.getElementById("cad-dims");
+      const trisEl = document.getElementById("cad-tris");
+
+      function parseBinaryStl(buf) {
+        const dv = new DataView(buf);
+        const triCount = dv.getUint32(80, true);
+        const positions = new Float32Array(triCount * 9);
+        const normals = new Float32Array(triCount * 9);
+        let offset = 84;
+        for (let i = 0; i < triCount; i++) {
+          const nx = dv.getFloat32(offset, true);
+          const ny = dv.getFloat32(offset + 4, true);
+          const nz = dv.getFloat32(offset + 8, true);
+          offset += 12;
+          const base = i * 9;
+          for (let v = 0; v < 3; v++) {
+            positions[base + v * 3] = dv.getFloat32(offset, true);
+            positions[base + v * 3 + 1] = dv.getFloat32(offset + 4, true);
+            positions[base + v * 3 + 2] = dv.getFloat32(offset + 8, true);
+            normals[base + v * 3] = nx;
+            normals[base + v * 3 + 1] = ny;
+            normals[base + v * 3 + 2] = nz;
+            offset += 12;
+          }
+          offset += 2;
+        }
+        return { positions, normals, triCount };
+      }
+
+      function parseAsciiStl(text) {
+        const pos = [];
+        const norm = [];
+        let cn = [0, 0, 1];
+        for (const rawLine of text.split(/\\r?\\n/)) {
+          const line = rawLine.trim();
+          if (line.startsWith("facet normal")) {
+            const p = line.split(/\\s+/);
+            cn = [parseFloat(p[2]) || 0, parseFloat(p[3]) || 0, parseFloat(p[4]) || 1];
+          } else if (line.startsWith("vertex")) {
+            const p = line.split(/\\s+/);
+            pos.push(parseFloat(p[1]) || 0, parseFloat(p[2]) || 0, parseFloat(p[3]) || 0);
+            norm.push(cn[0], cn[1], cn[2]);
+          }
+        }
+        return { positions: new Float32Array(pos), normals: new Float32Array(norm), triCount: Math.floor(pos.length / 9) };
+      }
+
+      function parseObj(text) {
+        const verts = [];
+        const pos = [];
+        const norm = [];
+        for (const rawLine of text.split(/\\r?\\n/)) {
+          const line = rawLine.trim();
+          if (line.startsWith("v ")) {
+            const p = line.split(/\\s+/);
+            verts.push([parseFloat(p[1]) || 0, parseFloat(p[2]) || 0, parseFloat(p[3]) || 0]);
+          } else if (line.startsWith("f ")) {
+            const tokens = line.split(/\\s+/).slice(1).map((t) => parseInt(t.split("/")[0], 10) - 1);
+            for (let i = 1; i + 1 < tokens.length; i++) {
+              const a = verts[tokens[0]], b = verts[tokens[i]], c = verts[tokens[i + 1]];
+              if (!a || !b || !c) continue;
+              const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+              const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+              let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+              const len = Math.hypot(nx, ny, nz) || 1;
+              nx /= len; ny /= len; nz /= len;
+              pos.push(...a, ...b, ...c);
+              norm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+            }
+          }
+        }
+        return { positions: new Float32Array(pos), normals: new Float32Array(norm), triCount: Math.floor(pos.length / 9) };
+      }
+
+      function parseMesh(buf) {
+        if (EXT === ".obj") {
+          return parseObj(new TextDecoder().decode(buf));
+        }
+        if (buf.byteLength >= 84) {
+          const dv = new DataView(buf);
+          const count = dv.getUint32(80, true);
+          if (84 + count * 50 === buf.byteLength) {
+            return parseBinaryStl(buf);
+          }
+        }
+        const head = new TextDecoder().decode(buf.slice(0, 256)).trimStart();
+        if (head.startsWith("solid")) {
+          const ascii = parseAsciiStl(new TextDecoder().decode(buf));
+          if (ascii.triCount > 0) return ascii;
+        }
+        return parseBinaryStl(buf);
+      }
+
+      const res = await fetch(RAW_URL);
+      if (!res.ok) {
+        loadingEl.textContent = "Failed to load 3D file (HTTP " + res.status + ")";
+        return;
+      }
+      const buf = await res.arrayBuffer();
+      const mesh = parseMesh(buf);
+      if (!mesh.triCount) {
+        loadingEl.textContent = "No 3D triangles found in file.";
+        return;
+      }
+
+      // Compute bounds, center, and recompute normals if zero
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      const p = mesh.positions;
+      const n = mesh.normals;
+      for (let i = 0; i < p.length; i += 3) {
+        if (p[i] < minX) minX = p[i]; if (p[i] > maxX) maxX = p[i];
+        if (p[i + 1] < minY) minY = p[i + 1]; if (p[i + 1] > maxY) maxY = p[i + 1];
+        if (p[i + 2] < minZ) minZ = p[i + 2]; if (p[i + 2] > maxZ) maxZ = p[i + 2];
+      }
+      const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2;
+      const sx = maxX - minX, sy = maxY - minY, sz = maxZ - minZ;
+      const radius = Math.max(Math.hypot(sx, sy, sz) * 0.5, 1e-3);
+      for (let i = 0; i < p.length; i += 9) {
+        // Normalize & center (map Z-up CAD to Y-up viewer)
+        for (let v = 0; v < 3; v++) {
+          const x = (p[i + v * 3] - cx) / radius;
+          const y = (p[i + v * 3 + 2] - cz) / radius;
+          const z = -(p[i + v * 3 + 1] - cy) / radius;
+          p[i + v * 3] = x;
+          p[i + v * 3 + 1] = y;
+          p[i + v * 3 + 2] = z;
+        }
+        const ax = p[i + 3] - p[i], ay = p[i + 4] - p[i + 1], az = p[i + 5] - p[i + 2];
+        const bx = p[i + 6] - p[i], by = p[i + 7] - p[i + 1], bz = p[i + 8] - p[i + 2];
+        let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        nx /= nl; ny /= nl; nz /= nl;
+        for (let v = 0; v < 3; v++) {
+          n[i + v * 3] = nx;
+          n[i + v * 3 + 1] = ny;
+          n[i + v * 3 + 2] = nz;
+        }
+      }
+
+      dimsEl.textContent = sx.toFixed(1) + " × " + sy.toFixed(1) + " × " + sz.toFixed(1) + " mm";
+      trisEl.textContent = mesh.triCount.toLocaleString() + " tris · WebGL2";
+      loadingEl.style.display = "none";
+
+      const gl = canvas.getContext("webgl2", { antialias: true }) || canvas.getContext("webgl", { antialias: true });
+      if (!gl) {
+        loadingEl.style.display = "flex";
+        loadingEl.textContent = "WebGL unavailable in this browser context.";
+        return;
+      }
+
+      const vsSrc = \`
+        attribute vec3 aPos;
+        attribute vec3 aNorm;
+        uniform mat4 uMvp;
+        uniform mat3 uNormMat;
+        varying vec3 vNorm;
+        varying vec3 vPos;
+        void main() {
+          vNorm = normalize(uNormMat * aNorm);
+          vPos = aPos;
+          gl_Position = uMvp * vec4(aPos, 1.0);
+        }\`;
+      const fsSrc = \`
+        precision mediump float;
+        varying vec3 vNorm;
+        varying vec3 vPos;
+        uniform vec3 uBaseColor;
+        uniform float uSpecPow;
+        uniform float uSpecStr;
+        void main() {
+          vec3 N = normalize(vNorm);
+          if (!gl_FrontFacing) N = -N;
+          vec3 L1 = normalize(vec3(0.55, 0.85, 0.65));
+          vec3 L2 = normalize(vec3(-0.75, 0.25, -0.45));
+          vec3 L3 = normalize(vec3(0.0, -0.8, 0.4));
+          vec3 V = normalize(vec3(0.0, 0.15, 1.0));
+          float diff1 = max(dot(N, L1), 0.0);
+          float diff2 = max(dot(N, L2), 0.0) * 0.38;
+          float diff3 = max(dot(N, L3), 0.0) * 0.18;
+          vec3 H1 = normalize(L1 + V);
+          float spec = pow(max(dot(N, H1), 0.0), uSpecPow) * uSpecStr;
+          float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.22;
+          vec3 col = uBaseColor * (0.24 + diff1 * 0.72 + diff2 + diff3) + vec3(1.0, 0.98, 0.95) * (spec + rim);
+          gl_FragColor = vec4(col, 1.0);
+        }\`;
+
+      function compile(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      }
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+
+      const posBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, p, gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(prog, "aPos");
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+
+      const normBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, n, gl.STATIC_DRAW);
+      const aNorm = gl.getAttribLocation(prog, "aNorm");
+      gl.enableVertexAttribArray(aNorm);
+      gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, 0, 0);
+
+      const uMvp = gl.getUniformLocation(prog, "uMvp");
+      const uNormMat = gl.getUniformLocation(prog, "uNormMat");
+      const uBaseColor = gl.getUniformLocation(prog, "uBaseColor");
+      const uSpecPow = gl.getUniformLocation(prog, "uSpecPow");
+      const uSpecStr = gl.getUniformLocation(prog, "uSpecStr");
+
+      const MATERIALS = {
+        steel: { color: [0.76, 0.79, 0.83], pow: 48.0, str: 0.55 },
+        charcoal: { color: [0.22, 0.24, 0.27], pow: 18.0, str: 0.22 },
+        terra: { color: [0.85, 0.36, 0.14], pow: 20.0, str: 0.24 },
+        emerald: { color: [0.10, 0.48, 0.30], pow: 36.0, str: 0.38 },
+      };
+      let activeMat = MATERIALS.steel;
+      let yaw = 0.65, pitch = 0.32, dist = 2.85;
+      let autoSpin = true;
+      let wireframe = false;
+      let dragging = false, lastX = 0, lastY = 0;
+
+      function mul4(a, b) {
+        const o = new Float32Array(16);
+        for (let c = 0; c < 4; c++) {
+          for (let r = 0; r < 4; r++) {
+            o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+          }
+        }
+        return o;
+      }
+
+      function perspective(fov, aspect, near, far) {
+        const f = 1 / Math.tan(fov / 2);
+        const nf = 1 / (near - far);
+        return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+      }
+
+      function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+        const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+          gl.viewport(0, 0, w, h);
+        }
+      }
+
+      canvas.addEventListener("pointerdown", (e) => {
+        dragging = true; autoSpin = false;
+        document.getElementById("btn-spin").classList.remove("active");
+        lastX = e.clientX; lastY = e.clientY;
+        canvas.setPointerCapture(e.pointerId);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!dragging) return;
+        yaw += (e.clientX - lastX) * 0.01;
+        pitch = Math.max(-1.45, Math.min(1.45, pitch + (e.clientY - lastY) * 0.01));
+        lastX = e.clientX; lastY = e.clientY;
+      });
+      canvas.addEventListener("pointerup", () => { dragging = false; });
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        dist = Math.max(1.3, Math.min(8.0, dist * (1 + e.deltaY * 0.0012)));
+      }, { passive: false });
+      canvas.addEventListener("dblclick", () => { yaw = 0.65; pitch = 0.32; dist = 2.85; });
+
+      document.querySelectorAll("[data-cam]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = btn.getAttribute("data-cam");
+          autoSpin = false;
+          document.getElementById("btn-spin").classList.remove("active");
+          if (mode === "iso") { yaw = 0.65; pitch = 0.32; dist = 2.85; }
+          if (mode === "front") { yaw = 0; pitch = 0; dist = 2.7; }
+          if (mode === "top") { yaw = 0; pitch = 1.44; dist = 2.7; }
+          if (mode === "side") { yaw = Math.PI / 2; pitch = 0; dist = 2.7; }
+        });
+      });
+      document.getElementById("btn-spin").addEventListener("click", (e) => {
+        autoSpin = !autoSpin;
+        e.currentTarget.classList.toggle("active", autoSpin);
+      });
+      document.getElementById("btn-wire").addEventListener("click", (e) => {
+        wireframe = !wireframe;
+        e.currentTarget.classList.toggle("active", wireframe);
+      });
+      document.querySelectorAll("[data-mat]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("[data-mat]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeMat = MATERIALS[btn.getAttribute("data-mat")] || MATERIALS.steel;
+        });
+      });
+
+      gl.enable(gl.DEPTH_TEST);
+      const vertCount = mesh.triCount * 3;
+      function frame() {
+        resize();
+        if (autoSpin) yaw += 0.0055;
+        gl.clearColor(0.085, 0.075, 0.068, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const cp = Math.cos(pitch), sp = Math.sin(pitch);
+        const rotY = new Float32Array([cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1]);
+        const rotX = new Float32Array([1, 0, 0, 0, 0, cp, sp, 0, 0, -sp, cp, 0, 0, 0, 0, 1]);
+        const model = mul4(rotX, rotY);
+        const view = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -dist, 1]);
+        const proj = perspective(0.72, canvas.width / Math.max(1, canvas.height), 0.1, 40.0);
+        const mvp = mul4(proj, mul4(view, model));
+        const normMat = new Float32Array([
+          model[0], model[1], model[2],
+          model[4], model[5], model[6],
+          model[8], model[9], model[10],
+        ]);
+        gl.uniformMatrix4fv(uMvp, false, mvp);
+        gl.uniformMatrix3fv(uNormMat, false, normMat);
+        gl.uniform3fv(uBaseColor, activeMat.color);
+        gl.uniform1f(uSpecPow, activeMat.pow);
+        gl.uniform1f(uSpecStr, activeMat.str);
+        gl.drawArrays(wireframe ? gl.LINES : gl.TRIANGLES, 0, vertCount);
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 export function renderFileViewerHtml(opts: FileViewerOptions): string {
   const ext = opts.ext.toLowerCase();
   const theme = resolveTheme(opts.theme);
@@ -1629,6 +2110,9 @@ export function renderFileViewerHtml(opts: FileViewerOptions): string {
   }
   if (IMAGE_EXTS.has(ext)) {
     return renderImageViewer(opts, theme);
+  }
+  if (MESH_3D_EXTS.has(ext)) {
+    return render3dMeshViewer(opts, theme);
   }
   return renderMetadataCardViewer(opts, theme);
 }

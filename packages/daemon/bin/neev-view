@@ -1,0 +1,175 @@
+#!/usr/bin/env node
+/**
+ * neev-view — Dedicated CLI to control Neev's On-Demand Right Browser Stage.
+ *
+ * Open any local file from Neev Drive (PDF, CSV, Markdown, Code, Image, 3D STL/OBJ),
+ * any Kiran-built app (/app/<id>), or any website right inside the founder's Right Browser.
+ */
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, relative, resolve } from "node:path";
+import { getBaseUrl, neevRequest } from "./_neev-rpc.mjs";
+
+const HELP = `neev-view — Control Neev's On-Demand Right Browser Stage
+
+USAGE
+  neev-view open <path-or-url> [--root workspace|files|<mountId>] [--reason "..."]
+                                     Open a file, 3D STL/OBJ, app:<id>, or URL in the Right Browser
+  neev-view app <appId>              Open a Kiran-built custom app in the Right Browser
+  neev-view show [url]               Slide open the Right Browser (to URL or active tab)
+  neev-view handoff "<reason>"       Slide open Right Browser in You Driving mode + ping Needs Me
+  neev-view hide                     Hide the Right Browser (keeps tabs alive in background)
+
+EXAMPLES
+  neev-view open products/vessel-750/vessel-750.stl --reason "Inspect Vessel 750 3D CAD"
+  neev-view open products/vessel-750/render.jpg
+  neev-view open docs/sku-margins.csv
+  neev-view open app:unit-economics
+  neev-view open https://github.com/Saieshwar5/neev`;
+
+function parseArgs(argv) {
+  const pos = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-h" || a === "--help") {
+      flags.help = true;
+    } else if (a === "--json") {
+      flags.json = true;
+    } else if ((a === "--root" || a === "--reason") && i + 1 < argv.length) {
+      flags[a.slice(2)] = argv[++i];
+    } else if (a.startsWith("--root=")) {
+      flags.root = a.slice("--root=".length);
+    } else if (a.startsWith("--reason=")) {
+      flags.reason = a.slice("--reason=".length);
+    } else {
+      pos.push(a);
+    }
+  }
+  return { pos, flags };
+}
+
+function buildViewerUrl(target, explicitRoot) {
+  const baseUrl = getBaseUrl();
+  const trimmed = target.trim();
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/view/") || trimmed.startsWith("/app/")) {
+    return `${baseUrl}${trimmed}`;
+  }
+  if (trimmed.startsWith("app:")) {
+    const appId = trimmed.slice(4).trim();
+    return `${baseUrl}/app/${encodeURIComponent(appId)}`;
+  }
+
+  const neevHome = process.env.NEEV_HOME || join(homedir(), "neev");
+  const workspaceDir = resolve(neevHome, "workspace");
+  const filesDir = resolve(neevHome, "files");
+
+  let rootId = explicitRoot || "workspace";
+  let relPath = trimmed;
+
+  // Handle absolute paths or ~/ paths cleanly
+  const expanded = trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : trimmed;
+  if (expanded.startsWith("/")) {
+    const abs = resolve(expanded);
+    if (abs.startsWith(workspaceDir + "/")) {
+      rootId = "workspace";
+      relPath = relative(workspaceDir, abs);
+    } else if (abs.startsWith(filesDir + "/")) {
+      rootId = "files";
+      relPath = relative(filesDir, abs);
+    }
+  } else {
+    // Check if relative path exists under workspace first, else files
+    const cleanRel = trimmed.replace(/^\/+/, "");
+    if (!explicitRoot) {
+      if (existsSync(resolve(workspaceDir, cleanRel))) {
+        rootId = "workspace";
+        relPath = cleanRel;
+      } else if (existsSync(resolve(filesDir, cleanRel))) {
+        rootId = "files";
+        relPath = cleanRel;
+      } else {
+        relPath = cleanRel;
+      }
+    } else {
+      relPath = cleanRel;
+    }
+  }
+
+  const encoded = relPath
+    .split("/")
+    .filter(Boolean)
+    .map((s) => encodeURIComponent(s))
+    .join("/");
+  return `${baseUrl}/view/${encodeURIComponent(rootId)}/${encoded}`;
+}
+
+const { pos, flags } = parseArgs(process.argv.slice(2));
+if (flags.help || pos.length === 0 || pos[0] === "help") {
+  console.log(HELP);
+  process.exit(0);
+}
+
+const [cmd, ...rest] = pos;
+
+try {
+  let out;
+  if (cmd === "open") {
+    const target = rest[0];
+    if (!target) {
+      console.error("Usage: neev-view open <path-or-url> [--root workspace|files] [--reason \"...\"]");
+      process.exit(1);
+    }
+    const url = buildViewerUrl(target, flags.root);
+    const reason = flags.reason || `Opened ${target}`;
+    out = await neevRequest("/api/browser/show", {
+      method: "POST",
+      body: { url, reason },
+    });
+  } else if (cmd === "app") {
+    const appId = rest[0];
+    if (!appId) {
+      console.error("Usage: neev-view app <appId>");
+      process.exit(1);
+    }
+    const url = `${getBaseUrl()}/app/${encodeURIComponent(appId)}`;
+    out = await neevRequest("/api/browser/show", {
+      method: "POST",
+      body: { url, reason: flags.reason || `Opened app ${appId}` },
+    });
+  } else if (cmd === "show") {
+    const target = rest[0];
+    const url = target ? buildViewerUrl(target, flags.root) : undefined;
+    out = await neevRequest("/api/browser/show", {
+      method: "POST",
+      body: { ...(url ? { url } : {}), reason: flags.reason || "Opened Right Browser" },
+    });
+  } else if (cmd === "handoff") {
+    const reason = rest.join(" ").trim() || "Your input is needed in the Right Browser";
+    out = await neevRequest("/api/browser/show", {
+      method: "POST",
+      body: { reason, handoffToUser: true },
+    });
+  } else if (cmd === "hide") {
+    out = await neevRequest("/api/browser/hide", { method: "POST", body: {} });
+  } else {
+    console.error(`neev-view: unknown command "${cmd}". Run "neev-view --help" for usage.`);
+    process.exit(1);
+  }
+
+  if (flags.json) {
+    console.log(JSON.stringify(out.data ?? { ok: out.ok }, null, 2));
+  } else if (out.ok) {
+    console.log(out.data?.text || `OK: ${cmd}`);
+  } else {
+    console.error(out.data?.error || `neev-view failed (HTTP ${out.status})`);
+  }
+  process.exit(out.ok ? 0 : 1);
+} catch (err) {
+  console.error(`neev-view: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}

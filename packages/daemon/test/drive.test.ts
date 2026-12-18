@@ -280,14 +280,27 @@ describe("NeevDrive, Standalone Viewers & Drive Routes", () => {
     assert.match(imgHtml, /id="img-dims"/);
     assert.match(imgHtml, /naturalWidth/);
 
-    // Other binary file metadata card
-    const binHtml = renderFileViewerHtml({
+    // Interactive WebGL2 3D STL viewer
+    const stlHtml = renderFileViewerHtml({
       rootId: "workspace",
       relPath: "products/enclosure.stl",
       name: "enclosure.stl",
       ext: ".stl",
       access: "rw",
       rawUrl: "/api/files/raw?root=workspace&path=products%2Fenclosure.stl",
+      saveApiUrl: "/api/files/content",
+    });
+    assert.match(stlHtml, /data-viewer-kind="3d"/);
+    assert.match(stlHtml, /parseBinaryStl/);
+
+    // Other binary file metadata card
+    const binHtml = renderFileViewerHtml({
+      rootId: "workspace",
+      relPath: "products/firmware.bin",
+      name: "firmware.bin",
+      ext: ".bin",
+      access: "rw",
+      rawUrl: "/api/files/raw?root=workspace&path=products%2Ffirmware.bin",
       saveApiUrl: "/api/files/content",
     });
     assert.match(binHtml, /data-viewer-kind="binary"/);

@@ -149,6 +149,8 @@ export class NeevDaemon {
   private config: NeevConfig;
   private identity: AgentIdentity;
   private server: Server | null = null;
+  private socketServer: Server | null = null;
+  private socketPath: string | null = null;
   private connectorPollTimer: NodeJS.Timeout | null = null;
   private stopping = false;
   private rightWingContext: RightWingContext = {
@@ -274,8 +276,11 @@ export class NeevDaemon {
   private runnerEnv(origin: EventOrigin, turnId: string | null, jobId: string | null): Record<string, string> {
     return {
       PATH: `${this.binDir}${delimiter}${process.env.PATH ?? ""}`,
+      NEEV_HOME: this.paths.home,
+      NEEV_BIN_DIR: this.binDir,
       NEEV_API_URL: this.listenUrl,
       NEEV_MCP_URL: `${this.listenUrl}/mcp`,
+      ...(this.socketPath ? { NEEV_SOCKET_PATH: this.socketPath } : {}),
       NEEV_ORIGIN: origin,
       ...(turnId ? { NEEV_TURN_ID: turnId } : {}),
       ...(jobId ? { NEEV_JOB_ID: jobId } : {}),
@@ -470,7 +475,7 @@ export class NeevDaemon {
       {
         prompt,
         model,
-        cwd: this.paths.filesDir,
+        cwd: this.paths.workspaceDir,
         signal: active.abort.signal,
         env: this.runnerEnv(origin, turnId, null),
       },
@@ -1999,7 +2004,12 @@ export class NeevDaemon {
         const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Showing browser stage";
         const handoffToUser = body.handoffToUser === true;
         let tabId = typeof body.tabId === "string" ? body.tabId : undefined;
-        if (targetUrl) {
+        const isLocalInteractiveUrl =
+          Boolean(targetUrl) &&
+          (targetUrl!.startsWith(`${this.listenUrl}/view/`) ||
+            targetUrl!.startsWith(`${this.listenUrl}/app/`) ||
+            targetUrl!.startsWith("http://127.0.0.1:7421/"));
+        if (targetUrl && !isLocalInteractiveUrl) {
           try {
             const tab = await this.browser.openTab(targetUrl, { driver: handoffToUser ? "user" : "agent" });
             tabId = tab.id;
@@ -2016,6 +2026,11 @@ export class NeevDaemon {
           interactive: true,
         });
         sendJson(res, 200, { ok: true, text: `Opened Right Browser: ${reason}`, url: targetUrl, tabId });
+        return;
+      }
+
+      if (p === "/api/browser/hide" && method === "POST") {
+        sendJson(res, 200, { ok: true, text: "Hidden Right Browser (tabs stay alive in background)." });
         return;
       }
 
@@ -2648,6 +2663,27 @@ export class NeevDaemon {
       this.server!.listen(port, host, () => resolveStart());
     });
 
+    // Also listen on a local Unix Domain Socket (`~/neev/neevd.sock`) so local CLIs
+    // (`neev-browser`, `neev-view`, `neev-studio`, `neev-tool`) work seamlessly even
+    // inside network-sandboxed runner shells where loopback IP access is restricted.
+    const candidateSock = join(this.paths.home, "neevd.sock");
+    if (process.platform !== "win32" && candidateSock.length < 100 && !this.replayMode) {
+      try {
+        if (existsSync(candidateSock)) unlinkSync(candidateSock);
+        const sockSrv = createServer((req, res) => {
+          void this.handleRequest(req, res);
+        });
+        await new Promise<void>((resolveSock, rejectSock) => {
+          sockSrv.once("error", rejectSock);
+          sockSrv.listen(candidateSock, () => resolveSock());
+        });
+        this.socketServer = sockSrv;
+        this.socketPath = candidateSock;
+      } catch {
+        // Non-fatal fallback: HTTP loopback still works
+      }
+    }
+
     // Warm Doctor + Connectors asynchronously after listen so startup is instant
     void this.refreshNodeCapabilities();
     if (!this.replayMode) {
@@ -2699,6 +2735,18 @@ export class NeevDaemon {
     await this.tvashter.stop();
     await this.browser.closeAll();
     this.broker.close();
+    if (this.socketServer) {
+      await new Promise<void>((r) => this.socketServer!.close(() => r()));
+      this.socketServer = null;
+    }
+    if (this.socketPath && existsSync(this.socketPath)) {
+      try {
+        unlinkSync(this.socketPath);
+      } catch {
+        // ignore
+      }
+      this.socketPath = null;
+    }
     if (this.server) {
       await new Promise<void>((r) => this.server!.close(() => r()));
       this.server = null;

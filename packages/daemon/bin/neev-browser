@@ -4,6 +4,7 @@
  * Talks to POST ${NEEV_API_URL || "http://127.0.0.1:4747"}/api/browser/cmd.
  */
 import path from "node:path";
+import { neevRequest } from "./_neev-rpc.mjs";
 
 const VALUE_FLAGS = new Set(["pace", "in", "amount", "zoom", "limit", "tab", "credential"]);
 const BOOL_FLAGS = new Set(["new-tab", "full", "diff", "double", "enter", "clear", "marks", "json", "help", "h", "submit"]);
@@ -336,19 +337,13 @@ const reqBody = cmd.endpoint
   : { verb: cmd.verb, args: cmd.args, ...(tabId ? { tabId } : {}) };
 
 try {
-  const res = await fetch(`${baseUrl}${endpoint}`, {
+  const res = await neevRequest(endpoint, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(reqBody),
+    body: reqBody,
   });
 
-  const rawText = await res.text();
-  let data = null;
-  try {
-    data = rawText ? JSON.parse(rawText) : null;
-  } catch {
-    // Non-JSON response
-  }
+  const rawText = res.rawText;
+  const data = res.data;
 
   if (flags.json) {
     console.log(data !== null ? JSON.stringify(data, null, 2) : rawText);

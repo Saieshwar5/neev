@@ -78,9 +78,16 @@ export class ClaudeRunner implements RunnerAdapter {
       "stream-json",
       "--verbose",
       "--include-partial-messages",
+      "--allowedTools",
+      "Bash(neev-browser:*)",
+      "Bash(neev-view:*)",
+      "Bash(neev-studio:*)",
+      "Bash(neev-tool:*)",
+      "Bash(tvashter:*)",
       "--append-system-prompt",
       req.prompt.systemPrefix,
     ];
+    if (req.cwd) args.push("--add-dir", req.cwd);
     if (req.model) args.push("--model", req.model);
 
     const lastUser = req.prompt.messages[req.prompt.messages.length - 1]?.content ?? req.prompt.cliPrompt;

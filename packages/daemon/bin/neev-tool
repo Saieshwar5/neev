@@ -3,6 +3,8 @@
  * neev-tool — Universal harness-agnostic CLI bridge placed on PATH for agy, claude, and codex.
  * Usage: neev-tool <tool_name> '<json_args>'
  */
+import { neevRequest } from "./_neev-rpc.mjs";
+
 const [, , toolName, rawJson] = process.argv;
 if (!toolName || toolName === "--help" || toolName === "-h") {
   console.log("Usage: neev-tool <tool_name> '<json_args>'");
@@ -10,7 +12,6 @@ if (!toolName || toolName === "--help" || toolName === "-h") {
   process.exit(0);
 }
 
-const baseUrl = process.env.NEEV_API_URL || "http://127.0.0.1:4747";
 const origin = process.env.NEEV_ORIGIN || "interactive";
 const turnId = process.env.NEEV_TURN_ID || null;
 const jobId = process.env.NEEV_JOB_ID || null;
@@ -26,22 +27,21 @@ if (rawJson) {
 }
 
 try {
-  const res = await fetch(`${baseUrl}/api/tools/invoke`, {
+  const res = await neevRequest("/api/tools/invoke", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+    body: {
       name: toolName,
       args,
       origin,
       turnId,
       jobId,
       waitForApproval: true,
-    }),
+    },
   });
-  const data = await res.json();
+  const data = res.data ?? { ok: res.ok, raw: res.rawText };
   console.log(JSON.stringify(data, null, 2));
   process.exit(data.ok ? 0 : 1);
 } catch (err) {
-  console.error(`neev-tool error: ${err.message}`);
+  console.error(`neev-tool error: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 }

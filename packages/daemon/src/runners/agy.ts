@@ -98,13 +98,29 @@ export class AgyRunner implements RunnerAdapter {
       };
     }
 
+    const neevSettings = JSON.stringify({
+      permissions: {
+        allow: [
+          "command(neev-browser*)",
+          "command(neev-view*)",
+          "command(neev-studio*)",
+          "command(neev-tool*)",
+          "command(tvashter*)",
+        ],
+      },
+    });
     const args = [
       "-p",
       req.prompt.cliPrompt,
       "--output-format",
       "stream-json",
       "--disable-slash-commands",
+      "--settings",
+      neevSettings,
     ];
+    if (req.cwd) args.push("--add-dir", req.cwd);
+    if (req.env?.NEEV_HOME && req.env.NEEV_HOME !== req.cwd) args.push("--add-dir", req.env.NEEV_HOME);
+    if (req.env?.NEEV_BIN_DIR) args.push("--add-dir", req.env.NEEV_BIN_DIR);
     if (req.model) {
       args.push("--model", req.model);
     }
@@ -165,6 +181,12 @@ export class AgyRunner implements RunnerAdapter {
             if (r.status && r.status !== "SUCCESS" && typeof r.error === "string") {
               resultError = r.error;
             }
+            if (!fullText && Array.isArray(r.denied_actions) && r.denied_actions.length > 0) {
+              const names = r.denied_actions
+                .map((d) => (d && typeof d === "object" ? String((d as Record<string, unknown>).display_name ?? (d as Record<string, unknown>).action ?? "tool") : String(d)))
+                .join(", ");
+              resultError = `Antigravity CLI denied headless permission for: ${names}.`;
+            }
           }
         } catch {
           // Graceful non-JSON fallback (e.g. if CLI prints plain text)
@@ -189,10 +211,17 @@ export class AgyRunner implements RunnerAdapter {
       child.once("close", (code) => {
         req.signal.removeEventListener("abort", onAbort);
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
-        const combinedErr = resultError ?? (code !== 0 && !req.signal.aborted ? stderrText.trim() || `agy exited with code ${code}` : undefined);
+        const trimmedText = fullText.trim();
+        const combinedErr =
+          resultError ??
+          (code !== 0 && !req.signal.aborted
+            ? stderrText.trim() || `agy exited with code ${code}`
+            : !trimmedText && stderrText.trim() && !req.signal.aborted
+              ? stderrText.trim()
+              : undefined);
         const rateLimited = Boolean(combinedErr && looksRateLimited(combinedErr));
         resolve({
-          text: fullText.trim(),
+          text: trimmedText,
           inputTokens,
           outputTokens,
           costUsd: 0, // BYOS subscription
