@@ -10,9 +10,14 @@ import {
   type DeliverableItem,
   type EventOrigin,
   type EventRole,
+  type HomePanel,
+  type HomePanelAccent,
+  type HomePanelKind,
   type LiveConnectorEvent,
   type MemoryFact,
   type MemoryPermanence,
+  type NeedsMeCategory,
+  type NeedsMeItem,
   type RunnerId,
   type SleepRunSummary,
   type TaskItem,
@@ -272,7 +277,119 @@ export class NeevStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_connector_events_created ON connector_events(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS home_panels (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        subtitle TEXT NOT NULL DEFAULT '',
+        size INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        accent TEXT NOT NULL DEFAULT 'terracotta',
+        updated_by TEXT NOT NULL DEFAULT 'system',
+        data_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS needs_me_items (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL DEFAULT 'blocked_job',
+        severity TEXT NOT NULL DEFAULT 'medium',
+        title TEXT NOT NULL,
+        impact TEXT NOT NULL DEFAULT '',
+        recommendation TEXT NOT NULL DEFAULT '',
+        primary_label TEXT NOT NULL DEFAULT 'Approve',
+        secondary_label TEXT NOT NULL DEFAULT 'Decline',
+        right_target_json TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        snoozed_until INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
+    this.seedDefaultHomePanelsIfEmpty();
+  }
+
+  private seedDefaultHomePanelsIfEmpty(): void {
+    const row = this.db.prepare("SELECT COUNT(*) AS c FROM home_panels").get() as { c: number };
+    if (Number(row?.c ?? 0) > 0) return;
+    this.seedStarterPanels();
+  }
+
+  private seedStarterPanels(): void {
+    const now = Date.now();
+    const starters: Omit<HomePanel, "createdAt" | "updatedAt">[] = [
+      {
+        id: "live-activity",
+        kind: "live_feed",
+        title: "Live Autonomous Activity",
+        subtitle: "Background jobs, schedules, MCP triggers & 1-click Undo",
+        size: 1,
+        sortOrder: 0,
+        pinned: true,
+        accent: "terracotta",
+        updatedBy: "system",
+        data: { mode: "system_activity" },
+      },
+      {
+        id: "founder-pulse",
+        kind: "metric_strip",
+        title: "Founder Pulse",
+        subtitle: "Live hybrid spend, brain health & open work",
+        size: 1,
+        sortOrder: 1,
+        pinned: true,
+        accent: "emerald",
+        updatedBy: "system",
+        data: { mode: "system_pulse" },
+      },
+      {
+        id: "tasks-ledger",
+        kind: "checklist",
+        title: "Company Tasks Ledger",
+        subtitle: "Synced live with Kiran & SQLite tasks",
+        size: 1,
+        sortOrder: 2,
+        pinned: false,
+        accent: "terracotta",
+        updatedBy: "system",
+        data: { mode: "system_tasks" },
+      },
+      {
+        id: "quick-launch",
+        kind: "launcher",
+        title: "Real Web Apps & Deliverables",
+        subtitle: "1-click launch into WEB Shared Browser & STUDIO",
+        size: 1,
+        sortOrder: 3,
+        pinned: false,
+        accent: "ink",
+        updatedBy: "system",
+        data: { mode: "system_launcher" },
+      },
+    ];
+    for (const s of starters) {
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO home_panels (id, kind, title, subtitle, size, sort_order, pinned, accent, updated_by, data_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          s.id,
+          s.kind,
+          s.title,
+          s.subtitle,
+          s.size,
+          s.sortOrder,
+          s.pinned ? 1 : 0,
+          s.accent,
+          s.updatedBy,
+          JSON.stringify(s.data),
+          now,
+          now,
+        );
+    }
   }
 
   close(): void {
@@ -1112,5 +1229,279 @@ export class NeevStore {
       payload: r.payload_json ? (JSON.parse(String(r.payload_json)) as Record<string, unknown>) : undefined,
       createdAt: Number(r.created_at),
     }));
+  }
+
+  // ─── Pass 4B: Customizable HOME Panel Framework ──────────────────────────
+  private mapPanelRow(r: Record<string, unknown>): HomePanel {
+    let data: Record<string, unknown> = {};
+    try {
+      data = JSON.parse(String(r.data_json ?? "{}")) as Record<string, unknown>;
+    } catch {
+      data = {};
+    }
+    return {
+      id: String(r.id),
+      kind: String(r.kind) as HomePanelKind,
+      title: String(r.title),
+      subtitle: String(r.subtitle ?? ""),
+      size: Number(r.size) === 2 ? 2 : 1,
+      sortOrder: Number(r.sort_order ?? 0),
+      pinned: Number(r.pinned) === 1,
+      accent: String(r.accent ?? "terracotta") as HomePanelAccent,
+      updatedBy: String(r.updated_by ?? "system") as HomePanel["updatedBy"],
+      data,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listHomePanels(): HomePanel[] {
+    const rows = this.db
+      .prepare("SELECT * FROM home_panels ORDER BY sort_order ASC, created_at ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapPanelRow(r));
+  }
+
+  getHomePanel(id: string): HomePanel | null {
+    const r = this.db.prepare("SELECT * FROM home_panels WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapPanelRow(r) : null;
+  }
+
+  upsertHomePanel(input: {
+    id?: string;
+    kind: HomePanelKind;
+    title: string;
+    subtitle?: string;
+    size?: 1 | 2;
+    pinned?: boolean;
+    accent?: HomePanelAccent;
+    updatedBy?: "kiran" | "founder" | "system";
+    data?: Record<string, unknown>;
+  }): HomePanel {
+    const cleanId =
+      (input.id ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, "-")
+        .replace(/-+/g, "-") || `pnl_${randomBytes(4).toString("hex")}`;
+    const existing = this.getHomePanel(cleanId);
+    const now = Date.now();
+    if (existing) {
+      const mergedData = input.data ? { ...existing.data, ...input.data } : existing.data;
+      const title = input.title || existing.title;
+      const subtitle = input.subtitle !== undefined ? input.subtitle : existing.subtitle;
+      const size = input.size ?? existing.size;
+      const pinned = input.pinned !== undefined ? input.pinned : existing.pinned;
+      const accent = input.accent ?? existing.accent;
+      const updatedBy = input.updatedBy ?? "kiran";
+      this.db
+        .prepare(
+          "UPDATE home_panels SET kind = ?, title = ?, subtitle = ?, size = ?, pinned = ?, accent = ?, updated_by = ?, data_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(
+          input.kind ?? existing.kind,
+          title,
+          subtitle,
+          size,
+          pinned ? 1 : 0,
+          accent,
+          updatedBy,
+          JSON.stringify(mergedData),
+          now,
+          cleanId,
+        );
+      return this.getHomePanel(cleanId)!;
+    }
+
+    const maxRow = this.db.prepare("SELECT COALESCE(MAX(sort_order), -1) AS m FROM home_panels").get() as { m: number };
+    const sortOrder = Number(maxRow?.m ?? -1) + 1;
+    this.db
+      .prepare(
+        "INSERT INTO home_panels (id, kind, title, subtitle, size, sort_order, pinned, accent, updated_by, data_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        cleanId,
+        input.kind,
+        input.title,
+        input.subtitle ?? "",
+        input.size === 2 ? 2 : 1,
+        sortOrder,
+        input.pinned ? 1 : 0,
+        input.accent ?? "terracotta",
+        input.updatedBy ?? "kiran",
+        JSON.stringify(input.data ?? {}),
+        now,
+        now,
+      );
+    return this.getHomePanel(cleanId)!;
+  }
+
+  updateHomePanel(
+    id: string,
+    patch: {
+      title?: string;
+      subtitle?: string;
+      size?: 1 | 2;
+      pinned?: boolean;
+      accent?: HomePanelAccent;
+      updatedBy?: "kiran" | "founder" | "system";
+      data?: Record<string, unknown>;
+      replaceData?: boolean;
+    },
+  ): HomePanel | null {
+    const existing = this.getHomePanel(id);
+    if (!existing) return null;
+    const now = Date.now();
+    const nextData =
+      patch.data !== undefined ? (patch.replaceData ? patch.data : { ...existing.data, ...patch.data }) : existing.data;
+    this.db
+      .prepare(
+        "UPDATE home_panels SET title = ?, subtitle = ?, size = ?, pinned = ?, accent = ?, updated_by = ?, data_json = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(
+        patch.title ?? existing.title,
+        patch.subtitle !== undefined ? patch.subtitle : existing.subtitle,
+        patch.size ?? existing.size,
+        patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0,
+        patch.accent ?? existing.accent,
+        patch.updatedBy ?? existing.updatedBy,
+        JSON.stringify(nextData),
+        now,
+        id,
+      );
+    return this.getHomePanel(id);
+  }
+
+  reorderHomePanels(orderedIds: string[]): HomePanel[] {
+    const stmt = this.db.prepare("UPDATE home_panels SET sort_order = ? WHERE id = ?");
+    orderedIds.forEach((id, idx) => {
+      stmt.run(idx, id);
+    });
+    return this.listHomePanels();
+  }
+
+  deleteHomePanel(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM home_panels WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  resetDefaultHomePanels(): HomePanel[] {
+    this.db.prepare("DELETE FROM home_panels").run();
+    this.seedStarterPanels();
+    return this.listHomePanels();
+  }
+
+  // ─── Pass 4B: Unified "Needs Me" Founder Decision Queue ──────────────────
+  createNeedsMeItem(input: {
+    category?: NeedsMeCategory;
+    severity?: "high" | "medium" | "low";
+    title: string;
+    impact?: string;
+    recommendation?: string;
+    primaryLabel?: string;
+    secondaryLabel?: string;
+    rightTarget?: NeedsMeItem["rightTarget"];
+  }): NeedsMeItem {
+    const id = `need_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        "INSERT INTO needs_me_items (id, category, severity, title, impact, recommendation, primary_label, secondary_label, right_target_json, status, snoozed_until, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?)",
+      )
+      .run(
+        id,
+        input.category ?? "blocked_job",
+        input.severity ?? "medium",
+        input.title,
+        input.impact ?? "",
+        input.recommendation ?? "",
+        input.primaryLabel ?? "Approve",
+        input.secondaryLabel ?? "Decline",
+        input.rightTarget ? JSON.stringify(input.rightTarget) : null,
+        now,
+        now,
+      );
+    return {
+      id,
+      source: "custom",
+      category: input.category ?? "blocked_job",
+      severity: input.severity ?? "medium",
+      title: input.title,
+      impact: input.impact ?? "",
+      recommendation: input.recommendation ?? "",
+      primaryLabel: input.primaryLabel ?? "Approve",
+      secondaryLabel: input.secondaryLabel ?? "Decline",
+      rightTarget: input.rightTarget,
+      status: "open",
+      snoozedUntil: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  listNeedsMeItems(): NeedsMeItem[] {
+    const now = Date.now();
+    // Auto-unsnooze expired snoozed items
+    this.db
+      .prepare("UPDATE needs_me_items SET status = 'open', snoozed_until = NULL, updated_at = ? WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ?")
+      .run(now, now);
+
+    const customRows = this.db
+      .prepare("SELECT * FROM needs_me_items WHERE status = 'open' ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at DESC LIMIT 30")
+      .all() as Record<string, unknown>[];
+
+    const customItems: NeedsMeItem[] = customRows.map((r) => ({
+      id: String(r.id),
+      source: "custom",
+      category: String(r.category) as NeedsMeCategory,
+      severity: String(r.severity) as NeedsMeItem["severity"],
+      title: String(r.title),
+      impact: String(r.impact ?? ""),
+      recommendation: String(r.recommendation ?? ""),
+      primaryLabel: String(r.primary_label ?? "Approve"),
+      secondaryLabel: String(r.secondary_label ?? "Decline"),
+      rightTarget: r.right_target_json ? (JSON.parse(String(r.right_target_json)) as NeedsMeItem["rightTarget"]) : undefined,
+      status: String(r.status) as NeedsMeItem["status"],
+      snoozedUntil: r.snoozed_until ? Number(r.snoozed_until) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+
+    // Merge live waiting ActionGate approvals as top-priority Needs Me items!
+    const waitingApprovals = this.listApprovals({ status: "waiting", limit: 25 });
+    const approvalItems: NeedsMeItem[] = waitingApprovals.map((a) => ({
+      id: a.id,
+      source: "approval",
+      category: "money_commitment",
+      severity: "high",
+      title: a.summary,
+      impact: `${a.toolName} (${a.actionKind}) · Origin: ${a.origin} · Gated by ActionGate`,
+      recommendation: `Kiran paused waiting for founder sign-off before executing ${a.toolName}.`,
+      primaryLabel: "Approve & Execute",
+      secondaryLabel: "Decline",
+      status: "open",
+      snoozedUntil: null,
+      approvalId: a.id,
+      toolName: a.toolName,
+      createdAt: a.createdAt,
+      updatedAt: a.createdAt,
+    }));
+
+    return [...approvalItems, ...customItems];
+  }
+
+  decideNeedsMeItem(
+    id: string,
+    outcome: "approved" | "declined" | "resolved" | "snoozed",
+    snoozeMs = 2 * 60 * 60 * 1000,
+  ): { ok: boolean; title?: string } {
+    const existing = this.db.prepare("SELECT title FROM needs_me_items WHERE id = ?").get(id) as { title?: string } | undefined;
+    if (!existing) return { ok: false };
+    const now = Date.now();
+    const snoozedUntil = outcome === "snoozed" ? now + snoozeMs : null;
+    this.db
+      .prepare("UPDATE needs_me_items SET status = ?, snoozed_until = ?, updated_at = ? WHERE id = ?")
+      .run(outcome, snoozedUntil, now, id);
+    return { ok: true, title: existing.title };
   }
 }

@@ -185,6 +185,66 @@
   }
 }
 
+.panel-just-updated {
+  animation: kiranPanelPulse 1.3s ease-out 2;
+  border-color: var(--agent-accent) !important;
+}
+
+@keyframes kiranPanelPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(217, 93, 36, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(217, 93, 36, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(217, 93, 36, 0);
+  }
+}
+
+.needs-me-sidebar-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.needs-me-sidebar-btn.is-urgent {
+  border: 1.5px solid var(--pigment-vermilion);
+  animation: vermilionBeat 2s ease-in-out infinite;
+}
+
+.needs-me-sidebar-btn.is-active {
+  background: var(--pigment-vermilion);
+  color: #faf7f1;
+  border-color: var(--pigment-vermilion);
+}
+
+.needs-me-sidebar-btn.is-clear.is-active {
+  background: var(--status-emerald);
+  color: #faf7f1;
+  border-color: var(--status-emerald);
+}
+
+@keyframes vermilionBeat {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(193, 18, 31, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(193, 18, 31, 0);
+  }
+}
+
 /* Compact single-row 40px top band in Left Wing */
 .wing-mode-strip {
   display: grid;

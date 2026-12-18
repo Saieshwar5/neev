@@ -579,6 +579,8 @@ export class NeevDaemon {
           liveEvents: this.store.listConnectorEvents(30),
           customApps: this.apps.listApps(),
           rightWingContext: this.rightWingContext,
+          homePanels: this.store.listHomePanels(),
+          needsMe: this.store.listNeedsMeItems(),
         });
         return;
       }
@@ -1007,6 +1009,8 @@ export class NeevDaemon {
           liveEvents: this.store.listConnectorEvents(30),
           customApps: this.apps.listApps(),
           rightWingContext: this.rightWingContext,
+          homePanels: this.store.listHomePanels(),
+          needsMe: this.store.listNeedsMeItems(),
         });
         return;
       }
@@ -1829,6 +1833,175 @@ export class NeevDaemon {
         mkdirSync(dirname(abs), { recursive: true });
         writeFileSync(abs, Buffer.from(match[2]!, "base64"));
         sendJson(res, 200, { ok: true, relPath, path: abs });
+        return;
+      }
+
+      // ─── Pass 4B: Customizable HOME Panel Framework & Unified Needs Me Queue ───
+      if (p === "/api/panels" && method === "GET") {
+        sendJson(res, 200, { ok: true, panels: this.store.listHomePanels() });
+        return;
+      }
+
+      if (p === "/api/panels" && method === "POST") {
+        const body = await readJsonBody(req);
+        const title = String(body.title ?? "").trim();
+        const kind = String(body.kind ?? "note_brief");
+        if (!title) {
+          sendJson(res, 400, { error: "Panel title is required" });
+          return;
+        }
+        const panel = this.store.upsertHomePanel({
+          id: typeof body.id === "string" ? body.id : undefined,
+          kind: kind as never,
+          title,
+          subtitle: typeof body.subtitle === "string" ? body.subtitle : "",
+          size: body.size === 2 ? 2 : 1,
+          pinned: body.pinned === true,
+          accent: typeof body.accent === "string" ? (body.accent as never) : "terracotta",
+          updatedBy: body.updatedBy === "kiran" ? "kiran" : "founder",
+          data: body.data && typeof body.data === "object" ? (body.data as Record<string, unknown>) : {},
+        });
+        this.broker.publish({ type: "panels_changed", panelId: panel.id, updatedBy: panel.updatedBy });
+        sendJson(res, 201, { ok: true, panel, panels: this.store.listHomePanels() });
+        return;
+      }
+
+      if (p === "/api/panels/reorder" && method === "POST") {
+        const body = await readJsonBody(req);
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        const panels = this.store.reorderHomePanels(ids);
+        this.broker.publish({ type: "panels_changed", updatedBy: "founder" });
+        sendJson(res, 200, { ok: true, panels });
+        return;
+      }
+
+      if (p === "/api/panels/reset" && method === "POST") {
+        const panels = this.store.resetDefaultHomePanels();
+        this.broker.publish({ type: "panels_changed", updatedBy: "founder" });
+        sendJson(res, 200, { ok: true, panels });
+        return;
+      }
+
+      const panelMatch = /^\/api\/panels\/([^/]+)$/.exec(p);
+      if (panelMatch) {
+        const panelId = decodeURIComponent(panelMatch[1]!);
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const updated = this.store.updateHomePanel(panelId, {
+            ...(typeof body.title === "string" ? { title: body.title } : {}),
+            ...(typeof body.subtitle === "string" ? { subtitle: body.subtitle } : {}),
+            ...(body.size === 1 || body.size === 2 ? { size: body.size } : {}),
+            ...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+            ...(typeof body.accent === "string" ? { accent: body.accent as never } : {}),
+            ...(body.data && typeof body.data === "object" ? { data: body.data as Record<string, unknown> } : {}),
+            replaceData: body.replaceData === true,
+            updatedBy: body.updatedBy === "kiran" ? "kiran" : "founder",
+          });
+          if (!updated) {
+            sendJson(res, 404, { error: "Panel not found" });
+            return;
+          }
+          this.broker.publish({ type: "panels_changed", panelId: updated.id, updatedBy: updated.updatedBy });
+          sendJson(res, 200, { ok: true, panel: updated, panels: this.store.listHomePanels() });
+          return;
+        }
+        if (method === "DELETE") {
+          const ok = this.store.deleteHomePanel(panelId);
+          this.broker.publish({ type: "panels_changed", panelId, updatedBy: "founder" });
+          sendJson(res, ok ? 200 : 404, { ok, panels: this.store.listHomePanels() });
+          return;
+        }
+      }
+
+      if (p === "/api/needs-me" && method === "GET") {
+        sendJson(res, 200, { ok: true, items: this.store.listNeedsMeItems() });
+        return;
+      }
+
+      if (p === "/api/needs-me" && method === "POST") {
+        const body = await readJsonBody(req);
+        const title = String(body.title ?? "").trim();
+        if (!title) {
+          sendJson(res, 400, { error: "title is required" });
+          return;
+        }
+        const item = this.store.createNeedsMeItem({
+          category: typeof body.category === "string" ? (body.category as never) : "blocked_job",
+          severity: body.severity === "high" || body.severity === "low" ? body.severity : "medium",
+          title,
+          impact: typeof body.impact === "string" ? body.impact : "",
+          recommendation: typeof body.recommendation === "string" ? body.recommendation : "",
+          primaryLabel: typeof body.primaryLabel === "string" ? body.primaryLabel : "Approve",
+          secondaryLabel: typeof body.secondaryLabel === "string" ? body.secondaryLabel : "Decline",
+          rightTarget: body.rightTarget && typeof body.rightTarget === "object" ? (body.rightTarget as never) : undefined,
+        });
+        this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+        sendJson(res, 201, { ok: true, item, items: this.store.listNeedsMeItems() });
+        return;
+      }
+
+      const needDecideMatch = /^\/api\/needs-me\/([^/]+)\/decide$/.exec(p);
+      if (needDecideMatch && method === "POST") {
+        const itemId = decodeURIComponent(needDecideMatch[1]!);
+        const body = await readJsonBody(req);
+        const action = String(body.action ?? "approve");
+        const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+
+        // If this is an ActionGate approval card, route through decideApproval!
+        const approval = this.store.getApproval(itemId);
+        if (approval) {
+          const approve = action === "approve";
+          const out = await this.tools.decideApproval(itemId, approve);
+          if (!approve && reason) {
+            this.store.addMemory({
+              content: `Founder boundary: declined "${approval.summary}" — ${reason}`,
+              category: "preference",
+              permanence: "long",
+              sourceQuote: reason,
+            });
+            syncMemoryMarkdown(this.paths, this.store);
+            this.broker.publish({ type: "memory_changed" });
+          }
+          this.broker.publish({ type: "needs_me_changed", itemId });
+          sendJson(res, 200, { ok: true, ...out, items: this.store.listNeedsMeItems() });
+          return;
+        }
+
+        const outcome =
+          action === "approve"
+            ? "approved"
+            : action === "decline"
+              ? "declined"
+              : action === "snooze"
+                ? "snoozed"
+                : "resolved";
+        const snoozeMs = Number(body.snoozeMinutes ?? 120) * 60_000;
+        const resDecide = this.store.decideNeedsMeItem(itemId, outcome, snoozeMs);
+        if (!resDecide.ok) {
+          sendJson(res, 404, { error: "Needs Me item not found" });
+          return;
+        }
+        if (outcome === "declined" && reason && resDecide.title) {
+          this.store.addMemory({
+            content: `Founder boundary: declined "${resDecide.title}" — ${reason}`,
+            category: "preference",
+            permanence: "long",
+            sourceQuote: reason,
+          });
+          syncMemoryMarkdown(this.paths, this.store);
+          this.broker.publish({ type: "memory_changed" });
+        }
+        // Record decision in autonomous activity log so it appears in HOME Live Activity!
+        if (resDecide.title && outcome !== "snoozed") {
+          this.store.appendEvent({
+            origin: "autonomous",
+            role: "system",
+            content: `${outcome.toUpperCase()} via Needs Me: ${resDecide.title}${reason ? ` (${reason})` : ""}`,
+          });
+          this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        }
+        this.broker.publish({ type: "needs_me_changed", itemId });
+        sendJson(res, 200, { ok: true, items: this.store.listNeedsMeItems() });
         return;
       }
 

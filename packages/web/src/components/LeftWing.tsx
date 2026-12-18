@@ -235,13 +235,9 @@ interface Props {
   approvals: ApprovalCard[];
   jobs: AsyncJob[];
   chatEvents: TimelineEvent[];
-  activityEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
   activeTopicTitle: string | null;
   onClearTopic: () => void;
-  leftTab: "chat" | "activity";
-  onLeftTabChange: (t: "chat" | "activity") => void;
-  outboundAudit: { id: string; channel: string; target: string; summary: string; origin: string; createdAt: number }[];
   shutterTab?: React.ReactNode;
   enableTypeAnywhere?: boolean;
   compact?: boolean;
@@ -259,7 +255,6 @@ export function LeftWing(props: Props) {
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [peekingJobId, setPeekingJobId] = useState<string | null>(null);
   const [undoneIds, setUndoneIds] = useState<Set<string>>(() => new Set());
-  const [triageIdx, setTriageIdx] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -277,40 +272,6 @@ export function LeftWing(props: Props) {
   const topicMap = useMemo(() => new Map(props.topics.map((t) => [t.id, t])), [props.topics]);
   const approvalMap = useMemo(() => new Map(props.approvals.map((a) => [a.id, a])), [props.approvals]);
   const jobMap = useMemo(() => new Map(props.jobs.map((j) => [j.id, j])), [props.jobs]);
-  const autonomousApprovals = useMemo(
-    () => props.approvals.filter((a) => a.origin === "autonomous" && a.status === "waiting"),
-    [props.approvals],
-  );
-  const autonomousJobs = useMemo(
-    () => props.jobs.filter((j) => j.origin === "autonomous"),
-    [props.jobs],
-  );
-  const waitingAutonomousCount = autonomousApprovals.length + autonomousJobs.filter((j) => j.status === "running").length;
-
-  // Superhuman-style keyboard triage inside ACTIVITY (J/K move, A approve, D decline)
-  useEffect(() => {
-    if (props.leftTab !== "activity" || autonomousApprovals.length === 0) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const active = document.activeElement;
-      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return;
-      const k = e.key.toLowerCase();
-      if (k === "j") {
-        e.preventDefault();
-        setTriageIdx((i) => Math.min(autonomousApprovals.length - 1, i + 1));
-      } else if (k === "k") {
-        e.preventDefault();
-        setTriageIdx((i) => Math.max(0, i - 1));
-      } else if (k === "a" || k === "d") {
-        const card = autonomousApprovals[triageIdx];
-        if (!card) return;
-        e.preventDefault();
-        void api.decideApproval(card.id, k === "a").then(() => props.onRefresh());
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [props.leftTab, autonomousApprovals, triageIdx, props.onRefresh]);
 
   // Esc or clicking anywhere outside the Reading Folio Sheet (Right Wing, Sidebar, Spine, blurred area) collapses it
   useEffect(() => {
@@ -373,7 +334,7 @@ export function LeftWing(props: Props) {
 
   // Type-anywhere composer focus (when no input, shutter, modal, or Reading Folio is open)
   useEffect(() => {
-    if (!props.enableTypeAnywhere || props.leftTab !== "chat" || focusedEvent) return;
+    if (!props.enableTypeAnywhere || focusedEvent) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key.length !== 1) return;
@@ -390,7 +351,7 @@ export function LeftWing(props: Props) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [props.enableTypeAnywhere, props.leftTab, focusedEvent]);
+  }, [props.enableTypeAnywhere, focusedEvent]);
 
   function handleScroll() {
     const el = scrollRef.current;
@@ -480,26 +441,20 @@ export function LeftWing(props: Props) {
   return (
     <div style={{ position: "relative", display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
       <div className="wing-mode-strip">
-        <div className="wing-mode-left">
-          <div className="segmented">
+        <div className="wing-mode-left" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <span style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: "0.02em", color: "var(--ink-secondary)" }}>
+            CHAT
+          </span>
+          {props.activeTopicTitle && (
             <button
-              className={props.leftTab === "chat" ? "active" : ""}
-              onClick={() => props.onLeftTabChange("chat")}
+              className="micro-action-btn"
+              style={{ border: "1px solid var(--border-subtle)", maxWidth: 145, overflow: "hidden", textOverflow: "ellipsis" }}
+              onClick={props.onClearTopic}
+              title="Show full timeline"
             >
-              CHAT
+              {props.activeTopicTitle} ✕
             </button>
-            <button
-              className={props.leftTab === "activity" ? "active" : ""}
-              onClick={() => props.onLeftTabChange("activity")}
-            >
-              ACTIVITY
-              {(waitingAutonomousCount > 0 || props.activityEvents.length > 0) && (
-                <span className="tabular" style={{ opacity: 0.85 }}>
-                  · {waitingAutonomousCount > 0 ? waitingAutonomousCount : props.activityEvents.length}
-                </span>
-              )}
-            </button>
-          </div>
+          )}
         </div>
 
         <div className="wing-mode-center">
@@ -507,16 +462,6 @@ export function LeftWing(props: Props) {
         </div>
 
         <div className="wing-mode-right">
-          {props.activeTopicTitle && props.leftTab === "chat" && (
-            <button
-              className="micro-action-btn"
-              style={{ border: "1px solid var(--border-subtle)", maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}
-              onClick={props.onClearTopic}
-              title="Show full timeline"
-            >
-              {props.activeTopicTitle} ✕
-            </button>
-          )}
           {props.config.autonomousPaused && (
             <span className="neev-badge" style={{ borderColor: "var(--pigment-vermilion)", color: "var(--pigment-vermilion)", fontSize: 10 }}>
               PAUSED
@@ -525,8 +470,7 @@ export function LeftWing(props: Props) {
         </div>
       </div>
 
-      {props.leftTab === "chat" ? (
-        <>
+      <>
           <div
             className={`timeline-scroll ${focusedEvent ? "is-unfocused" : ""}`}
             ref={scrollRef}
@@ -1067,91 +1011,6 @@ export function LeftWing(props: Props) {
             </div>
           )}
         </>
-      ) : (
-        <div className="timeline-scroll">
-          <div className="neev-card-quiet" style={{ padding: 12 }}>
-            <SectionLabel>Autonomous 24/7 Feed · Keyboard Triage (J/K move · A approve · D decline)</SectionLabel>
-            <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-              Interactive work &amp; approvals stay inline in <b>CHAT</b>. This view is strictly for autonomous 24/7
-              runs (schedules, webhooks, watchers, heartbeats, and sleep consolidation).
-            </div>
-          </div>
-
-          {autonomousApprovals.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <SectionLabel>Needs Permission ({autonomousApprovals.length})</SectionLabel>
-              {autonomousApprovals.map((card, idx) => (
-                <div
-                  key={card.id}
-                  className="neev-card"
-                  style={{
-                    padding: "10px 12px",
-                    borderColor: idx === triageIdx ? "var(--pigment-vermilion)" : "var(--border-subtle)",
-                  }}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, fontWeight: 800 }}>
-                    <span style={{ color: "var(--pigment-vermilion)" }}>● {card.toolName}</span>
-                    <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>sha256:{card.payloadHash}</span>
-                  </div>
-                  <div style={{ fontSize: 12.5, marginTop: 4 }}>{card.summary}</div>
-                  <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-                    <button className="neev-btn neev-btn-accent" style={{ padding: "3px 9px", fontSize: 11 }} onClick={() => void api.decideApproval(card.id, true).then(() => props.onRefresh())}>
-                      Approve (A)
-                    </button>
-                    <button className="neev-btn neev-btn-ghost" style={{ padding: "3px 9px", fontSize: 11 }} onClick={() => void api.decideApproval(card.id, false).then(() => props.onRefresh())}>
-                      Decline (D)
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {autonomousJobs.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <SectionLabel>Autonomous Background Jobs</SectionLabel>
-              {autonomousJobs.map((j) => (
-                <div key={j.id} className="neev-card-quiet" style={{ padding: "8px 10px", fontSize: 12 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
-                    <span>⚡ {j.title}</span>
-                    <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{j.status}</span>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>{j.progressText}</div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {props.activityEvents.length === 0 && autonomousApprovals.length === 0 && autonomousJobs.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: "6px 2px" }}>
-              Quiet right now — zero autonomous runs pending.
-            </div>
-          ) : (
-            props.activityEvents.map((ev) => (
-              <div key={ev.id} className="msg-bubble role-assistant">
-                <div className="msg-head-quiet">
-                  <span style={{ fontWeight: 700, fontSize: 11 }}>{ev.role.toUpperCase()}</span>
-                  <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                    {formatClock(ev.createdAt)}
-                  </span>
-                </div>
-                <MarkdownView content={ev.content} />
-              </div>
-            ))
-          )}
-
-          {props.outboundAudit.length > 0 && (
-            <div className="neev-card-quiet" style={{ padding: 12 }}>
-              <SectionLabel>Outbound Audit Log ("What Left My Machine?")</SectionLabel>
-              {props.outboundAudit.map((row) => (
-                <div key={row.id} className="tabular" style={{ fontSize: 11, padding: "4px 0", borderBottom: "1px solid var(--border-subtle)" }}>
-                  [{row.channel}] <b>{row.target}</b> — {row.summary}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }

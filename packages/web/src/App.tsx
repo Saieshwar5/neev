@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { ActiveTurnState, BrowserAgentAction, RightWingContext, ServerNotice, TimelineEvent, VisualPin } from "@neev/core";
+import type { ActiveTurnState, BrowserAgentAction, NeedsMeItem, RightWingContext, ServerNotice, TimelineEvent, VisualPin } from "@neev/core";
 import { PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
 import { LeftShutter, type LeftShutterTab } from "./components/LeftShutter.tsx";
 import { LeftWing } from "./components/LeftWing.tsx";
+import { NeedsMeQueue } from "./components/NeedsMeQueue.tsx";
 import { RightShutter, type LayoutMode } from "./components/RightShutter.tsx";
 import { RightWing, type RightAppId } from "./components/RightWing.tsx";
 import { AppsIcon, HomeIcon, MaxLeftIcon, MaxRightIcon, SplitIcon, StudioIcon, WebIcon } from "./components/SpineIcons.tsx";
@@ -13,7 +14,7 @@ export function App() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [layout, setLayout] = useState<LayoutMode>("split");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [leftTab, setLeftTab] = useState<"chat" | "activity">("chat");
+  const [leftMode, setLeftMode] = useState<"chat" | "needs">("chat");
   const [rightApp, setRightApp] = useState<RightAppId>("home");
   const [leftShutterOpen, setLeftShutterOpen] = useState(false);
   const [leftShutterInitialTab, setLeftShutterInitialTab] = useState<LeftShutterTab>("identity");
@@ -28,6 +29,7 @@ export function App() {
   const [pendingStudioFile, setPendingStudioFile] = useState<{ id: number; path: string } | null>(null);
   const [eyeSync, setEyeSync] = useState(true);
   const [lastBrowserAction, setLastBrowserAction] = useState<BrowserAgentAction | null>(null);
+  const [lastUpdatedPanelId, setLastUpdatedPanelId] = useState<string | null>(null);
   const studioCtxRef = useRef<RightWingContext["studio"]>(undefined);
   const pinsRef = useRef<VisualPin[]>([]);
   const [splitRatio, setSplitRatio] = useState<number>(() => {
@@ -130,6 +132,12 @@ export function App() {
               }
             : prev,
         );
+      } else if (notice.type === "panels_changed") {
+        if (notice.panelId && notice.updatedBy === "kiran") {
+          setLastUpdatedPanelId(notice.panelId);
+          setTimeout(() => setLastUpdatedPanelId((cur) => (cur === notice.panelId ? null : cur)), 2800);
+        }
+        void reload();
       } else if (
         notice.type === "turn_finished" ||
         notice.type === "timeline_changed" ||
@@ -144,7 +152,8 @@ export function App() {
         notice.type === "memory_changed" ||
         notice.type === "connectors_changed" ||
         notice.type === "mcp_changed" ||
-        notice.type === "browser_changed"
+        notice.type === "browser_changed" ||
+        notice.type === "needs_me_changed"
       ) {
         void reload();
       }
@@ -203,7 +212,7 @@ export function App() {
   }, [searchOpen, searchQuery]);
 
   const handleDraftToChat = useCallback((text: string) => {
-    setLeftTab("chat");
+    setLeftMode("chat");
     setDraftFromApp({ id: Date.now(), text });
     if (layout === "max-right") setFloatingOpen(true);
   }, [layout]);
@@ -277,6 +286,20 @@ export function App() {
       pushEyeSync({ pins });
     },
     [pushEyeSync],
+  );
+
+  const handleOpenRightTarget = useCallback(
+    (target: NonNullable<NeedsMeItem["rightTarget"]>) => {
+      if (layout === "max-left") setLayout("split");
+      if (target.app === "browser" && target.pathOrUrl) {
+        handleOpenInBrowser(target.pathOrUrl);
+      } else if (target.app === "studio" && target.pathOrUrl) {
+        handleOpenInStudio(target.pathOrUrl);
+      } else {
+        setRightApp(target.app);
+      }
+    },
+    [layout, handleOpenInBrowser, handleOpenInStudio],
   );
 
   if (loadError) {
@@ -369,11 +392,84 @@ export function App() {
           </button>
         </div>
 
-        <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
-          {!sidebarCollapsed && <SectionLabel>Auto Topics</SectionLabel>}
+        {/* PERMANENT "NEEDS ME" FOUNDER COCKPIT BUTTON */}
+        <div style={{ padding: "2px 8px 8px", borderBottom: "1px solid var(--border-subtle)" }}>
           <button
-            className={`topic-item ${selectedTopicId === null ? "active" : ""}`}
+            type="button"
+            className={`needs-me-sidebar-btn ${data.needsMe.length > 0 ? "is-urgent" : "is-clear"} ${leftMode === "needs" ? "is-active" : ""}`}
+            style={{ justifyContent: sidebarCollapsed ? "center" : "space-between" }}
             onClick={() => {
+              setLeftMode((m) => (m === "needs" ? "chat" : "needs"));
+              if (layout === "max-right") setLayout("split");
+            }}
+            title={
+              data.needsMe.length > 0
+                ? `${data.needsMe.length} item(s) waiting on your decision (Right Wing stays open!)`
+                : "Needs Me: 0 — All autonomous work running smoothly"
+            }
+          >
+            {sidebarCollapsed ? (
+              <span
+                className="tabular"
+                style={{
+                  fontWeight: 900,
+                  color:
+                    leftMode === "needs"
+                      ? "#FAF7F1"
+                      : data.needsMe.length > 0
+                        ? "var(--pigment-vermilion)"
+                        : "var(--status-emerald)",
+                }}
+              >
+                {data.needsMe.length > 0 ? data.needsMe.length : "✓"}
+              </span>
+            ) : (
+              <>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span
+                    style={{
+                      color:
+                        leftMode === "needs"
+                          ? "#FAF7F1"
+                          : data.needsMe.length > 0
+                            ? "var(--pigment-vermilion)"
+                            : "var(--status-emerald)",
+                    }}
+                  >
+                    {data.needsMe.length > 0 ? "●" : "✓"}
+                  </span>
+                  <span>Needs Me</span>
+                </span>
+                <span
+                  className="tabular"
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 900,
+                    padding: "1px 6px",
+                    borderRadius: 3,
+                    background:
+                      leftMode === "needs"
+                        ? "rgba(255,255,255,0.22)"
+                        : data.needsMe.length > 0
+                          ? "var(--pigment-vermilion)"
+                          : "var(--bg-surface)",
+                    color:
+                      leftMode === "needs" || data.needsMe.length > 0 ? "#FAF7F1" : "var(--ink-muted)",
+                  }}
+                >
+                  {data.needsMe.length}
+                </span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div style={{ flex: 1, overflowY: "auto", padding: "4px 8px" }}>
+          {!sidebarCollapsed && <SectionLabel>Conversations</SectionLabel>}
+          <button
+            className={`topic-item ${leftMode === "chat" && selectedTopicId === null ? "active" : ""}`}
+            onClick={() => {
+              setLeftMode("chat");
               setSelectedTopicId(null);
               void reload(null);
             }}
@@ -384,10 +480,10 @@ export function App() {
           {data.topics.map((t) => (
             <button
               key={t.id}
-              className={`topic-item ${selectedTopicId === t.id ? "active" : ""}`}
+              className={`topic-item ${leftMode === "chat" && selectedTopicId === t.id ? "active" : ""}`}
               onClick={() => {
                 setSelectedTopicId(t.id);
-                setLeftTab("chat");
+                setLeftMode("chat");
                 void reload(t.id);
               }}
               title={t.title}
@@ -435,29 +531,36 @@ export function App() {
           />
         )}
 
-        <LeftWing
-          identity={data.identity}
-          config={data.config}
-          runners={data.runners}
-          topics={data.topics}
-          approvals={data.approvals}
-          jobs={data.jobs}
-          chatEvents={data.chatEvents}
-          activityEvents={data.activityEvents}
-          activeTurn={data.activeTurn}
-          activeTopicTitle={activeTopicTitle}
-          onClearTopic={() => {
-            setSelectedTopicId(null);
-            void reload(null);
-          }}
-          leftTab={leftTab}
-          onLeftTabChange={setLeftTab}
-          outboundAudit={data.outboundAudit}
-          shutterTab={leftShutterTab}
-          enableTypeAnywhere={layout !== "max-right" && !anyOverlayOpen}
-          draftFromApp={draftFromApp}
-          onRefresh={() => void reload()}
-        />
+        {leftMode === "needs" ? (
+          <NeedsMeQueue
+            items={data.needsMe}
+            shutterTab={leftShutterTab}
+            onBackToChat={() => setLeftMode("chat")}
+            onDiscussInChat={handleDraftToChat}
+            onOpenRightTarget={handleOpenRightTarget}
+            onRefresh={() => void reload()}
+          />
+        ) : (
+          <LeftWing
+            identity={data.identity}
+            config={data.config}
+            runners={data.runners}
+            topics={data.topics}
+            approvals={data.approvals}
+            jobs={data.jobs}
+            chatEvents={data.chatEvents}
+            activeTurn={data.activeTurn}
+            activeTopicTitle={activeTopicTitle}
+            onClearTopic={() => {
+              setSelectedTopicId(null);
+              void reload(null);
+            }}
+            shutterTab={leftShutterTab}
+            enableTypeAnywhere={layout !== "max-right" && !anyOverlayOpen}
+            draftFromApp={draftFromApp}
+            onRefresh={() => void reload()}
+          />
+        )}
       </section>
 
       {/* 3. CENTER SPINE (+ Drag-to-Resize Handle) */}
@@ -571,6 +674,12 @@ export function App() {
           deliverables={data.deliverables}
           customApps={data.customApps}
           jobs={data.jobs}
+          activityEvents={data.activityEvents}
+          liveEvents={data.liveEvents}
+          outboundAudit={data.outboundAudit}
+          homePanels={data.homePanels}
+          needsMe={data.needsMe}
+          lastUpdatedPanelId={lastUpdatedPanelId}
           toolCount={data.tools.length}
           memoryCount={data.memories.length}
           connectors={data.connectors}
@@ -586,6 +695,10 @@ export function App() {
           onLayoutChange={setLayout}
           onSelectApp={setRightApp}
           onOpenLeftShutter={handleOpenLeftShutter}
+          onOpenNeedsMe={() => {
+            setLeftMode("needs");
+            if (layout === "max-right") setLayout("split");
+          }}
           onOpenInBrowser={handleOpenInBrowser}
           onOpenInStudio={handleOpenInStudio}
           onStudioContextChange={handleStudioContextChange}
@@ -649,16 +762,12 @@ export function App() {
                   approvals={data.approvals}
                   jobs={data.jobs}
                   chatEvents={data.chatEvents}
-                  activityEvents={data.activityEvents}
                   activeTurn={data.activeTurn}
                   activeTopicTitle={activeTopicTitle}
                   onClearTopic={() => {
                     setSelectedTopicId(null);
                     void reload(null);
                   }}
-                  leftTab={leftTab}
-                  onLeftTabChange={setLeftTab}
-                  outboundAudit={data.outboundAudit}
                   compact
                   draftFromApp={draftFromApp}
                   onRefresh={() => void reload()}

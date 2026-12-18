@@ -308,6 +308,61 @@ export interface BrowserAgentAction {
   timestamp: number;
 }
 
+export type HomePanelKind =
+  | "live_feed"
+  | "metric_strip"
+  | "table"
+  | "progress"
+  | "checklist"
+  | "note_brief"
+  | "launcher"
+  | "micro_app";
+
+export type HomePanelAccent = "terracotta" | "emerald" | "turmeric" | "vermilion" | "ink";
+
+export interface HomePanel {
+  id: string;
+  kind: HomePanelKind;
+  title: string;
+  subtitle: string;
+  /** 1 = half-width (1 column), 2 = full-width (2 columns) */
+  size: 1 | 2;
+  sortOrder: number;
+  pinned: boolean;
+  accent: HomePanelAccent;
+  updatedBy: "kiran" | "founder" | "system";
+  /** Typed panel payload specific to `kind` */
+  data: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type NeedsMeCategory = "money_commitment" | "blocked_job" | "ops_exception" | "proactive_move";
+
+export interface NeedsMeItem {
+  id: string;
+  /** Either an ActionGate approval ID or a standalone needs_me item ID */
+  source: "approval" | "custom";
+  category: NeedsMeCategory;
+  severity: "high" | "medium" | "low";
+  title: string;
+  impact: string;
+  recommendation: string;
+  primaryLabel: string;
+  secondaryLabel: string;
+  rightTarget?: {
+    app: "home" | "browser" | "studio" | "apps";
+    label: string;
+    pathOrUrl?: string;
+  };
+  status: "open" | "snoozed" | "approved" | "declined" | "resolved";
+  snoozedUntil: number | null;
+  approvalId?: string;
+  toolName?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type ServerNotice =
   | { type: "hello"; safeMode: boolean; autonomousPaused: boolean; version: string }
   | { type: "timeline_changed"; latestSeq: number }
@@ -329,7 +384,9 @@ export type ServerNotice =
   | { type: "mcp_changed" }
   | { type: "browser_changed" }
   | { type: "browser_action"; action: BrowserAgentAction }
-  | { type: "workspace_context_changed"; context: RightWingContext };
+  | { type: "workspace_context_changed"; context: RightWingContext }
+  | { type: "panels_changed"; panelId?: string; updatedBy?: "kiran" | "founder" | "system" }
+  | { type: "needs_me_changed"; itemId?: string };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";

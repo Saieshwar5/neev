@@ -10,7 +10,11 @@ import type {
   ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
+  EventOrigin,
   GitHubData,
+  HomePanel,
+  HomePanelAccent,
+  HomePanelKind,
   KnowHowEntry,
   LiveConnectorEvent,
   MailData,
@@ -20,6 +24,8 @@ import type {
   McpStatusSnapshot,
   MemoryFact,
   MemoryPermanence,
+  NeedsMeCategory,
+  NeedsMeItem,
   NeevConfig,
   NodeDescriptor,
   RightWingContext,
@@ -146,6 +152,8 @@ export interface BootstrapPayload {
   liveEvents: LiveConnectorEvent[];
   customApps: CustomAppManifestPayload[];
   rightWingContext: RightWingContext;
+  homePanels: HomePanel[];
+  needsMe: NeedsMeItem[];
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -526,6 +534,69 @@ export const api = {
     req<{ ok: boolean; relPath: string; path: string }>("/api/annotations/save", {
       method: "POST",
       body: JSON.stringify({ dataUrl }),
+    }),
+
+  // Pass 4B: Living HOME Panel Framework & Unified Needs Me Queue
+  panelsCreate: (payload: {
+    id?: string;
+    kind: HomePanelKind;
+    title: string;
+    subtitle?: string;
+    size?: 1 | 2;
+    pinned?: boolean;
+    accent?: HomePanelAccent;
+    data?: Record<string, unknown>;
+  }) =>
+    req<{ ok: boolean; panel: HomePanel; panels: HomePanel[] }>("/api/panels", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  panelsUpdate: (
+    id: string,
+    patch: {
+      title?: string;
+      subtitle?: string;
+      size?: 1 | 2;
+      pinned?: boolean;
+      accent?: HomePanelAccent;
+      data?: Record<string, unknown>;
+      replaceData?: boolean;
+    },
+  ) =>
+    req<{ ok: boolean; panel: HomePanel; panels: HomePanel[] }>(`/api/panels/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  panelsDelete: (id: string) =>
+    req<{ ok: boolean; panels: HomePanel[] }>(`/api/panels/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  panelsReorder: (ids: string[]) =>
+    req<{ ok: boolean; panels: HomePanel[] }>("/api/panels/reorder", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  panelsReset: () => req<{ ok: boolean; panels: HomePanel[] }>("/api/panels/reset", { method: "POST" }),
+  needsMeCreate: (payload: {
+    category?: NeedsMeCategory;
+    severity?: "high" | "medium" | "low";
+    title: string;
+    impact?: string;
+    recommendation?: string;
+    primaryLabel?: string;
+    secondaryLabel?: string;
+    rightTarget?: NeedsMeItem["rightTarget"];
+  }) =>
+    req<{ ok: boolean; item: NeedsMeItem; items: NeedsMeItem[] }>("/api/needs-me", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  needsMeDecide: (
+    id: string,
+    action: "approve" | "decline" | "snooze" | "resolve",
+    opts?: { reason?: string; snoozeMinutes?: number },
+  ) =>
+    req<{ ok: boolean; items: NeedsMeItem[] }>(`/api/needs-me/${encodeURIComponent(id)}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ action, ...(opts ?? {}) }),
     }),
 
   // Pass 3C: Living Custom Apps Runtime (`~/neev/apps/`)

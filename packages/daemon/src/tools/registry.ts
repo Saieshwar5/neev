@@ -946,6 +946,148 @@ export class ToolRegistry {
         return { data: { path: dst.rel, ...out, sizeBytes }, summary: `Created PDF ~/neev/files/${dst.rel} (${out.pageCount} page(s))` };
       },
     });
+
+    // Pass 4B: Living HOME Panel Framework & Needs Me Tools
+    this.register({
+      name: "home_panel_create",
+      description:
+        "Create or replace a live operational panel on Neev's Right-Wing HOME Activity Board (`metric_strip`, `table`, `progress`, `checklist`, `note_brief`, `launcher`, `live_feed`, `micro_app`). Updates immediately in the UI.",
+      actionKind: "write",
+      schema: z.object({
+        id: z.string().min(2).max(48).optional(),
+        kind: z.enum(["live_feed", "metric_strip", "table", "progress", "checklist", "note_brief", "launcher", "micro_app"]),
+        title: z.string().min(2).max(80),
+        subtitle: z.string().max(140).optional(),
+        size: z.union([z.literal(1), z.literal(2)]).optional(),
+        pinned: z.boolean().optional(),
+        accent: z.enum(["terracotta", "emerald", "turmeric", "vermilion", "ink"]).optional(),
+        data: z.record(z.unknown()).default({}),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["kind", "title", "data"],
+        properties: {
+          id: { type: "string" },
+          kind: { type: "string", enum: ["live_feed", "metric_strip", "table", "progress", "checklist", "note_brief", "launcher", "micro_app"] },
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          size: { type: "number", enum: [1, 2] },
+          pinned: { type: "boolean" },
+          accent: { type: "string", enum: ["terracotta", "emerald", "turmeric", "vermilion", "ink"] },
+          data: { type: "object" },
+        },
+      },
+      summarize: (a) => `Create HOME panel "${a.title}" (${a.kind})`,
+      execute: async (args, ctx) => {
+        const panel = ctx.store.upsertHomePanel({
+          ...args,
+          updatedBy: "kiran",
+        });
+        ctx.broker.publish({ type: "panels_changed", panelId: panel.id, updatedBy: "kiran" });
+        return { data: { panel }, summary: `Created HOME panel "${panel.title}" (${panel.id})` };
+      },
+    });
+
+    this.register({
+      name: "home_panel_update",
+      description:
+        "Update data, metrics, rows, checklist items, or progress bars on an existing Right-Wing HOME panel live while working.",
+      actionKind: "write",
+      schema: z.object({
+        id: z.string().min(1),
+        title: z.string().optional(),
+        subtitle: z.string().optional(),
+        size: z.union([z.literal(1), z.literal(2)]).optional(),
+        accent: z.enum(["terracotta", "emerald", "turmeric", "vermilion", "ink"]).optional(),
+        data: z.record(z.unknown()).optional(),
+        replaceData: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "string" },
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          size: { type: "number", enum: [1, 2] },
+          accent: { type: "string" },
+          data: { type: "object" },
+          replaceData: { type: "boolean" },
+        },
+      },
+      summarize: (a) => `Update HOME panel ${a.id}`,
+      execute: async (args, ctx) => {
+        const updated = ctx.store.updateHomePanel(args.id, {
+          title: args.title,
+          subtitle: args.subtitle,
+          size: args.size,
+          accent: args.accent,
+          data: args.data,
+          replaceData: args.replaceData,
+          updatedBy: "kiran",
+        });
+        if (!updated) throw new Error(`HOME panel not found: ${args.id}`);
+        ctx.broker.publish({ type: "panels_changed", panelId: updated.id, updatedBy: "kiran" });
+        return { data: { panel: updated }, summary: `Updated HOME panel "${updated.title}"` };
+      },
+    });
+
+    this.register({
+      name: "home_panel_remove",
+      description: "Remove a temporary or completed panel from the Right-Wing HOME board.",
+      actionKind: "write",
+      schema: z.object({ id: z.string().min(1) }),
+      jsonSchema: { type: "object", required: ["id"], properties: { id: { type: "string" } } },
+      summarize: (a) => `Remove HOME panel ${a.id}`,
+      execute: async (args, ctx) => {
+        const ok = ctx.store.deleteHomePanel(args.id);
+        ctx.broker.publish({ type: "panels_changed", panelId: args.id, updatedBy: "kiran" });
+        return { data: { ok, id: args.id }, summary: ok ? `Removed HOME panel ${args.id}` : `Panel not found: ${args.id}` };
+      },
+    });
+
+    this.register({
+      name: "needs_me_raise",
+      description:
+        "Raise a high-signal decision fork, ops exception, or proactive recommendation into the founder's permanent Far-Left Sidebar `Needs Me` queue (use ONLY when blocked on founder judgment or urgent business risk).",
+      actionKind: "write",
+      schema: z.object({
+        category: z.enum(["money_commitment", "blocked_job", "ops_exception", "proactive_move"]).default("blocked_job"),
+        severity: z.enum(["high", "medium", "low"]).default("medium"),
+        title: z.string().min(3).max(160),
+        impact: z.string().max(260).optional(),
+        recommendation: z.string().max(400).optional(),
+        primaryLabel: z.string().max(40).optional(),
+        secondaryLabel: z.string().max(40).optional(),
+        rightTarget: z
+          .object({
+            app: z.enum(["home", "browser", "studio", "apps"]),
+            label: z.string().min(2).max(60),
+            pathOrUrl: z.string().optional(),
+          })
+          .optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["title"],
+        properties: {
+          category: { type: "string", enum: ["money_commitment", "blocked_job", "ops_exception", "proactive_move"] },
+          severity: { type: "string", enum: ["high", "medium", "low"] },
+          title: { type: "string" },
+          impact: { type: "string" },
+          recommendation: { type: "string" },
+          primaryLabel: { type: "string" },
+          secondaryLabel: { type: "string" },
+          rightTarget: { type: "object" },
+        },
+      },
+      summarize: (a) => `Flag Needs Me: "${a.title}"`,
+      execute: async (args, ctx) => {
+        const item = ctx.store.createNeedsMeItem(args);
+        ctx.broker.publish({ type: "needs_me_changed", itemId: item.id });
+        return { data: { item }, summary: `Raised Needs Me item: "${item.title}"` };
+      },
+    });
   }
 
   countToolsInPack(pack: ConnectorPackId): number {
