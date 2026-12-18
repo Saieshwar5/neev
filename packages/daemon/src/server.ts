@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { delimiter, dirname, extname, join, normalize, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { delimiter, dirname, extname, join, normalize, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import {
@@ -17,6 +17,7 @@ import {
   type RunnerId,
 } from "@neev/core";
 import { createStubBrowserDevice, RealChromiumBrowserDevice, type BrowserDevice } from "@neev/browser";
+import { CustomAppPlatform } from "./apps/runtime.ts";
 import { assembleContext } from "./context.ts";
 import { ConnectorHub } from "./connectors/hub.ts";
 import { LiveConnectorEngine } from "./connectors/live-engine.ts";
@@ -29,6 +30,7 @@ import { OFFICIAL_MCP_PRESETS, UpstreamMcpProxy } from "./mcp/upstream-proxy.ts"
 import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
 import { runSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
 import {
+  atomicWriteText,
   bootstrapNeevHome,
   loadConfig,
   loadIdentity,
@@ -112,6 +114,7 @@ export class NeevDaemon {
   readonly runners: RunnerRegistry;
   readonly nodeTransport: InProcessNodeTransport;
   readonly browser: BrowserDevice;
+  readonly apps: CustomAppPlatform;
   readonly safeMode: boolean;
   readonly replayMode: boolean;
   private webDistDir: string | null;
@@ -152,6 +155,7 @@ export class NeevDaemon {
           profileDir: join(this.paths.home, "browser-profile"),
           onStateChange: () => this.broker.publish({ type: "browser_changed" }),
         });
+    this.apps = new CustomAppPlatform(this.paths, this.store);
     this.tools = new ToolRegistry({
       paths: this.paths,
       store: this.store,
@@ -160,6 +164,7 @@ export class NeevDaemon {
       nodeTransport: this.nodeTransport,
       connectors: this.connectors,
       browser: this.browser,
+      apps: this.apps,
     });
     this.upstreamMcp = new UpstreamMcpProxy({
       store: this.store,
@@ -565,6 +570,7 @@ export class NeevDaemon {
           calendarData: this.connectors.getCalendarData(),
           mcp: this.mcp.getStatusSnapshot(),
           liveEvents: this.store.listConnectorEvents(30),
+          customApps: this.apps.listApps(),
         });
         return;
       }
@@ -991,6 +997,7 @@ export class NeevDaemon {
           calendarData: this.connectors.getCalendarData(),
           mcp: this.mcp.getStatusSnapshot(),
           liveEvents: this.store.listConnectorEvents(30),
+          customApps: this.apps.listApps(),
         });
         return;
       }
@@ -1606,6 +1613,197 @@ export class NeevDaemon {
             sendJson(res, 200, { ok: true });
             return;
           }
+        }
+      }
+
+      // ─── Pass 3C: STUDIO Universal File Workbench (`~/neev/files/`) ───
+      const resolveStudioSafe = (rawRel: string): { abs: string; rel: string } => {
+        const cleaned = rawRel.replace(/^\/+/, "").trim();
+        if (!cleaned) throw new Error("File path is required");
+        const root = resolve(this.paths.filesDir);
+        const abs = resolve(root, cleaned);
+        if (abs !== root && !abs.startsWith(root + "/")) {
+          throw new Error("Path escapes ~/neev/files/");
+        }
+        return { abs, rel: relative(root, abs) };
+      };
+
+      if (p === "/api/studio/files" && method === "GET") {
+        const root = resolve(this.paths.filesDir);
+        mkdirSync(root, { recursive: true });
+        const files: { path: string; name: string; ext: string; sizeBytes: number; modifiedAt: number }[] = [];
+        const walk = (dir: string, depth = 0) => {
+          if (depth > 5 || files.length >= 200) return;
+          for (const entry of readdirSync(dir)) {
+            if (entry.startsWith(".")) continue;
+            const full = join(dir, entry);
+            try {
+              const st = statSync(full);
+              if (st.isDirectory()) walk(full, depth + 1);
+              else if (st.isFile()) {
+                files.push({
+                  path: relative(root, full),
+                  name: entry,
+                  ext: extname(entry).toLowerCase(),
+                  sizeBytes: st.size,
+                  modifiedAt: st.mtimeMs,
+                });
+              }
+            } catch {
+              // skip unreadable
+            }
+          }
+        };
+        walk(root);
+        files.sort((a, b) => b.modifiedAt - a.modifiedAt);
+        sendJson(res, 200, { ok: true, files, rootDir: root });
+        return;
+      }
+
+      if (p === "/api/studio/file" && method === "GET") {
+        const relParam = url.searchParams.get("path") ?? "";
+        const { abs, rel } = resolveStudioSafe(relParam);
+        if (!existsSync(abs) || !statSync(abs).isFile()) {
+          sendJson(res, 404, { error: `File not found: ${rel}` });
+          return;
+        }
+        const st = statSync(abs);
+        const ext = extname(abs).toLowerCase();
+        const binaryExts = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".zip", ".stl", ".glb", ".mp4"]);
+        const isBinary = binaryExts.has(ext) || st.size > 2 * 1024 * 1024;
+        sendJson(res, 200, {
+          ok: true,
+          path: rel,
+          name: rel.split("/").pop() ?? rel,
+          ext,
+          sizeBytes: st.size,
+          modifiedAt: st.mtimeMs,
+          isBinary,
+          content: isBinary ? null : readFileSync(abs, "utf8"),
+        });
+        return;
+      }
+
+      if (p === "/api/studio/raw" && method === "GET") {
+        const relParam = url.searchParams.get("path") ?? "";
+        const { abs } = resolveStudioSafe(relParam);
+        if (!existsSync(abs) || !statSync(abs).isFile()) {
+          sendJson(res, 404, { error: "File not found" });
+          return;
+        }
+        const ext = extname(abs).toLowerCase();
+        const ctMap: Record<string, string> = {
+          ".png": "image/png",
+          ".jpg": "image/jpeg",
+          ".jpeg": "image/jpeg",
+          ".gif": "image/gif",
+          ".webp": "image/webp",
+          ".svg": "image/svg+xml",
+          ".pdf": "application/pdf",
+          ".html": "text/html; charset=utf-8",
+          ".htm": "text/html; charset=utf-8",
+          ".csv": "text/csv; charset=utf-8",
+          ".json": "application/json; charset=utf-8",
+        };
+        res.writeHead(200, { "Content-Type": ctMap[ext] ?? "application/octet-stream" });
+        res.end(readFileSync(abs));
+        return;
+      }
+
+      if (p === "/api/studio/file" && method === "PUT") {
+        const body = await readJsonBody(req);
+        const { abs, rel } = resolveStudioSafe(String(body.path ?? ""));
+        const content = String(body.content ?? "");
+        atomicWriteText(abs, content);
+        const st = statSync(abs);
+        this.store.recordDeliverable({
+          name: rel.split("/").pop() ?? rel,
+          path: rel,
+          kind: extname(rel).slice(1) || "txt",
+          sizeBytes: st.size,
+          summary: `Edited in STUDIO (${st.size} bytes)`,
+        });
+        this.broker.publish({ type: "deliverables_changed" });
+        sendJson(res, 200, { ok: true, path: rel, sizeBytes: st.size });
+        return;
+      }
+
+      if (p === "/api/studio/file" && method === "DELETE") {
+        const relParam = url.searchParams.get("path") ?? "";
+        const { abs } = resolveStudioSafe(relParam);
+        if (existsSync(abs) && statSync(abs).isFile()) {
+          unlinkSync(abs);
+          this.broker.publish({ type: "deliverables_changed" });
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // ─── Pass 3C: Living Custom Apps Platform (`~/neev/apps/`) ───
+      if (p === "/api/apps" && method === "GET") {
+        sendJson(res, 200, { ok: true, apps: this.apps.listApps() });
+        return;
+      }
+
+      if (p === "/api/apps" && method === "POST") {
+        const body = await readJsonBody(req);
+        const id = String(body.id ?? body.name ?? "").trim();
+        const name = String(body.name ?? id).trim();
+        const code = String(body.code ?? "");
+        if (!id || !code.trim()) {
+          sendJson(res, 400, { error: "App id/name and code are required." });
+          return;
+        }
+        const manifest = this.apps.saveApp({
+          id,
+          name,
+          description: typeof body.description === "string" ? body.description : undefined,
+          category: typeof body.category === "string" ? body.category : undefined,
+          icon: typeof body.icon === "string" ? body.icon : undefined,
+          entryFile: body.entryFile === "index.html" ? "index.html" : "App.tsx",
+          code,
+          syncCode: typeof body.syncCode === "string" ? body.syncCode : undefined,
+        });
+        this.broker.publish({ type: "deliverables_changed" });
+        sendJson(res, 201, { ok: true, app: manifest, apps: this.apps.listApps() });
+        return;
+      }
+
+      const appSubMatch = /^\/api\/apps\/([^/]+)(?:\/(bundle|source|state|sync))?$/.exec(p);
+      if (appSubMatch) {
+        const appId = decodeURIComponent(appSubMatch[1]!);
+        const sub = appSubMatch[2];
+        if (!sub && method === "DELETE") {
+          const ok = this.apps.deleteApp(appId);
+          this.broker.publish({ type: "deliverables_changed" });
+          sendJson(res, ok ? 200 : 404, { ok, apps: this.apps.listApps() });
+          return;
+        }
+        if (sub === "bundle" && method === "GET") {
+          const theme = url.searchParams.get("theme") === "basalt" ? "basalt" : "limestone";
+          const html = await this.apps.compileAppHtml(appId, theme);
+          sendJson(res, 200, { ok: true, html });
+          return;
+        }
+        if (sub === "source" && method === "GET") {
+          sendJson(res, 200, { ok: true, ...this.apps.readAppSource(appId) });
+          return;
+        }
+        if (sub === "state" && method === "GET") {
+          sendJson(res, 200, { ok: true, state: this.apps.getAppState(appId) });
+          return;
+        }
+        if (sub === "state" && method === "PUT") {
+          const body = await readJsonBody(req);
+          const stObj = body.state && typeof body.state === "object" ? (body.state as Record<string, unknown>) : {};
+          this.apps.setAppState(appId, stObj);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (sub === "sync" && method === "POST") {
+          const out = await this.apps.runSync(appId);
+          sendJson(res, out.ok ? 200 : 400, out);
+          return;
         }
       }
 

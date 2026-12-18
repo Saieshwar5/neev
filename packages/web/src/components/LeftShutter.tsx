@@ -1,8 +1,10 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type {
   AgentIdentity,
   DailySpendSummary,
   KnowHowEntry,
+  LiveConnectorEvent,
+  McpStatusSnapshot,
   MemoryFact,
   MemoryPermanence,
   NeevConfig,
@@ -14,8 +16,12 @@ import type {
 } from "@neev/core";
 import { PIGMENT_OPTIONS, PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, type CredentialStatus } from "../api.ts";
+import { McpHubApp } from "./apps/McpHubApp.tsx";
+
+export type LeftShutterTab = "identity" | "runners" | "mcp" | "memory" | "safety";
 
 interface Props {
+  initialTab?: LeftShutterTab;
   identity: AgentIdentity;
   config: NeevConfig;
   runners: RunnerHealth[];
@@ -25,13 +31,21 @@ interface Props {
   memories: MemoryFact[];
   knowhow: { file: string; entries: KnowHowEntry[] }[];
   sleepRuns: SleepRunSummary[];
+  mcp: McpStatusSnapshot;
+  liveEvents: LiveConnectorEvent[];
+  toolCount: number;
   safeMode: boolean;
+  onDraftToChat: (prompt: string) => void;
   onClose: () => void;
   onRefresh: () => void;
 }
 
 export function LeftShutter(props: Props) {
-  const [tab, setTab] = useState<"identity" | "runners" | "memory" | "safety">("identity");
+  const [tab, setTab] = useState<LeftShutterTab>(props.initialTab ?? "identity");
+
+  useEffect(() => {
+    if (props.initialTab) setTab(props.initialTab);
+  }, [props.initialTab]);
   const [draft, setDraft] = useState<AgentIdentity>(props.identity);
   const [saving, setSaving] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
@@ -87,10 +101,11 @@ export function LeftShutter(props: Props) {
 
   return (
     <div className="shutter-panel" role="dialog" aria-label="Left Agent Shutter">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
         <div className="segmented">
           <button className={tab === "identity" ? "active" : ""} onClick={() => setTab("identity")}>Identity</button>
-          <button className={tab === "runners" ? "active" : ""} onClick={() => setTab("runners")}>Runners</button>
+          <button className={tab === "runners" ? "active" : ""} onClick={() => setTab("runners")}>Brain</button>
+          <button className={tab === "mcp" ? "active" : ""} onClick={() => setTab("mcp")}>MCP</button>
           <button className={tab === "memory" ? "active" : ""} onClick={() => setTab("memory")}>Memory</button>
           <button className={tab === "safety" ? "active" : ""} onClick={() => setTab("safety")}>Safety</button>
         </div>
@@ -248,6 +263,34 @@ export function LeftShutter(props: Props) {
             })}
           </div>
 
+          {(() => {
+            const activeRunnerInfo = props.runners.find((r) => r.id === props.config.activeRunner);
+            if (!activeRunnerInfo || activeRunnerInfo.models.length === 0) return null;
+            return (
+              <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                <SectionLabel>Models for {activeRunnerInfo.label}</SectionLabel>
+                <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                  {activeRunnerInfo.models.slice(0, 10).map((m) => {
+                    const selected = props.config.activeModel === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        className={`neev-btn ${selected ? "neev-btn-accent" : "neev-btn-ghost"}`}
+                        style={{ padding: "3px 8px", fontSize: 11 }}
+                        onClick={async () => {
+                          await api.updateConfig({ activeRunner: activeRunnerInfo.id, activeModel: m.id });
+                          props.onRefresh();
+                        }}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
           <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
             <SectionLabel>Write-Only Credential Vault (mode 0600)</SectionLabel>
             <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
@@ -275,6 +318,20 @@ export function LeftShutter(props: Props) {
             </div>
           </div>
         </div>
+      )}
+
+      {tab === "mcp" && (
+        <McpHubApp
+          mcp={props.mcp}
+          liveEvents={props.liveEvents}
+          toolCount={props.toolCount}
+          embedded
+          onDraftToChat={(prompt) => {
+            props.onDraftToChat(prompt);
+            props.onClose();
+          }}
+          onRefresh={props.onRefresh}
+        />
       )}
 
       {tab === "memory" && (

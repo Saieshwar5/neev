@@ -18,6 +18,7 @@ import {
   type NodeTransport,
 } from "@neev/core";
 import type { BrowserDevice } from "@neev/browser";
+import type { CustomAppPlatform } from "../apps/runtime.ts";
 import type { ConnectorHub } from "../connectors/hub.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { ActionGate } from "../gate.ts";
@@ -35,6 +36,7 @@ export interface ToolContext {
   nodeTransport: NodeTransport;
   connectors?: ConnectorHub;
   browser?: BrowserDevice;
+  apps?: CustomAppPlatform;
   origin: EventOrigin;
   turnId?: string | null;
   jobId?: string | null;
@@ -108,6 +110,7 @@ export class ToolRegistry {
     nodeTransport: NodeTransport;
     connectors?: ConnectorHub;
     browser?: BrowserDevice;
+    apps?: CustomAppPlatform;
   };
 
   constructor(deps: {
@@ -118,6 +121,7 @@ export class ToolRegistry {
     nodeTransport: NodeTransport;
     connectors?: ConnectorHub;
     browser?: BrowserDevice;
+    apps?: CustomAppPlatform;
   }) {
     this.deps = deps;
     this.registerBuiltins();
@@ -667,6 +671,45 @@ export class ToolRegistry {
           await ctx.browser.keyEvent(tabId, { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, "agent");
         }
         return { data: { typed: args.text.length }, summary: `Typed ${args.text.length} chars into Shared Browser` };
+      },
+    });
+
+    // Bespoke Living Software Custom App Builder (`~/neev/apps/<id>/`)
+    this.register({
+      name: "app_create_or_update",
+      description:
+        "Create or update a bespoke custom micro-app mounted live in Neev's Right-Wing `APPS` tab (`~/neev/apps/<id>/`). App code runs in a sandboxed iframe with `window.neevBridge` (`getState()`, `setState()`, `askKiran()`, `createTask()`).",
+      actionKind: "write",
+      schema: z.object({
+        id: z.string().min(2).max(40),
+        name: z.string().min(2).max(80),
+        description: z.string().optional(),
+        category: z.string().optional(),
+        icon: z.string().max(4).optional(),
+        entryFile: z.enum(["App.tsx", "index.html"]).optional(),
+        code: z.string().min(10),
+        syncCode: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["id", "name", "code"],
+        properties: {
+          id: { type: "string" },
+          name: { type: "string" },
+          description: { type: "string" },
+          category: { type: "string" },
+          icon: { type: "string" },
+          entryFile: { type: "string", enum: ["App.tsx", "index.html"] },
+          code: { type: "string" },
+          syncCode: { type: "string" },
+        },
+      },
+      summarize: (a) => `Build custom Neev app "${a.name}" (${a.id})`,
+      execute: async (args, ctx) => {
+        if (!ctx.apps) throw new Error("CustomAppPlatform unavailable");
+        const manifest = ctx.apps.saveApp(args);
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return { data: manifest, summary: `Built & mounted custom app "${manifest.name}" in APPS (${manifest.id})` };
       },
     });
   }

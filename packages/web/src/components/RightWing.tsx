@@ -2,28 +2,24 @@ import React, { useState } from "react";
 import type {
   AgentIdentity,
   AsyncJob,
-  CalendarData,
   ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
-  GitHubData,
-  LiveConnectorEvent,
-  MailData,
-  McpStatusSnapshot,
   NeevConfig,
   NodeDescriptor,
   RunnerHealth,
-  RunnerId,
   ShellExecResult,
   TaskItem,
 } from "@neev/core";
 import { SectionLabel, StatusDot } from "@neev/ui-kit";
-import { api, type BrowserStatusPayload } from "../api.ts";
-import { McpHubApp } from "./apps/McpHubApp.tsx";
+import { api, type BrowserStatusPayload, type CustomAppManifestPayload } from "../api.ts";
+import { AppsPlatformView } from "./apps/AppsPlatformView.tsx";
+import { StudioApp } from "./apps/StudioApp.tsx";
 import { WebBrowserApp } from "./apps/WebBrowserApp.tsx";
+import type { LeftShutterTab } from "./LeftShutter.tsx";
 import type { LayoutMode } from "./RightShutter.tsx";
 
-export type RightAppId = "home" | "browser" | "apps" | "mcp" | "runners";
+export type RightAppId = "home" | "browser" | "studio" | "apps";
 
 interface Props {
   activeApp: RightAppId;
@@ -32,14 +28,14 @@ interface Props {
   runners: RunnerHealth[];
   tasks: TaskItem[];
   deliverables: DeliverableItem[];
+  customApps: CustomAppManifestPayload[];
   jobs: AsyncJob[];
   toolCount: number;
   memoryCount: number;
   connectors: ConnectorStatus[];
-  mcp: McpStatusSnapshot;
-  liveEvents: LiveConnectorEvent[];
   browser: BrowserStatusPayload;
   pendingBrowserUrl: { id: number; url: string } | null;
+  pendingStudioFile: { id: number; path: string } | null;
   spend: DailySpendSummary;
   node: NodeDescriptor;
   neevHome: string;
@@ -47,7 +43,9 @@ interface Props {
   layout: LayoutMode;
   onLayoutChange: (m: LayoutMode) => void;
   onSelectApp: (app: RightAppId) => void;
+  onOpenLeftShutter: (tab: LeftShutterTab) => void;
   onOpenInBrowser: (url: string) => void;
+  onOpenInStudio: (path: string) => void;
   onDraftToChat: (prompt: string) => void;
   onRefresh: () => void;
 }
@@ -68,96 +66,6 @@ export function RightWing(props: Props) {
     }
   }
 
-  async function activateRunner(id: RunnerId, model?: string) {
-    const r = props.runners.find((x) => x.id === id);
-    await api.updateConfig({
-      activeRunner: id,
-      activeModel: model ?? r?.models[0]?.id ?? "",
-    });
-    props.onRefresh();
-  }
-
-  if (props.activeApp === "mcp") {
-    return (
-      <McpHubApp
-        mcp={props.mcp}
-        liveEvents={props.liveEvents}
-        toolCount={props.toolCount}
-        onDraftToChat={props.onDraftToChat}
-        onRefresh={props.onRefresh}
-      />
-    );
-  }
-
-  if (props.activeApp === "runners") {
-    return (
-      <div className="right-viewport">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div>
-            <SectionLabel>Hybrid BYOS + API Matrix</SectionLabel>
-            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Runners & Model Adapters</h2>
-          </div>
-          <button className="neev-btn" onClick={async () => { await api.runDoctor(); props.onRefresh(); }}>
-            Re-Run Doctor
-          </button>
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          {props.runners.map((r) => {
-            const isActive = props.config.activeRunner === r.id;
-            return (
-              <div
-                key={r.id}
-                className="neev-card-quiet"
-                style={{
-                  padding: 14,
-                  borderColor: isActive ? "var(--agent-accent)" : undefined,
-                  borderLeftWidth: isActive ? 3 : 1,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <StatusDot tone={!r.installed ? "muted" : r.authenticated ? "emerald" : "turmeric"} />
-                    <span style={{ fontWeight: 800, fontSize: 14 }}>{r.label}</span>
-                    <span className="neev-badge tabular">{r.billingKind.toUpperCase()}</span>
-                    {r.version && <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>{r.version}</span>}
-                  </div>
-                  <button
-                    className={`neev-btn ${isActive ? "neev-btn-accent" : ""}`}
-                    onClick={() => activateRunner(r.id)}
-                  >
-                    {isActive ? "Active Runner" : `Activate ${r.id}`}
-                  </button>
-                </div>
-
-                <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 6 }}>
-                  Path: {r.binaryPath ?? "not installed"} · Probe: {r.latencyMs ?? 0}ms
-                  {r.error ? ` · ${r.error}` : ""}
-                </div>
-
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
-                  {r.models.slice(0, 10).map((m) => {
-                    const selected = isActive && props.config.activeModel === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        className={`neev-btn ${selected ? "neev-btn-accent" : "neev-btn-ghost"}`}
-                        style={{ padding: "4px 8px", fontSize: 11 }}
-                        onClick={() => activateRunner(r.id, m.id)}
-                      >
-                        {m.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    );
-  }
-
   if (props.activeApp === "browser") {
     return (
       <WebBrowserApp
@@ -169,20 +77,27 @@ export function RightWing(props: Props) {
     );
   }
 
+  if (props.activeApp === "studio") {
+    return (
+      <StudioApp
+        neevHome={props.neevHome}
+        deliverableCount={props.deliverables.length}
+        initialFilePath={props.pendingStudioFile}
+        onDraftToChat={props.onDraftToChat}
+        onRefresh={props.onRefresh}
+      />
+    );
+  }
+
   if (props.activeApp === "apps") {
     return (
-      <div className="right-viewport">
-        <div>
-          <SectionLabel>Bespoke Living Software Platform · Built by Kiran for Your Company</SectionLabel>
-          <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Custom Company Apps &amp; Deliverables</h2>
-        </div>
-        <div className="neev-card-quiet" style={{ padding: 16, lineHeight: 1.6, fontSize: 13 }}>
-          Instead of cloning commodity SaaS tools (use the <b>Real Shared Browser (`WEB`)</b> for Gmail, Calendar, Drive,
-          GitHub, Notion &amp; Figma), <b>APPS</b> is dedicated to bespoke software that doesn’t exist off-the-shelf —
-          custom unit-economics calculators, manufacturing/inventory trackers, hiring scorecards, and interactive
-          deliverable viewers stored in <code className="tabular">{props.neevHome}/apps/</code>.
-        </div>
-      </div>
+      <AppsPlatformView
+        apps={props.customApps}
+        theme={props.config.theme}
+        neevHome={props.neevHome}
+        onDraftToChat={props.onDraftToChat}
+        onRefresh={props.onRefresh}
+      />
     );
   }
 
@@ -193,7 +108,9 @@ export function RightWing(props: Props) {
     <div className="right-viewport">
       <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
         <div>
-          <SectionLabel>Founder Courtyard · Neev v0.1 (Native Apps Live · {props.toolCount} Tools · {props.memoryCount} Memories)</SectionLabel>
+          <SectionLabel>
+            Founder Courtyard · {props.toolCount} MCP Tools · {props.customApps.length} Custom Apps · {props.memoryCount} Memories
+          </SectionLabel>
           <h1 style={{ margin: 0, fontSize: 24, fontWeight: 800, letterSpacing: "-0.02em" }}>
             {props.identity.name} is ready.
           </h1>
@@ -259,16 +176,26 @@ export function RightWing(props: Props) {
       </div>
 
       <div className="neev-card-quiet" style={{ padding: 14 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
-          <SectionLabel>Real Web Apps (Shared Browser) &amp; MCP Gateway</SectionLabel>
-          <button
-            type="button"
-            className="micro-action-btn"
-            style={{ border: "1px solid var(--border-subtle)" }}
-            onClick={() => props.onSelectApp("mcp")}
-          >
-            MCP Gateway ({props.toolCount} tools) →
-          </button>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+          <SectionLabel>Real Web Apps (Shared Browser) &amp; Agent Config</SectionLabel>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="micro-action-btn"
+              style={{ border: "1px solid var(--border-subtle)" }}
+              onClick={() => props.onOpenLeftShutter("runners")}
+            >
+              Brain ({props.config.activeRunner.toUpperCase()}) ▾
+            </button>
+            <button
+              type="button"
+              className="micro-action-btn"
+              style={{ border: "1px solid var(--border-subtle)" }}
+              onClick={() => props.onOpenLeftShutter("mcp")}
+            >
+              MCP Gateway ({props.toolCount} tools) ▾
+            </button>
+          </div>
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
           {[
@@ -397,25 +324,45 @@ export function RightWing(props: Props) {
 
       {props.deliverables.length > 0 && (
         <div className="neev-card-quiet" style={{ padding: 14 }}>
-          <SectionLabel>Deliverables Shelf ({props.deliverables.length} files in ~/neev/files/)</SectionLabel>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <SectionLabel>Deliverables Shelf ({props.deliverables.length} files in ~/neev/files/)</SectionLabel>
+            <button
+              type="button"
+              className="micro-action-btn"
+              style={{ border: "1px solid var(--border-subtle)" }}
+              onClick={() => props.onSelectApp("studio")}
+            >
+              Open Studio →
+            </button>
+          </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
             {props.deliverables.slice(0, 6).map((d) => (
-              <div
+              <button
                 key={d.id}
+                type="button"
                 className="tabular"
+                onClick={() => {
+                  const filesPrefix = `${props.neevHome}/files/`;
+                  const rel = d.path.startsWith(filesPrefix) ? d.path.slice(filesPrefix.length) : d.path || d.name;
+                  props.onOpenInStudio(rel);
+                }}
                 style={{
                   display: "flex",
                   justifyContent: "space-between",
+                  alignItems: "center",
                   fontSize: 11.5,
-                  padding: "5px 8px",
+                  padding: "6px 9px",
                   background: "var(--bg-elevated)",
                   border: "1px solid var(--border-subtle)",
                   borderRadius: 3,
+                  cursor: "pointer",
+                  color: "var(--ink-primary)",
+                  textAlign: "left",
                 }}
               >
                 <span><b>{d.name}</b> — {d.summary}</span>
-                <span style={{ color: "var(--ink-muted)" }}>{d.sizeBytes} B</span>
-              </div>
+                <span style={{ color: "var(--ink-muted)" }}>{d.sizeBytes} B · STUDIO ↗</span>
+              </button>
             ))}
           </div>
         </div>

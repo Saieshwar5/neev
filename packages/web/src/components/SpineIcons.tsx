@@ -118,3 +118,13 @@ export function McpIcon() {
     </svg>
   );
 }
+
+export function StudioIcon() {
+  return (
+    <svg {...baseProps}>
+      <path d="M4.5 3h8l3.5 3.5V17h-11.5V3Z" />
+      <path d="M12.5 3v3.5H16" />
+      <path d="M7.5 10h5.5M7.5 13.2h4" />
+    </svg>
+  );
+}

@@ -70,6 +70,26 @@ export interface BrowserFramePayload {
   timestamp: number;
 }
 
+export interface StudioFileSummary {
+  path: string;
+  name: string;
+  ext: string;
+  sizeBytes: number;
+  modifiedAt: number;
+}
+
+export interface CustomAppManifestPayload {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  icon: string;
+  version: string;
+  hasSync: boolean;
+  entryFile: string;
+  updatedAt: number;
+}
+
 export interface BootstrapPayload {
   version: string;
   safeMode: boolean;
@@ -101,6 +121,7 @@ export interface BootstrapPayload {
   calendarData: CalendarData;
   mcp: McpStatusSnapshot;
   liveEvents: LiveConnectorEvent[];
+  customApps: CustomAppManifestPayload[];
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -442,6 +463,51 @@ export const api = {
       ok: boolean;
       snapshot: { tabId: string; url: string; title: string; text: string; elements: unknown[] };
     }>(`/api/browser/tabs/${encodeURIComponent(tabId)}/read`),
+
+  // Pass 3C: STUDIO Universal File Workbench (`~/neev/files/`)
+  studioListFiles: () => req<{ ok: boolean; files: StudioFileSummary[]; rootDir: string }>("/api/studio/files"),
+  studioReadFile: (path: string) =>
+    req<{
+      ok: boolean;
+      path: string;
+      name: string;
+      ext: string;
+      sizeBytes: number;
+      modifiedAt: number;
+      isBinary: boolean;
+      content: string | null;
+    }>(`/api/studio/file?path=${encodeURIComponent(path)}`),
+  studioSaveFile: (path: string, content: string) =>
+    req<{ ok: boolean; path: string; sizeBytes: number }>("/api/studio/file", {
+      method: "PUT",
+      body: JSON.stringify({ path, content }),
+    }),
+  studioDeleteFile: (path: string) =>
+    req<{ ok: boolean }>(`/api/studio/file?path=${encodeURIComponent(path)}`, { method: "DELETE" }),
+
+  // Pass 3C: Living Custom Apps Runtime (`~/neev/apps/`)
+  appsList: () => req<{ ok: boolean; apps: CustomAppManifestPayload[] }>("/api/apps"),
+  appsBundle: (id: string, theme: "limestone" | "basalt") =>
+    req<{ ok: boolean; html: string }>(`/api/apps/${encodeURIComponent(id)}/bundle?theme=${theme}`),
+  appsSource: (id: string) =>
+    req<{ ok: boolean; manifest: CustomAppManifestPayload; code: string; syncCode?: string }>(
+      `/api/apps/${encodeURIComponent(id)}/source`,
+    ),
+  appsSave: (payload: {
+    id: string;
+    name: string;
+    description?: string;
+    category?: string;
+    icon?: string;
+    entryFile?: "App.tsx" | "index.html";
+    code: string;
+    syncCode?: string;
+  }) => req<{ ok: boolean; app: CustomAppManifestPayload; apps: CustomAppManifestPayload[] }>("/api/apps", { method: "POST", body: JSON.stringify(payload) }),
+  appsGetState: (id: string) => req<{ ok: boolean; state: Record<string, unknown> }>(`/api/apps/${encodeURIComponent(id)}/state`),
+  appsSetState: (id: string, state: Record<string, unknown>) =>
+    req<{ ok: boolean }>(`/api/apps/${encodeURIComponent(id)}/state`, { method: "PUT", body: JSON.stringify({ state }) }),
+  appsSync: (id: string) => req<{ ok: boolean; data?: unknown; error?: string }>(`/api/apps/${encodeURIComponent(id)}/sync`, { method: "POST" }),
+  appsDelete: (id: string) => req<{ ok: boolean; apps: CustomAppManifestPayload[] }>(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" }),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

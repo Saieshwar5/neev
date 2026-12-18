@@ -15,6 +15,7 @@ interface Props {
   mcp: McpStatusSnapshot;
   liveEvents: LiveConnectorEvent[];
   toolCount: number;
+  embedded?: boolean;
   onDraftToChat: (prompt: string) => void;
   onRefresh: () => void;
 }
@@ -287,7 +288,7 @@ export function McpHubApp(props: Props) {
   );
 
   return (
-    <div className="right-viewport">
+    <div className={props.embedded ? "" : "right-viewport"} style={props.embedded ? { display: "flex", flexDirection: "column", gap: 12 } : undefined}>
       {/* HEADER */}
       <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
         <div>

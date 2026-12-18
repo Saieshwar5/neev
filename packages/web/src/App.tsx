@@ -2,11 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { ActiveTurnState, ServerNotice, TimelineEvent } from "@neev/core";
 import { PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
-import { LeftShutter } from "./components/LeftShutter.tsx";
+import { LeftShutter, type LeftShutterTab } from "./components/LeftShutter.tsx";
 import { LeftWing } from "./components/LeftWing.tsx";
 import { RightShutter, type LayoutMode } from "./components/RightShutter.tsx";
 import { RightWing, type RightAppId } from "./components/RightWing.tsx";
-import { AppsIcon, CliIcon, HomeIcon, MaxLeftIcon, MaxRightIcon, McpIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
+import { AppsIcon, HomeIcon, MaxLeftIcon, MaxRightIcon, SplitIcon, StudioIcon, WebIcon } from "./components/SpineIcons.tsx";
 
 export function App() {
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -16,6 +16,7 @@ export function App() {
   const [leftTab, setLeftTab] = useState<"chat" | "activity">("chat");
   const [rightApp, setRightApp] = useState<RightAppId>("home");
   const [leftShutterOpen, setLeftShutterOpen] = useState(false);
+  const [leftShutterInitialTab, setLeftShutterInitialTab] = useState<LeftShutterTab>("identity");
   const [rightShutterOpen, setRightShutterOpen] = useState(false);
   const [floatingOpen, setFloatingOpen] = useState(false);
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
@@ -24,6 +25,7 @@ export function App() {
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
   const [draftFromApp, setDraftFromApp] = useState<{ id: number; text: string } | null>(null);
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<{ id: number; url: string } | null>(null);
+  const [pendingStudioFile, setPendingStudioFile] = useState<{ id: number; path: string } | null>(null);
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("neev:splitRatio"));
@@ -206,6 +208,19 @@ export function App() {
     setPendingBrowserUrl({ id: Date.now(), url });
   }, [layout]);
 
+  const handleOpenInStudio = useCallback((path: string) => {
+    setRightApp("studio");
+    if (layout === "max-left") setLayout("split");
+    setPendingStudioFile({ id: Date.now(), path });
+  }, [layout]);
+
+  const handleOpenLeftShutter = useCallback((tab: LeftShutterTab) => {
+    setLeftShutterInitialTab(tab);
+    setLeftShutterOpen(true);
+    setRightShutterOpen(false);
+    if (layout === "max-right") setLayout("split");
+  }, [layout]);
+
   if (loadError) {
     return (
       <div style={{ padding: 32 }}>
@@ -231,9 +246,8 @@ export function App() {
   const spineItems: { id: RightAppId; icon: React.ReactNode; label: string }[] = [
     { id: "home", icon: <HomeIcon />, label: "HOME" },
     { id: "browser", icon: <WebIcon />, label: "WEB" },
+    { id: "studio", icon: <StudioIcon />, label: "STUDIO" },
     { id: "apps", icon: <AppsIcon />, label: "APPS" },
-    { id: "mcp", icon: <McpIcon />, label: "MCP" },
-    { id: "runners", icon: <CliIcon />, label: "CLI" },
   ];
 
   const shellStyle =
@@ -343,6 +357,7 @@ export function App() {
       <section className="col-left-wing">
         {leftShutterOpen && (
           <LeftShutter
+            initialTab={leftShutterInitialTab}
             identity={data.identity}
             config={data.config}
             runners={data.runners}
@@ -352,7 +367,11 @@ export function App() {
             memories={data.memories}
             knowhow={data.knowhow}
             sleepRuns={data.sleepRuns}
+            mcp={data.mcp}
+            liveEvents={data.liveEvents}
+            toolCount={data.tools.length}
             safeMode={data.safeMode}
+            onDraftToChat={handleDraftToChat}
             onClose={() => setLeftShutterOpen(false)}
             onRefresh={() => void reload()}
           />
@@ -460,14 +479,14 @@ export function App() {
           runners={data.runners}
           tasks={data.tasks}
           deliverables={data.deliverables}
+          customApps={data.customApps}
           jobs={data.jobs}
           toolCount={data.tools.length}
           memoryCount={data.memories.length}
           connectors={data.connectors}
-          mcp={data.mcp}
-          liveEvents={data.liveEvents}
           browser={data.browser}
           pendingBrowserUrl={pendingBrowserUrl}
+          pendingStudioFile={pendingStudioFile}
           spend={data.spend}
           node={data.node}
           neevHome={data.neevHome}
@@ -475,7 +494,9 @@ export function App() {
           layout={layout}
           onLayoutChange={setLayout}
           onSelectApp={setRightApp}
+          onOpenLeftShutter={handleOpenLeftShutter}
           onOpenInBrowser={handleOpenInBrowser}
+          onOpenInStudio={handleOpenInStudio}
           onDraftToChat={handleDraftToChat}
           onRefresh={() => void reload()}
         />

@@ -201,6 +201,9 @@ importers:
       '@neev/core':
         specifier: workspace:*
         version: link:../core
+      esbuild:
+        specifier: ^0.25.12
+        version: 0.25.12
       zod:
         specifier: ^3.24.2
         version: 3.25.76
