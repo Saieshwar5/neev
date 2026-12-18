@@ -125,7 +125,7 @@ export function McpHubApp(props: Props) {
     setNotice(null);
     try {
       const res = await api.addUpstreamMcp({
-        id: entry.id,
+        presetId: entry.id,
         name: entry.title,
         transport: "http",
         url: entry.remoteUrl,
@@ -485,7 +485,7 @@ export function McpHubApp(props: Props) {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <StatusDot tone={srv.connected ? "emerald" : "crimson"} />
+                          <StatusDot tone={srv.connected ? "emerald" : "vermilion"} />
                           <span style={{ fontWeight: 800, fontSize: 13.5 }}>{srv.name}</span>
                           <span className="neev-badge tabular" style={{ fontSize: 10 }}>
                             {srv.transport.toUpperCase()} · {srv.authSource}

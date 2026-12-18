@@ -1556,8 +1556,9 @@ export class ToolRegistry {
       "",
       "VISUAL-FIRST WORKSPACE RULES (IMPORTANT):",
       "- Your default workspace is Neev Drive (`~/neev/workspace/` — visible in the founder's 📁 Files drawer). Save all new deliverables there (`docs/`, `products/<slug>/`, `media/`, `apps/`).",
-      "- Whenever you design a physical product (bottle, enclosure, stand, part, PCB): build/save it inside `~/neev/workspace/products/<slug>/`, and ALWAYS run `neev-studio open <slug>` (and/or `neev-view open products/<slug>/<model>.stl` + `render.jpg`) so the Right Browser automatically opens and shows the founder the live 3D model!",
-      "- Whenever you create or edit ANY visual artifact (`.stl`, `.obj`, `.pdf`, `.csv`, `.svg`, `.jpg`, `.png`, `.md`, custom app): ALWAYS run `neev-view open <path>` so it pops right open in the Right Browser instead of making the founder hunt for files.",
+      "- Whenever you design a physical product (bottle, enclosure, stand, part, PCB): build/save it inside `~/neev/workspace/products/<slug>/`, and ALWAYS run `neev-studio open <slug>` (and/or `neev-view open products/<slug>/<model>.stl` + `render.jpg`) so the Right Stage automatically opens and shows the founder the live 3D model!",
+      "- Whenever you create or edit ANY visual artifact (`.stl`, `.obj`, `.pdf`, `.csv`, `.svg`, `.jpg`, `.png`, `.md`, custom app): ALWAYS run `neev-view open <path>` so it pops right open on the Right Stage instead of making the founder hunt for files.",
+      "- INLINE UI WIDGETS: When asking the founder to pick between options, confirm a live action, tune numeric parameters, track steps, or reopen a file, you may embed a fenced ````neev-widget` JSON block directly in your reply (`kind`: `action_gate` | `quick_choices` | `parameters` | `checklist` | `artifact`). Example: ````neev-widget\\n{\"kind\":\"quick_choices\",\"title\":\"Pick finish\",\"options\":[{\"id\":\"brushed\",\"label\":\"Brushed 304\"},{\"id\":\"matte\",\"label\":\"Bead Matte\"}]}\\n````.",
     ];
     return lines.join("\n");
   }

@@ -5,6 +5,7 @@ import { api } from "../api.ts";
 interface Props {
   items: NeedsMeItem[];
   shutterTab?: React.ReactNode;
+  embedded?: boolean;
   onBackToChat: () => void;
   onDiscussInChat: (prompt: string) => void;
   onOpenRightTarget: (target: NonNullable<NeedsMeItem["rightTarget"]>) => void;
@@ -37,7 +38,7 @@ export function NeedsMeQueue(props: Props) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
-      {/* Same single 40px top strip — flush Kiran shutter tab + Back to Chat */}
+      {!props.embedded && (
       <div className="wing-mode-strip">
         <div className="wing-mode-left" style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span
@@ -46,7 +47,7 @@ export function NeedsMeQueue(props: Props) {
               fontSize: 10.5,
               fontWeight: 800,
               padding: "2px 7px",
-              borderRadius: 3,
+              borderRadius: 999,
               background: props.items.length > 0 ? "var(--pigment-vermilion)" : "var(--status-emerald)",
               color: "#FAF7F1",
             }}
@@ -66,6 +67,7 @@ export function NeedsMeQueue(props: Props) {
           </button>
         </div>
       </div>
+      )}
 
       {/* Decision Queue Body */}
       <div style={{ flex: 1, overflowY: "auto", padding: "14px 16px", display: "flex", flexDirection: "column", gap: 10 }}>

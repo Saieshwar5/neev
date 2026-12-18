@@ -6,6 +6,7 @@ import { api, type DriveRootPayload } from "../api.ts";
 export interface FileDrawerProps {
   open: boolean;
   sidebarCollapsed: boolean;
+  embedded?: boolean;
   roots: DriveRootPayload[];
   mounts: FolderMount[];
   refreshSeq: number;
@@ -280,16 +281,16 @@ export function FileDrawer(props: FileDrawerProps) {
     setSubPath(parts.join("/"));
   }
 
-  if (!props.open) return null;
+  if (!props.open && !props.embedded) return null;
 
   const leftOffset = props.sidebarCollapsed ? 56 : 196;
 
   return (
     <aside
-      className={`left-slide-drawer ${dragOver ? "is-drag-over" : ""}`}
-      style={{ left: leftOffset, width: 336 }}
-      role="dialog"
-      aria-label="Neev Drive File Drawer"
+      className={`${props.embedded ? "embedded-os-panel" : "left-slide-drawer"} ${dragOver ? "is-drag-over" : ""}`}
+      style={props.embedded ? undefined : { left: leftOffset, width: 336 }}
+      role={props.embedded ? "region" : "dialog"}
+      aria-label="Neev Drive"
       onDragEnter={(e) => {
         if (!Array.from(e.dataTransfer.types).includes("Files")) return;
         e.preventDefault();
@@ -336,6 +337,7 @@ export function FileDrawer(props: FileDrawerProps) {
           >
             + Mount Folder
           </button>
+          {!props.embedded && (
           <button
             type="button"
             className="micro-action-btn"
@@ -345,6 +347,7 @@ export function FileDrawer(props: FileDrawerProps) {
           >
             ✕
           </button>
+          )}
         </div>
       </div>
 

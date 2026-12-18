@@ -8,17 +8,14 @@ import type {
   NeedsMeItem,
   RightWingContext,
   ServerNotice,
-  TimelineEvent,
   UiFeedbackChip,
 } from "@neev/core";
-import { PigmentAvatar, SectionLabel } from "@neev/ui-kit";
 import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
-import { FileDrawer } from "./components/FileDrawer.tsx";
-import { LeftShutter, type LeftShutterTab } from "./components/LeftShutter.tsx";
+import { getStoredAvatarId, setStoredAvatarId, type AgentAvatarId } from "./avatars/catalog.ts";
+import { AgentAvatar3D, type AgentPresenceState } from "./components/AgentAvatar3D.tsx";
+import { AgentOsModal, type AgentOsTab } from "./components/AgentOsModal.tsx";
 import { LeftWing, type AttachedChatFile } from "./components/LeftWing.tsx";
-import { NeedsMeQueue } from "./components/NeedsMeQueue.tsx";
 import { UnifiedBrowserStage } from "./components/UnifiedBrowserStage.tsx";
-import { VaultDrawer } from "./components/VaultDrawer.tsx";
 
 declare global {
   interface Window {
@@ -45,21 +42,6 @@ type PendingBrowserUrl = {
 
 const AUTO_OPEN_ORDER: BrowserAutoOpenMode[] = ["smart", "always", "manual"];
 
-const AUTO_OPEN_LABELS: Record<BrowserAutoOpenMode, { label: string; title: string }> = {
-  smart: {
-    label: "Smart",
-    title: "Browser auto-open: Smart — opens for interactive actions & handoffs; background research stays quiet with Watch badge (click to cycle)",
-  },
-  always: {
-    label: "Always",
-    title: "Browser auto-open: Always — opens Right Browser whenever Kiran browses (click to cycle)",
-  },
-  manual: {
-    label: "Manual",
-    title: "Browser auto-open: Manual — only opens on click or mandatory 2FA/CAPTCHA/Checkout safety handoffs (click to cycle)",
-  },
-};
-
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -85,13 +67,16 @@ function buildDriveViewerUrl(rootId: string, relPath: string): string {
 export function App() {
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [leftMode, setLeftMode] = useState<"chat" | "needs">("chat");
-  const [activeDrawer, setActiveDrawer] = useState<"files" | "vault" | null>(null);
-  const [leftShutterOpen, setLeftShutterOpen] = useState(false);
-  const [leftShutterInitialTab, setLeftShutterInitialTab] = useState<LeftShutterTab>("identity");
 
-  // On-Demand Right Browser Stage state (closed by default on load!)
+  // Selected 3D Companion Avatar (5 real-time CC0 VRM companions)
+  const [avatarId, setAvatarId] = useState<AgentAvatarId>(() => getStoredAvatarId());
+  const [voiceListening, setVoiceListening] = useState(false);
+
+  // Centered Blurred Liquid Glass Agent OS Modal (opens in the middle when clicking Kiran!)
+  const [agentOsOpen, setAgentOsOpen] = useState(false);
+  const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("needs");
+
+  // Dynamic On-Demand Right Agent Surface (empty at rest!)
   const [browserOpen, setBrowserOpen] = useState(false);
   const [stageTabCount, setStageTabCount] = useState(0);
   const [browserMaximized, setBrowserMaximized] = useState(false);
@@ -106,11 +91,8 @@ export function App() {
   const [lockedElements, setLockedElements] = useState<LockedUiElement[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<AttachedChatFile[]>([]);
 
-  // Conversations / Search / Drafts / Toasts
+  // Conversations / Drafts / Toasts
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
   const [draftFromApp, setDraftFromApp] = useState<{ id: number; text: string } | null>(null);
   const [focusComposerSignal, setFocusComposerSignal] = useState(0);
   const [filesRefreshSeq, setFilesRefreshSeq] = useState(0);
@@ -122,9 +104,9 @@ export function App() {
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("neev:splitRatio"));
-      return Number.isFinite(saved) && saved >= 0.3 && saved <= 0.72 ? saved : 0.46;
+      return Number.isFinite(saved) && saved >= 0.3 && saved <= 0.65 ? saved : 0.4;
     } catch {
-      return 0.46;
+      return 0.4;
     }
   });
   const [draggingSplit, setDraggingSplit] = useState(false);
@@ -158,6 +140,22 @@ export function App() {
     return () => clearTimeout(t);
   }, [shellToast]);
 
+  const handleSelectAvatar = useCallback((id: AgentAvatarId) => {
+    setAvatarId(id);
+    setStoredAvatarId(id);
+  }, []);
+
+  const openAgentOs = useCallback((tab?: AgentOsTab) => {
+    if (tab) {
+      setAgentOsTab(tab);
+    } else if ((data?.needsMe.length ?? 0) > 0) {
+      setAgentOsTab("needs");
+    } else {
+      setAgentOsTab("sessions");
+    }
+    setAgentOsOpen(true);
+  }, [data?.needsMe.length]);
+
   const reload = useCallback(
     async (topicOverride?: string | null) => {
       try {
@@ -183,7 +181,7 @@ export function App() {
     void reload();
   }, [reload]);
 
-  // Apply Modernist Indian materiality + personal pigment to <html>
+  // Apply Soft Liquid Glass materiality + personal pigment to <html>
   useEffect(() => {
     if (!data) return;
     document.documentElement.setAttribute("data-theme", data.config.theme);
@@ -206,7 +204,7 @@ export function App() {
     [],
   );
 
-  // Live SSE stream handling (thin invalidation + token streaming + Agent-First V2 notices)
+  // Live SSE stream handling
   useEffect(() => {
     return subscribeStream((notice: ServerNotice) => {
       if (notice.type === "turn_started") {
@@ -231,7 +229,6 @@ export function App() {
       } else if (notice.type === "browser_action") {
         setLastBrowserAction(notice.action);
         if (!browserOpenRef.current && autoOpenModeRef.current !== "manual") {
-          setActiveDrawer(null);
           setBrowserOpen(true);
           setQuietBrowsing(null);
         }
@@ -253,12 +250,12 @@ export function App() {
         }
 
         if (shouldOpen) {
-          setActiveDrawer(null);
+          setAgentOsOpen(false);
           setBrowserOpen(true);
           setQuietBrowsing(null);
         } else if (!browserOpenRef.current) {
           setQuietBrowsing({
-            reason: notice.reason || "Kiran browsing in background",
+            reason: notice.reason || "Working in background",
             url: notice.url,
           });
         }
@@ -351,27 +348,25 @@ export function App() {
     return () => window.removeEventListener("message", onMessage);
   }, [handleAddFeedbackChip]);
 
-  // Keyboard shortcuts (Esc, Ctrl/Cmd+K, Alt+1, Alt+B, Alt+M, Alt+Space)
+  // Global keyboard shortcuts (Esc, Cmd/Ctrl+K -> Centered Agent OS Sessions, Alt+1 -> Agent OS, Alt+B, Alt+M, Alt+Space)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setLeftShutterOpen(false);
-        setActiveDrawer(null);
-        setSearchOpen(false);
+        setAgentOsOpen(false);
         setFloatingOpen(false);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setSearchOpen((v) => !v);
+        setAgentOsTab("sessions");
+        setAgentOsOpen((v) => !v);
         return;
       }
       if (!e.altKey) return;
       const k = e.key.toLowerCase();
       if (k === "1") {
         e.preventDefault();
-        setLeftShutterOpen((v) => !v);
-        setActiveDrawer(null);
+        setAgentOsOpen((v) => !v);
       } else if (k === "b") {
         e.preventDefault();
         setBrowserOpen((v) => {
@@ -398,18 +393,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Debounced FTS5 timeline search
-  useEffect(() => {
-    if (!searchOpen || !searchQuery.trim()) {
-      setSearchResults([]);
-      return;
-    }
-    const t = setTimeout(() => {
-      void api.search(searchQuery).then((r) => setSearchResults(r.results)).catch(() => {});
-    }, 150);
-    return () => clearTimeout(t);
-  }, [searchOpen, searchQuery]);
-
   // Push Eye Sync workspace context to daemon
   useEffect(() => {
     if (!data) return;
@@ -431,17 +414,15 @@ export function App() {
     void api.updateWorkspaceContext(payload).catch(() => {});
   }, [data?.browser.activeTabId, data?.browser.tabs.length, eyeSync, browserOpen]);
 
-  // Drag-to-resize split between Left Chat and On-Demand Right Browser
+  // Drag-to-resize split between Left Co-Work Stream and Dynamic Right Agent Surface
   function startDragSplit(e: React.PointerEvent) {
     if (!browserOpen || browserMaximized) return;
     e.preventDefault();
     setDraggingSplit(true);
-    const sidebarPx = sidebarCollapsed ? 56 : 196;
     const onMove = (ev: PointerEvent) => {
-      const total = (shellRef.current?.clientWidth ?? window.innerWidth) - sidebarPx;
-      if (total <= 300) return;
-      const leftPx = ev.clientX - sidebarPx;
-      const next = Math.min(0.68, Math.max(0.3, leftPx / total));
+      const total = shellRef.current?.clientWidth ?? window.innerWidth;
+      if (total <= 360) return;
+      const next = Math.min(0.62, Math.max(0.3, ev.clientX / total));
       setSplitRatio(next);
     };
     const onUp = () => {
@@ -453,22 +434,17 @@ export function App() {
     window.addEventListener("pointerup", onUp);
   }
 
-  const handleOpenLeftShutter = useCallback((tab: LeftShutterTab) => {
-    setLeftShutterInitialTab(tab);
-    setLeftShutterOpen(true);
-    setActiveDrawer(null);
-    if (browserMaximized) setBrowserMaximized(false);
-  }, [browserMaximized]);
-
-  const handleDraftToChat = useCallback((text: string) => {
-    setLeftMode("chat");
-    setDraftFromApp({ id: Date.now(), text });
-    if (browserMaximized) setFloatingOpen(true);
-  }, [browserMaximized]);
+  const handleDraftToChat = useCallback(
+    (text: string) => {
+      setDraftFromApp({ id: Date.now(), text });
+      if (browserMaximized) setFloatingOpen(true);
+    },
+    [browserMaximized],
+  );
 
   const handleOpenFileInBrowser = useCallback((rootId: string, relPath: string) => {
     const url = buildDriveViewerUrl(rootId, relPath);
-    setActiveDrawer(null);
+    setAgentOsOpen(false);
     setBrowserOpen(true);
     setPendingBrowserUrl({
       id: Date.now(),
@@ -477,12 +453,25 @@ export function App() {
     });
   }, []);
 
+  const handleStageTarget = useCallback((pathOrUrl: string, label?: string) => {
+    setAgentOsOpen(false);
+    setBrowserOpen(true);
+    const url =
+      /^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith("/view/") || pathOrUrl.startsWith("/app/")
+        ? pathOrUrl
+        : buildDriveViewerUrl("workspace", pathOrUrl);
+    setPendingBrowserUrl({
+      id: Date.now(),
+      url,
+      reason: label || pathOrUrl,
+    });
+  }, []);
+
   const handleAttachFileToChat = useCallback((entry: DriveFileEntry) => {
     setAttachedFiles((prev) => {
       if (prev.some((f) => f.rootId === entry.rootId && f.relPath === entry.relPath)) return prev;
       return [...prev, { rootId: entry.rootId, relPath: entry.relPath, name: entry.name }];
     });
-    setLeftMode("chat");
     setFocusComposerSignal((n) => n + 1);
   }, []);
 
@@ -499,7 +488,7 @@ export function App() {
 
   const handleOpenTvashter = useCallback(async () => {
     setTvashterStarting(true);
-    setActiveDrawer(null);
+    setAgentOsOpen(false);
     try {
       const res = await api.tvashterStart();
       const targetUrl = res.tvashter?.embedUrl || `${res.tvashter?.url || "http://127.0.0.1:4748"}/?embed=neev`;
@@ -519,7 +508,7 @@ export function App() {
 
   const handleOpenRightTarget = useCallback(
     (target: NonNullable<NeedsMeItem["rightTarget"]>) => {
-      setActiveDrawer(null);
+      setAgentOsOpen(false);
       setBrowserOpen(true);
       if (target.pathOrUrl) {
         const url = /^https?:\/\//i.test(target.pathOrUrl)
@@ -557,11 +546,11 @@ export function App() {
 
   if (loadError) {
     return (
-      <div style={{ padding: 32 }}>
-        <h2>Cannot connect to neevd (127.0.0.1:4747)</h2>
-        <p className="tabular">{loadError}</p>
+      <div style={{ padding: 36, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 12 }}>
+        <h2 style={{ margin: 0 }}>Cannot connect to neevd (127.0.0.1:4747)</h2>
+        <p className="tabular" style={{ margin: 0, color: "var(--ink-muted)" }}>{loadError}</p>
         <button className="neev-btn neev-btn-accent" onClick={() => void reload()}>
-          Retry
+          Retry Connection
         </button>
       </div>
     );
@@ -569,7 +558,7 @@ export function App() {
 
   if (!data) {
     return (
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100vh", fontWeight: 800 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100vh", fontWeight: 700, fontSize: 15 }}>
         Booting Neev (नींव)…
       </div>
     );
@@ -579,19 +568,33 @@ export function App() {
     ? data.topics.find((t) => t.id === selectedTopicId)?.title ?? null
     : null;
 
-  const autoOpenMode: BrowserAutoOpenMode = data.config.browserAutoOpen ?? "smart";
-  const autoOpenMeta = AUTO_OPEN_LABELS[autoOpenMode];
-  const enabledScheduleCount = data.autonomy.schedules.filter((s) => s.enabled).length;
+  const isRunning = data.activeTurn?.status === "running";
+  const presenceState: AgentPresenceState = isRunning
+    ? "working"
+    : voiceListening
+      ? "listening"
+      : data.needsMe.length > 0
+        ? "away"
+        : "idle";
+
+  const presenceLabel =
+    presenceState === "working"
+      ? "Working…"
+      : presenceState === "listening"
+        ? "Listening…"
+        : presenceState === "away"
+          ? `${data.needsMe.length} Away`
+          : "Ready";
+
   const tabCount = Math.max(stageTabCount, data.browser.tabs.length);
-  const vaultUnlocked = Boolean(data.vaultStatus?.unlocked);
-  const suspendedForOverlay =
-    leftShutterOpen || activeDrawer !== null || searchOpen || (browserMaximized && floatingOpen);
+  const autoOpenMode: BrowserAutoOpenMode = data.config.browserAutoOpen ?? "smart";
+  const suspendedForOverlay = agentOsOpen || (browserMaximized && floatingOpen);
 
   const shellModeClass = !browserOpen
-    ? "mode-chat-only"
+    ? "living-mode-rest"
     : browserMaximized
-      ? "mode-browser-max"
-      : "mode-browser-split";
+      ? "living-mode-deep"
+      : "living-mode-split";
 
   const shellStyle =
     browserOpen && !browserMaximized
@@ -601,413 +604,195 @@ export function App() {
         } as React.CSSProperties)
       : undefined;
 
-  const leftShutterTab = (
-    <button
-      type="button"
-      className="shutter-tab-inline"
-      onClick={() => {
-        setLeftShutterOpen((v) => !v);
-        setActiveDrawer(null);
-      }}
-    >
-      <PigmentAvatar letter={data.identity.avatar} size={16} pulsing={data.activeTurn?.status === "running"} />
-      <span>{data.identity.name}</span>
-      <span className="tabular" style={{ opacity: 0.65 }}>· Alt+1 ▾</span>
-    </button>
-  );
-
-  // Floating Top-Right Stage Pill (sleek, unobtrusive)
-  const stagePill = (
-    <div className="stage-pill-cluster" role="toolbar" aria-label="Stage Controls">
-      <button
-        type="button"
-        className={`stage-pill-btn ${browserOpen ? "is-open" : ""} ${quietBrowsing && !browserOpen ? "is-watching" : ""}`}
-        onClick={() => {
-          setActiveDrawer(null);
-          if (browserOpen) {
-            setBrowserOpen(false);
-            setBrowserMaximized(false);
-            setFloatingOpen(false);
-          } else {
-            setBrowserOpen(true);
-            setQuietBrowsing(null);
-          }
-        }}
-        title={
-          quietBrowsing && !browserOpen
-            ? `${quietBrowsing.reason} — click to watch Kiran live`
-            : browserOpen
-              ? "Hide Right Browser (tabs stay alive in background · Alt+B)"
-              : "Open On-Demand Right Browser (Alt+B)"
-        }
-      >
-        {quietBrowsing && !browserOpen ? (
-          <>
-            <span className="stage-watch-dot" />
-            <span>Watch</span>
-          </>
-        ) : (
-          <>
-            <span>🌐</span>
-            <span className="tabular">{tabCount > 0 ? `${tabCount} ${tabCount === 1 ? "tab" : "tabs"}` : "Browser"}</span>
-          </>
-        )}
-      </button>
-
-      <button
-        type="button"
-        className="stage-pill-btn tabular"
-        onClick={() => handleOpenLeftShutter("autonomy")}
-        title={`${enabledScheduleCount} active autonomous schedules — click to open Autonomy`}
-      >
-        <span>⏰</span>
-        <span>{enabledScheduleCount}</span>
-      </button>
-
-      <button
-        type="button"
-        className="stage-pill-btn stage-pill-mode"
-        onClick={() => void handleCycleAutoOpenMode()}
-        title={autoOpenMeta.title}
-      >
-        {autoOpenMeta.label}
-      </button>
-    </div>
-  );
-
   return (
-    <div
-      ref={shellRef}
-      style={shellStyle}
-      className={`neev-shell-v2 ${shellModeClass} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}
-    >
-      {/* 1. SLIM FAR-LEFT SIDEBAR (196px, collapsible to 56px) */}
-      <aside className="col-far-left">
-        <div
-          style={{
-            height: 40,
-            padding: "0 10px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: sidebarCollapsed ? "center" : "space-between",
-            gap: 6,
-            borderBottom: "1px solid var(--border-subtle)",
-          }}
-        >
-          {!sidebarCollapsed && (
-            <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 800, fontSize: 12.5, letterSpacing: "0.05em" }}>
-              <span style={{ color: "var(--agent-accent)" }}>■</span>
-              <span>NEEV</span>
-            </div>
-          )}
-          <button
-            type="button"
-            className="micro-action-btn"
-            style={{ padding: "3px 6px", fontSize: 12 }}
-            onClick={() => setSidebarCollapsed((c) => !c)}
-            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-          >
-            {sidebarCollapsed ? "»" : "«"}
-          </button>
-        </div>
-
-        {/* Primary Agent-First Actions */}
-        <div className="sidebar-actions-group">
-          {/* 🔔 Needs Me */}
-          <button
-            type="button"
-            className={`needs-me-sidebar-btn ${data.needsMe.length > 0 ? "is-urgent" : "is-clear"} ${leftMode === "needs" ? "is-active" : ""}`}
-            style={{ justifyContent: sidebarCollapsed ? "center" : "space-between" }}
-            onClick={() => {
-              setActiveDrawer(null);
-              setLeftMode((m) => (m === "needs" ? "chat" : "needs"));
-              if (browserMaximized) setBrowserMaximized(false);
-            }}
-            title={
-              data.needsMe.length > 0
-                ? `${data.needsMe.length} item(s) waiting on your decision`
-                : "Needs Me: 0 — All autonomous work running smoothly"
-            }
-          >
-            {sidebarCollapsed ? (
-              <span className="tabular" style={{ fontWeight: 900, fontSize: 11.5 }}>
-                {data.needsMe.length > 0 ? `🔔${data.needsMe.length}` : "🔔"}
-              </span>
-            ) : (
-              <>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span>🔔</span>
-                  <span>Needs Me</span>
-                </span>
-                <span
+    <div ref={shellRef} className="living-viewport">
+      {/* ─── WORKSPACE LAYER (Blurs smoothly whenever the Centered Agent OS Sheet opens!) ─── */}
+      <div
+        style={shellStyle}
+        className={`living-workspace-shell ${shellModeClass} ${agentOsOpen ? "is-blurred" : ""}`}
+      >
+        {/* 1. FLOATING TOP-LEFT 3D LIVING AGENT PORTAL (Open air in Rest Mode; clean top slot in Split Mode) */}
+        {!browserMaximized && !browserOpen && (
+          <div className="living-agent-portal-anchor">
+            <button
+              type="button"
+              className="living-agent-portal"
+              onClick={() => openAgentOs()}
+              title={`Open ${data.identity.name} Agent OS (Alt+1 · ⌘K)`}
+            >
+              <AgentAvatar3D
+                avatarId={avatarId}
+                state={presenceState}
+                size={44}
+                live3d={!agentOsOpen && !browserMaximized}
+              />
+              <div style={{ textAlign: "left", minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ fontWeight: 700, fontSize: 13.5, letterSpacing: "-0.01em", lineHeight: 1.1 }}>
+                    {data.identity.name}
+                  </span>
+                  {data.needsMe.length > 0 && (
+                    <span
+                      className="tabular"
+                      style={{
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        background: "var(--vermilion-soft)",
+                        color: "var(--pigment-vermilion)",
+                      }}
+                    >
+                      🔔 {data.needsMe.length}
+                    </span>
+                  )}
+                </div>
+                <div
                   className="tabular"
                   style={{
-                    fontSize: 10.5,
-                    fontWeight: 900,
-                    padding: "1px 6px",
-                    borderRadius: 3,
-                    background:
-                      leftMode === "needs"
-                        ? "rgba(255,255,255,0.22)"
-                        : data.needsMe.length > 0
-                          ? "var(--pigment-vermilion)"
-                          : "var(--bg-surface)",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    marginTop: 2,
                     color:
-                      leftMode === "needs" || data.needsMe.length > 0 ? "#FAF7F1" : "var(--ink-muted)",
+                      presenceState === "working"
+                        ? "var(--agent-accent)"
+                        : presenceState === "listening"
+                          ? "var(--pigment-emerald)"
+                          : presenceState === "away"
+                            ? "var(--pigment-vermilion)"
+                            : "var(--ink-muted)",
                   }}
                 >
-                  {data.needsMe.length}
-                </span>
-              </>
-            )}
-          </button>
-
-          {/* 📁 Files Drawer */}
-          <button
-            type="button"
-            className={`sidebar-nav-btn ${activeDrawer === "files" ? "is-active" : ""}`}
-            style={{ justifyContent: sidebarCollapsed ? "center" : "space-between" }}
-            onClick={() => {
-              setLeftShutterOpen(false);
-              setActiveDrawer((d) => (d === "files" ? null : "files"));
-            }}
-            title="Open Neev Drive & Mounted Folders"
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-              <span>📁</span>
-              {!sidebarCollapsed && <span>Files</span>}
-            </span>
-            {!sidebarCollapsed && (data.mounts?.length ?? 0) > 0 && (
-              <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-                +{(data.mounts?.length ?? 0)}
-              </span>
-            )}
-          </button>
-
-          {/* 🔐 Vault Drawer */}
-          <button
-            type="button"
-            className={`sidebar-nav-btn ${activeDrawer === "vault" ? "is-active" : ""}`}
-            style={{ justifyContent: sidebarCollapsed ? "center" : "space-between" }}
-            onClick={() => {
-              setLeftShutterOpen(false);
-              setActiveDrawer((d) => (d === "vault" ? null : "vault"));
-            }}
-            title={vaultUnlocked ? "Encrypted Password Vault (Unlocked)" : "Encrypted Password Vault (Locked)"}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 7, position: "relative" }}>
-              <span>🔐</span>
-              {!sidebarCollapsed && <span>Vault</span>}
-              {sidebarCollapsed && vaultUnlocked && <span className="sidebar-vault-dot is-collapsed" />}
-            </span>
-            {!sidebarCollapsed && (
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                {vaultUnlocked && <span className="sidebar-vault-dot" title="Vault unlocked" />}
-                {data.vaultStatus && data.vaultStatus.count > 0 && (
-                  <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-                    {data.vaultStatus.count}
-                  </span>
-                )}
-              </span>
-            )}
-          </button>
-
-          {/* 🧊 3D Studio (Tvashter) */}
-          <button
-            type="button"
-            className={`sidebar-nav-btn ${data.tvashter?.running && browserOpen ? "is-active-soft" : ""}`}
-            style={{ justifyContent: sidebarCollapsed ? "center" : "space-between" }}
-            disabled={tvashterStarting}
-            onClick={() => void handleOpenTvashter()}
-            title="Open Tvashter Physical Product 3D Studio in Right Browser"
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-              <span>🧊</span>
-              {!sidebarCollapsed && <span>{tvashterStarting ? "Starting…" : "3D Studio"}</span>}
-            </span>
-            {!sidebarCollapsed && data.tvashter?.running && (
-              <span className="sidebar-vault-dot" title="Tvashter running" />
-            )}
-          </button>
-
-          {/* 🔍 Search (⌘K) */}
-          <button
-            type="button"
-            className="sidebar-search-btn"
-            style={{ justifyContent: sidebarCollapsed ? "center" : "space-between" }}
-            onClick={() => {
-              setActiveDrawer(null);
-              setSearchOpen(true);
-            }}
-            title="Search Infinite Timeline (Ctrl/Cmd+K)"
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <span>🔍</span>
-              {!sidebarCollapsed && <span>Search</span>}
-            </span>
-            {!sidebarCollapsed && <span className="tabular" style={{ opacity: 0.55, fontSize: 10 }}>⌘K</span>}
-          </button>
-        </div>
-
-        {/* Conversations / Topics + New Chat */}
-        <div style={{ flex: 1, overflowY: "auto", padding: "6px 8px" }}>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: sidebarCollapsed ? "center" : "space-between",
-              gap: 4,
-              marginBottom: 4,
-            }}
-          >
-            {!sidebarCollapsed && <SectionLabel>Conversations</SectionLabel>}
-            <button
-              type="button"
-              className="sidebar-new-chat-btn"
-              onClick={() => {
-                setActiveDrawer(null);
-                setLeftMode("chat");
-                setSelectedTopicId(null);
-                setFocusComposerSignal((n) => n + 1);
-                void reload(null);
-              }}
-              title="Start a new chat on the timeline"
-            >
-              {sidebarCollapsed ? "+" : "+ New Chat"}
+                  {presenceLabel} · OS
+                </div>
+              </div>
             </button>
           </div>
+        )}
 
-          <button
-            type="button"
-            className={`topic-item ${leftMode === "chat" && selectedTopicId === null ? "active" : ""}`}
-            onClick={() => {
-              setLeftMode("chat");
-              setSelectedTopicId(null);
-              void reload(null);
-            }}
-          >
-            <span style={{ fontSize: 12, fontWeight: 700 }}>{sidebarCollapsed ? "∞" : "∞ Full Timeline"}</span>
-          </button>
-
-          {data.topics.map((t) => (
+        {/* 2. SUBTLE FLOATING TOP-RIGHT WHISPER PILLS (Only in Rest Mode when Right Stage is empty!) */}
+        {!browserOpen && (
+          <div className="living-top-right-whisper">
             <button
               type="button"
-              key={t.id}
-              className={`topic-item ${leftMode === "chat" && selectedTopicId === t.id ? "active" : ""}`}
+              className={`stage-pill-action ${quietBrowsing ? "is-accent-soft" : ""}`}
               onClick={() => {
-                setSelectedTopicId(t.id);
-                setLeftMode("chat");
-                void reload(t.id);
+                setBrowserOpen(true);
+                setQuietBrowsing(null);
               }}
-              title={t.title}
+              title={
+                quietBrowsing
+                  ? `${quietBrowsing.reason} — click to watch live`
+                  : "Open Dynamic Right Agent Stage (Alt+B)"
+              }
             >
-              <span style={{ fontSize: 12, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {sidebarCollapsed ? t.title.slice(0, 2).toUpperCase() : t.title}
-              </span>
-              {!sidebarCollapsed && (
-                <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-                  {t.eventCount} msgs
-                </span>
+              {quietBrowsing ? (
+                <>
+                  <span className="stage-watch-dot" />
+                  <span>Watch Live</span>
+                </>
+              ) : (
+                <>
+                  <span>✦</span>
+                  <span>{tabCount > 0 ? `Stage (${tabCount})` : "Stage"}</span>
+                </>
               )}
             </button>
-          ))}
-        </div>
 
-        {/* Sidebar Footer: Spend + Quick Materiality Toggle */}
-        <div className="sidebar-footer">
-          <div className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {sidebarCollapsed
-              ? `$${data.spend.apiSpendUsd.toFixed(0)}`
-              : `${data.spend.cliTurns} CLI · $${data.spend.apiSpendUsd.toFixed(2)}`}
-          </div>
-          <button
-            type="button"
-            className="micro-action-btn"
-            style={{ padding: "2px 5px", fontSize: 12 }}
-            onClick={() => void handleToggleTheme()}
-            title={data.config.theme === "limestone" ? "Switch to Basalt Night" : "Switch to Limestone Day"}
-          >
-            {data.config.theme === "limestone" ? "☾" : "☀"}
-          </button>
-        </div>
-      </aside>
+            <button
+              type="button"
+              className="stage-pill-action"
+              onClick={() => void handleCycleAutoOpenMode()}
+              title={`Stage auto-open: ${autoOpenMode} (click to cycle)`}
+            >
+              {autoOpenMode}
+            </button>
 
-      {/* SLIDE-OUT DRAWERS (Files & Vault) + Soft Dismiss Backdrop */}
-      {activeDrawer !== null && (
-        <div
-          className="drawer-backdrop-soft"
-          style={{ left: sidebarCollapsed ? 56 : 196 }}
-          onClick={() => setActiveDrawer(null)}
-        />
-      )}
-
-      <FileDrawer
-        open={activeDrawer === "files"}
-        sidebarCollapsed={sidebarCollapsed}
-        roots={data.driveRoots ?? []}
-        mounts={data.mounts ?? []}
-        refreshSeq={filesRefreshSeq}
-        onClose={() => setActiveDrawer(null)}
-        onOpenFileInBrowser={handleOpenFileInBrowser}
-        onAttachFileToChat={handleAttachFileToChat}
-        onRefreshBootstrap={() => void reload()}
-      />
-
-      <VaultDrawer
-        open={activeDrawer === "vault"}
-        sidebarCollapsed={sidebarCollapsed}
-        vaultStatus={data.vaultStatus}
-        refreshSeq={vaultRefreshSeq}
-        onClose={() => setActiveDrawer(null)}
-        onRefreshBootstrap={() => void reload()}
-      />
-
-      {/* 2. PURE CENTERED CHAT (or Split Left Chat) / NEEDS ME */}
-      <section className="col-left-wing">
-        {leftShutterOpen && (
-          <LeftShutter
-            initialTab={leftShutterInitialTab}
-            identity={data.identity}
-            config={data.config}
-            runners={data.runners}
-            spend={data.spend}
-            credentials={data.credentials}
-            node={data.node}
-            memories={data.memories}
-            knowhow={data.knowhow}
-            sleepRuns={data.sleepRuns}
-            mcp={data.mcp}
-            autonomy={data.autonomy}
-            liveEvents={data.liveEvents}
-            toolCount={data.tools.length}
-            safeMode={data.safeMode}
-            onDraftToChat={handleDraftToChat}
-            onClose={() => setLeftShutterOpen(false)}
-            onRefresh={() => void reload()}
-          />
-        )}
-
-        {shellToast && (
-          <div className="shell-toast-banner" role="status">
-            <span>{shellToast}</span>
-            <button type="button" className="micro-action-btn" onClick={() => setShellToast(null)}>
-              ✕
+            <button
+              type="button"
+              className="stage-pill-action"
+              onClick={() => void handleToggleTheme()}
+              title={data.config.theme === "limestone" ? "Switch to Smoked Basalt Night" : "Switch to Soft Limestone Day"}
+            >
+              {data.config.theme === "limestone" ? "☾" : "☀"}
             </button>
           </div>
         )}
 
-        {leftMode === "needs" ? (
-          <NeedsMeQueue
-            items={data.needsMe}
-            shutterTab={leftShutterTab}
-            onBackToChat={() => setLeftMode("chat")}
-            onDiscussInChat={handleDraftToChat}
-            onOpenRightTarget={handleOpenRightTarget}
-            onRefresh={() => void reload()}
-          />
-        ) : (
+        {/* 3. CENTERED / LEFT CO-WORK STREAM */}
+        <section className="living-stream-col">
+          {/* In Split Mode, keep Kiran's 3D Portal cleanly docked above the scroll container so messages never overlap it */}
+          {browserOpen && !browserMaximized && (
+            <div className="living-split-portal-row">
+              <button
+                type="button"
+                className="living-agent-portal"
+                onClick={() => openAgentOs()}
+                title={`Open ${data.identity.name} Agent OS (Alt+1 · ⌘K)`}
+              >
+                <AgentAvatar3D
+                  avatarId={avatarId}
+                  state={presenceState}
+                  size={38}
+                  live3d={!agentOsOpen && !browserMaximized}
+                />
+                <div style={{ textAlign: "left", minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span style={{ fontWeight: 700, fontSize: 13, letterSpacing: "-0.01em", lineHeight: 1.1 }}>
+                      {data.identity.name}
+                    </span>
+                    {data.needsMe.length > 0 && (
+                      <span
+                        className="tabular"
+                        style={{
+                          padding: "1px 6px",
+                          borderRadius: 999,
+                          fontSize: 10,
+                          fontWeight: 700,
+                          background: "var(--vermilion-soft)",
+                          color: "var(--pigment-vermilion)",
+                        }}
+                      >
+                        🔔 {data.needsMe.length}
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="tabular"
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      marginTop: 1,
+                      color:
+                        presenceState === "working"
+                          ? "var(--agent-accent)"
+                          : presenceState === "listening"
+                            ? "var(--pigment-emerald)"
+                            : presenceState === "away"
+                              ? "var(--pigment-vermilion)"
+                              : "var(--ink-muted)",
+                    }}
+                  >
+                    {presenceLabel} · OS
+                  </div>
+                </div>
+              </button>
+            </div>
+          )}
+
+          {shellToast && (
+            <div className="shell-toast-banner" role="status">
+              <span>{shellToast}</span>
+              <button type="button" className="micro-action-btn" onClick={() => setShellToast(null)}>
+                ✕
+              </button>
+            </div>
+          )}
+
+          <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           <LeftWing
             identity={data.identity}
+            avatarId={avatarId}
             config={data.config}
             runners={data.runners}
             topics={data.topics}
@@ -1020,9 +805,8 @@ export function App() {
               setSelectedTopicId(null);
               void reload(null);
             }}
-            shutterTab={leftShutterTab}
-            stagePill={stagePill}
             centeredMode={!browserOpen}
+            topReservePx={!browserOpen ? 74 : 12}
             feedbackChips={feedbackChips}
             onRemoveFeedbackChip={(id) =>
               setFeedbackChips((prev) => prev.filter((c) => c.id !== id))
@@ -1033,105 +817,115 @@ export function App() {
               setAttachedFiles((prev) => prev.filter((f) => f.relPath !== relPath))
             }
             onDropUploadFile={handleDropUploadFile}
+            onStageTarget={handleStageTarget}
+            onListeningChange={setVoiceListening}
             focusSignal={focusComposerSignal}
-            enableTypeAnywhere={!browserMaximized && !suspendedForOverlay}
+            enableTypeAnywhere={!browserMaximized && !agentOsOpen}
             draftFromApp={draftFromApp}
             onRefresh={() => void reload()}
           />
-        )}
-      </section>
+          </div>
+        </section>
 
-      {/* 3. ON-DEMAND RIGHT BROWSER STAGE (Always mounted so tabs stay alive when hidden!) */}
-      <main
-        className={`col-browser-stage ${browserOpen ? "is-open" : "is-hidden"}`}
-        aria-hidden={!browserOpen}
-      >
-        {browserOpen && !browserMaximized && (
-          <div
-            className={`split-divider-v2 ${draggingSplit ? "is-dragging" : ""}`}
-            onPointerDown={startDragSplit}
-            onDoubleClick={() => setSplitRatio(0.46)}
-            title="Drag to resize split (double-click to reset)"
+        {/* 4. DYNAMIC CHROME-FREE RIGHT AGENT SURFACE (Empty at rest; always mounted so surfaces stay alive!) */}
+        <main
+          className={`living-stage-col ${browserOpen ? "is-open" : "is-hidden"} ${browserMaximized ? "is-deep" : ""}`}
+          aria-hidden={!browserOpen}
+        >
+          {browserOpen && !browserMaximized && (
+            <div
+              className={`split-divider-v2 ${draggingSplit ? "is-dragging" : ""}`}
+              onPointerDown={startDragSplit}
+              onDoubleClick={() => setSplitRatio(0.4)}
+              title="Drag to resize split (double-click to reset)"
+            />
+          )}
+
+          <UnifiedBrowserStage
+            visible={browserOpen}
+            browser={data.browser}
+            tvashter={data.tvashter}
+            customApps={data.customApps}
+            pendingUrl={pendingBrowserUrl}
+            lastAgentAction={lastBrowserAction}
+            lockedElements={lockedElements}
+            suspendedForOverlay={suspendedForOverlay}
+            eyeSync={eyeSync}
+            onToggleEyeSync={() => setEyeSync((v) => !v)}
+            onHide={() => {
+              setBrowserOpen(false);
+              setBrowserMaximized(false);
+              setFloatingOpen(false);
+            }}
+            onToggleMaximize={() => setBrowserMaximized((v) => !v)}
+            isMaximized={browserMaximized}
+            onAddFeedbackChip={handleAddFeedbackChip}
+            onLocksChanged={(locks: LockedUiElement[]) => setLockedElements(locks)}
+            onRefresh={() => void reload()}
+            onOpenTvashter={() => void handleOpenTvashter()}
+            onTabCountChange={setStageTabCount}
           />
-        )}
+        </main>
+      </div>
 
-        <UnifiedBrowserStage
-          visible={browserOpen}
-          browser={data.browser}
-          tvashter={data.tvashter}
-          customApps={data.customApps}
-          pendingUrl={pendingBrowserUrl}
-          lastAgentAction={lastBrowserAction}
-          lockedElements={lockedElements}
-          suspendedForOverlay={suspendedForOverlay}
-          eyeSync={eyeSync}
-          onToggleEyeSync={() => setEyeSync((v) => !v)}
-          onHide={() => {
-            setBrowserOpen(false);
-            setBrowserMaximized(false);
-            setFloatingOpen(false);
-          }}
-          onToggleMaximize={() => setBrowserMaximized((v) => !v)}
-          isMaximized={browserMaximized}
-          onAddFeedbackChip={handleAddFeedbackChip}
-          onLocksChanged={(locks: LockedUiElement[]) => setLockedElements(locks)}
-          onRefresh={() => void reload()}
-          onOpenTvashter={() => void handleOpenTvashter()}
-          onTabCountChange={setStageTabCount}
-        />
-      </main>
+      {/* 5. 100% DEEP FOCUS FLOATING LIQUID GLASS MINI-KIRAN CO-PILOT ON TOP */}
+      {browserOpen && browserMaximized && !agentOsOpen && (
+        <div className="deep-focus-copilot">
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="floating-agent-pill"
+              onClick={() => setFloatingOpen((v) => !v)}
+              title={`Toggle Floating ${data.identity.name} Mini-Chat (Alt+Space)`}
+            >
+              <AgentAvatar3D
+                avatarId={avatarId}
+                state={presenceState}
+                size={30}
+                live3d={!agentOsOpen && browserMaximized}
+              />
+              <div style={{ textAlign: "left" }}>
+                <div style={{ fontWeight: 700, fontSize: 12.5, lineHeight: 1.1 }}>{data.identity.name} · Co-Pilot</div>
+                <div className="tabular" style={{ fontSize: 10.5, color: "var(--agent-accent)" }}>
+                  {floatingOpen ? "Tap to dock" : feedbackChips.length > 0 ? `${feedbackChips.length} pin(s) ready` : presenceLabel}
+                </div>
+              </div>
+            </button>
 
-      {/* FLOATING KIRAN PILL + POPOVER WHEN RIGHT BROWSER IS MAXIMIZED */}
-      {browserOpen && browserMaximized && (
-        <>
-          <button
-            type="button"
-            className="floating-agent-pill"
-            onClick={() => setFloatingOpen((v) => !v)}
-            title="Toggle Floating Kiran Chat (Alt+Space)"
-          >
-            <PigmentAvatar letter={data.identity.avatar} size={24} pulsing={data.activeTurn?.status === "running"} />
-            <span>{data.identity.name}</span>
-            {feedbackChips.length > 0 && (
-              <span className="neev-badge tabular" style={{ fontSize: 10, padding: "1px 5px" }}>
-                {feedbackChips.length}
-              </span>
-            )}
-            <span className="tabular" style={{ fontSize: 10, opacity: 0.7 }}>Alt+Space</span>
-          </button>
+            <button
+              type="button"
+              className="neev-btn"
+              style={{ padding: "7px 12px" }}
+              onClick={() => openAgentOs()}
+              title="Open Centered Agent OS"
+            >
+              OS
+            </button>
+          </div>
 
           {floatingOpen && (
-            <div className="floating-agent-popover" role="dialog" aria-label="Floating Kiran Chat">
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "8px 12px",
-                  background: "var(--bg-surface)",
-                  borderBottom: "1.5px solid var(--border-strong)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 800, fontSize: 13 }}>
-                  <PigmentAvatar letter={data.identity.avatar} size={20} />
-                  <span>{data.identity.name}</span>
+            <div className="floating-agent-popover" role="dialog" aria-label={`Floating ${data.identity.name} Chat`}>
+              <div className="floating-popover-head">
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13 }}>
+                  <AgentAvatar3D avatarId={avatarId} state={presenceState} size={24} live3d={false} />
+                  <span>{data.identity.name} · Deep Focus</span>
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <button
                     type="button"
                     className="neev-btn"
-                    style={{ padding: "3px 8px", fontSize: 11 }}
+                    style={{ padding: "3px 10px", fontSize: 11 }}
                     onClick={() => {
                       setFloatingOpen(false);
                       setBrowserMaximized(false);
                     }}
                   >
-                    ◧ Restore Split
+                    ◧ Split View
                   </button>
                   <button
                     type="button"
                     className="neev-btn neev-btn-ghost"
-                    style={{ padding: "3px 7px" }}
+                    style={{ padding: "3px 8px" }}
                     onClick={() => setFloatingOpen(false)}
                   >
                     ✕
@@ -1141,6 +935,7 @@ export function App() {
               <div style={{ flex: 1, minHeight: 0 }}>
                 <LeftWing
                   identity={data.identity}
+                  avatarId={avatarId}
                   config={data.config}
                   runners={data.runners}
                   topics={data.topics}
@@ -1164,43 +959,65 @@ export function App() {
                     setAttachedFiles((prev) => prev.filter((f) => f.relPath !== relPath))
                   }
                   onDropUploadFile={handleDropUploadFile}
+                  onStageTarget={handleStageTarget}
+                  onListeningChange={setVoiceListening}
                   draftFromApp={draftFromApp}
                   onRefresh={() => void reload()}
                 />
               </div>
             </div>
           )}
-        </>
-      )}
-
-      {/* CMD+K FTS5 SEARCH MODAL */}
-      {searchOpen && (
-        <div className="modal-backdrop" onClick={() => setSearchOpen(false)}>
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
-            <SectionLabel>Search Infinite Timeline (SQLite FTS5)</SectionLabel>
-            <input
-              autoFocus
-              className="neev-input"
-              placeholder="Search past turns, decisions, topics…"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            <div style={{ marginTop: 10, maxHeight: 300, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
-              {searchResults.map((r) => (
-                <div key={r.id} className="neev-card" style={{ padding: "8px 10px" }}>
-                  <div className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-                    {r.role} · {r.runnerId ?? "neev"} · {new Date(r.createdAt).toLocaleString()}
-                  </div>
-                  <div style={{ fontSize: 12.5, marginTop: 3 }}>{r.content.slice(0, 220)}</div>
-                </div>
-              ))}
-              {searchQuery.trim() && searchResults.length === 0 && (
-                <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: 8 }}>No matches found.</div>
-              )}
-            </div>
-          </div>
         </div>
       )}
+
+      {/* 6. CENTERED LIQUID GLASS AGENT OS SHEET (Opens in the middle & blurs workspace behind!) */}
+      <AgentOsModal
+        open={agentOsOpen}
+        initialTab={agentOsTab}
+        avatarId={avatarId}
+        onSelectAvatar={handleSelectAvatar}
+        presenceState={presenceState}
+        identity={data.identity}
+        config={data.config}
+        runners={data.runners}
+        spend={data.spend}
+        credentials={data.credentials}
+        node={data.node}
+        memories={data.memories}
+        knowhow={data.knowhow}
+        sleepRuns={data.sleepRuns}
+        mcp={data.mcp}
+        autonomy={data.autonomy}
+        liveEvents={data.liveEvents}
+        toolCount={data.tools.length}
+        safeMode={data.safeMode}
+        needsMe={data.needsMe}
+        topics={data.topics}
+        selectedTopicId={selectedTopicId}
+        onSelectTopic={(topicId) => {
+          setSelectedTopicId(topicId);
+          void reload(topicId);
+        }}
+        onNewChat={() => {
+          setSelectedTopicId(null);
+          setFocusComposerSignal((n) => n + 1);
+          void reload(null);
+        }}
+        driveRoots={data.driveRoots ?? []}
+        mounts={data.mounts ?? []}
+        filesRefreshSeq={filesRefreshSeq}
+        vaultStatus={data.vaultStatus}
+        vaultRefreshSeq={vaultRefreshSeq}
+        onOpenFileInBrowser={handleOpenFileInBrowser}
+        onAttachFileToChat={handleAttachFileToChat}
+        onOpenRightTarget={handleOpenRightTarget}
+        onOpenTvashter={() => void handleOpenTvashter()}
+        tvashterStarting={tvashterStarting}
+        onDraftToChat={handleDraftToChat}
+        onToggleTheme={() => void handleToggleTheme()}
+        onClose={() => setAgentOsOpen(false)}
+        onRefresh={() => void reload()}
+      />
     </div>
   );
 }

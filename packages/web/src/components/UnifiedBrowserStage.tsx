@@ -523,6 +523,7 @@ function resetSameOriginStylePreview(doc: Document, selector: string): { found: 
 export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const nativeStage = useMemo(() => getNativeBrowserStage(), []);
   const isNative = Boolean(nativeStage);
+  const [navPopoverOpen, setNavPopoverOpen] = useState(false);
 
   // Electron Native tab state
   const [nativeTabs, setNativeTabs] = useState<StageTabInfo[]>([]);
@@ -1797,6 +1798,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
 
   return (
     <div
+      className="stage-glass-frame"
       style={{
         display: props.visible ? "flex" : "none",
         flexDirection: "column",
@@ -1804,138 +1806,110 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         width: "100%",
         minHeight: 0,
         minWidth: 0,
-        background: "var(--bg-ground)",
-        color: "var(--ink-primary)",
+        position: "relative",
         overflow: "hidden",
       }}
     >
-      {/* ─── ROW 1: UNIFIED TAB BAR ─── */}
-      <div
-        style={{
-          height: 36,
-          minHeight: 36,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-          padding: "0 8px",
-          background: "var(--bg-rail)",
-          borderBottom: "1px solid var(--border-subtle)",
-          flexShrink: 0,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 4,
-            minWidth: 0,
-            flex: 1,
-            overflowX: "auto",
-            padding: "2px 0",
-          }}
-        >
-          {unifiedTabs.map((tab) => (
-            <div
-              key={`${tab.source}:${tab.id}`}
-              onClick={() => handleSelectTab(tab)}
-              title={tab.url}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                height: 27,
-                padding: "0 8px",
-                borderRadius: 4,
-                border: tab.active ? "1.5px solid var(--border-strong)" : "1px solid var(--border-subtle)",
-                borderBottom: tab.active ? "2px solid var(--agent-accent)" : "1px solid var(--border-subtle)",
-                background: tab.active ? "var(--bg-elevated)" : "var(--bg-surface)",
-                color: tab.active ? "var(--ink-primary)" : "var(--ink-secondary)",
-                fontSize: 11.5,
-                fontWeight: tab.active ? 800 : 600,
-                cursor: "pointer",
-                maxWidth: 196,
-                flexShrink: 0,
-              }}
-            >
-              <span style={{ fontSize: 12, flexShrink: 0 }}>{tabIconForUrl(tab.url, props.tvashter)}</span>
-              {tab.private && (
-                <span title="Private tab (hidden from Kiran)" style={{ fontSize: 10 }}>
-                  🔒
-                </span>
-              )}
-              {tab.loading && (
-                <span
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: "50%",
-                    background: "var(--pigment-turmeric)",
-                    flexShrink: 0,
-                  }}
-                />
-              )}
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {tab.title || tab.url}
-              </span>
-              <button
-                type="button"
-                className="micro-action-btn"
-                style={{ padding: "0 3px", fontSize: 10, lineHeight: 1 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleCloseTab(tab);
-                }}
-                title="Close tab"
-              >
-                ✕
-              </button>
-            </div>
-          ))}
-
+      {/* ─── CHROME-FREE MINIMAL SEMANTIC LIQUID GLASS HEADER (Zero browser tab bar, zero permanent URL bar) ─── */}
+      <div className="stage-semantic-bar">
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
           <button
             type="button"
-            className="micro-action-btn"
-            style={{
-              height: 26,
-              padding: "0 8px",
-              border: "1px solid var(--border-subtle)",
-              background: "var(--bg-surface)",
-              fontSize: 13,
-              fontWeight: 800,
-              flexShrink: 0,
-            }}
-            onClick={handleNewTab}
-            title="New browser tab"
+            className={`stage-title-pill ${navPopoverOpen ? "is-open" : ""}`}
+            onClick={() => setNavPopoverOpen((v) => !v)}
+            title={activeTab ? `${activeTab.url} — click to inspect source, navigate, or open URL` : "Open URL or navigate"}
           >
-            +
+            <span
+              className="stage-live-dot"
+              style={{
+                background: visibleAction
+                  ? "var(--agent-accent)"
+                  : activeTab?.loading
+                    ? "var(--pigment-turmeric)"
+                    : activeTab
+                      ? "var(--pigment-emerald)"
+                      : "var(--ink-muted)",
+              }}
+            />
+            <span style={{ fontSize: 13, flexShrink: 0 }}>
+              {activeTab ? tabIconForUrl(activeTab.url, props.tvashter) : "✦"}
+            </span>
+            <span className="stage-title-text">
+              {activeTab ? activeTab.title || friendlyTitleForUrl(activeTab.url, props.customApps, props.tvashter) : "Agent Stage"}
+            </span>
+            {activeTab?.private && <span title="Private tab">🔒</span>}
+            <span style={{ fontSize: 10, opacity: 0.6, flexShrink: 0 }}>▾</span>
           </button>
+
+          {unifiedTabs.length > 1 && (
+            <span className="neev-badge tabular" style={{ fontSize: 10.5, padding: "2px 8px" }}>
+              {unifiedTabs.length} open
+            </span>
+          )}
         </div>
 
-        {/* Window & Studio Controls: 🧊 3D | ⤢ Maximize | ✕ Hide */}
-        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+        {/* Clean Essential Action Pills */}
+        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0, flexWrap: "wrap" }}>
+          {activeTab && activeTab.source === "cdp" && (
+            <button
+              type="button"
+              className={`stage-pill-action ${followKiran ? "is-accent-soft" : ""}`}
+              onClick={() => setFollowKiran((v) => !v)}
+              title={
+                followKiran
+                  ? "Follow Kiran ON — automatically switches to Kiran's live Chrome tab"
+                  : "Follow Kiran OFF — stay on your current surface"
+              }
+            >
+              {followKiran ? "🎯 Follow" : "🎯 Unpinned"}
+            </button>
+          )}
+
+          {activeTab && !isLocalIframeEligible(activeTab.url, props.tvashter) && (
+            <>
+              <button
+                type="button"
+                className="stage-pill-action"
+                disabled={vaultBusy}
+                onClick={() => void handleVaultBlindFill()}
+                title="Zero-Leak Blind Autofill from Neev Vault"
+              >
+                {vaultBusy ? "🔐 …" : "🔐 Fill"}
+              </button>
+
+              <button
+                type="button"
+                className={`stage-pill-action ${signInActive ? "is-emerald" : isOAuthOrSignInPage ? "is-accent-soft" : ""}`}
+                disabled={signInBusy}
+                onClick={() => void (signInActive ? handleResumeAfterSignIn() : handleOpenCleanSignIn())}
+                title="Sign in with Google, Apple, Passkeys, or 2FA in genuine Chrome"
+              >
+                {signInBusy ? "🔑 …" : signInActive ? "✓ Resume" : "🔑 Sign In"}
+              </button>
+            </>
+          )}
+
+          {activeTab && !activeTab.private && (
+            <button
+              type="button"
+              className={`stage-pill-action ${coDesignEnabled ? "is-accent" : ""}`}
+              onClick={() => void handleToggleCoDesign()}
+              title="Toggle 8-Tool Universal Co-Design Studio (Pick, Pin, Sketch, Region, Tweak, Lock, Compare)"
+            >
+              <span>✦ Co-Design</span>
+              {props.lockedElements.length > 0 && (
+                <span className="tabular" style={{ fontSize: 10, fontWeight: 800 }}>
+                  🔒{props.lockedElements.length}
+                </span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
-            className="micro-action-btn"
+            className="stage-pill-action"
             onClick={props.onOpenTvashter}
-            title={
-              props.tvashter?.running
-                ? `Open Tvashter 3D Studio (${props.tvashter.url})`
-                : "Launch Tvashter 3D CAD Studio"
-            }
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              height: 25,
-              padding: "0 8px",
-              borderRadius: 999,
-              border: props.tvashter?.running ? "1px solid var(--pigment-emerald)" : "1px solid var(--border-subtle)",
-              background: "var(--bg-elevated)",
-              color: "var(--ink-primary)",
-              fontSize: 11,
-              fontWeight: 800,
-            }}
+            title="Launch Tvashter 3D Physical Product Studio"
           >
             <span>🧊 3D</span>
             {props.tvashter?.running && <StatusDot tone="emerald" />}
@@ -1943,269 +1917,118 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
 
           <button
             type="button"
-            className="micro-action-btn"
+            className={`stage-pill-action ${props.isMaximized ? "is-accent" : ""}`}
             onClick={props.onToggleMaximize}
-            title={props.isMaximized ? "Restore split view" : "Maximize browser stage"}
-            style={{
-              height: 25,
-              padding: "0 7px",
-              border: "1px solid var(--border-subtle)",
-              background: props.isMaximized ? "var(--ink-primary)" : "var(--bg-elevated)",
-              color: props.isMaximized ? "var(--ink-inverse)" : "var(--ink-primary)",
-              fontSize: 12,
-              fontWeight: 800,
-            }}
+            title={props.isMaximized ? "Exit 100% Deep Focus (Alt+M)" : "Expand to 100% Deep Focus Mode (Alt+M)"}
           >
-            {props.isMaximized ? "⤡" : "⤢"}
+            {props.isMaximized ? "⤡ Exit Focus" : "⤢ Deep Focus"}
           </button>
 
           <button
             type="button"
-            className="micro-action-btn"
+            className="stage-pill-action"
             onClick={props.onHide}
-            title="Hide browser (tabs stay alive in background)"
-            style={{
-              height: 25,
-              padding: "0 7px",
-              border: "1px solid var(--border-subtle)",
-              background: "var(--bg-elevated)",
-              color: "var(--ink-secondary)",
-              fontSize: 11.5,
-              fontWeight: 800,
-            }}
+            title="Hide Agent Stage (open surfaces stay alive · Alt+B)"
+            style={{ padding: "0 9px" }}
           >
             ✕
           </button>
         </div>
       </div>
 
-      {/* ─── ROW 2: COMPACT ADDRESS & ACTION BAR ─── */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 5,
-          padding: "5px 8px",
-          background: "var(--bg-surface)",
-          borderBottom: "1px solid var(--border-subtle)",
-          flexWrap: "wrap",
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="micro-action-btn"
-            style={{ border: "1px solid var(--border-subtle)", padding: "3px 6px", fontSize: 11 }}
-            disabled={!activeTab || activeTab.canGoBack === false}
-            onClick={() => handleNavAction("back")}
-            title="Back"
-          >
-            ◀
-          </button>
-          <button
-            type="button"
-            className="micro-action-btn"
-            style={{ border: "1px solid var(--border-subtle)", padding: "3px 6px", fontSize: 11 }}
-            disabled={!activeTab || activeTab.canGoForward === false}
-            onClick={() => handleNavAction("forward")}
-            title="Forward"
-          >
-            ▶
-          </button>
-          <button
-            type="button"
-            className="micro-action-btn"
-            style={{ border: "1px solid var(--border-subtle)", padding: "3px 6px", fontSize: 11 }}
-            disabled={!activeTab}
-            onClick={() => handleNavAction("reload")}
-            title="Reload"
-          >
-            ↻
-          </button>
-        </div>
-
-        <form
-          style={{ flex: "1 1 170px", minWidth: 120, display: "flex" }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (urlInput.trim()) void openOrNavigate(urlInput.trim());
-          }}
-        >
-          <input
-            data-neev-urlbar="1"
-            className="neev-input"
-            style={{
-              height: 27,
-              padding: "2px 9px",
-              fontSize: 12,
-              fontFamily: "var(--font-mono)",
-              borderColor: "var(--border-subtle)",
-            }}
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            placeholder="Enter URL, /app/..., /view/..., or search…"
-          />
-        </form>
-
-        {/* Action Pills: 👁 Sync | 🔐 Fill | ✦ Co-Design | 🤖 Kiran / 🧑‍💻 You */}
-        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="micro-action-btn"
-            onClick={props.onToggleEyeSync}
-            title={
-              props.eyeSync
-                ? "Eye Sync ON — Kiran automatically sees what tab you are viewing"
-                : "Eye Sync OFF — click to share active tab context with Kiran"
-            }
-            style={{
-              height: 27,
-              padding: "0 8px",
-              borderRadius: 3,
-              border: props.eyeSync ? "1px solid var(--pigment-emerald)" : "1px solid var(--border-subtle)",
-              background: props.eyeSync
-                ? "color-mix(in srgb, var(--pigment-emerald) 14%, var(--bg-elevated))"
-                : "var(--bg-elevated)",
-              color: props.eyeSync ? "var(--pigment-emerald)" : "var(--ink-secondary)",
-              fontWeight: 800,
-              fontSize: 11,
-            }}
-          >
-            👁 Sync
-          </button>
-
-          <button
-            type="button"
-            className="micro-action-btn"
-            onClick={() => setFollowKiran((v) => !v)}
-            title={
-              followKiran
-                ? "Follow Kiran ON — automatically switches to Kiran's live Chrome tab so you watch clicks & typing in real time"
-                : "Follow Kiran OFF — stay on your current tab while Kiran works in the background"
-            }
-            style={{
-              height: 27,
-              padding: "0 8px",
-              borderRadius: 3,
-              border: followKiran ? "1px solid var(--agent-accent)" : "1px solid var(--border-subtle)",
-              background: followKiran
-                ? "color-mix(in srgb, var(--agent-accent) 13%, var(--bg-elevated))"
-                : "var(--bg-elevated)",
-              color: followKiran ? "var(--agent-accent)" : "var(--ink-muted)",
-              fontWeight: 800,
-              fontSize: 11,
-            }}
-          >
-            {followKiran ? "🎯 Follow" : "🎯 Unpinned"}
-          </button>
-
-          <button
-            type="button"
-            className="micro-action-btn"
-            disabled={vaultBusy || !activeTab}
-            onClick={() => void handleVaultBlindFill()}
-            title="Zero-Leak Blind Autofill: fill credentials from Neev Vault without exposing secrets to the LLM"
-            style={{
-              height: 27,
-              padding: "0 8px",
-              borderRadius: 3,
-              border: "1px solid var(--border-subtle)",
-              background: "var(--bg-elevated)",
-              color: "var(--ink-primary)",
-              fontWeight: 800,
-              fontSize: 11,
-            }}
-          >
-            {vaultBusy ? "🔐 Filling…" : "🔐 Fill"}
-          </button>
-
-          <button
-            type="button"
-            className="micro-action-btn"
-            disabled={signInBusy}
-            onClick={() => void (signInActive ? handleResumeAfterSignIn() : handleOpenCleanSignIn())}
-            title="Sign in with Google, Apple, Passkeys, or 2FA in a genuine un-automated Chrome window on Neev's shared profile (auto-resumes on close)"
-            style={{
-              height: 27,
-              padding: "0 8px",
-              borderRadius: 3,
-              border: signInActive || isOAuthOrSignInPage ? "1.5px solid var(--agent-accent)" : "1px solid var(--border-subtle)",
-              background: signInActive
-                ? "var(--pigment-emerald)"
-                : isOAuthOrSignInPage
-                  ? "color-mix(in srgb, var(--agent-accent) 14%, var(--bg-elevated))"
-                  : "var(--bg-elevated)",
-              color: signInActive ? "#FAF7F1" : isOAuthOrSignInPage ? "var(--agent-accent)" : "var(--ink-primary)",
-              fontWeight: 800,
-              fontSize: 11,
-            }}
-          >
-            {signInBusy ? "🔑 …" : signInActive ? "✓ Resume" : "🔑 Sign In"}
-          </button>
-
-          <button
-            type="button"
-            className="micro-action-btn"
-            disabled={!activeTab || activeTab.private}
-            onClick={() => void handleToggleCoDesign()}
-            title="Toggle 8-Tool Universal Co-Design Studio (Pick, Pin, Sketch, Region, Move Ghost, Tweak, Lock, Compare)"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              height: 27,
-              padding: "0 9px",
-              borderRadius: 999,
-              border: coDesignEnabled ? "1.5px solid var(--border-strong)" : "1px solid var(--border-subtle)",
-              background: coDesignEnabled ? "var(--agent-accent)" : "var(--bg-elevated)",
-              color: coDesignEnabled ? "#FAF7F1" : "var(--ink-primary)",
-              boxShadow: coDesignEnabled ? "1.5px 1.5px 0 var(--border-strong)" : "none",
-              fontWeight: 800,
-              fontSize: 11,
-            }}
-          >
-            <span>✦ Co-Design</span>
-            {props.lockedElements.length > 0 && (
-              <span
-                className="tabular"
-                title={`${props.lockedElements.length} UI element(s) locked`}
-                style={{
-                  fontSize: 9.5,
-                  padding: "0 5px",
-                  borderRadius: 999,
-                  background: coDesignEnabled ? "#FAF7F1" : "var(--agent-accent)",
-                  color: coDesignEnabled ? "var(--agent-accent)" : "#FAF7F1",
-                  fontWeight: 900,
-                }}
-              >
-                🔒 {props.lockedElements.length}
-              </span>
-            )}
-          </button>
-
-          {activeTab && (
+      {/* ─── CLICK-TO-INSPECT SOURCE / URL & NAVIGATION POPOVER (Hidden until clicked!) ─── */}
+      {navPopoverOpen && (
+        <div className="stage-nav-popover" role="dialog" aria-label="Surface Source and Navigation">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
               type="button"
-              className="micro-action-btn"
-              onClick={() => void handleToggleDriver()}
-              title="Toggle whether Kiran or You currently drives this tab"
-              style={{
-                height: 27,
-                padding: "0 8px",
-                borderRadius: 3,
-                border: "1.5px solid var(--border-strong)",
-                background: activeTab.driver === "user" ? "var(--agent-accent)" : "var(--bg-elevated)",
-                color: activeTab.driver === "user" ? "#FAF7F1" : "var(--ink-primary)",
-                fontWeight: 800,
-                fontSize: 11,
+              className="stage-pill-action"
+              disabled={!activeTab || activeTab.canGoBack === false}
+              onClick={() => handleNavAction("back")}
+              title="Back"
+            >
+              ◀
+            </button>
+            <button
+              type="button"
+              className="stage-pill-action"
+              disabled={!activeTab || activeTab.canGoForward === false}
+              onClick={() => handleNavAction("forward")}
+              title="Forward"
+            >
+              ▶
+            </button>
+            <button
+              type="button"
+              className="stage-pill-action"
+              disabled={!activeTab}
+              onClick={() => handleNavAction("reload")}
+              title="Reload"
+            >
+              ↻
+            </button>
+
+            <form
+              style={{ flex: "1 1 220px", display: "flex", gap: 6 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (urlInput.trim()) {
+                  void openOrNavigate(urlInput.trim());
+                  setNavPopoverOpen(false);
+                }
               }}
             >
-              {activeTab.driver === "user" ? "🧑‍💻 You" : "🤖 Kiran"}
+              <input
+                autoFocus
+                data-neev-urlbar="1"
+                className="neev-input"
+                style={{ height: 30, padding: "2px 11px", fontSize: 12, fontFamily: "var(--font-mono)" }}
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="Enter URL, /view/..., /app/..., or search…"
+              />
+              <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "4px 12px" }}>
+                Go
+              </button>
+            </form>
+
+            <button
+              type="button"
+              className="stage-pill-action"
+              onClick={() => {
+                handleNewTab();
+                setNavPopoverOpen(false);
+              }}
+            >
+              + New
             </button>
-          )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className={`stage-pill-action ${props.eyeSync ? "is-emerald" : ""}`}
+                onClick={props.onToggleEyeSync}
+              >
+                👁 Eye Sync {props.eyeSync ? "ON" : "OFF"}
+              </button>
+              {activeTab && (
+                <button
+                  type="button"
+                  className={`stage-pill-action ${activeTab.driver === "user" ? "is-accent-soft" : ""}`}
+                  onClick={() => void handleToggleDriver()}
+                >
+                  {activeTab.driver === "user" ? "🧑‍💻 You Driving" : "🤖 Kiran Driving"}
+                </button>
+              )}
+            </div>
+            <button type="button" className="micro-action-btn" onClick={() => setNavPopoverOpen(false)}>
+              Close ✕
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* ─── INLINE ERROR / VAULT TOAST STRIP ─── */}
       {errorMsg && (
@@ -2693,7 +2516,75 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
             onClose={() => setCompareOverlay(null)}
           />
         )}
+
+        {/* ─── FLOATING BOTTOM LIQUID GLASS SURFACE SWITCHER PILL (Non-Native Web/Hybrid Mode) ─── */}
+        {!isNative && hasAnyTabs && !coDesignEnabled && (
+          <div className="stage-surface-dock" role="tablist" aria-label="Open Surfaces">
+            {unifiedTabs.map((tab) => (
+              <div
+                key={`${tab.source}:${tab.id}`}
+                role="tab"
+                aria-selected={tab.active}
+                className={`stage-dock-pill ${tab.active ? "is-active" : ""}`}
+                onClick={() => handleSelectTab(tab)}
+                title={tab.url}
+              >
+                <span>{tabIconForUrl(tab.url, props.tvashter)}</span>
+                <span className="stage-dock-label">{tab.title || tab.url}</span>
+                <button
+                  type="button"
+                  className="stage-dock-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCloseTab(tab);
+                  }}
+                  title="Close surface"
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="stage-dock-add"
+              onClick={handleNewTab}
+              title="Open new surface"
+            >
+              +
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* DOCKED SURFACE SWITCHER FOR ELECTRON NATIVE MODE (Below WebContentsView so GPU surface never overlaps it) */}
+      {isNative && hasAnyTabs && (
+        <div className="stage-native-dock">
+          {unifiedTabs.map((tab) => (
+            <div
+              key={`${tab.source}:${tab.id}`}
+              className={`stage-dock-pill ${tab.active ? "is-active" : ""}`}
+              onClick={() => handleSelectTab(tab)}
+              title={tab.url}
+            >
+              <span>{tabIconForUrl(tab.url, props.tvashter)}</span>
+              <span className="stage-dock-label">{tab.title || tab.url}</span>
+              <button
+                type="button"
+                className="stage-dock-close"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleCloseTab(tab);
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+          <button type="button" className="stage-dock-add" onClick={handleNewTab} title="New surface">
+            +
+          </button>
+        </div>
+      )}
 
       {/* DOCKED CO-DESIGN BAR FOR ELECTRON NATIVE MODE WHEN BROWSING (activeTool === "off") */}
       {dockNativeBarBelowViewport && hasAnyTabs && (

@@ -6,6 +6,7 @@ import { api } from "../api.ts";
 export interface VaultDrawerProps {
   open: boolean;
   sidebarCollapsed: boolean;
+  embedded?: boolean;
   vaultStatus?: VaultStatus;
   refreshSeq: number;
   onClose: () => void;
@@ -266,18 +267,19 @@ export function VaultDrawer(props: VaultDrawerProps) {
     }
   }
 
-  if (!props.open) return null;
+  if (!props.open && !props.embedded) return null;
 
   const leftOffset = props.sidebarCollapsed ? 56 : 196;
 
   return (
     <aside
-      className="left-slide-drawer"
-      style={{ left: leftOffset, width: 344 }}
-      role="dialog"
+      className={props.embedded ? "embedded-os-panel" : "left-slide-drawer"}
+      style={props.embedded ? undefined : { left: leftOffset, width: 344 }}
+      role={props.embedded ? "region" : "dialog"}
       aria-label="Neev Encrypted Password Vault"
     >
       {/* Top Bar */}
+      {!props.embedded && (
       <div className="drawer-header">
         <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
           <span style={{ fontSize: 14 }}>🔐</span>
@@ -293,6 +295,7 @@ export function VaultDrawer(props: VaultDrawerProps) {
           ✕
         </button>
       </div>
+      )}
 
       {/* Notices / Toasts */}
       {errorMsg && <div className="drawer-banner is-error">{errorMsg}</div>}

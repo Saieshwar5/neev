@@ -11,8 +11,10 @@ import type {
   TopicChapter,
   UiFeedbackChip,
 } from "@neev/core";
-import { PigmentAvatar } from "@neev/ui-kit";
 import { api } from "../api.ts";
+import type { AgentAvatarId } from "../avatars/catalog.ts";
+import { AgentAvatar3D } from "./AgentAvatar3D.tsx";
+import { InlineAgentWidgetView, parseMessageWithWidgets } from "./InlineAgentWidgets.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
 
@@ -192,30 +194,36 @@ function UserMessageCard(props: { ev: TimelineEvent; onExpandFolio: () => void }
 interface AssistantCardProps {
   ev: TimelineEvent;
   identity: AgentIdentity;
+  avatarId: AgentAvatarId;
   onExpandFolio: () => void;
   onQuote: (text: string) => void;
   onSecondOpinion: () => void;
+  onSendAction: (prompt: string) => void;
+  onStageTarget?: (pathOrUrl: string, label?: string) => void;
 }
 
 function AssistantMessageCard(props: AssistantCardProps) {
-  const { ev, identity } = props;
+  const { ev, identity, avatarId } = props;
   const contentRef = useRef<HTMLDivElement | null>(null);
   const [needsClamp, setNeedsClamp] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const summary = useMemo(() => summarizeStructure(ev.content), [ev.content]);
+  const segments = useMemo(() => parseMessageWithWidgets(ev.content), [ev.content]);
+  const hasWidgets = useMemo(() => segments.some((s) => s.type === "widget"), [segments]);
 
   useLayoutEffect(() => {
     const el = contentRef.current;
     if (!el) return;
     const measure = () => {
-      setNeedsClamp(el.scrollHeight > CLAMP_HEIGHT_PX + 28);
+      // Never clamp messages containing interactive inline agent widgets so controls remain directly clickable
+      setNeedsClamp(!hasWidgets && el.scrollHeight > CLAMP_HEIGHT_PX + 28);
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [ev.content]);
+  }, [ev.content, hasWidgets]);
 
   async function handleCopy() {
     try {
@@ -231,8 +239,8 @@ function AssistantMessageCard(props: AssistantCardProps) {
     <div className={`msg-bubble role-assistant ${ev.offRecord ? "off-record" : ""}`}>
       <div className="msg-head-quiet">
         <div className="msg-head-left">
-          <PigmentAvatar letter={identity.avatar} size={19} />
-          <span style={{ fontWeight: 800, fontSize: 12.5 }}>{identity.name}</span>
+          <AgentAvatar3D avatarId={avatarId} size={22} live3d={false} />
+          <span style={{ fontWeight: 700, fontSize: 12.5 }}>{identity.name}</span>
           {ev.runnerId && (
             <span className="msg-model-quiet">
               {ev.runnerId}{ev.model ? ` · ${ev.model}` : ""}
@@ -246,7 +254,18 @@ function AssistantMessageCard(props: AssistantCardProps) {
       </div>
 
       <div className={`folio-clamp-wrap ${needsClamp ? "is-clamped" : ""}`} ref={contentRef}>
-        <MarkdownView content={ev.content} />
+        {segments.map((seg, idx) =>
+          seg.type === "widget" && seg.widget ? (
+            <InlineAgentWidgetView
+              key={`w-${idx}`}
+              widget={seg.widget}
+              onSendAction={props.onSendAction}
+              onStageTarget={props.onStageTarget}
+            />
+          ) : (
+            <MarkdownView key={`m-${idx}`} content={seg.markdown ?? ""} />
+          ),
+        )}
         {needsClamp && <div className="folio-fade-veil" />}
       </div>
 
@@ -299,6 +318,7 @@ export interface AttachedChatFile {
 
 interface Props {
   identity: AgentIdentity;
+  avatarId: AgentAvatarId;
   config: NeevConfig;
   runners: RunnerHealth[];
   topics: TopicChapter[];
@@ -308,15 +328,16 @@ interface Props {
   activeTurn: ActiveTurnState | null;
   activeTopicTitle: string | null;
   onClearTopic: () => void;
-  shutterTab?: React.ReactNode;
-  stagePill?: React.ReactNode;
   centeredMode?: boolean;
+  topReservePx?: number;
   feedbackChips?: UiFeedbackChip[];
   onRemoveFeedbackChip?: (id: string) => void;
   onClearFeedbackChips?: () => void;
   attachedFiles?: AttachedChatFile[];
   onRemoveAttachedFile?: (relPath: string) => void;
   onDropUploadFile?: (file: File) => Promise<void>;
+  onStageTarget?: (pathOrUrl: string, label?: string) => void;
+  onListeningChange?: (listening: boolean) => void;
   focusSignal?: number;
   enableTypeAnywhere?: boolean;
   compact?: boolean;
@@ -431,6 +452,10 @@ export function LeftWing(props: Props) {
       recognitionRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    props.onListeningChange?.(isListening);
+  }, [isListening, props.onListeningChange]);
 
   // Auto-grow Command Slab textarea smoothly (1 to 6 lines)
   useEffect(() => {
@@ -590,6 +615,29 @@ export function LeftWing(props: Props) {
     }
   }
 
+  async function handleDirectActionPrompt(prompt: string) {
+    const trimmed = prompt.trim();
+    if (!trimmed) return;
+    setErrorMsg(null);
+    setUserScrolledUp(false);
+    try {
+      if (isRunning) {
+        await api.steerChat(trimmed);
+      } else {
+        await api.sendChat({
+          text: trimmed,
+          runnerId: props.config.activeRunner,
+          model: props.config.activeModel,
+          offRecord,
+          origin: "interactive",
+        });
+      }
+      props.onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleSubmit(e?: React.FormEvent) {
     e?.preventDefault();
     const raw = input;
@@ -669,56 +717,50 @@ export function LeftWing(props: Props) {
         void handleDroppedFiles(files);
       }}
     >
-      <div className="wing-mode-strip">
-        <div className="wing-mode-left" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: "0.02em", color: "var(--ink-secondary)" }}>
-            CHAT
-          </span>
+      {/* Zero permanent header bar — only quiet floating topic filter pill when viewing a filtered chapter */}
+      {!props.compact && (props.activeTopicTitle || props.config.autonomousPaused) && (
+        <div className="living-topic-float">
           {props.activeTopicTitle && (
             <button
-              className="micro-action-btn"
-              style={{ border: "1px solid var(--border-subtle)", maxWidth: 145, overflow: "hidden", textOverflow: "ellipsis" }}
+              type="button"
+              className="neev-btn"
+              style={{ padding: "4px 11px", fontSize: 11.5 }}
               onClick={props.onClearTopic}
-              title="Show full timeline"
+              title="Return to full timeline"
             >
-              {props.activeTopicTitle} ✕
+              <span>{props.activeTopicTitle}</span>
+              <span style={{ opacity: 0.65 }}>✕</span>
             </button>
           )}
-        </div>
-
-        <div className="wing-mode-center">
-          {!props.compact && props.shutterTab}
-        </div>
-
-        <div className="wing-mode-right">
           {props.config.autonomousPaused && (
-            <span className="neev-badge" style={{ borderColor: "var(--pigment-vermilion)", color: "var(--pigment-vermilion)", fontSize: 10 }}>
-              PAUSED
+            <span className="neev-badge tabular" style={{ color: "var(--pigment-vermilion)" }}>
+              AUTONOMY PAUSED
             </span>
           )}
-          {!props.compact && props.stagePill}
         </div>
-      </div>
+      )}
 
       <>
           <div
             className={`timeline-scroll ${focusedEvent ? "is-unfocused" : ""} ${props.centeredMode ? "is-centered" : ""}`}
+            style={props.topReservePx ? { paddingTop: props.topReservePx } : undefined}
             ref={scrollRef}
             onScroll={handleScroll}
           >
             <div className={props.centeredMode ? "timeline-inner-centered" : "timeline-inner-fluid"}>
             {props.chatEvents.length === 0 && !isRunning && (
-              <div className="neev-card" style={{ padding: 18, marginTop: 12 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-                  <PigmentAvatar letter={props.identity.avatar} size={34} />
+              <div className="neev-card" style={{ padding: 22, marginTop: 18 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 10 }}>
+                  <AgentAvatar3D avatarId={props.avatarId} size={46} live3d={false} />
                   <div>
-                    <div style={{ fontWeight: 800, fontSize: 15 }}>{props.identity.name}</div>
+                    <div style={{ fontWeight: 700, fontSize: 16 }}>{props.identity.name}</div>
                     <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>{props.identity.roleTitle}</div>
                   </div>
                 </div>
-                <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                  One calm continuous timeline across all your subscriptions and APIs. Drop any file here, open the
-                  Right Browser on demand, or click <b>Expand to read</b> on long replies to open a focused Reading Folio Sheet.
+                <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
+                  One calm continuous space across your tools, 3D studio, and live browser. Click{" "}
+                  <b>{props.identity.name}</b> in the top-left anytime to open the centered Agent OS, drop files directly
+                  into chat, or ask to design, browse, and build live beside you.
                 </div>
               </div>
             )}
@@ -749,8 +791,11 @@ export function LeftWing(props: Props) {
                     <AssistantMessageCard
                       ev={ev}
                       identity={props.identity}
+                      avatarId={props.avatarId}
                       onExpandFolio={() => setFocusedEventId(ev.id)}
                       onQuote={handleQuote}
+                      onSendAction={(prompt) => void handleDirectActionPrompt(prompt)}
+                      onStageTarget={props.onStageTarget}
                       onSecondOpinion={async () => {
                         try {
                           await api.secondOpinion(ev.content, ev.runnerId ?? props.config.activeRunner);
@@ -964,8 +1009,8 @@ export function LeftWing(props: Props) {
               <div className="msg-bubble role-assistant is-streaming">
                 <div className="msg-head-quiet">
                   <div className="msg-head-left">
-                    <PigmentAvatar letter={props.identity.avatar} size={19} pulsing />
-                    <span style={{ fontWeight: 800, fontSize: 12.5 }}>{props.identity.name}</span>
+                    <AgentAvatar3D avatarId={props.avatarId} state="working" size={22} live3d={false} />
+                    <span style={{ fontWeight: 700, fontSize: 12.5 }}>{props.identity.name}</span>
                     <span className="msg-model-quiet">
                       {props.activeTurn.runnerId} · {props.activeTurn.model || "default"}
                     </span>
@@ -1270,7 +1315,7 @@ export function LeftWing(props: Props) {
                         Y
                       </div>
                     ) : (
-                      <PigmentAvatar letter={props.identity.avatar} size={22} />
+                      <AgentAvatar3D avatarId={props.avatarId} size={24} live3d={false} />
                     )}
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontWeight: 800, fontSize: 13 }}>
