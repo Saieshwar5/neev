@@ -27,6 +27,10 @@ import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
 import { computeNextRunAt, validateCronExpr } from "../autonomy/cron.ts";
+import type { NeevDrive } from "../files/drive.ts";
+import type { TvashterManager } from "../tvashter/manager.ts";
+import type { BlindFillOptions, BlindFillResult } from "../vault/blind-fill.ts";
+import type { NeevPasswordVault } from "../vault/vault.ts";
 import { buildConnectorTools } from "./connector-tools.ts";
 import { annotateOrFillPdf, createPdfFromText, mergeOrSplitPdf, readPdfPages } from "./pdf.ts";
 
@@ -39,6 +43,11 @@ export interface ToolContext {
   connectors?: ConnectorHub;
   browser?: BrowserDevice;
   apps?: CustomAppPlatform;
+  drive?: NeevDrive;
+  vault?: NeevPasswordVault;
+  tvashter?: TvashterManager;
+  blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
+  getListenUrl?: () => string;
   origin: EventOrigin;
   turnId?: string | null;
   jobId?: string | null;
@@ -113,6 +122,11 @@ export class ToolRegistry {
     connectors?: ConnectorHub;
     browser?: BrowserDevice;
     apps?: CustomAppPlatform;
+    drive?: NeevDrive;
+    vault?: NeevPasswordVault;
+    tvashter?: TvashterManager;
+    blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
+    getListenUrl?: () => string;
   };
 
   constructor(deps: {
@@ -124,6 +138,11 @@ export class ToolRegistry {
     connectors?: ConnectorHub;
     browser?: BrowserDevice;
     apps?: CustomAppPlatform;
+    drive?: NeevDrive;
+    vault?: NeevPasswordVault;
+    tvashter?: TvashterManager;
+    blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
+    getListenUrl?: () => string;
   }) {
     this.deps = deps;
     this.registerBuiltins();
@@ -1268,6 +1287,212 @@ export class ToolRegistry {
         return { data: { trigger }, summary: `${args.enabled ? "Enabled" : "Disabled"} trigger "${trigger.name}"` };
       },
     });
+
+    // ─── Agent-First V2: Neev Drive, Blind-Fill Vault, Tvashter Studio & On-Demand Browser Stage ───
+    this.register({
+      name: "drive_list",
+      description: "List or search files across Neev Drive (~/neev/workspace/) and mounted local folders.",
+      actionKind: "read",
+      schema: z.object({
+        rootId: z.string().optional(),
+        relPath: z.string().optional(),
+        query: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          rootId: { type: "string", description: "Root ID ('workspace', 'all', or mount ID). Default: 'workspace'." },
+          relPath: { type: "string" },
+          query: { type: "string" },
+        },
+      },
+      summarize: (a) => `List Drive ${a.rootId ?? "workspace"}/${a.relPath ?? ""}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const entries = ctx.drive.listDir(args.rootId ?? "workspace", args.relPath ?? "", args.query);
+        return {
+          data: { roots: ctx.drive.listRoots(), entries },
+          summary: `Found ${entries.length} entries in ${args.rootId ?? "workspace"}/${args.relPath ?? ""}`,
+        };
+      },
+    });
+
+    this.register({
+      name: "drive_read",
+      description: "Read a text file from Neev Drive or a mounted local folder (respects RO/RW mounts).",
+      actionKind: "read",
+      schema: z.object({
+        rootId: z.string().default("workspace"),
+        relPath: z.string().min(1),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["relPath"],
+        properties: { rootId: { type: "string" }, relPath: { type: "string" } },
+      },
+      summarize: (a) => `Read ${a.rootId}/${a.relPath}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const file = ctx.drive.readFileText(args.rootId, args.relPath);
+        return { data: file, summary: `Read ${file.rootId}/${file.relPath} (${file.sizeBytes} bytes)` };
+      },
+    });
+
+    this.register({
+      name: "drive_write",
+      description: "Create or update a file inside Neev Drive or a Read-Write mounted folder.",
+      actionKind: "write",
+      schema: z.object({
+        rootId: z.string().default("workspace"),
+        relPath: z.string().min(1),
+        content: z.string(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["relPath", "content"],
+        properties: { rootId: { type: "string" }, relPath: { type: "string" }, content: { type: "string" } },
+      },
+      summarize: (a) => `Write ${a.rootId}/${a.relPath}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const entry = ctx.drive.writeFileText(args.rootId, args.relPath, args.content);
+        ctx.broker.publish({ type: "files_changed", rootId: args.rootId });
+        return { data: { entry }, summary: `Saved ${entry.rootId}/${entry.relPath} (${entry.sizeBytes} bytes)` };
+      },
+    });
+
+    this.register({
+      name: "drive_open_in_browser",
+      description: "Open any file from Neev Drive (PDF, CSV, Markdown, Code, Image) as an interactive tab in the founder's Right Browser.",
+      actionKind: "read",
+      schema: z.object({
+        rootId: z.string().default("workspace"),
+        relPath: z.string().min(1),
+        reason: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["relPath"],
+        properties: { rootId: { type: "string" }, relPath: { type: "string" }, reason: { type: "string" } },
+      },
+      summarize: (a) => `Open ${a.rootId}/${a.relPath} in Right Browser`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const resolved = ctx.drive.resolvePath(args.rootId, args.relPath, false);
+        const base = (ctx.getListenUrl?.() ?? "http://127.0.0.1:4747").replace(/\/+$/, "");
+        const encoded = resolved.rel.split("/").map((s) => encodeURIComponent(s)).join("/");
+        const viewUrl = `${base}/view/${encodeURIComponent(resolved.rootId)}/${encoded}`;
+        let tabId: string | undefined;
+        if (ctx.browser) {
+          try {
+            const tab = await ctx.browser.openTab(viewUrl, { driver: "user" });
+            tabId = tab.id;
+          } catch {
+            // Electron native stage will open via browser_open_requested
+          }
+        }
+        ctx.broker.publish({
+          type: "browser_open_requested",
+          reason: args.reason || `Opened ${resolved.rel}`,
+          url: viewUrl,
+          tabId,
+          interactive: true,
+        });
+        return { data: { url: viewUrl, tabId }, summary: `Opened ${resolved.rootId}/${resolved.rel} in Right Browser` };
+      },
+    });
+
+    this.register({
+      name: "browser_show_user",
+      description: "Slide open the founder's Right Browser stage to show a website, interactive Neev app (/app/<id>), or visual result.",
+      actionKind: "read",
+      schema: z.object({
+        url: z.string().optional(),
+        reason: z.string().default("Showing visual UI in Right Browser"),
+        handoffToUser: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          url: { type: "string" },
+          reason: { type: "string" },
+          handoffToUser: { type: "boolean" },
+        },
+      },
+      summarize: (a) => `Show Right Browser (${a.url ?? "active tab"})`,
+      execute: async (args, ctx) => {
+        let tabId: string | undefined;
+        if (args.url && ctx.browser) {
+          try {
+            const tab = await ctx.browser.openTab(args.url, { driver: args.handoffToUser ? "user" : "agent" });
+            tabId = tab.id;
+          } catch {
+            // fallback for desktop stage
+          }
+        }
+        ctx.broker.publish({
+          type: "browser_open_requested",
+          reason: args.reason,
+          ...(args.url ? { url: args.url } : {}),
+          ...(tabId ? { tabId } : {}),
+          handoffToUser: Boolean(args.handoffToUser),
+          interactive: true,
+        });
+        return { data: { url: args.url, tabId }, summary: `Opened Right Browser: ${args.reason}` };
+      },
+    });
+
+    this.register({
+      name: "vault_blind_fill",
+      description: "Zero-Leak Blind Autofill: fill saved login (and TOTP on Auto-Login sites) directly into the active browser tab via CDP without ever revealing credentials to the LLM.",
+      actionKind: "write",
+      schema: z.object({
+        credentialId: z.string().optional(),
+        submit: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          credentialId: { type: "string" },
+          submit: { type: "boolean" },
+        },
+      },
+      summarize: () => "Zero-Leak Blind Autofill on active browser tab",
+      execute: async (args, ctx) => {
+        if (!ctx.blindFill) throw new Error("Password Vault Blind-Fill is not wired.");
+        const res = await ctx.blindFill({ credentialId: args.credentialId, submit: args.submit });
+        return { data: res, summary: res.message };
+      },
+    });
+
+    this.register({
+      name: "tvashter_open_studio",
+      description: "Start Tvashter Physical Product Engineering Studio (3D CAD, ECAD, FEA, Thermal, BOM) for a product project and open its WebGL2 canvas inside the Right Browser.",
+      actionKind: "write",
+      schema: z.object({
+        project: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          project: { type: "string", description: "Product project slug in ~/neev/workspace/products/ (created if missing)." },
+        },
+      },
+      summarize: (a) => `Open Tvashter 3D Studio (${a.project ?? "default project"})`,
+      execute: async (args, ctx) => {
+        if (!ctx.tvashter) throw new Error("Tvashter Studio manager not initialized.");
+        const st = await ctx.tvashter.start(args.project);
+        if (!st.running) throw new Error(st.error || "Could not start Tvashter Studio.");
+        ctx.broker.publish({ type: "tvashter_changed" });
+        ctx.broker.publish({
+          type: "browser_open_requested",
+          reason: `Opened Tvashter 3D Studio (${st.activeProject ?? "product"})`,
+          url: st.embedUrl,
+          interactive: true,
+        });
+        return { data: st, summary: `Tvashter 3D Studio running at ${st.embedUrl} (project: ${st.activeProject})` };
+      },
+    });
   }
 
   countToolsInPack(pack: ConnectorPackId): number {
@@ -1314,11 +1539,13 @@ export class ToolRegistry {
       "  neev-browser form | find <q> | extract [text|links|tables|markdown] | dismiss",
       "  neev-browser see [--marks] [--zoom x,y,w,h] # Set-of-Marks screenshot saved to ~/neev/files/.annotations/",
       "  neev-browser upload <eN> <file> | downloads | net | tabs | tab <id>",
+      "  neev-browser fill-login [--submit]          # Zero-Leak Blind Autofill from Neev Password Vault",
+      "  neev-browser show [url]                     # Slide open the Right Browser stage for the founder",
       "Always use `neev-browser` (NOT headless curl/scraping) whenever the founder asks you to browse, inspect, or act on any website.",
       "",
       "NEEV TOOLS (live on PATH via `neev-tool <tool_name> '<json>'`, or fallback `curl -sS -X POST http://127.0.0.1:4747/api/tools/invoke -H 'Content-Type: application/json' -d '{\"name\":\"<tool>\",\"args\":{...},\"waitForApproval\":true}'`):",
       ...this.listDefinitions().map((t) => `- ${t.name} (${t.actionKind}): ${t.description}`),
-      "Use `neev-tool` / `neev-browser` whenever the founder asks to use connected MCP tools, the live Shared Browser, read/write ~/neev/files/, manage HOME panels (`home_panel_create`/`home_panel_update`), raise `Needs Me` cards (`needs_me_raise`), manage tasks, log decisions, or search/save memory.",
+      "Use `neev-tool` / `neev-browser` whenever the founder asks to use connected MCP tools, the live Shared Browser, Neev Drive (`drive_list`/`drive_read`/`drive_write`/`drive_open_in_browser`), Zero-Leak Vault (`vault_blind_fill`), Tvashter 3D Physical Product Studio (`tvashter_open_studio`), `Needs Me` cards (`needs_me_raise`), tasks, decisions, or memory.",
     ];
     return lines.join("\n");
   }

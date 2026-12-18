@@ -168,6 +168,8 @@ export interface ModelTiersConfig {
   deep: { runner: RunnerId; model: string };
 }
 
+export type BrowserAutoOpenMode = "smart" | "always" | "manual";
+
 export interface NeevConfig {
   version: number;
   theme: ThemeMode;
@@ -179,6 +181,7 @@ export interface NeevConfig {
   autonomousPaused: boolean;
   dailyApiSpendCapUsd: number;
   quietHours: { enabled: boolean; start: string; end: string };
+  browserAutoOpen?: BrowserAutoOpenMode;
 }
 
 export interface TimelineEvent {
@@ -422,6 +425,104 @@ export interface AutonomySnapshot {
   inQuietHours: boolean;
 }
 
+export interface FolderMount {
+  id: string;
+  label: string;
+  hostPath: string;
+  access: "ro" | "rw";
+  createdAt: number;
+}
+
+export interface DriveFileEntry {
+  name: string;
+  /** Full absolute path on host */
+  path: string;
+  /** Path relative to the root (workspace or mount) */
+  relPath: string;
+  rootId: string;
+  rootLabel: string;
+  access: "ro" | "rw";
+  kind: "dir" | "file";
+  ext: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export type VaultTrustTier = "auto" | "ask" | "human_only";
+
+export interface VaultCredentialSummary {
+  id: string;
+  domain: string;
+  label: string;
+  username: string;
+  trustTier: VaultTrustTier;
+  hasTotp: boolean;
+  notes: string;
+  lastUsedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface VaultStatus {
+  initialized: boolean;
+  unlocked: boolean;
+  count: number;
+  adapter: "local-aes256gcm" | "bitwarden" | "1password";
+  autoLockMinutes: number;
+}
+
+export type UiFeedbackKind =
+  | "pick"
+  | "pin"
+  | "sketch"
+  | "region"
+  | "move_ghost"
+  | "style_tweak"
+  | "lock"
+  | "tvashter_3d";
+
+export interface UiFeedbackChip {
+  id: string;
+  badge: number;
+  kind: UiFeedbackKind;
+  label: string;
+  source: "browser" | "tvashter";
+  tabId?: string;
+  url?: string;
+  note?: string;
+  selector?: string;
+  axRef?: string;
+  tag?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+  targetRect?: { x: number; y: number; width: number; height: number };
+  styleDiff?: Record<string, { before: string; after: string }>;
+  imageRelPath?: string;
+  partId?: string;
+  pointMm?: [number, number, number];
+  createdAt: number;
+}
+
+export interface LockedUiElement {
+  id: string;
+  urlPattern: string;
+  selector: string;
+  label: string;
+  createdAt: number;
+}
+
+export interface TvashterStatus {
+  installed: boolean;
+  running: boolean;
+  port: number;
+  url: string;
+  embedUrl: string;
+  mcpUrl: string;
+  repoDir: string | null;
+  activeProject: string | null;
+  projects: string[];
+  error?: string;
+}
+
 export type ServerNotice =
   | { type: "hello"; safeMode: boolean; autonomousPaused: boolean; version: string }
   | { type: "timeline_changed"; latestSeq: number }
@@ -446,7 +547,12 @@ export type ServerNotice =
   | { type: "workspace_context_changed"; context: RightWingContext }
   | { type: "panels_changed"; panelId?: string; updatedBy?: "kiran" | "founder" | "system" }
   | { type: "needs_me_changed"; itemId?: string }
-  | { type: "autonomy_changed" };
+  | { type: "autonomy_changed" }
+  | { type: "files_changed"; rootId?: string }
+  | { type: "vault_changed" }
+  | { type: "tvashter_changed" }
+  | { type: "ui_feedback_chip"; chip: UiFeedbackChip }
+  | { type: "browser_open_requested"; reason: string; url?: string; tabId?: string; handoffToUser?: boolean; interactive?: boolean };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";

@@ -5,8 +5,8 @@
  */
 import path from "node:path";
 
-const VALUE_FLAGS = new Set(["pace", "in", "amount", "zoom", "limit", "tab"]);
-const BOOL_FLAGS = new Set(["new-tab", "full", "diff", "double", "enter", "clear", "marks", "json", "help", "h"]);
+const VALUE_FLAGS = new Set(["pace", "in", "amount", "zoom", "limit", "tab", "credential"]);
+const BOOL_FLAGS = new Set(["new-tab", "full", "diff", "double", "enter", "clear", "marks", "json", "help", "h", "submit"]);
 
 const HELP_TEXT = `neev-browser — Shared Real Chromium CLI for AI agents
 
@@ -38,6 +38,8 @@ INTERACT
                                      Scroll viewport or scrollable container ref
   upload <target> <filePath>         Attach local file to a file input
   dismiss                            Dismiss cookie banners, popups, and modals
+  fill-login [--submit]              Zero-Leak Blind Autofill saved login from Neev Vault
+  show [url]                         Slide open the founder's Right Browser stage to show UI
 
 INSPECT
   downloads                          List recent browser downloads
@@ -283,6 +285,29 @@ function buildCommand(rawVerb, pos, flags) {
       return { verb: "wait", args };
     }
 
+    case "fill-login": {
+      return {
+        verb: "fill-login",
+        endpoint: "/api/vault/blind-fill",
+        args: {
+          ...(flags.submit ? { submit: true } : {}),
+          ...(flags.credential ? { credentialId: flags.credential } : {}),
+        },
+      };
+    }
+
+    case "show": {
+      const url = pos[0];
+      return {
+        verb: "show",
+        endpoint: "/api/browser/show",
+        args: {
+          ...(url ? { url } : {}),
+          reason: pos.slice(1).join(" ") || "Kiran opened the browser stage to show you this view.",
+        },
+      };
+    }
+
     default:
       fail(`Unknown command "${rawVerb}". Run "neev-browser help" for usage.`);
   }
@@ -305,15 +330,16 @@ const cmd = buildCommand(rawVerb, restPos, flags);
 const tabId = flags.tab || cmd.tabIdOverride || process.env.NEEV_BROWSER_TAB_ID || undefined;
 const baseUrl = (process.env.NEEV_API_URL || "http://127.0.0.1:4747").replace(/\/+$/, "");
 
+const endpoint = cmd.endpoint || "/api/browser/cmd";
+const reqBody = cmd.endpoint
+  ? { ...cmd.args, ...(tabId ? { tabId } : {}) }
+  : { verb: cmd.verb, args: cmd.args, ...(tabId ? { tabId } : {}) };
+
 try {
-  const res = await fetch(`${baseUrl}/api/browser/cmd`, {
+  const res = await fetch(`${baseUrl}${endpoint}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      verb: cmd.verb,
-      args: cmd.args,
-      ...(tabId ? { tabId } : {}),
-    }),
+    body: JSON.stringify(reqBody),
   });
 
   const rawText = await res.text();
@@ -333,6 +359,8 @@ try {
     if (data.ok) {
       if (typeof data.text === "string") {
         if (data.text.length > 0) console.log(data.text);
+      } else if (typeof data.message === "string") {
+        console.log(data.message);
       } else {
         console.log(JSON.stringify(data, null, 2));
       }

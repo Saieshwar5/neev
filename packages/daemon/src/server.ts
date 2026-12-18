@@ -10,14 +10,23 @@ import {
   RunnerIdSchema,
   type ActiveTurnState,
   type AgentIdentity,
+  type BrowserAutoOpenMode,
   type ConnectorPackId,
   type EventOrigin,
+  type LockedUiElement,
   type NeevConfig,
   type NodeCapability,
   type RightWingContext,
   type RunnerId,
+  type UiFeedbackChip,
 } from "@neev/core";
-import { createStubBrowserDevice, RealChromiumBrowserDevice, type BrowserDevice } from "@neev/browser";
+import {
+  BeforeAfterStore,
+  buildMoveGhostDescriptor,
+  createStubBrowserDevice,
+  RealChromiumBrowserDevice,
+  type BrowserDevice,
+} from "@neev/browser";
 import { CustomAppPlatform } from "./apps/runtime.ts";
 import { computeNextRunAt, validateCronExpr } from "./autonomy/cron.ts";
 import { AutonomyEngine } from "./autonomy/engine.ts";
@@ -26,6 +35,8 @@ import { ConnectorHub } from "./connectors/hub.ts";
 import { LiveConnectorEngine } from "./connectors/live-engine.ts";
 import { CredentialStore } from "./credentials.ts";
 import { EventBroker } from "./events-bus.ts";
+import { NeevDrive } from "./files/drive.ts";
+import { handleDriveRoutes } from "./files/routes.ts";
 import { ActionGate } from "./gate.ts";
 import { JobManager } from "./jobs.ts";
 import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
@@ -46,6 +57,11 @@ import { RunnerRegistry } from "./runners/registry.ts";
 import { InProcessNodeTransport } from "./sandbox.ts";
 import { NeevStore } from "./store.ts";
 import { ToolRegistry } from "./tools/registry.ts";
+import { TvashterManager } from "./tvashter/manager.ts";
+import { handleTvashterRoutes } from "./tvashter/routes.ts";
+import { blindFillActiveTab, createCdpBlindInjector, type BlindFillDeps } from "./vault/blind-fill.ts";
+import { handleVaultRoutes } from "./vault/routes.ts";
+import { NeevPasswordVault } from "./vault/vault.ts";
 
 export interface NeevDaemonOptions {
   host?: string;
@@ -120,6 +136,11 @@ export class NeevDaemon {
   readonly nodeTransport: InProcessNodeTransport;
   readonly browser: BrowserDevice;
   readonly apps: CustomAppPlatform;
+  readonly drive: NeevDrive;
+  readonly vault: NeevPasswordVault;
+  readonly tvashter: TvashterManager;
+  readonly beforeAfter = new BeforeAfterStore();
+  private lockedUiElements: LockedUiElement[] = [];
   readonly safeMode: boolean;
   readonly replayMode: boolean;
   private webDistDir: string | null;
@@ -177,6 +198,13 @@ export class NeevDaemon {
             }),
         });
     this.apps = new CustomAppPlatform(this.paths, this.store);
+    this.drive = new NeevDrive(this.paths);
+    this.vault = new NeevPasswordVault(this.paths.vaultPath);
+    this.tvashter = new TvashterManager({
+      paths: this.paths,
+      onStatusChange: () => this.broker.publish({ type: "tvashter_changed" }),
+      onPinChip: (chip) => this.broker.publish({ type: "ui_feedback_chip", chip }),
+    });
     this.tools = new ToolRegistry({
       paths: this.paths,
       store: this.store,
@@ -186,6 +214,11 @@ export class NeevDaemon {
       connectors: this.connectors,
       browser: this.browser,
       apps: this.apps,
+      drive: this.drive,
+      vault: this.vault,
+      tvashter: this.tvashter,
+      blindFill: (opts) => blindFillActiveTab(this.buildBlindFillDeps(), opts),
+      getListenUrl: () => this.listenUrl,
     });
     this.upstreamMcp = new UpstreamMcpProxy({
       store: this.store,
@@ -341,7 +374,60 @@ export class NeevDaemon {
     // Return immediately so the HTTP request never blocks; stream deltas over SSE!
     sendJson(res, 202, { ok: true, turnId, userEvent });
 
-    void this.executeTurnLoop(turnId, runnerId, model, origin, offRecord, userEvent.topicId, text);
+    const feedbackChips = Array.isArray(body.feedbackChips) ? (body.feedbackChips as UiFeedbackChip[]) : [];
+    void this.executeTurnLoop(turnId, runnerId, model, origin, offRecord, userEvent.topicId, text, [], feedbackChips);
+  }
+
+  private buildBlindFillDeps(): BlindFillDeps {
+    const injectCredentialsIntoTab = createCdpBlindInjector(async (tabId, method, params) => {
+      if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+        const value = await this.browser.evalInTab(tabId, params.expression, "agent");
+        return { result: { value } };
+      }
+      return {};
+    });
+    return {
+      vault: this.vault,
+      getActiveTab: () => {
+        const st = this.browser.status();
+        const active = st.tabs.find((t) => t.active) ?? st.tabs[0];
+        if (!active) return null;
+        return { id: active.id, url: active.url, title: active.title, private: active.private };
+      },
+      injectCredentialsIntoTab,
+      switchTabToUser: (tabId) => {
+        try {
+          this.browser.setDriver(tabId, "user");
+          this.broker.publish({ type: "browser_changed" });
+        } catch {
+          // ignore
+        }
+      },
+      requestBrowserOpen: (opts) => {
+        this.broker.publish({
+          type: "browser_open_requested",
+          reason: opts.reason,
+          ...(opts.tabId ? { tabId: opts.tabId } : {}),
+          ...(opts.url ? { url: opts.url } : {}),
+          handoffToUser: opts.handoffToUser,
+          interactive: true,
+        });
+      },
+      raiseNeedsMe: (input) => {
+        const item = this.store.createNeedsMeItem({
+          category: input.category,
+          severity: input.severity,
+          title: input.title,
+          impact: input.impact,
+          recommendation: input.recommendation,
+          primaryLabel: "Done — Resume Kiran",
+          secondaryLabel: "Dismiss",
+          rightTarget: { app: "browser", label: "Open Browser", ...(input.url ? { pathOrUrl: input.url } : {}) },
+        });
+        this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+        return item.id;
+      },
+    };
   }
 
   private async executeTurnLoop(
@@ -353,6 +439,7 @@ export class NeevDaemon {
     topicId: string | null,
     userText: string,
     steers: string[] = [],
+    feedbackChips: UiFeedbackChip[] = [],
   ): Promise<void> {
     const active = this.activeTurn;
     if (!active || active.state.turnId !== turnId) return;
@@ -370,6 +457,8 @@ export class NeevDaemon {
       toolsGuide: this.tools.renderCliGuide(),
       memories: this.store.listMemories({ limit: 14 }),
       rightWingContext: this.rightWingContext,
+      lockedUiElements: this.lockedUiElements,
+      feedbackChips,
     });
 
     const adapter = this.runners.get(runnerId);
@@ -605,6 +694,11 @@ export class NeevDaemon {
           homePanels: this.store.listHomePanels(),
           needsMe: this.store.listNeedsMeItems(),
           autonomy: this.autonomy.getSnapshot(),
+          driveRoots: this.drive.listRoots(),
+          mounts: this.drive.listMounts(),
+          vaultStatus: this.vault.status(),
+          tvashter: this.tvashter.status(),
+          lockedUiElements: this.lockedUiElements,
         });
         return;
       }
@@ -673,6 +767,9 @@ export class NeevDaemon {
           ...(typeof body.autoFailover === "boolean" ? { autoFailover: body.autoFailover } : {}),
           ...(typeof body.dailyApiSpendCapUsd === "number" && body.dailyApiSpendCapUsd > 0
             ? { dailyApiSpendCapUsd: body.dailyApiSpendCapUsd }
+            : {}),
+          ...(body.browserAutoOpen === "smart" || body.browserAutoOpen === "always" || body.browserAutoOpen === "manual"
+            ? { browserAutoOpen: body.browserAutoOpen as BrowserAutoOpenMode }
             : {}),
           ...(body.tiers && typeof body.tiers === "object"
             ? { tiers: { ...this.config.tiers, ...(body.tiers as NeevConfig["tiers"]) } }
@@ -1036,6 +1133,11 @@ export class NeevDaemon {
           homePanels: this.store.listHomePanels(),
           needsMe: this.store.listNeedsMeItems(),
           autonomy: this.autonomy.getSnapshot(),
+          driveRoots: this.drive.listRoots(),
+          mounts: this.drive.listMounts(),
+          vaultStatus: this.vault.status(),
+          tvashter: this.tvashter.status(),
+          lockedUiElements: this.lockedUiElements,
         });
         return;
       }
@@ -1498,6 +1600,11 @@ export class NeevDaemon {
       if (p === "/api/browser/start" && method === "POST") {
         const body = await readJsonBody(req);
         const st = await this.browser.ensureStarted();
+        try {
+          await this.browser.setDownloadDir(this.paths.downloadsDir);
+        } catch {
+          // ignore if stub or unsupported
+        }
         if (typeof body.url === "string" && body.url.trim()) {
           if (st.activeTabId && st.tabs.length === 1 && st.tabs[0]?.url === "about:blank") {
             await this.browser.navigate(st.activeTabId, body.url.trim(), "user");
@@ -1852,23 +1959,239 @@ export class NeevDaemon {
         const caller = body.caller === "user" ? "user" : "agent";
         const out = await this.browser.execCommand({ verb, args, tabId, caller });
 
-        // Automatic Human Handoff: if a CAPTCHA / 2FA / Sign-in wall is detected, raise a Needs Me card!
+        // Automatic Human Handoff: if a CAPTCHA / 2FA / Sign-in wall is detected, raise a Needs Me card & auto-open browser!
         if (out.challenge?.detected) {
           const item = this.store.createNeedsMeItem({
             category: "blocked_job",
             severity: "high",
             title: `Browser needs you (${(out.challenge.wall ?? "verification").toUpperCase()}): ${out.challenge.reason}`,
             impact: "Kiran paused browser automation and switched the tab to You Driving.",
-            recommendation: out.challenge.handoffPrompt || "Complete sign-in or verification in WEB, then click Hand to Kiran.",
+            recommendation: out.challenge.handoffPrompt || "Complete sign-in or verification in the Right Browser, then click Hand to Kiran.",
             primaryLabel: "Done — Resume Kiran",
             secondaryLabel: "Dismiss",
-            rightTarget: { app: "browser", label: "Open in WEB" },
+            rightTarget: { app: "browser", label: "Open Browser" },
           });
           this.broker.publish({ type: "needs_me_changed", itemId: item.id });
           this.broker.publish({ type: "browser_changed" });
+          this.broker.publish({
+            type: "browser_open_requested",
+            reason: out.challenge.reason || "Human verification needed",
+            tabId: out.tabId,
+            handoffToUser: true,
+            interactive: true,
+          });
+        } else if (out.ok && ["open", "click", "type", "select", "upload"].includes(verb)) {
+          this.broker.publish({
+            type: "browser_open_requested",
+            reason: `Kiran ran browser ${verb}`,
+            tabId: out.tabId,
+            interactive: verb !== "open" || Boolean(args.interactive),
+          });
         }
 
         sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (p === "/api/browser/show" && method === "POST") {
+        const body = await readJsonBody(req);
+        const targetUrl = typeof body.url === "string" && body.url.trim() ? body.url.trim() : undefined;
+        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Showing browser stage";
+        const handoffToUser = body.handoffToUser === true;
+        let tabId = typeof body.tabId === "string" ? body.tabId : undefined;
+        if (targetUrl) {
+          try {
+            const tab = await this.browser.openTab(targetUrl, { driver: handoffToUser ? "user" : "agent" });
+            tabId = tab.id;
+          } catch {
+            // Electron native stage opens directly via browser_open_requested
+          }
+        }
+        this.broker.publish({
+          type: "browser_open_requested",
+          reason,
+          ...(targetUrl ? { url: targetUrl } : {}),
+          ...(tabId ? { tabId } : {}),
+          handoffToUser,
+          interactive: true,
+        });
+        sendJson(res, 200, { ok: true, text: `Opened Right Browser: ${reason}`, url: targetUrl, tabId });
+        return;
+      }
+
+      // ─── Agent-First V2: Neev Drive, Vault, Tvashter & 8-Tool Co-Design APIs ───
+      if (p === "/api/files/notify-download" && method === "POST") {
+        this.broker.publish({ type: "files_changed", rootId: "workspace" });
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (
+        await handleDriveRoutes(req, res, url, {
+          drive: this.drive,
+          apps: this.apps,
+          theme: this.config.theme,
+          readJson: readJsonBody,
+          sendJson,
+          notifyChanged: (rootId) => this.broker.publish({ type: "files_changed", ...(rootId ? { rootId } : {}) }),
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await handleVaultRoutes(req, res, url, {
+          vault: this.vault,
+          broker: this.broker,
+          blindFillDeps: () => {
+            const { vault: _v, ...rest } = this.buildBlindFillDeps();
+            return rest;
+          },
+          readJsonBody,
+          sendJson,
+        })
+      ) {
+        return;
+      }
+
+      if (
+        await handleTvashterRoutes(req, res, url, {
+          tvashter: this.tvashter,
+          broker: this.broker,
+          readJsonBody,
+          sendJson,
+          onStarted: async (st) => {
+            this.broker.publish({
+              type: "browser_open_requested",
+              reason: `Tvashter 3D Studio (${st.activeProject ?? "product"})`,
+              url: st.embedUrl,
+              interactive: true,
+            });
+          },
+        })
+      ) {
+        return;
+      }
+
+      if (p === "/api/codesign/inspect" && method === "POST") {
+        const body = await readJsonBody(req);
+        const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
+        const x = Number(body.x ?? 0);
+        const y = Number(body.y ?? 0);
+        const parentSteps = Math.max(0, Math.trunc(Number(body.parentSteps ?? 0)));
+        const element = await this.browser.inspectHierarchy(tabId, x, y, parentSteps);
+        sendJson(res, 200, { ok: true, element });
+        return;
+      }
+
+      if (p === "/api/codesign/region" && method === "POST") {
+        const body = await readJsonBody(req);
+        const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
+        const rect = (body.rect && typeof body.rect === "object" ? body.rect : {}) as {
+          x?: number; y?: number; width?: number; height?: number;
+        };
+        const outDir = resolve(this.paths.filesDir, ".annotations");
+        const result = await this.browser.captureRegion(
+          tabId,
+          { x: Number(rect.x ?? 0), y: Number(rect.y ?? 0), width: Math.max(10, Number(rect.width ?? 100)), height: Math.max(10, Number(rect.height ?? 100)) },
+          outDir,
+        );
+        sendJson(res, 200, { ok: true, ...result, relPath: `.annotations/${result.fileName}` });
+        return;
+      }
+
+      if (p === "/api/codesign/style-preview" && method === "POST") {
+        const body = await readJsonBody(req);
+        const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
+        const selector = String(body.selector ?? "").trim();
+        const styles = (body.styles && typeof body.styles === "object" ? body.styles : {}) as Record<string, string>;
+        const result = await this.browser.applyStylePreview(tabId, selector, styles);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      if (p === "/api/codesign/style-reset" && method === "POST") {
+        const body = await readJsonBody(req);
+        const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
+        const selector = String(body.selector ?? "").trim();
+        const result = await this.browser.resetStylePreview(tabId, selector);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      if (p === "/api/codesign/move-ghost" && method === "POST") {
+        const body = await readJsonBody(req);
+        const selector = String(body.selector ?? "element").trim();
+        const label = String(body.label ?? selector).trim();
+        const originRect = (body.originRect ?? { x: 0, y: 0, width: 100, height: 40 }) as { x: number; y: number; width: number; height: number };
+        const targetRect = (body.targetRect ?? originRect) as { x: number; y: number; width: number; height: number };
+        const viewport = (body.viewport ?? this.browser.status().viewport) as { width: number; height: number };
+        const desc = buildMoveGhostDescriptor(selector, label, originRect, targetRect, viewport);
+        sendJson(res, 200, { ok: true, descriptor: desc });
+        return;
+      }
+
+      if (p === "/api/codesign/before-after" && method === "POST") {
+        const body = await readJsonBody(req);
+        const action = String(body.action ?? "list");
+        const tabId = typeof body.tabId === "string" ? body.tabId : (this.browser.status().activeTabId ?? "default");
+        const label = typeof body.label === "string" ? body.label : "Visual change";
+        if (action === "capture_before") {
+          const frame = await this.browser.captureScreenshot(tabId);
+          this.beforeAfter.captureBefore(tabId, frame.dataBase64, label);
+          sendJson(res, 200, { ok: true, captured: "before", tabId });
+          return;
+        }
+        if (action === "commit_after") {
+          const frame = await this.browser.captureScreenshot(tabId);
+          const pair = this.beforeAfter.commitAfter(tabId, frame.dataBase64, label);
+          sendJson(res, 200, { ok: true, pair, pairs: this.beforeAfter.list(tabId) });
+          return;
+        }
+        sendJson(res, 200, { ok: true, pairs: this.beforeAfter.list(tabId), latest: this.beforeAfter.latest(tabId) ?? null });
+        return;
+      }
+
+      if (p === "/api/codesign/locks" && method === "GET") {
+        sendJson(res, 200, { ok: true, locks: this.lockedUiElements });
+        return;
+      }
+
+      if (p === "/api/codesign/locks" && method === "POST") {
+        const body = await readJsonBody(req);
+        const selector = String(body.selector ?? "").trim();
+        if (!selector) {
+          sendJson(res, 400, { error: "selector is required" });
+          return;
+        }
+        const urlPattern = String(body.urlPattern ?? "*").trim() || "*";
+        const label = String(body.label ?? selector).trim();
+        const lock: LockedUiElement = {
+          id: `lock_${randomBytes(4).toString("hex")}`,
+          urlPattern,
+          selector,
+          label,
+          createdAt: Date.now(),
+        };
+        this.lockedUiElements = [...this.lockedUiElements.filter((l) => l.selector !== selector || l.urlPattern !== urlPattern), lock];
+        sendJson(res, 201, { ok: true, lock, locks: this.lockedUiElements });
+        return;
+      }
+
+      const lockDel = /^\/api\/codesign\/locks\/([^/]+)$/.exec(p);
+      if (lockDel && method === "DELETE") {
+        const id = decodeURIComponent(lockDel[1]!);
+        this.lockedUiElements = this.lockedUiElements.filter((l) => l.id !== id);
+        sendJson(res, 200, { ok: true, locks: this.lockedUiElements });
+        return;
+      }
+
+      if (p === "/api/codesign/chips" && method === "POST") {
+        const body = await readJsonBody(req);
+        if (body.chip && typeof body.chip === "object") {
+          this.broker.publish({ type: "ui_feedback_chip", chip: body.chip as UiFeedbackChip });
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -2169,7 +2492,7 @@ export class NeevDaemon {
       const schedRunMatch = /^\/api\/autonomy\/schedules\/([^/]+)\/run$/.exec(p);
       if (schedRunMatch && method === "POST") {
         const id = decodeURIComponent(schedRunMatch[1]!);
-        const body = await readJsonBody(req).catch(() => ({}));
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
         const out = await this.autonomy.runScheduleNow(id, { force: body.force === true });
         sendJson(res, out.ok ? 200 : 400, { ...out, autonomy: this.autonomy.getSnapshot() });
         return;
@@ -2243,7 +2566,7 @@ export class NeevDaemon {
       const trigTestMatch = /^\/api\/autonomy\/triggers\/([^/]+)\/test$/.exec(p);
       if (trigTestMatch && method === "POST") {
         const id = decodeURIComponent(trigTestMatch[1]!);
-        const body = await readJsonBody(req).catch(() => ({}));
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
         const out = await this.autonomy.testTrigger(
           id,
           {
@@ -2300,7 +2623,7 @@ export class NeevDaemon {
       }
 
       if (p === "/api/autonomy/heartbeat/run" && method === "POST") {
-        const body = await readJsonBody(req).catch(() => ({}));
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
         const out = this.autonomy.runHeartbeatNow({ force: body.force === true });
         sendJson(res, 200, { ...out, autonomy: this.autonomy.getSnapshot() });
         return;
@@ -2373,6 +2696,7 @@ export class NeevDaemon {
     }
     this.jobs.killAll();
     this.nodeTransport.reapAll();
+    await this.tvashter.stop();
     await this.browser.closeAll();
     this.broker.close();
     if (this.server) {

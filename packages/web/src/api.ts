@@ -11,13 +11,16 @@ import type {
   ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
+  DriveFileEntry,
   EventOrigin,
+  FolderMount,
   GitHubData,
   HomePanel,
   HomePanelAccent,
   HomePanelKind,
   KnowHowEntry,
   LiveConnectorEvent,
+  LockedUiElement,
   MailData,
   MailDetail,
   MailFolder,
@@ -38,10 +41,15 @@ import type {
   TaskItem,
   TimelineEvent,
   TopicChapter,
+  TvashterStatus,
+  UiFeedbackChip,
   UpstreamMcpAuthSource,
   UpstreamMcpPolicy,
   UpstreamMcpServerStatus,
   UpstreamMcpTransport,
+  VaultCredentialSummary,
+  VaultStatus,
+  VaultTrustTier,
   VisualPin,
 } from "@neev/core";
 
@@ -120,6 +128,36 @@ export interface CustomAppManifestPayload {
   updatedAt: number;
 }
 
+export interface DriveRootPayload {
+  id: string;
+  label: string;
+  hostPath: string;
+  access: "ro" | "rw";
+  builtin: boolean;
+}
+
+export interface InspectedHierarchyPayload {
+  found: boolean;
+  tag?: string;
+  role?: string;
+  text?: string;
+  selector?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+  depth?: number;
+  maxParentSteps?: number;
+  ancestors?: { tag: string; selector: string; label: string }[];
+  computedStyles?: Record<string, string>;
+}
+
+export interface BeforeAfterPairPayload {
+  id: string;
+  tabId: string;
+  label: string;
+  beforeBase64: string;
+  afterBase64: string;
+  createdAt: number;
+}
+
 export interface BootstrapPayload {
   version: string;
   safeMode: boolean;
@@ -156,6 +194,11 @@ export interface BootstrapPayload {
   homePanels: HomePanel[];
   needsMe: NeedsMeItem[];
   autonomy: AutonomySnapshot;
+  driveRoots?: DriveRootPayload[];
+  mounts?: FolderMount[];
+  vaultStatus?: VaultStatus;
+  tvashter?: TvashterStatus;
+  lockedUiElements?: LockedUiElement[];
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -186,7 +229,7 @@ export const api = {
     }>(`/api/events?${qs.toString()}`);
   },
   search: (q: string) => req<{ results: TimelineEvent[] }>(`/api/search?q=${encodeURIComponent(q)}`),
-  sendChat: (payload: { text: string; runnerId: RunnerId; model: string; offRecord: boolean; origin?: "interactive" | "autonomous" }) =>
+  sendChat: (payload: { text: string; runnerId: RunnerId; model: string; offRecord: boolean; origin?: "interactive" | "autonomous"; feedbackChips?: UiFeedbackChip[] }) =>
     req<{ ok: boolean; turnId: string }>("/api/chat", { method: "POST", body: JSON.stringify(payload) }),
   steerChat: (text: string) =>
     req<{ ok: boolean; steered: boolean }>("/api/chat/steer", { method: "POST", body: JSON.stringify({ text }) }),
@@ -624,6 +667,134 @@ export const api = {
     req<{ ok: boolean }>(`/api/apps/${encodeURIComponent(id)}/state`, { method: "PUT", body: JSON.stringify({ state }) }),
   appsSync: (id: string) => req<{ ok: boolean; data?: unknown; error?: string }>(`/api/apps/${encodeURIComponent(id)}/sync`, { method: "POST" }),
   appsDelete: (id: string) => req<{ ok: boolean; apps: CustomAppManifestPayload[] }>(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Agent-First V2: Neev Drive + Mounted Local Folders
+  driveRoots: () => req<{ ok: boolean; roots: DriveRootPayload[] }>("/api/files/roots"),
+  driveMounts: () => req<{ ok: boolean; mounts: FolderMount[] }>("/api/files/mounts"),
+  driveAddMount: (payload: { hostPath: string; access: "ro" | "rw"; label?: string }) =>
+    req<{ ok: boolean; mount: FolderMount; mounts: FolderMount[]; roots: DriveRootPayload[] }>("/api/files/mounts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  driveUpdateMount: (id: string, access: "ro" | "rw") =>
+    req<{ ok: boolean; mount: FolderMount; mounts: FolderMount[]; roots: DriveRootPayload[] }>(
+      `/api/files/mounts/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify({ access }) },
+    ),
+  driveRemoveMount: (id: string) =>
+    req<{ ok: boolean; mounts: FolderMount[]; roots: DriveRootPayload[] }>(`/api/files/mounts/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  driveList: (opts: { root?: string; path?: string; q?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.root) qs.set("root", opts.root);
+    if (opts.path) qs.set("path", opts.path);
+    if (opts.q) qs.set("q", opts.q);
+    return req<{ ok: boolean; entries: DriveFileEntry[] }>(`/api/files/list?${qs.toString()}`);
+  },
+  driveUpload: (payload: { rootId: string; relPath: string; dataBase64: string }) =>
+    req<{ ok: boolean; entry: DriveFileEntry }>("/api/files/upload", { method: "POST", body: JSON.stringify(payload) }),
+  driveMkdir: (payload: { rootId: string; relPath: string }) =>
+    req<{ ok: boolean; entry: DriveFileEntry }>("/api/files/mkdir", { method: "POST", body: JSON.stringify(payload) }),
+  driveDelete: (rootId: string, relPath: string) =>
+    req<{ ok: boolean }>(`/api/files/entry?root=${encodeURIComponent(rootId)}&path=${encodeURIComponent(relPath)}`, {
+      method: "DELETE",
+    }),
+
+  // Agent-First V2: AES-256-GCM Encrypted Browser Password Vault & Blind Autofill
+  vaultStatus: () => req<{ ok: boolean; status: VaultStatus }>("/api/vault/status"),
+  vaultInit: (payload: { masterPassword: string; autoLockMinutes?: number; saveToKeyring?: boolean }) =>
+    req<{ ok: boolean; status: VaultStatus }>("/api/vault/init", { method: "POST", body: JSON.stringify(payload) }),
+  vaultUnlock: (masterPassword: string) =>
+    req<{ ok: boolean; status: VaultStatus }>("/api/vault/unlock", { method: "POST", body: JSON.stringify({ masterPassword }) }),
+  vaultLock: () => req<{ ok: boolean; status: VaultStatus }>("/api/vault/lock", { method: "POST" }),
+  vaultList: () => req<{ ok: boolean; credentials: VaultCredentialSummary[]; status: VaultStatus }>("/api/vault/credentials"),
+  vaultAdd: (payload: {
+    domain: string;
+    label?: string;
+    username: string;
+    password: string;
+    totpSecret?: string;
+    trustTier?: VaultTrustTier;
+    notes?: string;
+  }) => req<{ ok: boolean; credential: VaultCredentialSummary }>("/api/vault/credentials", { method: "POST", body: JSON.stringify(payload) }),
+  vaultUpdate: (
+    id: string,
+    patch: Partial<{ domain: string; label: string; username: string; password: string; totpSecret: string; trustTier: VaultTrustTier; notes: string }>,
+  ) =>
+    req<{ ok: boolean; credential: VaultCredentialSummary }>(`/api/vault/credentials/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  vaultDelete: (id: string) =>
+    req<{ ok: boolean }>(`/api/vault/credentials/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  vaultBlindFill: (payload: { credentialId?: string; submit?: boolean; approvedByHuman?: boolean } = {}) =>
+    req<{ ok: boolean; action: string; message: string; filledFields?: string[]; needsMeId?: string }>("/api/vault/blind-fill", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Agent-First V2: Tvashter Physical Product Studio
+  tvashterStatus: () => req<{ ok: boolean; tvashter: TvashterStatus }>("/api/tvashter/status"),
+  tvashterStart: (payload: { project?: string; port?: number } = {}) =>
+    req<{ ok: boolean; tvashter: TvashterStatus; error?: string }>("/api/tvashter/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  tvashterStop: () => req<{ ok: boolean; tvashter: TvashterStatus }>("/api/tvashter/stop", { method: "POST" }),
+  tvashterCreateProject: (name: string, template?: string) =>
+    req<{ ok: boolean; project: { name: string; dir: string }; tvashter: TvashterStatus }>("/api/tvashter/projects", {
+      method: "POST",
+      body: JSON.stringify({ name, ...(template ? { template } : {}) }),
+    }),
+
+  // Agent-First V2: 8-Tool Universal Co-Design APIs
+  codesignInspect: (payload: { tabId?: string; x: number; y: number; parentSteps?: number }) =>
+    req<{ ok: boolean; element: InspectedHierarchyPayload }>("/api/codesign/inspect", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  codesignRegion: (payload: { tabId?: string; rect: { x: number; y: number; width: number; height: number } }) =>
+    req<{ ok: boolean; relPath: string; fileName: string; elements: { tag: string; role: string; text: string; selector: string }[] }>(
+      "/api/codesign/region",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  codesignStylePreview: (payload: { tabId?: string; selector: string; styles: Record<string, string> }) =>
+    req<{ ok: boolean; found: boolean; styleDiff: Record<string, { before: string; after: string }> }>("/api/codesign/style-preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  codesignStyleReset: (payload: { tabId?: string; selector: string }) =>
+    req<{ ok: boolean; found: boolean; restored: boolean }>("/api/codesign/style-reset", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  codesignMoveGhost: (payload: {
+    selector: string;
+    label: string;
+    originRect: { x: number; y: number; width: number; height: number };
+    targetRect: { x: number; y: number; width: number; height: number };
+    viewport?: { width: number; height: number };
+  }) =>
+    req<{ ok: boolean; descriptor: { summary: string; fromZone: string; toZone: string } }>("/api/codesign/move-ghost", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  codesignBeforeAfter: (payload: { action: "capture_before" | "commit_after" | "list"; tabId?: string; label?: string }) =>
+    req<{ ok: boolean; pair?: BeforeAfterPairPayload | null; pairs?: BeforeAfterPairPayload[]; latest?: BeforeAfterPairPayload | null }>(
+      "/api/codesign/before-after",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  codesignLocks: () => req<{ ok: boolean; locks: LockedUiElement[] }>("/api/codesign/locks"),
+  codesignAddLock: (payload: { selector: string; label: string; urlPattern?: string }) =>
+    req<{ ok: boolean; lock: LockedUiElement; locks: LockedUiElement[] }>("/api/codesign/locks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  codesignDeleteLock: (id: string) =>
+    req<{ ok: boolean; locks: LockedUiElement[] }>(`/api/codesign/locks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  browserShow: (payload: { url?: string; reason?: string; handoffToUser?: boolean } = {}) =>
+    req<{ ok: boolean; url?: string; tabId?: string }>("/api/browser/show", { method: "POST", body: JSON.stringify(payload) }),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

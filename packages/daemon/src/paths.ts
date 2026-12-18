@@ -15,7 +15,12 @@ export interface NeevPaths {
   memoryMdPath: string;
   dbPath: string;
   secretsPath: string;
+  vaultPath: string;
+  mountsPath: string;
   filesDir: string;
+  workspaceDir: string;
+  downloadsDir: string;
+  productsDir: string;
   knowhowDir: string;
   appsDir: string;
   routinesDir: string;
@@ -58,6 +63,7 @@ export const DEFAULT_CONFIG: NeevConfig = {
   autonomousPaused: false,
   dailyApiSpendCapUsd: 2.0,
   quietHours: { enabled: true, start: "22:00", end: "08:00" },
+  browserAutoOpen: "smart",
 };
 
 const DEFAULT_PROFILE_MD = `# Founder Profile
@@ -116,7 +122,12 @@ export function resolvePaths(overrideHome?: string): NeevPaths {
     memoryMdPath: join(home, "MEMORY.md"),
     dbPath: join(home, "index.sqlite"),
     secretsPath: join(home, "secrets.json"),
+    vaultPath: join(home, "vault.enc.json"),
+    mountsPath: join(home, "mounts.json"),
     filesDir: join(home, "files"),
+    workspaceDir: join(home, "workspace"),
+    downloadsDir: join(home, "workspace", "downloads"),
+    productsDir: join(home, "workspace", "products"),
     knowhowDir: join(home, "knowhow"),
     appsDir: join(home, "apps"),
     routinesDir: join(home, "routines"),
@@ -149,6 +160,13 @@ export function bootstrapNeevHome(paths: NeevPaths): void {
   for (const dir of [
     paths.home,
     paths.filesDir,
+    paths.workspaceDir,
+    join(paths.workspaceDir, "inbox"),
+    join(paths.workspaceDir, "docs"),
+    paths.downloadsDir,
+    join(paths.workspaceDir, "apps"),
+    join(paths.workspaceDir, "media"),
+    paths.productsDir,
     paths.knowhowDir,
     join(paths.knowhowDir, "sites"),
     paths.appsDir,

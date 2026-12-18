@@ -9,8 +9,19 @@
  * - Co-working Handover (`driver: "user" | "agent"`) + Private Tab shield
  * - Structured DOM extraction & action primitives for Kiran
  */
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { findChromium, launchChromium, type LaunchedChromium } from "./chromium.ts";
+import {
+  applyLiveStylePreview,
+  captureRegionWithElements,
+  inspectElementHierarchy,
+  resetLiveStylePreview,
+  type CapturedRegionResult,
+  type CoDesignRect,
+  type InspectedElementHierarchy,
+  type StylePreviewResult,
+} from "./codesign.ts";
 import {
   executeBrowserCommand,
   type BrowserCommandActionEvent,
@@ -24,6 +35,7 @@ import { DialogTracker, DownloadTracker } from "./act/index.ts";
 
 export { findChromium };
 export type { BrowserCommandActionEvent, BrowserCommandRequest, BrowserCommandResult };
+export * from "./codesign.ts";
 export * from "./read/index.ts";
 export {
   DialogTracker,
@@ -129,6 +141,21 @@ export interface BrowserDevice {
   subscribeFrames(listener: (frame: BrowserFrame) => void): () => void;
   readPage(tabId?: string, caller?: "user" | "agent"): Promise<BrowserPageSnapshot>;
   inspectPoint(tabId: string | undefined, x: number, y: number): Promise<BrowserInspectedElement>;
+  evalInTab<T = unknown>(tabId: string | undefined, expression: string, caller?: "user" | "agent"): Promise<T>;
+  inspectHierarchy(
+    tabId: string | undefined,
+    x: number,
+    y: number,
+    parentSteps?: number,
+  ): Promise<InspectedElementHierarchy>;
+  captureRegion(tabId: string | undefined, rect: CoDesignRect, outDir: string): Promise<CapturedRegionResult>;
+  applyStylePreview(
+    tabId: string | undefined,
+    selector: string,
+    styles: Record<string, string>,
+  ): Promise<StylePreviewResult>;
+  resetStylePreview(tabId: string | undefined, selector: string): Promise<{ found: boolean; restored: number }>;
+  setDownloadDir(dir: string): Promise<void>;
   clickByQuery(tabId: string, query: string, caller?: "user" | "agent"): Promise<{ clicked: string; x: number; y: number }>;
   execCommand(req: BrowserCommandRequest): Promise<BrowserCommandResult>;
   closeAll(): Promise<void>;
@@ -153,6 +180,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   readonly engine = "chromium" as const;
   private profileDir: string;
   private filesRootDir: string;
+  private downloadDir: string | null = null;
   private launched: LaunchedChromium | null = null;
   private startPromise: Promise<void> | null = null;
   private tabs = new Map<string, TabRecord>();
@@ -229,7 +257,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
 
     const launched = launchChromium(this.profileDir, { headless: true });
     this.launched = launched;
-    this.downloads = new DownloadTracker(launched.cdp, join(this.filesRootDir, "downloads"));
+    this.downloads = new DownloadTracker(launched.cdp, this.downloadDir ?? join(this.filesRootDir, "downloads"));
     await this.downloads.enable().catch(() => {});
 
     // Listen to live screencast frames & target lifecycle across all attached tabs
@@ -803,6 +831,84 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     return res.result?.value ?? { found: false };
   }
 
+  async evalInTab<T = unknown>(
+    tabId: string | undefined,
+    expression: string,
+    caller: "user" | "agent" = "user",
+  ): Promise<T> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "eval");
+    const res = await this.launched!.cdp.send<{
+      result?: { value?: T };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(
+      "Runtime.evaluate",
+      { expression, returnByValue: true, awaitPromise: true },
+      tab.sessionId,
+    );
+    if (res.exceptionDetails) {
+      const msg =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        "Runtime.evaluate exception";
+      throw new Error(msg);
+    }
+    return res.result?.value as T;
+  }
+
+  async inspectHierarchy(
+    tabId: string | undefined,
+    x: number,
+    y: number,
+    parentSteps = 0,
+  ): Promise<InspectedElementHierarchy> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    if (tab.private) {
+      return { found: false, depth: 0, maxParentSteps: 0, ancestors: [] };
+    }
+    return inspectElementHierarchy(this.launched!.cdp, tab.sessionId, x, y, parentSteps);
+  }
+
+  async captureRegion(
+    tabId: string | undefined,
+    rect: CoDesignRect,
+    outDir: string,
+  ): Promise<CapturedRegionResult> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    return captureRegionWithElements(this.launched!.cdp, tab.sessionId, rect, outDir);
+  }
+
+  async applyStylePreview(
+    tabId: string | undefined,
+    selector: string,
+    styles: Record<string, string>,
+  ): Promise<StylePreviewResult> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    return applyLiveStylePreview(this.launched!.cdp, tab.sessionId, selector, styles);
+  }
+
+  async resetStylePreview(
+    tabId: string | undefined,
+    selector: string,
+  ): Promise<{ found: boolean; restored: number }> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    return resetLiveStylePreview(this.launched!.cdp, tab.sessionId, selector);
+  }
+
+  async setDownloadDir(dir: string): Promise<void> {
+    this.downloadDir = dir;
+    mkdirSync(dir, { recursive: true });
+    if (!this.launched || this.launched.cdp.closed) return;
+    this.downloads?.detach();
+    this.downloads = new DownloadTracker(this.launched.cdp, dir);
+    await this.downloads.enable();
+  }
+
   async clickByQuery(
     tabId: string,
     query: string,
@@ -829,7 +935,8 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     }
     await this.ensureStarted();
     const cdp = this.launched!.cdp;
-    const downloads = this.downloads ?? new DownloadTracker(cdp, join(this.filesRootDir, "downloads"));
+    const downloads =
+      this.downloads ?? new DownloadTracker(cdp, this.downloadDir ?? join(this.filesRootDir, "downloads"));
     const host: DriverHost = {
       cdp,
       viewport: this.viewport,
@@ -932,6 +1039,16 @@ export function createStubBrowserDevice(): BrowserDevice {
       throw new Error("Stub browser unavailable");
     },
     inspectPoint: async () => ({ found: false }),
+    evalInTab: async () => {
+      throw new Error("Stub browser unavailable");
+    },
+    inspectHierarchy: async () => ({ found: false, depth: 0, maxParentSteps: 0, ancestors: [] }),
+    captureRegion: async () => {
+      throw new Error("Stub browser unavailable");
+    },
+    applyStylePreview: async (_tabId, selector) => ({ found: false, selector, styleDiff: {} }),
+    resetStylePreview: async () => ({ found: false, restored: 0 }),
+    setDownloadDir: async () => {},
     clickByQuery: async () => {
       throw new Error("Stub browser unavailable");
     },

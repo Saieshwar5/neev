@@ -1,0 +1,2029 @@
+export interface FileViewerOptions {
+  rootId: string;
+  relPath: string;
+  name: string;
+  ext: string;
+  access: "ro" | "rw";
+  rawUrl: string;
+  saveApiUrl: string;
+  textContent?: string;
+  theme?: string;
+}
+
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico", ".avif"]);
+const SHEET_EXTS = new Set([".csv", ".tsv"]);
+const TEXT_CODE_EXTS = new Set([
+  ".md",
+  ".markdown",
+  ".txt",
+  ".log",
+  ".json",
+  ".jsonl",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".html",
+  ".htm",
+  ".css",
+  ".sh",
+  ".sql",
+  ".xml",
+  ".env",
+  ".ini",
+  ".conf",
+  ".rs",
+  ".go",
+  ".c",
+  ".cpp",
+  ".h",
+  ".java",
+]);
+
+export function isTextViewerExt(ext: string): boolean {
+  const lower = ext.toLowerCase();
+  return SHEET_EXTS.has(lower) || TEXT_CODE_EXTS.has(lower);
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function resolveTheme(theme?: string): "limestone" | "basalt" {
+  return theme === "basalt" ? "basalt" : "limestone";
+}
+
+const SHARED_THEME_CSS = `
+:root,
+[data-theme="limestone"] {
+  --bg: #F5EFE6;
+  --rail: #EFE7DA;
+  --surface: #FFFDF9;
+  --elevated: #FFFFFF;
+  --ink: #1A1614;
+  --secondary: #4A423C;
+  --muted: #766D65;
+  --border: #DDD3C5;
+  --strong: #1A1614;
+  --accent: #D95D24;
+  --accent-soft: rgba(217, 93, 36, 0.11);
+  --emerald: #157347;
+  --emerald-soft: rgba(21, 115, 71, 0.12);
+  --crimson: #C1121F;
+  --crimson-soft: rgba(193, 18, 31, 0.12);
+  --turmeric: #B45309;
+  --turmeric-soft: rgba(180, 83, 9, 0.13);
+  --checker-a: #EDE5D8;
+  --checker-b: #F7F2E9;
+}
+[data-theme="basalt"] {
+  --bg: #171412;
+  --rail: #1C1815;
+  --surface: #211D1A;
+  --elevated: #2A2521;
+  --ink: #F5EFE6;
+  --secondary: #C4B9AD;
+  --muted: #8D8378;
+  --border: #3D352E;
+  --strong: #E5DDD2;
+  --accent: #E85D04;
+  --accent-soft: rgba(232, 93, 4, 0.18);
+  --emerald: #34D399;
+  --emerald-soft: rgba(52, 211, 153, 0.14);
+  --crimson: #F87171;
+  --crimson-soft: rgba(248, 113, 113, 0.14);
+  --turmeric: #FBBF24;
+  --turmeric-soft: rgba(251, 191, 36, 0.14);
+  --checker-a: #24201C;
+  --checker-b: #1B1815;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
+  overflow: hidden;
+}
+.mono {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+}
+.neev-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+.neev-topbar {
+  height: 46px;
+  min-height: 46px;
+  padding: 0 12px;
+  background: var(--rail);
+  border-bottom: 1.5px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  position: relative;
+  z-index: 20;
+}
+.topbar-left, .topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #FFFDF9;
+  border: 1.5px solid var(--strong);
+  box-shadow: 1.5px 1.5px 0 var(--strong);
+  font-weight: 900;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  letter-spacing: -0.02em;
+}
+.path-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--secondary);
+  font-size: 12px;
+  max-width: 44vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.path-badge strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+.access-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+.access-pill.rw {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border: 1px solid var(--emerald);
+}
+.access-pill.ro {
+  background: var(--turmeric-soft);
+  color: var(--turmeric);
+  border: 1px solid var(--turmeric);
+}
+.dirty-dot {
+  display: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.dirty-dot.visible { display: inline-block; }
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  border: 1.5px solid var(--strong);
+  background: var(--elevated);
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: none;
+  box-shadow: 1.5px 1.5px 0 var(--strong);
+  transition: transform 80ms ease, background 120ms ease;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) {
+  transform: translate(-0.5px, -0.5px);
+}
+.btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: none;
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+.btn-accent {
+  background: var(--accent);
+  color: #FFFDF9;
+}
+.btn-subtle {
+  border: 1px solid var(--border);
+  box-shadow: none;
+  background: var(--surface);
+  color: var(--secondary);
+}
+.btn-subtle:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--strong);
+}
+.seg-group {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.seg-btn {
+  padding: 4px 9px;
+  border: none;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.seg-btn.active {
+  background: var(--ink);
+  color: var(--surface);
+}
+.neev-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.neev-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 90;
+  padding: 9px 14px;
+  border-radius: 5px;
+  border: 1.5px solid var(--strong);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 3px 3px 0 var(--strong);
+  font-size: 12.5px;
+  font-weight: 700;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(8px);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+.neev-toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+.neev-toast.ok { border-color: var(--emerald); color: var(--emerald); }
+.neev-toast.err { border-color: var(--crimson); color: var(--crimson); }
+
+/* Ask Kiran Popover */
+.kiran-popover {
+  position: fixed;
+  top: 52px;
+  right: 12px;
+  width: min(400px, calc(100vw - 24px));
+  background: var(--surface);
+  border: 1.5px solid var(--strong);
+  border-radius: 6px;
+  box-shadow: 4px 4px 0 var(--strong);
+  padding: 12px;
+  z-index: 80;
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+}
+.kiran-popover.open { display: flex; }
+.kiran-popover textarea {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--elevated);
+  color: var(--ink);
+  font: inherit;
+}
+.kiran-popover-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+`;
+
+const SHARED_UI_SCRIPT = `
+(function() {
+  const rootEl = document.documentElement;
+  const themeBtn = document.getElementById("btn-theme");
+  const toastEl = document.getElementById("neev-toast");
+  let toastTimer = null;
+
+  window.__neevToast = function(msg, kind) {
+    if (!toastEl) return;
+    toastEl.textContent = msg;
+    toastEl.className = "neev-toast show" + (kind ? " " + kind : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.className = "neev-toast";
+    }, 2800);
+  };
+
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const next = rootEl.getAttribute("data-theme") === "basalt" ? "limestone" : "basalt";
+      rootEl.setAttribute("data-theme", next);
+      themeBtn.textContent = next === "basalt" ? "Limestone" : "Basalt";
+      try { localStorage.setItem("neev.viewer.theme", next); } catch {}
+    });
+  }
+
+  const askBtn = document.getElementById("btn-ask-kiran");
+  const pop = document.getElementById("kiran-popover");
+  const askInput = document.getElementById("kiran-prompt-input");
+  const askSend = document.getElementById("btn-kiran-send");
+  const askClose = document.getElementById("btn-kiran-close");
+
+  if (askBtn && pop) {
+    askBtn.addEventListener("click", () => {
+      pop.classList.toggle("open");
+      if (pop.classList.contains("open") && askInput) askInput.focus();
+    });
+  }
+  if (askClose && pop) {
+    askClose.addEventListener("click", () => pop.classList.remove("open"));
+  }
+  if (askSend && askInput && pop) {
+    askSend.addEventListener("click", async () => {
+      const q = askInput.value.trim();
+      if (!q) return;
+      const ctxLabel = pop.getAttribute("data-context") || "";
+      const prompt = ctxLabel ? "[File: " + ctxLabel + "]\\n" + q : q;
+      askSend.disabled = true;
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ source: "neev-viewer", method: "askKiran", prompt }, "*");
+        }
+        const resp = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: prompt }),
+        });
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          throw new Error(errData.error || "Request failed (" + resp.status + ")");
+        }
+        askInput.value = "";
+        pop.classList.remove("open");
+        window.__neevToast("Sent to Kiran", "ok");
+      } catch (err) {
+        window.__neevToast("Ask Kiran failed: " + (err && err.message ? err.message : String(err)), "err");
+      } finally {
+        askSend.disabled = false;
+      }
+    });
+  }
+})();
+`;
+
+function renderTopBar(params: {
+  rootId: string;
+  relPath: string;
+  name: string;
+  access: "ro" | "rw";
+  rawUrl: string;
+  theme: "limestone" | "basalt";
+  extraControlsHtml?: string;
+  showSaveCopy?: boolean;
+}): string {
+  const accessLabel = params.access === "rw" ? "RW" : "RO · Read-Only";
+  const saveCopyHtml =
+    params.showSaveCopy !== false
+      ? `<a class="btn btn-subtle" href="${escapeHtml(params.rawUrl)}" download="${escapeHtml(params.name)}">Save Copy</a>`
+      : "";
+  return `
+  <header class="neev-topbar">
+    <div class="topbar-left">
+      <span class="brand-mark" title="Neev Drive">N</span>
+      <span class="path-badge mono" title="${escapeHtml(params.rootId)}/${escapeHtml(params.relPath)}">
+        <span>${escapeHtml(params.rootId)}/</span><strong>${escapeHtml(params.relPath)}</strong>
+      </span>
+      <span class="access-pill ${params.access}" data-access="${params.access}">${accessLabel}</span>
+      <span id="dirty-dot" class="dirty-dot" title="Unsaved changes"></span>
+    </div>
+    <div class="topbar-right">
+      ${params.extraControlsHtml ?? ""}
+      ${saveCopyHtml}
+      <button type="button" class="btn btn-accent" id="btn-ask-kiran">Ask Kiran</button>
+      <button type="button" class="btn btn-subtle" id="btn-theme">${params.theme === "basalt" ? "Limestone" : "Basalt"}</button>
+    </div>
+  </header>
+  <aside id="kiran-popover" class="kiran-popover" data-context="${escapeHtml(params.rootId)}/${escapeHtml(params.relPath)}">
+    <div class="kiran-popover-head">
+      <span>Ask Kiran about ${escapeHtml(params.name)}</span>
+      <button type="button" class="btn btn-subtle" id="btn-kiran-close" style="padding:2px 6px;font-size:11px;">×</button>
+    </div>
+    <textarea id="kiran-prompt-input" placeholder="Summarize key numbers, find issues, or suggest edits..."></textarea>
+    <div style="display:flex;justify-content:flex-end;gap:6px;">
+      <button type="button" class="btn btn-accent" id="btn-kiran-send">Send to Kiran ↳</button>
+    </div>
+  </aside>
+  `;
+}
+
+function renderPdfViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const pdfSrc = `${opts.rawUrl}#toolbar=1`;
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev Viewer</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .pdf-frame {
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: #2B2724;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="pdf">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+    })}
+    <main class="neev-stage">
+      <iframe class="pdf-frame" src="${escapeHtml(pdfSrc)}" title="${escapeHtml(opts.name)}"></iframe>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+</body>
+</html>`;
+}
+
+function renderSheetViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const isReadOnly = opts.access !== "rw";
+  const delimiter = opts.ext.toLowerCase() === ".tsv" ? "\t" : ",";
+  const config = {
+    rootId: opts.rootId,
+    relPath: opts.relPath,
+    name: opts.name,
+    ext: opts.ext.toLowerCase(),
+    access: opts.access,
+    saveApiUrl: opts.saveApiUrl,
+    delimiter,
+    content: opts.textContent ?? "",
+  };
+
+  const extraControls = `
+    <button type="button" class="btn btn-subtle" id="btn-add-row" ${isReadOnly ? "disabled" : ""}>+ Row</button>
+    <button type="button" class="btn btn-subtle" id="btn-add-col" ${isReadOnly ? "disabled" : ""}>+ Col</button>
+    <button type="button" class="btn btn-accent" id="btn-save" ${isReadOnly ? "disabled" : ""}>Save</button>
+  `;
+
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev Sheet</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .sheet-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .sheet-search {
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--ink);
+      font: inherit;
+      width: 240px;
+      max-width: 45vw;
+    }
+    .sheet-meta {
+      color: var(--muted);
+      font-size: 11.5px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .sheet-wrap {
+      flex: 1;
+      overflow: auto;
+      background: var(--bg);
+      padding: 10px 12px 24px;
+    }
+    table.sheet-grid {
+      border-collapse: separate;
+      border-spacing: 0;
+      width: max-content;
+      min-width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      font-size: 13px;
+    }
+    .sheet-grid th, .sheet-grid td {
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      padding: 0;
+      min-width: 110px;
+      max-width: 420px;
+      vertical-align: top;
+    }
+    .sheet-grid thead th {
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      background: var(--rail);
+      font-weight: 800;
+      text-align: left;
+    }
+    .sheet-grid .row-num {
+      min-width: 44px;
+      width: 44px;
+      text-align: center;
+      padding: 6px 6px;
+      color: var(--muted);
+      background: var(--rail);
+      font-size: 11px;
+      user-select: none;
+      position: sticky;
+      left: 0;
+      z-index: 3;
+    }
+    .sheet-grid thead .row-num { z-index: 6; }
+    .cell-input {
+      width: 100%;
+      min-height: 31px;
+      padding: 6px 9px;
+      border: 2px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      outline: none;
+    }
+    .cell-input:focus {
+      border-color: var(--accent);
+      background: var(--elevated);
+    }
+    .cell-input[readonly] {
+      cursor: default;
+    }
+    .sheet-grid tbody tr:hover td {
+      background: var(--accent-soft);
+    }
+    .row-del-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 12px;
+      padding: 0 3px;
+    }
+    .row-del-btn:hover { color: var(--crimson); }
+  </style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="spreadsheet">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      extraControlsHtml: extraControls,
+    })}
+    <div class="sheet-subbar">
+      <input id="sheet-filter" class="sheet-search" type="search" placeholder="Filter rows..." />
+      <div class="sheet-meta mono">
+        <span id="sheet-dims">0 rows × 0 cols</span>
+        <span>${opts.ext.toLowerCase() === ".tsv" ? "TSV (tab)" : "CSV (comma)"}</span>
+        ${isReadOnly ? '<span style="color:var(--turmeric);font-weight:700;">Read-Only Mount</span>' : "<span>Click any cell to edit · Ctrl+S to save</span>"}
+      </div>
+    </div>
+    <main class="neev-stage">
+      <div class="sheet-wrap">
+        <table class="sheet-grid" id="sheet-grid">
+          <thead id="sheet-head"></thead>
+          <tbody id="sheet-body"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const CFG = ${safeJsonForScript(config)};
+      const readOnly = CFG.access !== "rw";
+      const sep = CFG.delimiter;
+      let dirty = false;
+      let filterText = "";
+
+      function parseDelimited(text, delimiter) {
+        const rows = [];
+        let row = [];
+        let field = "";
+        let inQuotes = false;
+        let i = 0;
+        while (i < text.length) {
+          const ch = text[i];
+          if (inQuotes) {
+            if (ch === '"') {
+              if (text[i + 1] === '"') {
+                field += '"';
+                i += 2;
+              } else {
+                inQuotes = false;
+                i += 1;
+              }
+            } else {
+              field += ch;
+              i += 1;
+            }
+          } else {
+            if (ch === '"') {
+              inQuotes = true;
+              i += 1;
+            } else if (ch === delimiter) {
+              row.push(field);
+              field = "";
+              i += 1;
+            } else if (ch === "\\r") {
+              row.push(field);
+              rows.push(row);
+              row = [];
+              field = "";
+              i += text[i + 1] === "\\n" ? 2 : 1;
+            } else if (ch === "\\n") {
+              row.push(field);
+              rows.push(row);
+              row = [];
+              field = "";
+              i += 1;
+            } else {
+              field += ch;
+              i += 1;
+            }
+          }
+        }
+        if (field.length > 0 || row.length > 0) {
+          row.push(field);
+          rows.push(row);
+        }
+        if (rows.length === 0) return [["Column 1", "Column 2"], ["", ""]];
+        const maxCols = Math.max(1, ...rows.map((r) => r.length));
+        return rows.map((r) => {
+          const copy = r.slice();
+          while (copy.length < maxCols) copy.push("");
+          return copy;
+        });
+      }
+
+      function serializeDelimited(rows, delimiter) {
+        return rows.map((row) =>
+          row.map((val) => {
+            const s = String(val ?? "");
+            if (s.includes(delimiter) || s.includes('"') || s.includes("\\n") || s.includes("\\r")) {
+              return '"' + s.replace(/"/g, '""') + '"';
+            }
+            return s;
+          }).join(delimiter)
+        ).join("\\n") + "\\n";
+      }
+
+      let grid = parseDelimited(CFG.content, sep);
+      const thead = document.getElementById("sheet-head");
+      const tbody = document.getElementById("sheet-body");
+      const dimsEl = document.getElementById("sheet-dims");
+      const dirtyDot = document.getElementById("dirty-dot");
+      const saveBtn = document.getElementById("btn-save");
+      const addRowBtn = document.getElementById("btn-add-row");
+      const addColBtn = document.getElementById("btn-add-col");
+      const filterInput = document.getElementById("sheet-filter");
+
+      function markDirty(state) {
+        dirty = state;
+        if (dirtyDot) dirtyDot.classList.toggle("visible", dirty);
+      }
+
+      function renderGrid() {
+        const colCount = grid[0] ? grid[0].length : 0;
+        const dataRows = Math.max(0, grid.length - 1);
+        if (dimsEl) dimsEl.textContent = dataRows + " rows × " + colCount + " cols";
+
+        thead.innerHTML = "";
+        const htr = document.createElement("tr");
+        const corner = document.createElement("th");
+        corner.className = "row-num mono";
+        corner.textContent = "#";
+        htr.appendChild(corner);
+
+        const headerRow = grid[0] || [];
+        headerRow.forEach((cell, cIdx) => {
+          const th = document.createElement("th");
+          const inp = document.createElement("input");
+          inp.className = "cell-input";
+          inp.style.fontWeight = "800";
+          inp.value = cell;
+          if (readOnly) inp.readOnly = true;
+          inp.dataset.row = "0";
+          inp.dataset.col = String(cIdx);
+          inp.addEventListener("input", () => {
+            grid[0][cIdx] = inp.value;
+            markDirty(true);
+          });
+          th.appendChild(inp);
+          htr.appendChild(th);
+        });
+        thead.appendChild(htr);
+
+        tbody.innerHTML = "";
+        const needle = filterText.trim().toLowerCase();
+        for (let rIdx = 1; rIdx < grid.length; rIdx++) {
+          const row = grid[rIdx];
+          if (needle && !row.some((c) => String(c).toLowerCase().includes(needle))) continue;
+          const tr = document.createElement("tr");
+          const numTd = document.createElement("td");
+          numTd.className = "row-num mono";
+          numTd.textContent = String(rIdx);
+          if (!readOnly) {
+            const del = document.createElement("button");
+            del.type = "button";
+            del.className = "row-del-btn";
+            del.title = "Delete row";
+            del.textContent = "×";
+            del.addEventListener("click", () => {
+              grid.splice(rIdx, 1);
+              markDirty(true);
+              renderGrid();
+            });
+            numTd.appendChild(document.createTextNode(" "));
+            numTd.appendChild(del);
+          }
+          tr.appendChild(numTd);
+
+          row.forEach((cell, cIdx) => {
+            const td = document.createElement("td");
+            const inp = document.createElement("input");
+            inp.className = "cell-input";
+            inp.value = cell;
+            if (readOnly) inp.readOnly = true;
+            inp.dataset.row = String(rIdx);
+            inp.dataset.col = String(cIdx);
+            inp.addEventListener("input", () => {
+              grid[rIdx][cIdx] = inp.value;
+              markDirty(true);
+            });
+            inp.addEventListener("keydown", (ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                const next = tbody.querySelector('input[data-row="' + (rIdx + 1) + '"][data-col="' + cIdx + '"]');
+                if (next) next.focus();
+              }
+            });
+            td.appendChild(inp);
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        }
+      }
+
+      async function saveSheet() {
+        if (readOnly) {
+          window.__neevToast("Cannot save: file is mounted read-only (RO).", "err");
+          return;
+        }
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving...";
+        try {
+          const content = serializeDelimited(grid, sep);
+          const resp = await fetch(CFG.saveApiUrl, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rootId: CFG.rootId,
+              relPath: CFG.relPath,
+              content,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || "Save failed (" + resp.status + ")");
+          markDirty(false);
+          window.__neevToast("Saved " + CFG.name, "ok");
+        } catch (err) {
+          window.__neevToast("Save failed: " + (err && err.message ? err.message : String(err)), "err");
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save";
+        }
+      }
+
+      if (addRowBtn) {
+        addRowBtn.addEventListener("click", () => {
+          if (readOnly) return;
+          const cols = Math.max(1, grid[0] ? grid[0].length : 1);
+          grid.push(new Array(cols).fill(""));
+          markDirty(true);
+          renderGrid();
+          const lastRow = grid.length - 1;
+          const firstCell = tbody.querySelector('input[data-row="' + lastRow + '"][data-col="0"]');
+          if (firstCell) firstCell.focus();
+        });
+      }
+
+      if (addColBtn) {
+        addColBtn.addEventListener("click", () => {
+          if (readOnly) return;
+          const nextIdx = (grid[0] ? grid[0].length : 0) + 1;
+          grid[0].push("Column " + nextIdx);
+          for (let i = 1; i < grid.length; i++) grid[i].push("");
+          markDirty(true);
+          renderGrid();
+        });
+      }
+
+      if (saveBtn) saveBtn.addEventListener("click", saveSheet);
+      if (filterInput) {
+        filterInput.addEventListener("input", () => {
+          filterText = filterInput.value;
+          renderGrid();
+        });
+      }
+
+      window.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+          ev.preventDefault();
+          saveSheet();
+        }
+      });
+
+      renderGrid();
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const isReadOnly = opts.access !== "rw";
+  const ext = opts.ext.toLowerCase();
+  const isMarkdown = ext === ".md" || ext === ".markdown";
+  const isJson = ext === ".json";
+  const config = {
+    rootId: opts.rootId,
+    relPath: opts.relPath,
+    name: opts.name,
+    ext,
+    isMarkdown,
+    isJson,
+    access: opts.access,
+    saveApiUrl: opts.saveApiUrl,
+    content: opts.textContent ?? "",
+  };
+
+  const extraControls = `
+    <div class="seg-group" role="tablist" aria-label="View mode">
+      <button type="button" class="seg-btn active" id="tab-preview" role="tab" aria-selected="true">Preview</button>
+      <button type="button" class="seg-btn" id="tab-edit" role="tab" aria-selected="false">Edit</button>
+    </div>
+    ${isJson && !isReadOnly ? '<button type="button" class="btn btn-subtle" id="btn-format-json">Format JSON</button>' : ""}
+    <button type="button" class="btn btn-accent" id="btn-save" ${isReadOnly ? "disabled" : ""}>Save</button>
+  `;
+
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev Editor</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .doc-pane {
+      flex: 1;
+      overflow: auto;
+      padding: 20px 24px 48px;
+      background: var(--bg);
+    }
+    .doc-sheet {
+      max-width: 960px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 24px 28px;
+      min-height: calc(100vh - 108px);
+    }
+    .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+      margin-top: 1.3em;
+      margin-bottom: 0.5em;
+      line-height: 1.25;
+      color: var(--ink);
+    }
+    .md-body h1 { font-size: 24px; border-bottom: 1.5px solid var(--border); padding-bottom: 6px; margin-top: 0; }
+    .md-body h2 { font-size: 19px; }
+    .md-body h3 { font-size: 15.5px; }
+    .md-body p { margin: 0.7em 0; color: var(--secondary); }
+    .md-body code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9em;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--rail);
+      color: var(--accent);
+    }
+    .md-body pre {
+      background: var(--rail);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 12px 14px;
+      overflow-x: auto;
+    }
+    .md-body pre code {
+      background: transparent;
+      color: var(--ink);
+      padding: 0;
+    }
+    .md-body blockquote {
+      margin: 10px 0;
+      padding: 6px 14px;
+      border-left: 3px solid var(--accent);
+      background: var(--accent-soft);
+      color: var(--secondary);
+    }
+    .md-body table {
+      border-collapse: collapse;
+      width: 100%;
+      margin: 12px 0;
+      font-size: 13px;
+    }
+    .md-body th, .md-body td {
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      text-align: left;
+    }
+    .md-body th { background: var(--rail); font-weight: 700; }
+    .md-body ul, .md-body ol { padding-left: 22px; color: var(--secondary); }
+    .md-body hr { border: none; border-top: 1px solid var(--border); margin: 18px 0; }
+    .md-body a { color: var(--accent); }
+
+    .code-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+    .code-table td.ln {
+      width: 48px;
+      padding: 0 10px 0 0;
+      text-align: right;
+      color: var(--muted);
+      user-select: none;
+      vertical-align: top;
+      border-right: 1px solid var(--border);
+    }
+    .code-table td.code-line {
+      padding: 0 0 0 14px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .tok-kw { color: var(--accent); font-weight: 700; }
+    .tok-str { color: var(--emerald); }
+    .tok-num { color: var(--turmeric); }
+    .tok-cmt { color: var(--muted); font-style: italic; }
+    .tok-key { color: var(--accent); }
+
+    .editor-pane {
+      flex: 1;
+      display: none;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--surface);
+    }
+    .editor-pane.active { display: flex; }
+    .doc-pane.hidden { display: none; }
+    #code-editor {
+      flex: 1;
+      width: 100%;
+      border: none;
+      outline: none;
+      resize: none;
+      padding: 18px 22px;
+      background: var(--surface);
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.6;
+      tab-size: 2;
+    }
+    .editor-footer {
+      height: 30px;
+      padding: 0 14px;
+      background: var(--rail);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="${isMarkdown ? "markdown" : "code"}">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      extraControlsHtml: extraControls,
+    })}
+    <main class="neev-stage">
+      <section id="preview-pane" class="doc-pane">
+        <div id="preview-content" class="doc-sheet ${isMarkdown ? "md-body" : ""}"></div>
+      </section>
+      <section id="editor-pane" class="editor-pane">
+        <textarea id="code-editor" spellcheck="false" ${isReadOnly ? "readonly" : ""}></textarea>
+        <div class="editor-footer mono">
+          <span id="editor-stats">0 lines · 0 chars</span>
+          <span>${isReadOnly ? "Read-Only Mount (saving disabled)" : "Ctrl+S / Cmd+S to save"}</span>
+        </div>
+      </section>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const CFG = ${safeJsonForScript(config)};
+      const readOnly = CFG.access !== "rw";
+      let content = CFG.content;
+      let dirty = false;
+
+      const previewPane = document.getElementById("preview-pane");
+      const previewContent = document.getElementById("preview-content");
+      const editorPane = document.getElementById("editor-pane");
+      const editor = document.getElementById("code-editor");
+      const statsEl = document.getElementById("editor-stats");
+      const tabPreview = document.getElementById("tab-preview");
+      const tabEdit = document.getElementById("tab-edit");
+      const saveBtn = document.getElementById("btn-save");
+      const fmtBtn = document.getElementById("btn-format-json");
+      const dirtyDot = document.getElementById("dirty-dot");
+
+      function esc(s) {
+        return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      }
+
+      function renderMarkdown(md) {
+        const lines = md.replace(/\\r\\n/g, "\\n").split("\\n");
+        const out = [];
+        let inCode = false;
+        let codeLines = [];
+        let inUl = false;
+        let inOl = false;
+
+        function closeLists() {
+          if (inUl) { out.push("</ul>"); inUl = false; }
+          if (inOl) { out.push("</ol>"); inOl = false; }
+        }
+
+        function inlineFmt(raw) {
+          let s = esc(raw);
+          s = s.replace(/\`([^\`]+)\`/g, "<code>$1</code>");
+          s = s.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
+          s = s.replace(/\\*([^*]+)\\*/g, "<em>$1</em>");
+          s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+          s = s.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+          return s;
+        }
+
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          if (line.trim().startsWith("\`\`\`")) {
+            closeLists();
+            if (!inCode) {
+              inCode = true;
+              codeLines = [];
+            } else {
+              out.push("<pre><code>" + esc(codeLines.join("\\n")) + "</code></pre>");
+              inCode = false;
+            }
+            continue;
+          }
+          if (inCode) {
+            codeLines.push(line);
+            continue;
+          }
+          if (/^\\s*---+$/.test(line) || /^\\s*\\*\\*\\*+$/.test(line)) {
+            closeLists();
+            out.push("<hr />");
+            continue;
+          }
+          const hMatch = /^(#{1,6})\\s+(.+)$/.exec(line);
+          if (hMatch) {
+            closeLists();
+            const lvl = hMatch[1].length;
+            out.push("<h" + lvl + ">" + inlineFmt(hMatch[2]) + "</h" + lvl + ">");
+            continue;
+          }
+          if (line.trim().startsWith("> ")) {
+            closeLists();
+            out.push("<blockquote>" + inlineFmt(line.trim().slice(2)) + "</blockquote>");
+            continue;
+          }
+          const ulMatch = /^\\s*[-*+]\\s+(.+)$/.exec(line);
+          if (ulMatch) {
+            if (inOl) { out.push("</ol>"); inOl = false; }
+            if (!inUl) { out.push("<ul>"); inUl = true; }
+            const item = ulMatch[1]
+              .replace(/^\\[x\\]\\s+/i, "☑ ")
+              .replace(/^\\[ \\]\\s+/, "☐ ");
+            out.push("<li>" + inlineFmt(item) + "</li>");
+            continue;
+          }
+          const olMatch = /^\\s*\\d+\\.\\s+(.+)$/.exec(line);
+          if (olMatch) {
+            if (inUl) { out.push("</ul>"); inUl = false; }
+            if (!inOl) { out.push("<ol>"); inOl = true; }
+            out.push("<li>" + inlineFmt(olMatch[1]) + "</li>");
+            continue;
+          }
+          if (!line.trim()) {
+            closeLists();
+            continue;
+          }
+          closeLists();
+          out.push("<p>" + inlineFmt(line) + "</p>");
+        }
+        if (inCode) out.push("<pre><code>" + esc(codeLines.join("\\n")) + "</code></pre>");
+        closeLists();
+        return out.join("\\n") || '<p style="color:var(--muted);">(Empty document)</p>';
+      }
+
+      function highlightLine(raw, ext) {
+        let s = esc(raw);
+        if (ext === ".json") {
+          s = s.replace(/(&quot;(?:(?!&quot;).)*?&quot;)(\\s*:)/g, '<span class="tok-key">$1</span>$2');
+          s = s.replace(/:\\s*(&quot;(?:(?!&quot;).)*?&quot;)/g, ': <span class="tok-str">$1</span>');
+          s = s.replace(/\\b(true|false|null)\\b/g, '<span class="tok-kw">$1</span>');
+          s = s.replace(/\\b(-?\\d+(?:\\.\\d+)?)\\b/g, '<span class="tok-num">$1</span>');
+          return s;
+        }
+        if (/^\\s*(\\/\\/|#|--)/.test(raw)) {
+          return '<span class="tok-cmt">' + s + "</span>";
+        }
+        s = s.replace(/(&quot;(?:(?!&quot;).)*?&quot;|&#39;(?:(?!&#39;).)*?&#39;)/g, '<span class="tok-str">$1</span>');
+        if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go", ".rs", ".css", ".sql"].includes(ext)) {
+          s = s.replace(
+            /\\b(import|export|from|const|let|var|function|return|async|await|class|interface|type|if|else|for|while|try|catch|def|class|elif|with|as|pass|True|False|None|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE)\\b/g,
+            '<span class="tok-kw">$1</span>'
+          );
+        }
+        if ([".yaml", ".yml", ".toml"].includes(ext)) {
+          s = s.replace(/^(\\s*[A-Za-z0-9_.-]+)(\\s*[:=])/g, '<span class="tok-key">$1</span>$2');
+        }
+        s = s.replace(/\\b(\\d+(?:\\.\\d+)?)\\b/g, '<span class="tok-num">$1</span>');
+        return s;
+      }
+
+      function renderPreview() {
+        if (CFG.isMarkdown) {
+          previewContent.innerHTML = renderMarkdown(content);
+        } else {
+          const lines = content.replace(/\\r\\n/g, "\\n").split("\\n");
+          const rows = lines.map((ln, idx) =>
+            '<tr><td class="ln">' + (idx + 1) + '</td><td class="code-line">' + (highlightLine(ln, CFG.ext) || " ") + "</td></tr>"
+          ).join("");
+          previewContent.innerHTML = '<table class="code-table"><tbody>' + rows + "</tbody></table>";
+        }
+      }
+
+      function updateStats() {
+        const lines = content.length ? content.split("\\n").length : 0;
+        statsEl.textContent = lines + " lines · " + content.length + " chars";
+      }
+
+      function setMode(mode) {
+        const editing = mode === "edit";
+        tabPreview.classList.toggle("active", !editing);
+        tabEdit.classList.toggle("active", editing);
+        tabPreview.setAttribute("aria-selected", String(!editing));
+        tabEdit.setAttribute("aria-selected", String(editing));
+        previewPane.classList.toggle("hidden", editing);
+        editorPane.classList.toggle("active", editing);
+        if (!editing) renderPreview();
+        else editor.focus();
+      }
+
+      async function saveText() {
+        if (readOnly) {
+          window.__neevToast("Cannot save: mounted read-only (RO).", "err");
+          return;
+        }
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving...";
+        try {
+          const resp = await fetch(CFG.saveApiUrl, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rootId: CFG.rootId,
+              relPath: CFG.relPath,
+              content,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.error || "Save failed (" + resp.status + ")");
+          dirty = false;
+          if (dirtyDot) dirtyDot.classList.remove("visible");
+          renderPreview();
+          window.__neevToast("Saved " + CFG.name, "ok");
+        } catch (err) {
+          window.__neevToast("Save failed: " + (err && err.message ? err.message : String(err)), "err");
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save";
+        }
+      }
+
+      editor.value = content;
+      updateStats();
+      renderPreview();
+
+      editor.addEventListener("input", () => {
+        content = editor.value;
+        dirty = true;
+        if (dirtyDot) dirtyDot.classList.add("visible");
+        updateStats();
+      });
+
+      editor.addEventListener("keydown", (ev) => {
+        if (ev.key === "Tab" && !readOnly) {
+          ev.preventDefault();
+          const start = editor.selectionStart;
+          const end = editor.selectionEnd;
+          editor.value = editor.value.slice(0, start) + "  " + editor.value.slice(end);
+          editor.selectionStart = editor.selectionEnd = start + 2;
+          content = editor.value;
+          dirty = true;
+          if (dirtyDot) dirtyDot.classList.add("visible");
+          updateStats();
+        }
+      });
+
+      tabPreview.addEventListener("click", () => setMode("preview"));
+      tabEdit.addEventListener("click", () => setMode("edit"));
+      if (saveBtn) saveBtn.addEventListener("click", saveText);
+      if (fmtBtn) {
+        fmtBtn.addEventListener("click", () => {
+          try {
+            content = JSON.stringify(JSON.parse(content), null, 2) + "\\n";
+            editor.value = content;
+            dirty = true;
+            if (dirtyDot) dirtyDot.classList.add("visible");
+            updateStats();
+            renderPreview();
+            window.__neevToast("Formatted JSON", "ok");
+          } catch (err) {
+            window.__neevToast("Invalid JSON: " + (err && err.message ? err.message : String(err)), "err");
+          }
+        });
+      }
+
+      window.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+          ev.preventDefault();
+          saveText();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderImageViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const extraControls = `
+    <div class="seg-group">
+      <button type="button" class="seg-btn" id="btn-zoom-out" title="Zoom out">−</button>
+      <button type="button" class="seg-btn mono" id="btn-zoom-reset" title="Reset zoom">Fit</button>
+      <button type="button" class="seg-btn" id="btn-zoom-in" title="Zoom in">+</button>
+    </div>
+    <span id="img-dims" class="path-badge mono" style="max-width:none;">Loading dimensions...</span>
+  `;
+
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev Studio Image</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .canvas-stage {
+      flex: 1;
+      overflow: auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background-image:
+        linear-gradient(45deg, var(--checker-a) 25%, transparent 25%),
+        linear-gradient(-45deg, var(--checker-a) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, var(--checker-a) 75%),
+        linear-gradient(-45deg, transparent 75%, var(--checker-a) 75%);
+      background-size: 20px 20px;
+      background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
+      background-color: var(--checker-b);
+    }
+    .studio-img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border: 1.5px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+      transform-origin: center center;
+      transition: transform 90ms ease-out;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="image">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      extraControlsHtml: extraControls,
+    })}
+    <main class="neev-stage">
+      <div class="canvas-stage" id="canvas-stage">
+        <img id="studio-img" class="studio-img" src="${escapeHtml(opts.rawUrl)}" alt="${escapeHtml(opts.name)}" />
+      </div>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const img = document.getElementById("studio-img");
+      const dims = document.getElementById("img-dims");
+      const zoomIn = document.getElementById("btn-zoom-in");
+      const zoomOut = document.getElementById("btn-zoom-out");
+      const zoomReset = document.getElementById("btn-zoom-reset");
+      const stage = document.getElementById("canvas-stage");
+      let scale = 1;
+      let fitMode = true;
+
+      function applyZoom() {
+        if (fitMode) {
+          img.style.maxWidth = "100%";
+          img.style.maxHeight = "100%";
+          img.style.transform = "scale(1)";
+          zoomReset.textContent = "Fit";
+        } else {
+          img.style.maxWidth = "none";
+          img.style.maxHeight = "none";
+          img.style.transform = "scale(" + scale.toFixed(2) + ")";
+          zoomReset.textContent = Math.round(scale * 100) + "%";
+        }
+      }
+
+      function updateDimensions() {
+        if (img.naturalWidth && img.naturalHeight) {
+          dims.textContent = img.naturalWidth + " × " + img.naturalHeight + " px";
+        } else {
+          dims.textContent = "Vector / Image";
+        }
+      }
+
+      img.addEventListener("load", updateDimensions);
+      if (img.complete) updateDimensions();
+
+      zoomIn.addEventListener("click", () => {
+        fitMode = false;
+        scale = Math.min(8, scale * 1.25);
+        applyZoom();
+      });
+      zoomOut.addEventListener("click", () => {
+        fitMode = false;
+        scale = Math.max(0.15, scale / 1.25);
+        applyZoom();
+      });
+      zoomReset.addEventListener("click", () => {
+        if (fitMode) {
+          fitMode = false;
+          scale = 1;
+        } else {
+          fitMode = true;
+          scale = 1;
+        }
+        applyZoom();
+      });
+      stage.addEventListener("wheel", (ev) => {
+        if (!ev.ctrlKey && !ev.metaKey) return;
+        ev.preventDefault();
+        fitMode = false;
+        scale = ev.deltaY < 0 ? Math.min(8, scale * 1.15) : Math.max(0.15, scale / 1.15);
+        applyZoom();
+      }, { passive: false });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderMetadataCardViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const badgeExt = (opts.ext.replace(/^\./, "") || "FILE").toUpperCase().slice(0, 6);
+  const downloadHref = `${opts.rawUrl}${opts.rawUrl.includes("?") ? "&" : "?"}download=1`;
+
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev Drive</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .meta-stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .meta-card {
+      width: min(480px, 100%);
+      background: var(--surface);
+      border: 1.5px solid var(--strong);
+      border-radius: 6px;
+      box-shadow: 4px 4px 0 var(--strong);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .ext-chip {
+      width: 56px;
+      height: 56px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      border: 1.5px solid var(--accent);
+      color: var(--accent);
+      font-weight: 900;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      letter-spacing: 0.04em;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: 96px 1fr;
+      gap: 6px 10px;
+      font-size: 12.5px;
+      padding: 12px;
+      border-radius: 4px;
+      background: var(--rail);
+      border: 1px solid var(--border);
+    }
+    .meta-key { color: var(--muted); font-weight: 700; }
+    .meta-val { color: var(--ink); word-break: break-all; }
+  </style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="binary">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      showSaveCopy: false,
+    })}
+    <main class="neev-stage">
+      <div class="meta-stage">
+        <section class="meta-card">
+          <div style="display:flex;align-items:center;gap:14px;">
+            <div class="ext-chip mono">${escapeHtml(badgeExt)}</div>
+            <div style="min-width:0;">
+              <h1 style="margin:0;font-size:18px;font-weight:800;word-break:break-word;">${escapeHtml(opts.name)}</h1>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Binary or unsupported preview format</div>
+            </div>
+          </div>
+          <div class="meta-grid mono">
+            <div class="meta-key">Root</div>
+            <div class="meta-val">${escapeHtml(opts.rootId)}</div>
+            <div class="meta-key">Path</div>
+            <div class="meta-val">${escapeHtml(opts.relPath)}</div>
+            <div class="meta-key">Extension</div>
+            <div class="meta-val">${escapeHtml(opts.ext || "(none)")}</div>
+            <div class="meta-key">Access</div>
+            <div class="meta-val">${opts.access === "rw" ? "Read / Write (rw)" : "Read-Only (ro)"}</div>
+          </div>
+          <div style="display:flex;gap:10px;justify-content:flex-end;">
+            <a class="btn btn-accent" href="${escapeHtml(downloadHref)}" download="${escapeHtml(opts.name)}">Download File</a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+</body>
+</html>`;
+}
+
+export function renderFileViewerHtml(opts: FileViewerOptions): string {
+  const ext = opts.ext.toLowerCase();
+  const theme = resolveTheme(opts.theme);
+
+  if (ext === ".pdf") {
+    return renderPdfViewer(opts, theme);
+  }
+  if (SHEET_EXTS.has(ext)) {
+    return renderSheetViewer(opts, theme);
+  }
+  if (TEXT_CODE_EXTS.has(ext)) {
+    return renderTextCodeViewer(opts, theme);
+  }
+  if (IMAGE_EXTS.has(ext)) {
+    return renderImageViewer(opts, theme);
+  }
+  return renderMetadataCardViewer(opts, theme);
+}
+
+export function renderCustomAppTabHtml(appId: string, name: string, bundleCode: string, theme: string): string {
+  const resolvedTheme = resolveTheme(theme);
+  const isFullHtml = /^\s*<!doctype\s+html/i.test(bundleCode) || /<html[\s>]/i.test(bundleCode);
+
+  const errorReporterHook = `
+<script>
+(function() {
+  window.addEventListener("error", function(ev) {
+    try {
+      window.parent.postMessage({
+        source: "neev-app-error",
+        appId: ${safeJsonForScript(appId)},
+        message: (ev && ev.message) || "Runtime error",
+        stack: (ev && ev.error && ev.error.stack) || ""
+      }, "*");
+    } catch {}
+  });
+  window.addEventListener("unhandledrejection", function(ev) {
+    try {
+      var reason = ev && ev.reason;
+      window.parent.postMessage({
+        source: "neev-app-error",
+        appId: ${safeJsonForScript(appId)},
+        message: (reason && reason.message) ? reason.message : String(reason || "Unhandled promise rejection"),
+        stack: (reason && reason.stack) || ""
+      }, "*");
+    } catch {}
+  });
+})();
+</script>`;
+
+  const appStyles = `
+    ${SHARED_THEME_CSS}
+    .app-frame {
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: var(--bg);
+      display: block;
+    }
+    .app-direct-root {
+      flex: 1;
+      overflow: auto;
+      padding: 18px 20px;
+      background: var(--bg);
+    }
+    .error-boundary {
+      display: none;
+      margin: 20px auto;
+      max-width: 680px;
+      background: var(--surface);
+      border: 1.5px solid var(--crimson);
+      border-radius: 6px;
+      box-shadow: 4px 4px 0 var(--crimson);
+      padding: 18px 20px;
+    }
+    .error-boundary.visible { display: block; }
+    .error-boundary pre {
+      margin: 10px 0 0;
+      padding: 10px 12px;
+      border-radius: 4px;
+      background: var(--rail);
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-size: 12px;
+      color: var(--crimson);
+    }
+    .lbl { font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 5px; padding: 14px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 5px; padding: 10px 12px; }
+    .kpi .val { font-size: 20px; font-weight: 800; font-family: ui-monospace, monospace; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  `;
+
+  const topBarHtml = `
+  <header class="neev-topbar">
+    <div class="topbar-left">
+      <span class="brand-mark" title="Neev Living App">N</span>
+      <span class="path-badge">
+        <span class="mono" style="color:var(--muted);">app/</span><strong>${escapeHtml(name)}</strong>
+      </span>
+      <span class="access-pill rw mono">${escapeHtml(appId)}</span>
+    </div>
+    <div class="topbar-right">
+      <button type="button" class="btn btn-subtle" id="btn-app-sync">Sync</button>
+      <button type="button" class="btn btn-subtle" id="btn-app-reload">Reload</button>
+      <button type="button" class="btn btn-accent" id="btn-ask-kiran">Ask Kiran</button>
+      <button type="button" class="btn btn-subtle" id="btn-theme">${resolvedTheme === "basalt" ? "Limestone" : "Basalt"}</button>
+    </div>
+  </header>
+  <aside id="kiran-popover" class="kiran-popover" data-context="Custom App: ${escapeHtml(name)} (${escapeHtml(appId)})">
+    <div class="kiran-popover-head">
+      <span>Ask Kiran about ${escapeHtml(name)}</span>
+      <button type="button" class="btn btn-subtle" id="btn-kiran-close" style="padding:2px 6px;font-size:11px;">×</button>
+    </div>
+    <textarea id="kiran-prompt-input" placeholder="Modify this app, add a metric, or analyze current numbers..."></textarea>
+    <div style="display:flex;justify-content:flex-end;gap:6px;">
+      <button type="button" class="btn btn-accent" id="btn-kiran-send">Send to Kiran ↳</button>
+    </div>
+  </aside>`;
+
+  const errorBoundaryHtml = `
+    <div id="neev-error-boundary" class="error-boundary" role="alert">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <strong style="color:var(--crimson);font-size:14px;">App Error Boundary · ${escapeHtml(name)}</strong>
+        <button type="button" class="btn btn-subtle" id="btn-err-dismiss">Dismiss</button>
+      </div>
+      <p id="neev-error-message" style="margin:8px 0 0;color:var(--secondary);"></p>
+      <pre id="neev-error-stack" class="mono"></pre>
+    </div>`;
+
+  if (isFullHtml) {
+    const instrumented = bundleCode.includes("</head>")
+      ? bundleCode.replace("</head>", `${errorReporterHook}</head>`)
+      : `${errorReporterHook}${bundleCode}`;
+
+    return `<!doctype html>
+<html lang="en" data-theme="${resolvedTheme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(name)} — Neev App</title>
+  <style>${appStyles}</style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="custom-app" data-app-id="${escapeHtml(appId)}">
+    ${topBarHtml}
+    <main class="neev-stage">
+      ${errorBoundaryHtml}
+      <iframe
+        id="neev-app-frame"
+        class="app-frame"
+        sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+        title="${escapeHtml(name)}"
+        srcdoc="${escapeHtml(instrumented)}"
+      ></iframe>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const APP_ID = ${safeJsonForScript(appId)};
+      const frame = document.getElementById("neev-app-frame");
+      const errBox = document.getElementById("neev-error-boundary");
+      const errMsg = document.getElementById("neev-error-message");
+      const errStack = document.getElementById("neev-error-stack");
+      const dismissBtn = document.getElementById("btn-err-dismiss");
+      const syncBtn = document.getElementById("btn-app-sync");
+      const reloadBtn = document.getElementById("btn-app-reload");
+
+      function showBoundary(message, stack) {
+        errMsg.textContent = message || "Unexpected runtime error inside custom app.";
+        errStack.textContent = stack || "";
+        errStack.style.display = stack ? "block" : "none";
+        errBox.classList.add("visible");
+      }
+
+      if (dismissBtn) dismissBtn.addEventListener("click", () => errBox.classList.remove("visible"));
+      if (reloadBtn) reloadBtn.addEventListener("click", () => window.location.reload());
+      if (syncBtn) {
+        syncBtn.addEventListener("click", async () => {
+          syncBtn.disabled = true;
+          try {
+            const r = await fetch("/api/apps/" + encodeURIComponent(APP_ID) + "/sync", { method: "POST" });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok || d.ok === false) throw new Error(d.error || "Sync failed");
+            window.__neevToast("Synced " + APP_ID, "ok");
+          } catch (e) {
+            window.__neevToast("Sync error: " + (e && e.message ? e.message : String(e)), "err");
+          } finally {
+            syncBtn.disabled = false;
+          }
+        });
+      }
+
+      window.addEventListener("message", async (ev) => {
+        const msg = ev.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.source === "neev-app-error") {
+          showBoundary(msg.message, msg.stack);
+          return;
+        }
+        if (msg.source !== "neev-app" || !msg.reqId) return;
+        const reply = (result, error) => {
+          try {
+            frame.contentWindow.postMessage({ source: "neev-host", reqId: msg.reqId, result, error }, "*");
+          } catch {}
+        };
+        try {
+          const base = "/api/apps/" + encodeURIComponent(APP_ID);
+          if (msg.method === "getState") {
+            const r = await fetch(base + "/state");
+            const d = await r.json();
+            reply(d.state ?? {});
+          } else if (msg.method === "setState") {
+            await fetch(base + "/state", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ state: (msg.params && msg.params.state) || {} }),
+            });
+            reply({ ok: true });
+          } else if (msg.method === "sync") {
+            const r = await fetch(base + "/sync", { method: "POST" });
+            const d = await r.json();
+            reply(d.data ?? d);
+          } else if (msg.method === "askKiran") {
+            const prompt = String((msg.params && msg.params.prompt) || "");
+            await fetch("/api/chat", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ text: prompt }),
+            });
+            window.__neevToast("Sent to Kiran", "ok");
+            reply({ ok: true });
+          } else if (msg.method === "createTask") {
+            const r = await fetch("/api/tasks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                title: String((msg.params && msg.params.title) || ""),
+                priority: (msg.params && msg.params.priority) || "medium",
+              }),
+            });
+            const d = await r.json();
+            window.__neevToast("Task created", "ok");
+            reply(d.task ?? d);
+          } else {
+            reply(undefined, "Unsupported bridge method: " + msg.method);
+          }
+        } catch (err) {
+          reply(undefined, err && err.message ? err.message : String(err));
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+  }
+
+  // Standalone JS bundle execution mode with real HTTP neevBridge + error boundary
+  const escapedBundle = bundleCode.replace(/<\/script>/gi, "<\\/script>");
+  return `<!doctype html>
+<html lang="en" data-theme="${resolvedTheme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(name)} — Neev App</title>
+  <style>${appStyles}</style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="custom-app" data-app-id="${escapeHtml(appId)}">
+    ${topBarHtml}
+    <main class="neev-stage">
+      ${errorBoundaryHtml}
+      <div class="app-direct-root">
+        <div id="root"></div>
+      </div>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const APP_ID = ${safeJsonForScript(appId)};
+      const base = "/api/apps/" + encodeURIComponent(APP_ID);
+      const errBox = document.getElementById("neev-error-boundary");
+      const errMsg = document.getElementById("neev-error-message");
+      const errStack = document.getElementById("neev-error-stack");
+      const dismissBtn = document.getElementById("btn-err-dismiss");
+      const syncBtn = document.getElementById("btn-app-sync");
+      const reloadBtn = document.getElementById("btn-app-reload");
+
+      window.__neevAppError = function(err) {
+        const message = err && err.message ? err.message : String(err || "Runtime error");
+        const stack = err && err.stack ? err.stack : "";
+        errMsg.textContent = message;
+        errStack.textContent = stack;
+        errStack.style.display = stack ? "block" : "none";
+        errBox.classList.add("visible");
+      };
+
+      window.addEventListener("error", (ev) => window.__neevAppError(ev.error || ev.message));
+      window.addEventListener("unhandledrejection", (ev) => window.__neevAppError(ev.reason));
+      if (dismissBtn) dismissBtn.addEventListener("click", () => errBox.classList.remove("visible"));
+      if (reloadBtn) reloadBtn.addEventListener("click", () => window.location.reload());
+
+      window.neevBridge = {
+        appId: APP_ID,
+        getState: async () => {
+          const r = await fetch(base + "/state");
+          const d = await r.json();
+          return d.state ?? {};
+        },
+        setState: async (state) => {
+          await fetch(base + "/state", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ state }),
+          });
+          return { ok: true };
+        },
+        sync: async () => {
+          const r = await fetch(base + "/sync", { method: "POST" });
+          const d = await r.json();
+          return d.data ?? d;
+        },
+        askKiran: async (prompt) => {
+          await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: String(prompt) }),
+          });
+          window.__neevToast("Sent to Kiran", "ok");
+          return { ok: true };
+        },
+        createTask: async (title, priority) => {
+          const r = await fetch("/api/tasks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: String(title), priority: priority || "medium" }),
+          });
+          window.__neevToast("Task created", "ok");
+          return r.json();
+        },
+      };
+
+      if (syncBtn) {
+        syncBtn.addEventListener("click", async () => {
+          syncBtn.disabled = true;
+          try {
+            await window.neevBridge.sync();
+            window.__neevToast("Synced " + APP_ID, "ok");
+          } catch (e) {
+            window.__neevToast("Sync error: " + (e && e.message ? e.message : String(e)), "err");
+          } finally {
+            syncBtn.disabled = false;
+          }
+        });
+      }
+    })();
+  </script>
+  <script>
+    try {
+${escapedBundle}
+    } catch (err) {
+      if (window.__neevAppError) window.__neevAppError(err);
+    }
+  </script>
+</body>
+</html>`;
+}
+
+export function renderViewerErrorHtml(statusCode: number, title: string, detail: string, theme?: string): string {
+  const resolvedTheme = resolveTheme(theme);
+  return `<!doctype html>
+<html lang="en" data-theme="${resolvedTheme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${statusCode} ${escapeHtml(title)} — Neev</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    body { display: flex; align-items: center; justify-content: center; padding: 24px; }
+    .err-card {
+      width: min(460px, 100%);
+      background: var(--surface);
+      border: 1.5px solid var(--strong);
+      border-radius: 6px;
+      box-shadow: 4px 4px 0 var(--strong);
+      padding: 22px 24px;
+    }
+    .code-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 3px;
+      background: var(--crimson-soft);
+      border: 1px solid var(--crimson);
+      color: var(--crimson);
+      font-weight: 800;
+      font-size: 11px;
+      margin-bottom: 10px;
+    }
+  </style>
+</head>
+<body>
+  <section class="err-card">
+    <div class="code-badge mono">HTTP ${statusCode}</div>
+    <h1 style="margin:0 0 8px;font-size:18px;font-weight:800;">${escapeHtml(title)}</h1>
+    <p style="margin:0;color:var(--secondary);font-size:13px;">${escapeHtml(detail)}</p>
+  </section>
+</body>
+</html>`;
+}

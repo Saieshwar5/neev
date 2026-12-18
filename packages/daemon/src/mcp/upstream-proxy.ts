@@ -988,14 +988,15 @@ export class UpstreamMcpProxy {
           };
         }
         const decision = await this.gate.waitForDecision(card.id);
-        if (decision !== "approved") {
+        if (decision?.status !== "approved") {
+          const outcome = decision?.status ?? "expired";
           return {
             ok: false,
             toolName: qualifiedName,
-            summary: `Founder ${decision}: ${summary}`,
+            summary: `Founder ${outcome}: ${summary}`,
             approvalId: card.id,
             status: "declined",
-            error: `Founder ${decision} this upstream MCP action.`,
+            error: `Founder ${outcome} this upstream MCP action.`,
           };
         }
       }

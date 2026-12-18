@@ -9,11 +9,75 @@ import type {
   RunnerId,
   TimelineEvent,
   TopicChapter,
+  UiFeedbackChip,
 } from "@neev/core";
-import { PigmentAvatar, SectionLabel } from "@neev/ui-kit";
+import { PigmentAvatar } from "@neev/ui-kit";
 import { api } from "../api.ts";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
+
+interface BrowserSpeechRecognitionAlternative {
+  transcript: string;
+}
+
+interface BrowserSpeechRecognitionResult {
+  isFinal: boolean;
+  length: number;
+  [index: number]: BrowserSpeechRecognitionAlternative | undefined;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: BrowserSpeechRecognitionResult | undefined;
+  };
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function formatChipKindLabel(chip: UiFeedbackChip): string {
+  switch (chip.kind) {
+    case "pick":
+      return `#${chip.badge} Pick`;
+    case "pin":
+      return `#${chip.badge} Pin`;
+    case "sketch":
+      return `✏️ Sketch`;
+    case "region":
+      return `⬜ Region`;
+    case "move_ghost":
+      return `👻 Move Ghost`;
+    case "style_tweak":
+      return `🎛️ Tweak`;
+    case "lock":
+      return `🔒 Lock`;
+    case "tvashter_3d":
+      return `🧊 3D Pin`;
+    default:
+      return `#${chip.badge}`;
+  }
+}
 
 const CLAMP_HEIGHT_PX = 246;
 const USER_CLAMP_HEIGHT_PX = 116;
@@ -227,6 +291,12 @@ function AssistantMessageCard(props: AssistantCardProps) {
   );
 }
 
+export interface AttachedChatFile {
+  rootId: string;
+  relPath: string;
+  name: string;
+}
+
 interface Props {
   identity: AgentIdentity;
   config: NeevConfig;
@@ -239,6 +309,15 @@ interface Props {
   activeTopicTitle: string | null;
   onClearTopic: () => void;
   shutterTab?: React.ReactNode;
+  stagePill?: React.ReactNode;
+  centeredMode?: boolean;
+  feedbackChips?: UiFeedbackChip[];
+  onRemoveFeedbackChip?: (id: string) => void;
+  onClearFeedbackChips?: () => void;
+  attachedFiles?: AttachedChatFile[];
+  onRemoveAttachedFile?: (relPath: string) => void;
+  onDropUploadFile?: (file: File) => Promise<void>;
+  focusSignal?: number;
   enableTypeAnywhere?: boolean;
   compact?: boolean;
   draftFromApp?: { id: number; text: string } | null;
@@ -255,10 +334,20 @@ export function LeftWing(props: Props) {
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [peekingJobId, setPeekingJobId] = useState<string | null>(null);
   const [undoneIds, setUndoneIds] = useState<Set<string>>(() => new Set());
+  const [dragOverComposer, setDragOverComposer] = useState(false);
+  const [uploadingDrop, setUploadingDrop] = useState(false);
+  const [isListening, setIsListening] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const folioSheetRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+
+  const speechCtor = useMemo(() => getSpeechRecognitionCtor(), []);
+  const feedbackChips = props.feedbackChips ?? [];
+  const attachedFiles = props.attachedFiles ?? [];
+  const hasAttachments = feedbackChips.length > 0 || attachedFiles.length > 0;
 
   const isRunning = props.activeTurn?.status === "running";
   const lastEvent = props.chatEvents.at(-1);
@@ -316,13 +405,32 @@ export function LeftWing(props: Props) {
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [props.chatEvents.length, props.activeTurn?.text, userScrolledUp]);
 
-  // Accept 1-click "Send to Kiran" drafts from Native Right-Wing Apps (GitHub, Mail, Calendar)
+  // Accept 1-click "Send to Kiran" drafts from apps/panels
   useEffect(() => {
     if (!props.draftFromApp?.text) return;
     setInput(props.draftFromApp.text);
     setFocusedEventId(null);
     textareaRef.current?.focus();
   }, [props.draftFromApp?.id]);
+
+  // Focus composer on "+ New Chat" signal
+  useEffect(() => {
+    if (!props.focusSignal) return;
+    setFocusedEventId(null);
+    textareaRef.current?.focus();
+  }, [props.focusSignal]);
+
+  // Clean up speech recognition on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    };
+  }, []);
 
   // Auto-grow Command Slab textarea smoothly (1 to 6 lines)
   useEffect(() => {
@@ -375,9 +483,96 @@ export function LeftWing(props: Props) {
     textareaRef.current?.focus();
   }
 
+  function buildOutgoingText(rawText: string): string {
+    const trimmed = rawText.trim();
+    const filePrefix =
+      attachedFiles.length > 0
+        ? `[Attached Files: ${attachedFiles.map((f) => `${f.rootId}/${f.relPath}`).join(", ")}]\n\n`
+        : "";
+    if (!trimmed && (feedbackChips.length > 0 || attachedFiles.length > 0)) {
+      return `${filePrefix}Please review the attached context.`;
+    }
+    return `${filePrefix}${trimmed}`;
+  }
+
+  function clearAllAttachments() {
+    props.onClearFeedbackChips?.();
+    for (const f of attachedFiles) {
+      props.onRemoveAttachedFile?.(f.relPath);
+    }
+  }
+
+  function toggleVoiceMic() {
+    if (!speechCtor) return;
+    if (isListening && recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      setIsListening(false);
+      return;
+    }
+    setErrorMsg(null);
+    try {
+      const rec = new speechCtor();
+      rec.continuous = false;
+      rec.interimResults = false;
+      rec.lang = navigator.language || "en-US";
+      rec.onresult = (ev) => {
+        let spoken = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const res = ev.results[i];
+          if (res?.isFinal) {
+            const alt = res[0];
+            if (alt?.transcript) {
+              spoken += (spoken ? " " : "") + alt.transcript.trim();
+            }
+          }
+        }
+        if (spoken) {
+          setInput((prev) => (prev.trim() ? `${prev.trimEnd()} ${spoken}` : spoken));
+          textareaRef.current?.focus();
+        }
+      };
+      rec.onerror = (ev) => {
+        if (ev.error && ev.error !== "aborted" && ev.error !== "no-speech") {
+          setErrorMsg(`Voice dictation error: ${ev.error}`);
+        }
+        setIsListening(false);
+      };
+      rec.onend = () => {
+        setIsListening(false);
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = rec;
+      setIsListening(true);
+      rec.start();
+    } catch (err) {
+      setIsListening(false);
+      setErrorMsg(err instanceof Error ? err.message : "Could not start voice dictation.");
+    }
+  }
+
+  async function handleDroppedFiles(files: File[]) {
+    if (!props.onDropUploadFile || files.length === 0) return;
+    setUploadingDrop(true);
+    setErrorMsg(null);
+    try {
+      for (const file of files) {
+        await props.onDropUploadFile(file);
+      }
+      textareaRef.current?.focus();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingDrop(false);
+    }
+  }
+
   async function handleQueueJob() {
-    const text = input.trim();
-    if (!text) return;
+    const text = buildOutgoingText(input);
+    if (!input.trim() && !hasAttachments) return;
     setErrorMsg(null);
     setInput("");
     try {
@@ -387,37 +582,43 @@ export function LeftWing(props: Props) {
         model: props.config.activeModel,
         origin: "interactive",
       });
+      clearAllAttachments();
       props.onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
-      setInput(text);
+      setInput(input);
     }
   }
 
   async function handleSubmit(e?: React.FormEvent) {
     e?.preventDefault();
-    const text = input.trim();
-    if (!text) return;
+    const raw = input;
+    if (!raw.trim() && !hasAttachments) return;
+    const outgoingText = buildOutgoingText(raw);
+    const chipsToSend = feedbackChips.length > 0 ? [...feedbackChips] : undefined;
     setErrorMsg(null);
     setInput("");
     setUserScrolledUp(false);
 
     try {
       if (isRunning) {
-        await api.steerChat(text);
+        await api.steerChat(outgoingText);
+        clearAllAttachments();
       } else {
         await api.sendChat({
-          text,
+          text: outgoingText,
           runnerId: props.config.activeRunner,
           model: props.config.activeModel,
           offRecord,
           origin: "interactive",
+          ...(chipsToSend ? { feedbackChips: chipsToSend } : {}),
         });
+        clearAllAttachments();
       }
       props.onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
-      setInput(text);
+      setInput(raw);
     }
   }
 
@@ -439,7 +640,35 @@ export function LeftWing(props: Props) {
   let chapterCounter = 0;
 
   return (
-    <div style={{ position: "relative", display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+    <div
+      style={{ position: "relative", display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}
+      onDragEnter={(e) => {
+        if (!props.onDropUploadFile || !Array.from(e.dataTransfer.types).includes("Files")) return;
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setDragOverComposer(true);
+      }}
+      onDragOver={(e) => {
+        if (!props.onDropUploadFile || !Array.from(e.dataTransfer.types).includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }}
+      onDragLeave={(e) => {
+        if (!props.onDropUploadFile || !Array.from(e.dataTransfer.types).includes("Files")) return;
+        e.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setDragOverComposer(false);
+      }}
+      onDrop={(e) => {
+        if (!props.onDropUploadFile) return;
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length === 0) return;
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setDragOverComposer(false);
+        void handleDroppedFiles(files);
+      }}
+    >
       <div className="wing-mode-strip">
         <div className="wing-mode-left" style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: "0.02em", color: "var(--ink-secondary)" }}>
@@ -467,15 +696,17 @@ export function LeftWing(props: Props) {
               PAUSED
             </span>
           )}
+          {!props.compact && props.stagePill}
         </div>
       </div>
 
       <>
           <div
-            className={`timeline-scroll ${focusedEvent ? "is-unfocused" : ""}`}
+            className={`timeline-scroll ${focusedEvent ? "is-unfocused" : ""} ${props.centeredMode ? "is-centered" : ""}`}
             ref={scrollRef}
             onScroll={handleScroll}
           >
+            <div className={props.centeredMode ? "timeline-inner-centered" : "timeline-inner-fluid"}>
             {props.chatEvents.length === 0 && !isRunning && (
               <div className="neev-card" style={{ padding: 18, marginTop: 12 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
@@ -486,8 +717,8 @@ export function LeftWing(props: Props) {
                   </div>
                 </div>
                 <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
-                  One calm continuous timeline across all your subscriptions and APIs. Long replies automatically
-                  clamp cleanly—click <b>Expand to read</b> on any reply to open a focused Reading Folio Sheet.
+                  One calm continuous timeline across all your subscriptions and APIs. Drop any file here, open the
+                  Right Browser on demand, or click <b>Expand to read</b> on long replies to open a focused Reading Folio Sheet.
                 </div>
               </div>
             )}
@@ -799,6 +1030,7 @@ export function LeftWing(props: Props) {
                 </div>
               </div>
             )}
+            </div>
           </div>
 
           {userScrolledUp && !focusedEvent && (
@@ -808,13 +1040,98 @@ export function LeftWing(props: Props) {
           )}
 
           {/* UNIFIED ARCHITECTURAL COMMAND SLAB COMPOSER */}
-          <form className={`composer-dock ${focusedEvent ? "is-unfocused" : ""}`} onSubmit={handleSubmit}>
+          <form
+            className={`composer-dock ${focusedEvent ? "is-unfocused" : ""} ${props.centeredMode ? "is-centered" : ""}`}
+            onSubmit={handleSubmit}
+          >
+            <div className={props.centeredMode ? "composer-inner-centered" : "composer-inner-fluid"}>
             {errorMsg && (
               <div style={{ fontSize: 12, color: "var(--pigment-vermilion)", fontWeight: 700, marginBottom: 6 }}>
                 {errorMsg}
               </div>
             )}
-            <div className={`command-slab ${offRecord ? "is-off-record" : ""}`}>
+            <div className={`command-slab ${offRecord ? "is-off-record" : ""} ${dragOverComposer ? "is-drag-over" : ""}`}>
+              {dragOverComposer && (
+                <div className="composer-drop-hint">
+                  📥 Drop file to upload into <b>inbox/</b> &amp; attach to {props.identity.name}
+                </div>
+              )}
+
+              {uploadingDrop && (
+                <div className="composer-drop-hint is-uploading tabular">
+                  Uploading dropped file to Neev Drive (inbox/)…
+                </div>
+              )}
+
+              {hasAttachments && (
+                <div className="composer-chip-strip" role="list" aria-label="Attached feedback and files">
+                  {feedbackChips.map((chip) => {
+                    const kindLabel = formatChipKindLabel(chip);
+                    const shortLabel =
+                      chip.label && chip.label.toLowerCase() !== kindLabel.toLowerCase()
+                        ? chip.label.length > 26
+                          ? `${chip.label.slice(0, 25)}…`
+                          : chip.label
+                        : "";
+                    const tooltip = [
+                      `${kindLabel}${chip.label ? `: ${chip.label}` : ""}`,
+                      chip.note ? `Note: ${chip.note}` : "",
+                      chip.selector ? `Selector: ${chip.selector}` : "",
+                      chip.partId ? `Part: ${chip.partId}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n");
+                    return (
+                      <span
+                        key={chip.id}
+                        role="listitem"
+                        className={`feedback-chip kind-${chip.kind}`}
+                        title={tooltip}
+                      >
+                        <span className="feedback-chip-kind">{kindLabel}</span>
+                        {shortLabel && <span className="feedback-chip-label">{shortLabel}</span>}
+                        <button
+                          type="button"
+                          className="feedback-chip-remove"
+                          onClick={() => props.onRemoveFeedbackChip?.(chip.id)}
+                          aria-label={`Remove ${kindLabel}`}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+
+                  {attachedFiles.map((file) => (
+                    <span
+                      key={`${file.rootId}:${file.relPath}`}
+                      role="listitem"
+                      className="feedback-chip feedback-chip-file"
+                      title={`${file.rootId}/${file.relPath}`}
+                    >
+                      <span className="feedback-chip-kind">📎 {file.name}</span>
+                      <button
+                        type="button"
+                        className="feedback-chip-remove"
+                        onClick={() => props.onRemoveAttachedFile?.(file.relPath)}
+                        aria-label={`Remove ${file.name}`}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+
+                  <button
+                    type="button"
+                    className="composer-chip-clear"
+                    onClick={clearAllAttachments}
+                    title="Clear all attached chips and files"
+                  >
+                    Clear all
+                  </button>
+                </div>
+              )}
+
               <textarea
                 ref={textareaRef}
                 className="command-textarea"
@@ -845,6 +1162,23 @@ export function LeftWing(props: Props) {
                 />
 
                 <div className="command-bar-mid">
+                  <button
+                    type="button"
+                    className={`micro-action-btn mic-btn ${isListening ? "is-listening" : ""}`}
+                    disabled={!speechCtor}
+                    onClick={toggleVoiceMic}
+                    title={
+                      !speechCtor
+                        ? "Voice dictation unavailable in this browser"
+                        : isListening
+                          ? "Stop voice dictation"
+                          : "Push-to-talk voice dictation"
+                    }
+                    aria-label="Voice dictation"
+                  >
+                    <span>{isListening ? "⏹" : "🎙"}</span>
+                  </button>
+
                   <button
                     type="button"
                     className="micro-action-btn"
@@ -881,7 +1215,7 @@ export function LeftWing(props: Props) {
                       type="button"
                       className="micro-action-btn"
                       style={{ border: "1px solid var(--border-subtle)", padding: "4px 7px", fontSize: 11 }}
-                      disabled={!input.trim()}
+                      disabled={!input.trim() && !hasAttachments}
                       onClick={() => void handleQueueJob()}
                       title="Queue as non-blocking background Async Job (CHAT stays free)"
                     >
@@ -896,12 +1230,13 @@ export function LeftWing(props: Props) {
                       fontSize: 11.5,
                       ...(isRunning ? { background: "var(--pigment-turmeric)", color: "#1A1715" } : {}),
                     }}
-                    disabled={!input.trim()}
+                    disabled={!input.trim() && !hasAttachments}
                   >
                     {isRunning ? "Steer ↳" : "Send ↵"}
                   </button>
                 </div>
               </div>
+            </div>
             </div>
           </form>
 

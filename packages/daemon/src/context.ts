@@ -5,7 +5,8 @@
  * so LLM prompt caches hit cleanly across turns, and appends dynamic timeline history
  * + active steering notes AFTER the cache breakpoint.
  */
-import type { AgentIdentity, ContextSlice, MemoryFact, RightWingContext, TimelineEvent } from "@neev/core";
+import type { AgentIdentity, ContextSlice, LockedUiElement, MemoryFact, RightWingContext, TimelineEvent, UiFeedbackChip } from "@neev/core";
+import { formatFeedbackChipsForPrompt } from "@neev/browser";
 import { renderKnowHowForPrompt } from "./memory/knowhow.ts";
 import { readOptionalText, renderIdentityMarkdown, type NeevPaths } from "./paths.ts";
 
@@ -33,6 +34,8 @@ export function assembleContext(opts: {
   memories?: MemoryFact[];
   turnNote?: string;
   rightWingContext?: RightWingContext | null;
+  lockedUiElements?: LockedUiElement[];
+  feedbackChips?: UiFeedbackChip[];
 }): AssembledPrompt {
   const identityBlock = renderIdentityMarkdown(opts.identity);
   const profileBlock = readOptionalText(opts.paths.profileMdPath, 4_000).trim();
@@ -78,6 +81,10 @@ export function assembleContext(opts: {
   const rwBlock = formatRightWingContext(opts.rightWingContext);
   if (rwBlock) {
     finalUserText = `${rwBlock}\n\n${finalUserText}`;
+  }
+  const coDesignBlock = formatFeedbackChipsForPrompt(opts.feedbackChips ?? [], opts.lockedUiElements ?? []);
+  if (coDesignBlock) {
+    finalUserText = `${coDesignBlock}\n\n${finalUserText}`;
   }
   if (opts.steers && opts.steers.length > 0) {
     finalUserText += `\n\n[Founder mid-turn steering notes:\n${opts.steers.map((s) => `- ${s}`).join("\n")}\n]`;
