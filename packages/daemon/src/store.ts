@@ -10,6 +10,8 @@ import {
   type DeliverableItem,
   type EventOrigin,
   type EventRole,
+  type EventTriggerRule,
+  type HeartbeatConfig,
   type HomePanel,
   type HomePanelAccent,
   type HomePanelKind,
@@ -19,10 +21,12 @@ import {
   type NeedsMeCategory,
   type NeedsMeItem,
   type RunnerId,
+  type ScheduleRule,
   type SleepRunSummary,
   type TaskItem,
   type TimelineEvent,
   type TopicChapter,
+  type TriggerSource,
   type UndoSnapshot,
 } from "@neev/core";
 
@@ -308,8 +312,102 @@ export class NeevStore {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS schedules (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        cron_expr TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        builtin_action TEXT,
+        runner_id TEXT,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        respect_quiet_hours INTEGER NOT NULL DEFAULT 1,
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        last_status TEXT NOT NULL DEFAULT 'idle',
+        last_job_id TEXT,
+        last_note TEXT NOT NULL DEFAULT '',
+        run_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS event_triggers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'any',
+        match_query TEXT NOT NULL DEFAULT '',
+        prompt_template TEXT NOT NULL,
+        cooldown_minutes INTEGER NOT NULL DEFAULT 15,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        fire_count INTEGER NOT NULL DEFAULT 0,
+        last_fired_at INTEGER,
+        last_job_id TEXT,
+        last_note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     this.seedDefaultHomePanelsIfEmpty();
+    this.seedDefaultAutonomyIfEmpty();
+  }
+
+  private seedDefaultAutonomyIfEmpty(): void {
+    const sCount = Number((this.db.prepare("SELECT COUNT(*) AS c FROM schedules").get() as { c: number })?.c ?? 0);
+    const now = Date.now();
+    if (sCount === 0) {
+      const starters = [
+        {
+          id: "sched_morning_brief",
+          name: "Morning Founder Brief",
+          description: "Weekdays 8:30 AM — summarize urgent Gmail, Calendar & open tasks onto a HOME Living Brief panel.",
+          cronExpr: "30 8 * * 1-5",
+          prompt:
+            "Scan today's open tasks, recent live Gmail/GitHub/Calendar signals, and upcoming priorities. Update or create a HOME panel (id: 'morning-brief', kind: 'note_brief', title: 'Morning Founder Brief') with 4 crisp bullet points, and raise a Needs Me item ONLY if something urgent requires a founder decision.",
+          builtinAction: null,
+          enabled: 0,
+          respectQuietHours: 1,
+        },
+        {
+          id: "sched_nightly_sleep",
+          name: "Nightly Sleep Consolidation",
+          description: "Daily 11:30 PM — consolidate durable founder facts & decay stale notes ($0, local only).",
+          cronExpr: "30 23 * * *",
+          prompt: "Run local Nightly Sleep Consolidation on high-trust founder turns.",
+          builtinAction: "sleep",
+          enabled: 1,
+          respectQuietHours: 0,
+        },
+      ];
+      for (const s of starters) {
+        this.db
+          .prepare(
+            "INSERT INTO schedules (id, name, description, cron_expr, prompt, builtin_action, runner_id, enabled, respect_quiet_hours, next_run_at, last_run_at, last_status, last_job_id, last_note, run_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, 'idle', NULL, '', 0, ?, ?)",
+          )
+          .run(s.id, s.name, s.description, s.cronExpr, s.prompt, s.builtinAction, s.enabled, s.respectQuietHours, now, now);
+      }
+    }
+
+    const tCount = Number((this.db.prepare("SELECT COUNT(*) AS c FROM event_triggers").get() as { c: number })?.c ?? 0);
+    if (tCount === 0) {
+      this.db
+        .prepare(
+          "INSERT INTO event_triggers (id, name, description, source, match_query, prompt_template, cooldown_minutes, enabled, fire_count, last_fired_at, last_job_id, last_note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, '', ?, ?)",
+        )
+        .run(
+          "trig_supplier_quotes",
+          "Supplier Quote & Invoice Watcher",
+          "React whenever a Gmail message mentions quote, invoice, RFQ, or pricing.",
+          "gmail",
+          "quote|invoice|rfq|pricing",
+          "A live {{source}} event arrived: \"{{title}}\" ({{summary}}). Extract vendor, unit price, and MOQ, update a HOME tracker table panel (id: 'supplier-quotes'), and raise a Needs Me item if founder sign-off is required.",
+          15,
+          now,
+          now,
+        );
+    }
   }
 
   private seedDefaultHomePanelsIfEmpty(): void {
@@ -1503,5 +1601,301 @@ export class NeevStore {
       .prepare("UPDATE needs_me_items SET status = ?, snoozed_until = ?, updated_at = ? WHERE id = ?")
       .run(outcome, snoozedUntil, now, id);
     return { ok: true, title: existing.title };
+  }
+
+  // ─── Pass 6: 24/7 Proactive Autonomy (Schedules, Triggers, Heartbeat) ────
+  private mapScheduleRow(r: Record<string, unknown>): ScheduleRule {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ""),
+      cronExpr: String(r.cron_expr),
+      prompt: String(r.prompt),
+      builtinAction: r.builtin_action === "sleep" ? "sleep" : null,
+      runnerId: r.runner_id ? (String(r.runner_id) as RunnerId) : null,
+      enabled: Number(r.enabled) === 1,
+      respectQuietHours: Number(r.respect_quiet_hours) === 1,
+      nextRunAt: r.next_run_at ? Number(r.next_run_at) : null,
+      lastRunAt: r.last_run_at ? Number(r.last_run_at) : null,
+      lastStatus: String(r.last_status ?? "idle") as ScheduleRule["lastStatus"],
+      lastJobId: r.last_job_id ? String(r.last_job_id) : null,
+      lastNote: String(r.last_note ?? ""),
+      runCount: Number(r.run_count ?? 0),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listSchedules(): ScheduleRule[] {
+    const rows = this.db.prepare("SELECT * FROM schedules ORDER BY created_at ASC").all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapScheduleRow(r));
+  }
+
+  getSchedule(id: string): ScheduleRule | null {
+    const r = this.db.prepare("SELECT * FROM schedules WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapScheduleRow(r) : null;
+  }
+
+  upsertSchedule(input: {
+    id?: string;
+    name: string;
+    description?: string;
+    cronExpr: string;
+    prompt: string;
+    builtinAction?: "sleep" | null;
+    runnerId?: RunnerId | null;
+    enabled?: boolean;
+    respectQuietHours?: boolean;
+    nextRunAt?: number | null;
+  }): ScheduleRule {
+    const id =
+      (input.id ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, "_") || `sched_${randomBytes(4).toString("hex")}`;
+    const existing = this.getSchedule(id);
+    const now = Date.now();
+    if (existing) {
+      this.db
+        .prepare(
+          "UPDATE schedules SET name = ?, description = ?, cron_expr = ?, prompt = ?, builtin_action = ?, runner_id = ?, enabled = ?, respect_quiet_hours = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(
+          input.name,
+          input.description ?? existing.description,
+          input.cronExpr,
+          input.prompt,
+          input.builtinAction !== undefined ? input.builtinAction : existing.builtinAction ?? null,
+          input.runnerId !== undefined ? input.runnerId : existing.runnerId ?? null,
+          input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+          input.respectQuietHours !== undefined ? (input.respectQuietHours ? 1 : 0) : existing.respectQuietHours ? 1 : 0,
+          input.nextRunAt !== undefined ? input.nextRunAt : existing.nextRunAt,
+          now,
+          id,
+        );
+      return this.getSchedule(id)!;
+    }
+
+    this.db
+      .prepare(
+        "INSERT INTO schedules (id, name, description, cron_expr, prompt, builtin_action, runner_id, enabled, respect_quiet_hours, next_run_at, last_run_at, last_status, last_job_id, last_note, run_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, '', 0, ?, ?)",
+      )
+      .run(
+        id,
+        input.name,
+        input.description ?? "",
+        input.cronExpr,
+        input.prompt,
+        input.builtinAction ?? null,
+        input.runnerId ?? null,
+        input.enabled !== false ? 1 : 0,
+        input.respectQuietHours !== false ? 1 : 0,
+        input.nextRunAt ?? null,
+        now,
+        now,
+      );
+    return this.getSchedule(id)!;
+  }
+
+  updateSchedule(
+    id: string,
+    patch: Partial<{
+      name: string;
+      description: string;
+      cronExpr: string;
+      prompt: string;
+      enabled: boolean;
+      respectQuietHours: boolean;
+      nextRunAt: number | null;
+      lastRunAt: number | null;
+      lastStatus: ScheduleRule["lastStatus"];
+      lastJobId: string | null;
+      lastNote: string;
+      runCount: number;
+    }>,
+  ): ScheduleRule | null {
+    const existing = this.getSchedule(id);
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare(
+        "UPDATE schedules SET name = ?, description = ?, cron_expr = ?, prompt = ?, enabled = ?, respect_quiet_hours = ?, next_run_at = ?, last_run_at = ?, last_status = ?, last_job_id = ?, last_note = ?, run_count = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.description !== undefined ? patch.description : existing.description,
+        patch.cronExpr ?? existing.cronExpr,
+        patch.prompt ?? existing.prompt,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        patch.respectQuietHours !== undefined ? (patch.respectQuietHours ? 1 : 0) : existing.respectQuietHours ? 1 : 0,
+        patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
+        patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt,
+        patch.lastStatus ?? existing.lastStatus,
+        patch.lastJobId !== undefined ? patch.lastJobId : existing.lastJobId,
+        patch.lastNote !== undefined ? patch.lastNote : existing.lastNote,
+        patch.runCount !== undefined ? patch.runCount : existing.runCount,
+        now,
+        id,
+      );
+    return this.getSchedule(id);
+  }
+
+  deleteSchedule(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  private mapTriggerRow(r: Record<string, unknown>): EventTriggerRule {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ""),
+      source: String(r.source ?? "any") as TriggerSource,
+      matchQuery: String(r.match_query ?? ""),
+      promptTemplate: String(r.prompt_template ?? ""),
+      cooldownMinutes: Number(r.cooldown_minutes ?? 15),
+      enabled: Number(r.enabled) === 1,
+      fireCount: Number(r.fire_count ?? 0),
+      lastFiredAt: r.last_fired_at ? Number(r.last_fired_at) : null,
+      lastJobId: r.last_job_id ? String(r.last_job_id) : null,
+      lastNote: String(r.last_note ?? ""),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listTriggers(): EventTriggerRule[] {
+    const rows = this.db.prepare("SELECT * FROM event_triggers ORDER BY created_at ASC").all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapTriggerRow(r));
+  }
+
+  getTrigger(id: string): EventTriggerRule | null {
+    const r = this.db.prepare("SELECT * FROM event_triggers WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapTriggerRow(r) : null;
+  }
+
+  upsertTrigger(input: {
+    id?: string;
+    name: string;
+    description?: string;
+    source: TriggerSource;
+    matchQuery?: string;
+    promptTemplate: string;
+    cooldownMinutes?: number;
+    enabled?: boolean;
+  }): EventTriggerRule {
+    const id =
+      (input.id ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, "_") || `trig_${randomBytes(4).toString("hex")}`;
+    const existing = this.getTrigger(id);
+    const now = Date.now();
+    if (existing) {
+      this.db
+        .prepare(
+          "UPDATE event_triggers SET name = ?, description = ?, source = ?, match_query = ?, prompt_template = ?, cooldown_minutes = ?, enabled = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(
+          input.name,
+          input.description ?? existing.description,
+          input.source,
+          input.matchQuery ?? existing.matchQuery,
+          input.promptTemplate,
+          input.cooldownMinutes ?? existing.cooldownMinutes,
+          input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+          now,
+          id,
+        );
+      return this.getTrigger(id)!;
+    }
+
+    this.db
+      .prepare(
+        "INSERT INTO event_triggers (id, name, description, source, match_query, prompt_template, cooldown_minutes, enabled, fire_count, last_fired_at, last_job_id, last_note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, '', ?, ?)",
+      )
+      .run(
+        id,
+        input.name,
+        input.description ?? "",
+        input.source,
+        input.matchQuery ?? "",
+        input.promptTemplate,
+        Math.max(1, input.cooldownMinutes ?? 15),
+        input.enabled !== false ? 1 : 0,
+        now,
+        now,
+      );
+    return this.getTrigger(id)!;
+  }
+
+  updateTrigger(
+    id: string,
+    patch: Partial<{
+      name: string;
+      description: string;
+      source: TriggerSource;
+      matchQuery: string;
+      promptTemplate: string;
+      cooldownMinutes: number;
+      enabled: boolean;
+      fireCount: number;
+      lastFiredAt: number | null;
+      lastJobId: string | null;
+      lastNote: string;
+    }>,
+  ): EventTriggerRule | null {
+    const existing = this.getTrigger(id);
+    if (!existing) return null;
+    const now = Date.now();
+    this.db
+      .prepare(
+        "UPDATE event_triggers SET name = ?, description = ?, source = ?, match_query = ?, prompt_template = ?, cooldown_minutes = ?, enabled = ?, fire_count = ?, last_fired_at = ?, last_job_id = ?, last_note = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.description !== undefined ? patch.description : existing.description,
+        patch.source ?? existing.source,
+        patch.matchQuery !== undefined ? patch.matchQuery : existing.matchQuery,
+        patch.promptTemplate ?? existing.promptTemplate,
+        patch.cooldownMinutes ?? existing.cooldownMinutes,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        patch.fireCount !== undefined ? patch.fireCount : existing.fireCount,
+        patch.lastFiredAt !== undefined ? patch.lastFiredAt : existing.lastFiredAt,
+        patch.lastJobId !== undefined ? patch.lastJobId : existing.lastJobId,
+        patch.lastNote !== undefined ? patch.lastNote : existing.lastNote,
+        now,
+        id,
+      );
+    return this.getTrigger(id);
+  }
+
+  deleteTrigger(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM event_triggers WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  getHeartbeatConfig(): HeartbeatConfig {
+    const raw = this.getKv("heartbeat_config");
+    const defaults: HeartbeatConfig = {
+      enabled: true,
+      intervalMinutes: 60,
+      quietStartHour: 22,
+      quietEndHour: 7,
+      lastCheckedAt: null,
+      lastSummary: "Waiting for first proactive check.",
+    };
+    if (!raw) return defaults;
+    try {
+      return { ...defaults, ...(JSON.parse(raw) as Partial<HeartbeatConfig>) };
+    } catch {
+      return defaults;
+    }
+  }
+
+  saveHeartbeatConfig(patch: Partial<HeartbeatConfig>): HeartbeatConfig {
+    const next = { ...this.getHeartbeatConfig(), ...patch };
+    this.setKv("heartbeat_config", JSON.stringify(next));
+    return next;
   }
 }

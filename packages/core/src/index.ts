@@ -363,6 +363,65 @@ export interface NeedsMeItem {
   updatedAt: number;
 }
 
+export interface ScheduleRule {
+  id: string;
+  name: string;
+  description: string;
+  /** Standard 5-field cron expression: min hour dom month dow */
+  cronExpr: string;
+  prompt: string;
+  /** Optional built-in zero-LLM action, e.g. "__sleep__" */
+  builtinAction?: "sleep" | null;
+  runnerId?: RunnerId | null;
+  enabled: boolean;
+  respectQuietHours: boolean;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  lastStatus: "idle" | "running" | "ok" | "skipped" | "error";
+  lastJobId: string | null;
+  lastNote: string;
+  runCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type TriggerSource = "gmail" | "github" | "calendar" | "mcp" | "any";
+
+export interface EventTriggerRule {
+  id: string;
+  name: string;
+  description: string;
+  source: TriggerSource;
+  /** Optional pipe-separated keywords matched case-insensitively against event title+summary (e.g. "quote|invoice|rfq") */
+  matchQuery: string;
+  /** Prompt template supporting {{title}}, {{summary}}, {{source}} */
+  promptTemplate: string;
+  cooldownMinutes: number;
+  enabled: boolean;
+  fireCount: number;
+  lastFiredAt: number | null;
+  lastJobId: string | null;
+  lastNote: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HeartbeatConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  quietStartHour: number;
+  quietEndHour: number;
+  lastCheckedAt: number | null;
+  lastSummary: string;
+}
+
+export interface AutonomySnapshot {
+  schedules: ScheduleRule[];
+  triggers: EventTriggerRule[];
+  heartbeat: HeartbeatConfig;
+  inQuietHours: boolean;
+}
+
 export type ServerNotice =
   | { type: "hello"; safeMode: boolean; autonomousPaused: boolean; version: string }
   | { type: "timeline_changed"; latestSeq: number }
@@ -386,7 +445,8 @@ export type ServerNotice =
   | { type: "browser_action"; action: BrowserAgentAction }
   | { type: "workspace_context_changed"; context: RightWingContext }
   | { type: "panels_changed"; panelId?: string; updatedBy?: "kiran" | "founder" | "system" }
-  | { type: "needs_me_changed"; itemId?: string };
+  | { type: "needs_me_changed"; itemId?: string }
+  | { type: "autonomy_changed" };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";

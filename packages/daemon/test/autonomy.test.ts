@@ -1,0 +1,182 @@
+import { describe, it, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { NeevDaemon } from "../src/server.ts";
+
+describe("Pass 6 24/7 Proactive Autonomy Engine (Schedules, Event Triggers & Heartbeat) E2E", () => {
+  const home = mkdtempSync(join(tmpdir(), "neev-autonomy-test-"));
+  const daemon = new NeevDaemon({ neevHome: home, replayMode: true });
+  let baseUrl = "";
+
+  after(async () => {
+    await daemon.stop();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("seeds starter schedules & triggers, validates cron, and exposes Kiran autonomy tools", async () => {
+    const info = await daemon.start({ host: "127.0.0.1", port: 0 });
+    baseUrl = info.url;
+
+    const boot = (await (await fetch(`${baseUrl}/api/bootstrap`)).json()) as {
+      autonomy: {
+        schedules: { id: string; nextRunAt: number | null }[];
+        triggers: { id: string }[];
+        heartbeat: { enabled: boolean; intervalMinutes: number };
+      };
+      tools: { name: string }[];
+    };
+    assert.ok(boot.autonomy.schedules.length >= 2);
+    assert.ok(boot.autonomy.triggers.length >= 1);
+    assert.equal(boot.autonomy.heartbeat.enabled, true);
+
+    for (const toolName of ["schedule_list", "schedule_create", "schedule_toggle", "trigger_create", "trigger_toggle"]) {
+      assert.ok(boot.tools.some((t) => t.name === toolName), `Expected tool ${toolName}`);
+    }
+
+    // Reject invalid cron expression
+    const badRes = await fetch(`${baseUrl}/api/autonomy/schedules`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Bad", cronExpr: "not a cron", prompt: "noop" }),
+    });
+    assert.equal(badRes.status, 400);
+  });
+
+  it("runs schedules via Kiran tool, enforces Red Button Kill Switch, and executes built-in $0 Sleep", async () => {
+    // 1. Kiran creates a recurring schedule via schedule_create tool
+    const created = (await (
+      await fetch(`${baseUrl}/api/tools/invoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "schedule_create",
+          args: {
+            id: "price_watch",
+            name: "Competitor Price Watch",
+            cronExpr: "0 */4 * * *",
+            prompt: "Check competitor bottle pricing and update HOME panel.",
+            enabled: true,
+          },
+        }),
+      })
+    ).json()) as { ok: boolean; data: { schedule: { id: string; nextRunAt: number | null } } };
+    assert.equal(created.ok, true);
+    assert.ok(created.data.schedule.nextRunAt && created.data.schedule.nextRunAt > Date.now());
+
+    // 2. Red Button Kill Switch blocks non-forced autonomous schedule run!
+    await fetch(`${baseUrl}/api/kill-switch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    const blocked = (await (
+      await fetch(`${baseUrl}/api/autonomy/schedules/price_watch/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false }),
+      })
+    ).json()) as { ok: boolean; note: string };
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.note.toLowerCase(), /pause|kill/);
+
+    // Resume autonomous work
+    await fetch(`${baseUrl}/api/kill-switch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: false }),
+    });
+
+    // 3. Built-in Nightly Sleep schedule runs locally at $0
+    const sleepRun = (await (
+      await fetch(`${baseUrl}/api/autonomy/schedules/sched_nightly_sleep/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { ok: boolean; schedule: { runCount: number; lastStatus: string } };
+    assert.equal(sleepRun.ok, true);
+    assert.equal(sleepRun.schedule.runCount, 1);
+    assert.equal(sleepRun.schedule.lastStatus, "ok");
+
+    // 4. Custom schedule enqueues a real autonomous Async Job
+    const jobRun = (await (
+      await fetch(`${baseUrl}/api/autonomy/schedules/price_watch/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { ok: boolean; jobId?: string };
+    assert.equal(jobRun.ok, true);
+    assert.ok(jobRun.jobId, "Expected schedule run to enqueue an autonomous Async Job");
+  });
+
+  it("fires real-time Event Triggers and runs 0-token Smart Founder Heartbeat suggesting proactive moves into Needs Me", async () => {
+    // 1. Create & test-fire a GitHub trigger via Kiran tool + REST test endpoint
+    const createdTrig = (await (
+      await fetch(`${baseUrl}/api/tools/invoke`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "trigger_create",
+          args: {
+            id: "gh_ci_watch",
+            name: "CI Failure Responder",
+            source: "github",
+            matchQuery: "failed|error",
+            promptTemplate: "Investigate {{source}} alert: {{title}} — {{summary}}",
+            cooldownMinutes: 10,
+            enabled: true,
+          },
+        }),
+      })
+    ).json()) as { ok: boolean };
+    assert.equal(createdTrig.ok, true);
+
+    const fired = (await (
+      await fetch(`${baseUrl}/api/autonomy/triggers/gh_ci_watch/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Workflow checkout-tests failed on PR #42",
+          summary: "GST rounding assertion failed",
+        }),
+      })
+    ).json()) as { ok: boolean; jobId?: string; autonomy: { triggers: { id: string; fireCount: number }[] } };
+    assert.equal(fired.ok, true);
+    assert.ok(fired.jobId);
+    const trig = fired.autonomy.triggers.find((t) => t.id === "gh_ci_watch");
+    assert.equal(trig?.fireCount, 1);
+
+    // 2. Create 3 high-priority open tasks, then run Heartbeat -> raises a deduplicated proactive suggestion in Needs Me!
+    for (let i = 1; i <= 3; i++) {
+      await fetch(`${baseUrl}/api/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: `Urgent launch blocker #${i}`, priority: "high" }),
+      });
+    }
+
+    const hb1 = (await (
+      await fetch(`${baseUrl}/api/autonomy/heartbeat/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { ok: boolean; suggestionsRaised: number; summary: string };
+    assert.equal(hb1.ok, true);
+    assert.ok(hb1.suggestionsRaised >= 1, "Expected Heartbeat to raise a proactive Needs Me suggestion");
+
+    // Second run immediately after must deduplicate (0 new duplicate cards!)
+    const hb2 = (await (
+      await fetch(`${baseUrl}/api/autonomy/heartbeat/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { ok: boolean; suggestionsRaised: number };
+    assert.equal(hb2.ok, true);
+    assert.equal(hb2.suggestionsRaised, 0, "Heartbeat must deduplicate existing Needs Me suggestions");
+  });
+});

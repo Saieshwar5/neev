@@ -4,6 +4,7 @@ import type {
   AgentIdentity,
   ApprovalCard,
   AsyncJob,
+  AutonomySnapshot,
   CalendarData,
   ConnectorId,
   ConnectorPackId,
@@ -154,6 +155,7 @@ export interface BootstrapPayload {
   rightWingContext: RightWingContext;
   homePanels: HomePanel[];
   needsMe: NeedsMeItem[];
+  autonomy: AutonomySnapshot;
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {

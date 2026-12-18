@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import type {
   AgentIdentity,
   AsyncJob,
+  AutonomySnapshot,
   ConnectorStatus,
   DailySpendSummary,
   DeliverableItem,
@@ -35,6 +36,7 @@ interface Props {
   outboundAudit: { id: string; channel: string; target: string; summary: string; origin: string; createdAt: number }[];
   homePanels: HomePanel[];
   needsMe: NeedsMeItem[];
+  autonomy: AutonomySnapshot;
   lastUpdatedPanelId: string | null;
   toolCount: number;
   memoryCount: number;
@@ -207,6 +209,8 @@ export function HomeBoard(props: Props) {
 
   const readyRunners = props.runners.filter((r) => r.installed && r.authenticated).length;
   const runningJobs = props.jobs.filter((j) => j.status === "running" || j.status === "queued");
+  const activeSchedules = props.autonomy.schedules.filter((s) => s.enabled).length;
+  const activeTriggers = props.autonomy.triggers.filter((t) => t.enabled).length;
 
   async function handleAddTemplate(tpl: (typeof PANEL_TEMPLATES)[number]) {
     await api.panelsCreate({
@@ -907,6 +911,16 @@ export function HomeBoard(props: Props) {
             onClick={() => setDrawerOpen((v) => !v)}
           >
             {drawerOpen ? "✕ Close Gallery" : "+ Add Panel"}
+          </button>
+
+          <button
+            type="button"
+            className="neev-btn"
+            style={{ padding: "5px 10px", fontSize: 11.5 }}
+            onClick={() => props.onOpenLeftShutter("autonomy")}
+            title="Manage 24/7 Schedules, Event Triggers & Founder Heartbeat"
+          >
+            ⏰ Autonomy ({activeSchedules}S · {activeTriggers}T) ▾
           </button>
 
           <button

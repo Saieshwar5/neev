@@ -2,6 +2,7 @@ import React from "react";
 import type {
   AgentIdentity,
   AsyncJob,
+  AutonomySnapshot,
   BrowserAgentAction,
   ConnectorStatus,
   DailySpendSummary,
@@ -41,6 +42,7 @@ interface Props {
   outboundAudit: { id: string; channel: string; target: string; summary: string; origin: string; createdAt: number }[];
   homePanels: HomePanel[];
   needsMe: NeedsMeItem[];
+  autonomy: AutonomySnapshot;
   lastUpdatedPanelId: string | null;
   toolCount: number;
   memoryCount: number;
@@ -119,6 +121,7 @@ export function RightWing(props: Props) {
       outboundAudit={props.outboundAudit}
       homePanels={props.homePanels}
       needsMe={props.needsMe}
+      autonomy={props.autonomy}
       lastUpdatedPanelId={props.lastUpdatedPanelId}
       toolCount={props.toolCount}
       memoryCount={props.memoryCount}

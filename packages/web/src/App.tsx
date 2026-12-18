@@ -153,7 +153,8 @@ export function App() {
         notice.type === "connectors_changed" ||
         notice.type === "mcp_changed" ||
         notice.type === "browser_changed" ||
-        notice.type === "needs_me_changed"
+        notice.type === "needs_me_changed" ||
+        notice.type === "autonomy_changed"
       ) {
         void reload();
       }
@@ -522,6 +523,7 @@ export function App() {
             knowhow={data.knowhow}
             sleepRuns={data.sleepRuns}
             mcp={data.mcp}
+            autonomy={data.autonomy}
             liveEvents={data.liveEvents}
             toolCount={data.tools.length}
             safeMode={data.safeMode}
@@ -679,6 +681,7 @@ export function App() {
           outboundAudit={data.outboundAudit}
           homePanels={data.homePanels}
           needsMe={data.needsMe}
+          autonomy={data.autonomy}
           lastUpdatedPanelId={lastUpdatedPanelId}
           toolCount={data.tools.length}
           memoryCount={data.memories.length}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import type {
   AgentIdentity,
+  AutonomySnapshot,
   DailySpendSummary,
   KnowHowEntry,
   LiveConnectorEvent,
@@ -16,9 +17,10 @@ import type {
 } from "@neev/core";
 import { PIGMENT_OPTIONS, PigmentAvatar, SectionLabel, StatusDot } from "@neev/ui-kit";
 import { api, type CredentialStatus } from "../api.ts";
+import { AutonomyPanel } from "./AutonomyPanel.tsx";
 import { McpHubApp } from "./apps/McpHubApp.tsx";
 
-export type LeftShutterTab = "identity" | "runners" | "mcp" | "memory" | "safety";
+export type LeftShutterTab = "identity" | "runners" | "mcp" | "autonomy" | "memory" | "safety";
 
 interface Props {
   initialTab?: LeftShutterTab;
@@ -32,6 +34,7 @@ interface Props {
   knowhow: { file: string; entries: KnowHowEntry[] }[];
   sleepRuns: SleepRunSummary[];
   mcp: McpStatusSnapshot;
+  autonomy: AutonomySnapshot;
   liveEvents: LiveConnectorEvent[];
   toolCount: number;
   safeMode: boolean;
@@ -106,6 +109,7 @@ export function LeftShutter(props: Props) {
           <button className={tab === "identity" ? "active" : ""} onClick={() => setTab("identity")}>Identity</button>
           <button className={tab === "runners" ? "active" : ""} onClick={() => setTab("runners")}>Brain</button>
           <button className={tab === "mcp" ? "active" : ""} onClick={() => setTab("mcp")}>MCP</button>
+          <button className={tab === "autonomy" ? "active" : ""} onClick={() => setTab("autonomy")}>Autonomy</button>
           <button className={tab === "memory" ? "active" : ""} onClick={() => setTab("memory")}>Memory</button>
           <button className={tab === "safety" ? "active" : ""} onClick={() => setTab("safety")}>Safety</button>
         </div>
@@ -326,6 +330,18 @@ export function LeftShutter(props: Props) {
           liveEvents={props.liveEvents}
           toolCount={props.toolCount}
           embedded
+          onDraftToChat={(prompt) => {
+            props.onDraftToChat(prompt);
+            props.onClose();
+          }}
+          onRefresh={props.onRefresh}
+        />
+      )}
+
+      {tab === "autonomy" && (
+        <AutonomyPanel
+          autonomy={props.autonomy}
+          autonomousPaused={props.config.autonomousPaused}
           onDraftToChat={(prompt) => {
             props.onDraftToChat(prompt);
             props.onClose();

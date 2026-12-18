@@ -19,6 +19,8 @@ import {
 } from "@neev/core";
 import { createStubBrowserDevice, RealChromiumBrowserDevice, type BrowserDevice } from "@neev/browser";
 import { CustomAppPlatform } from "./apps/runtime.ts";
+import { computeNextRunAt, validateCronExpr } from "./autonomy/cron.ts";
+import { AutonomyEngine } from "./autonomy/engine.ts";
 import { assembleContext } from "./context.ts";
 import { ConnectorHub } from "./connectors/hub.ts";
 import { LiveConnectorEngine } from "./connectors/live-engine.ts";
@@ -113,6 +115,7 @@ export class NeevDaemon {
   readonly upstreamMcp: UpstreamMcpProxy;
   readonly mcp: NeevMcpGateway;
   readonly jobs: JobManager;
+  readonly autonomy: AutonomyEngine;
   readonly runners: RunnerRegistry;
   readonly nodeTransport: InProcessNodeTransport;
   readonly browser: BrowserDevice;
@@ -213,6 +216,14 @@ export class NeevDaemon {
     });
     this.config = loadConfig(this.paths);
     this.identity = loadIdentity(this.paths);
+    this.autonomy = new AutonomyEngine({
+      paths: this.paths,
+      store: this.store,
+      broker: this.broker,
+      jobs: this.jobs,
+      getConfig: () => this.config,
+      safeMode: this.safeMode,
+    });
 
     // Sync persisted kill-switch state if safeMode is active
     if (this.safeMode) {
@@ -593,6 +604,7 @@ export class NeevDaemon {
           rightWingContext: this.rightWingContext,
           homePanels: this.store.listHomePanels(),
           needsMe: this.store.listNeedsMeItems(),
+          autonomy: this.autonomy.getSnapshot(),
         });
         return;
       }
@@ -1023,6 +1035,7 @@ export class NeevDaemon {
           rightWingContext: this.rightWingContext,
           homePanels: this.store.listHomePanels(),
           needsMe: this.store.listNeedsMeItems(),
+          autonomy: this.autonomy.getSnapshot(),
         });
         return;
       }
@@ -2118,6 +2131,181 @@ export class NeevDaemon {
         return;
       }
 
+      // ─── Pass 6: 24/7 Proactive Autonomy REST APIs (Schedules, Triggers, Heartbeat) ───
+      if (p === "/api/autonomy" && method === "GET") {
+        sendJson(res, 200, { ok: true, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      if (p === "/api/autonomy/schedules" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = String(body.name ?? "").trim();
+        const cronExpr = String(body.cronExpr ?? "").trim();
+        const prompt = String(body.prompt ?? "").trim();
+        if (!name || !cronExpr || !prompt) {
+          sendJson(res, 400, { error: "name, cronExpr, and prompt are required" });
+          return;
+        }
+        const check = validateCronExpr(cronExpr);
+        if (!check.valid) {
+          sendJson(res, 400, { error: `Invalid cron expression: ${check.error}` });
+          return;
+        }
+        const schedule = this.store.upsertSchedule({
+          id: typeof body.id === "string" ? body.id : undefined,
+          name,
+          description: typeof body.description === "string" ? body.description : "",
+          cronExpr,
+          prompt,
+          enabled: body.enabled !== false,
+          respectQuietHours: body.respectQuietHours !== false,
+          nextRunAt: computeNextRunAt(cronExpr, Date.now()),
+        });
+        this.broker.publish({ type: "autonomy_changed" });
+        sendJson(res, 201, { ok: true, schedule, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const schedRunMatch = /^\/api\/autonomy\/schedules\/([^/]+)\/run$/.exec(p);
+      if (schedRunMatch && method === "POST") {
+        const id = decodeURIComponent(schedRunMatch[1]!);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const out = await this.autonomy.runScheduleNow(id, { force: body.force === true });
+        sendJson(res, out.ok ? 200 : 400, { ...out, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const schedMatch = /^\/api\/autonomy\/schedules\/([^/]+)$/.exec(p);
+      if (schedMatch) {
+        const id = decodeURIComponent(schedMatch[1]!);
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const existing = this.store.getSchedule(id);
+          if (!existing) {
+            sendJson(res, 404, { error: "Schedule not found" });
+            return;
+          }
+          const nextCron = typeof body.cronExpr === "string" ? body.cronExpr.trim() : existing.cronExpr;
+          const check = validateCronExpr(nextCron);
+          if (!check.valid) {
+            sendJson(res, 400, { error: `Invalid cron expression: ${check.error}` });
+            return;
+          }
+          const nextEnabled = typeof body.enabled === "boolean" ? body.enabled : existing.enabled;
+          const schedule = this.store.updateSchedule(id, {
+            ...(typeof body.name === "string" ? { name: body.name } : {}),
+            ...(typeof body.description === "string" ? { description: body.description } : {}),
+            cronExpr: nextCron,
+            ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
+            enabled: nextEnabled,
+            ...(typeof body.respectQuietHours === "boolean" ? { respectQuietHours: body.respectQuietHours } : {}),
+            nextRunAt: nextEnabled ? computeNextRunAt(nextCron, Date.now()) : existing.nextRunAt,
+          });
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, 200, { ok: true, schedule, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+        if (method === "DELETE") {
+          const ok = this.store.deleteSchedule(id);
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, ok ? 200 : 404, { ok, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+      }
+
+      if (p === "/api/autonomy/triggers" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = String(body.name ?? "").trim();
+        const promptTemplate = String(body.promptTemplate ?? "").trim();
+        if (!name || !promptTemplate) {
+          sendJson(res, 400, { error: "name and promptTemplate are required" });
+          return;
+        }
+        const source =
+          body.source === "gmail" || body.source === "github" || body.source === "calendar" || body.source === "mcp"
+            ? body.source
+            : "any";
+        const trigger = this.store.upsertTrigger({
+          id: typeof body.id === "string" ? body.id : undefined,
+          name,
+          description: typeof body.description === "string" ? body.description : "",
+          source,
+          matchQuery: typeof body.matchQuery === "string" ? body.matchQuery : "",
+          promptTemplate,
+          cooldownMinutes: Number(body.cooldownMinutes ?? 15),
+          enabled: body.enabled !== false,
+        });
+        this.broker.publish({ type: "autonomy_changed" });
+        sendJson(res, 201, { ok: true, trigger, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const trigTestMatch = /^\/api\/autonomy\/triggers\/([^/]+)\/test$/.exec(p);
+      if (trigTestMatch && method === "POST") {
+        const id = decodeURIComponent(trigTestMatch[1]!);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const out = await this.autonomy.testTrigger(
+          id,
+          {
+            title: typeof body.title === "string" ? body.title : undefined,
+            summary: typeof body.summary === "string" ? body.summary : undefined,
+            source: typeof body.source === "string" ? (body.source as never) : undefined,
+          },
+          { force: body.force !== false },
+        );
+        sendJson(res, out.ok ? 200 : 400, { ...out, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const trigMatch = /^\/api\/autonomy\/triggers\/([^/]+)$/.exec(p);
+      if (trigMatch) {
+        const id = decodeURIComponent(trigMatch[1]!);
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const trigger = this.store.updateTrigger(id, {
+            ...(typeof body.name === "string" ? { name: body.name } : {}),
+            ...(typeof body.description === "string" ? { description: body.description } : {}),
+            ...(typeof body.matchQuery === "string" ? { matchQuery: body.matchQuery } : {}),
+            ...(typeof body.promptTemplate === "string" ? { promptTemplate: body.promptTemplate } : {}),
+            ...(typeof body.cooldownMinutes === "number" ? { cooldownMinutes: body.cooldownMinutes } : {}),
+            ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+          });
+          if (!trigger) {
+            sendJson(res, 404, { error: "Trigger not found" });
+            return;
+          }
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, 200, { ok: true, trigger, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+        if (method === "DELETE") {
+          const ok = this.store.deleteTrigger(id);
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, ok ? 200 : 404, { ok, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+      }
+
+      if (p === "/api/autonomy/heartbeat" && method === "PATCH") {
+        const body = await readJsonBody(req);
+        const heartbeat = this.store.saveHeartbeatConfig({
+          ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+          ...(typeof body.intervalMinutes === "number" ? { intervalMinutes: Math.max(5, Math.min(720, body.intervalMinutes)) } : {}),
+          ...(typeof body.quietStartHour === "number" ? { quietStartHour: Math.max(0, Math.min(23, body.quietStartHour)) } : {}),
+          ...(typeof body.quietEndHour === "number" ? { quietEndHour: Math.max(0, Math.min(23, body.quietEndHour)) } : {}),
+        });
+        this.broker.publish({ type: "autonomy_changed" });
+        sendJson(res, 200, { ok: true, heartbeat, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      if (p === "/api/autonomy/heartbeat/run" && method === "POST") {
+        const body = await readJsonBody(req).catch(() => ({}));
+        const out = this.autonomy.runHeartbeatNow({ force: body.force === true });
+        sendJson(res, 200, { ...out, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
       sendJson(res, 404, { error: `Not found: ${method} ${p}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2151,6 +2339,7 @@ export class NeevDaemon {
         }
       });
       this.liveEngine.start(45_000);
+      this.autonomy.start();
       void this.upstreamMcp.syncAllEnabled();
       this.connectorPollTimer = setInterval(() => {
         if (this.stopping) return;
@@ -2169,6 +2358,7 @@ export class NeevDaemon {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.autonomy.stop();
     this.liveEngine.stop();
     this.upstreamMcp.close();
     this.connectors.close();

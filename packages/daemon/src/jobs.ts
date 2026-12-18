@@ -29,6 +29,7 @@ export class JobManager {
   private getToolGuide: () => string;
   private getRuntimeEnv: (origin: EventOrigin, jobId: string) => Record<string, string>;
   private running = new Map<string, RunningHandle>();
+  private stopped = false;
 
   constructor(deps: {
     store: NeevStore;
@@ -152,15 +153,21 @@ export class JobManager {
   }
 
   killAll(): void {
+    this.stopped = true;
     for (const [id, handle] of this.running) {
       clearTimeout(handle.timer);
       handle.abort.abort();
-      this.store.updateJob(id, { status: "interrupted", progressText: "Interrupted on shutdown" });
+      try {
+        this.store.updateJob(id, { status: "interrupted", progressText: "Interrupted on shutdown" });
+      } catch {
+        // ignore if store already closing
+      }
     }
     this.running.clear();
   }
 
   private async runJob(jobId: string, steers: string[] = []): Promise<void> {
+    if (this.stopped) return;
     const job = this.store.getJob(jobId);
     if (!job || job.status === "killed" || job.status === "paused") return;
 
@@ -223,7 +230,7 @@ export class JobManager {
           }
         },
         onRaw: (line) => {
-          if (line.length < 220) {
+          if (!this.stopped && line.length < 220) {
             this.store.updateJob(jobId, { appendLog: line });
           }
         },
@@ -232,6 +239,7 @@ export class JobManager {
 
     clearTimeout(timer);
     this.running.delete(jobId);
+    if (this.stopped) return;
 
     const latest = this.store.getJob(jobId);
     if (!latest || latest.status === "paused" || latest.status === "killed") return;

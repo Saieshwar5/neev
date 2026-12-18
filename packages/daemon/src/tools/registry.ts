@@ -26,6 +26,7 @@ import { addKnowHowEntry } from "../memory/knowhow.ts";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
+import { computeNextRunAt, validateCronExpr } from "../autonomy/cron.ts";
 import { buildConnectorTools } from "./connector-tools.ts";
 import { annotateOrFillPdf, createPdfFromText, mergeOrSplitPdf, readPdfPages } from "./pdf.ts";
 
@@ -1133,6 +1134,138 @@ export class ToolRegistry {
           ctx.broker.publish({ type: "needs_me_changed", itemId: item.id });
         }
         return { data: res, summary: res.text.slice(0, 180) };
+      },
+    });
+
+    // Pass 6: 24/7 Proactive Autonomy Tools (`schedule_*`, `trigger_*`)
+    this.register({
+      name: "schedule_list",
+      description: "List all recurring cron schedules and real-time event triggers configured in Neev's 24/7 Autonomy Engine.",
+      actionKind: "read",
+      schema: z.object({}),
+      jsonSchema: { type: "object", properties: {} },
+      summarize: () => "List Neev schedules & event triggers",
+      execute: async (_args, ctx) => {
+        const schedules = ctx.store.listSchedules();
+        const triggers = ctx.store.listTriggers();
+        return {
+          data: { schedules, triggers, heartbeat: ctx.store.getHeartbeatConfig() },
+          summary: `Loaded ${schedules.length} schedule(s) and ${triggers.length} trigger(s)`,
+        };
+      },
+    });
+
+    this.register({
+      name: "schedule_create",
+      description:
+        "Create or update a recurring 5-field cron schedule (e.g. '30 8 * * 1-5' for weekdays 8:30 AM) that runs Kiran autonomously in the background.",
+      actionKind: "write",
+      schema: z.object({
+        id: z.string().optional(),
+        name: z.string().min(2).max(80),
+        description: z.string().max(180).optional(),
+        cronExpr: z.string().min(5).max(60),
+        prompt: z.string().min(5).max(2000),
+        enabled: z.boolean().optional(),
+        respectQuietHours: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["name", "cronExpr", "prompt"],
+        properties: {
+          id: { type: "string" },
+          name: { type: "string" },
+          description: { type: "string" },
+          cronExpr: { type: "string" },
+          prompt: { type: "string" },
+          enabled: { type: "boolean" },
+          respectQuietHours: { type: "boolean" },
+        },
+      },
+      summarize: (a) => `Create schedule "${a.name}" (${a.cronExpr})`,
+      execute: async (args, ctx) => {
+        const check = validateCronExpr(args.cronExpr);
+        if (!check.valid) throw new Error(`Invalid cron expression "${args.cronExpr}": ${check.error}`);
+        const nextRunAt = computeNextRunAt(args.cronExpr, Date.now());
+        const schedule = ctx.store.upsertSchedule({
+          ...args,
+          enabled: args.enabled ?? true,
+          nextRunAt,
+        });
+        ctx.broker.publish({ type: "autonomy_changed" });
+        return { data: { schedule }, summary: `Scheduled "${schedule.name}" (${schedule.cronExpr})` };
+      },
+    });
+
+    this.register({
+      name: "schedule_toggle",
+      description: "Enable or disable a recurring schedule by ID.",
+      actionKind: "write",
+      schema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
+      jsonSchema: { type: "object", required: ["id", "enabled"], properties: { id: { type: "string" }, enabled: { type: "boolean" } } },
+      summarize: (a) => `${a.enabled ? "Enable" : "Pause"} schedule ${a.id}`,
+      execute: async (args, ctx) => {
+        const existing = ctx.store.getSchedule(args.id);
+        if (!existing) throw new Error(`Schedule not found: ${args.id}`);
+        const nextRunAt = args.enabled ? computeNextRunAt(existing.cronExpr, Date.now()) : existing.nextRunAt;
+        const schedule = ctx.store.updateSchedule(args.id, { enabled: args.enabled, nextRunAt });
+        ctx.broker.publish({ type: "autonomy_changed" });
+        return { data: { schedule }, summary: `${args.enabled ? "Enabled" : "Paused"} schedule "${existing.name}"` };
+      },
+    });
+
+    this.register({
+      name: "trigger_create",
+      description:
+        "Create a real-time event trigger (IF live gmail/github/calendar/mcp event matches keywords THEN run Kiran autonomously).",
+      actionKind: "write",
+      schema: z.object({
+        id: z.string().optional(),
+        name: z.string().min(2).max(80),
+        description: z.string().max(180).optional(),
+        source: z.enum(["gmail", "github", "calendar", "mcp", "any"]).default("any"),
+        matchQuery: z.string().max(200).optional(),
+        promptTemplate: z.string().min(5).max(2000),
+        cooldownMinutes: z.number().int().min(1).max(1440).optional(),
+        enabled: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["name", "source", "promptTemplate"],
+        properties: {
+          id: { type: "string" },
+          name: { type: "string" },
+          description: { type: "string" },
+          source: { type: "string", enum: ["gmail", "github", "calendar", "mcp", "any"] },
+          matchQuery: { type: "string" },
+          promptTemplate: { type: "string" },
+          cooldownMinutes: { type: "number" },
+          enabled: { type: "boolean" },
+        },
+      },
+      summarize: (a) => `Create event trigger "${a.name}" (${a.source})`,
+      execute: async (args, ctx) => {
+        const trigger = ctx.store.upsertTrigger({
+          ...args,
+          enabled: args.enabled ?? true,
+        });
+        ctx.broker.publish({ type: "autonomy_changed" });
+        return { data: { trigger }, summary: `Created event trigger "${trigger.name}" on ${trigger.source}` };
+      },
+    });
+
+    this.register({
+      name: "trigger_toggle",
+      description: "Enable or disable a real-time event trigger by ID.",
+      actionKind: "write",
+      schema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
+      jsonSchema: { type: "object", required: ["id", "enabled"], properties: { id: { type: "string" }, enabled: { type: "boolean" } } },
+      summarize: (a) => `${a.enabled ? "Enable" : "Disable"} event trigger ${a.id}`,
+      execute: async (args, ctx) => {
+        const trigger = ctx.store.updateTrigger(args.id, { enabled: args.enabled });
+        if (!trigger) throw new Error(`Trigger not found: ${args.id}`);
+        ctx.broker.publish({ type: "autonomy_changed" });
+        return { data: { trigger }, summary: `${args.enabled ? "Enabled" : "Disabled"} trigger "${trigger.name}"` };
       },
     });
   }
