@@ -3330,8 +3330,45 @@ html[data-theme="basalt"] {
 
 /* ─── SOFT LIQUID GLASS TIMELINE, MESSAGES, COMPOSER & FOLIO OVERRIDES ─── */
 .timeline-scroll {
-  padding: 18px 22px 24px;
+  padding: 28px 22px 34px;
   gap: 14px;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    #000 28px,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    #000 28px,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
+}
+
+/* Aligned 18px invisible top gap (matches Vertical Companion Card & Stage pill) + silky alpha dissolve */
+.timeline-scroll.is-centered {
+  margin-top: 18px;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    rgba(0, 0, 0, 0.28) 18px,
+    rgba(0, 0, 0, 0.82) 44px,
+    #000 66px,
+    #000 calc(100% - 30px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    rgba(0, 0, 0, 0.28) 18px,
+    rgba(0, 0, 0, 0.82) 44px,
+    #000 66px,
+    #000 calc(100% - 30px),
+    transparent 100%
+  );
 }
 
 .timeline-inner-centered {

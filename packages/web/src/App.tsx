@@ -802,7 +802,7 @@ export function App() {
               void reload(null);
             }}
             centeredMode={!browserOpen}
-            topReservePx={!browserOpen ? 74 : 12}
+            topReservePx={!browserOpen ? 68 : 28}
             feedbackChips={feedbackChips}
             onRemoveFeedbackChip={(id) =>
               setFeedbackChips((prev) => prev.filter((c) => c.id !== id))
