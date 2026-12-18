@@ -1978,19 +1978,23 @@ export class NeevDaemon {
           });
           this.broker.publish({ type: "needs_me_changed", itemId: item.id });
           this.broker.publish({ type: "browser_changed" });
+          const activeTabObj = this.browser.status().tabs.find((t) => t.id === out.tabId);
           this.broker.publish({
             type: "browser_open_requested",
             reason: out.challenge.reason || "Human verification needed",
+            ...(activeTabObj?.url ? { url: activeTabObj.url } : {}),
             tabId: out.tabId,
             handoffToUser: true,
             interactive: true,
           });
-        } else if (out.ok && ["open", "click", "type", "select", "upload"].includes(verb)) {
+        } else if (out.ok && ["open", "click", "type", "select", "scroll", "upload", "dismiss", "back", "forward", "reload"].includes(verb)) {
+          const activeTabObj = this.browser.status().tabs.find((t) => t.id === out.tabId);
           this.broker.publish({
             type: "browser_open_requested",
-            reason: `Kiran ran browser ${verb}`,
+            reason: `Kiran ran browser ${verb}${activeTabObj?.title ? ` · ${activeTabObj.title.slice(0, 48)}` : ""}`,
+            ...(activeTabObj?.url ? { url: activeTabObj.url } : {}),
             tabId: out.tabId,
-            interactive: verb !== "open" || Boolean(args.interactive),
+            interactive: args.background !== true,
           });
         }
 

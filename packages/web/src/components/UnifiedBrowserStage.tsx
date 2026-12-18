@@ -23,7 +23,7 @@ export interface UnifiedBrowserStageProps {
   browser: BrowserStatusPayload;
   tvashter?: TvashterStatus;
   customApps: CustomAppManifestPayload[];
-  pendingUrl: { id: number; url: string; handoffToUser?: boolean; reason?: string } | null;
+  pendingUrl: { id: number; url: string; tabId?: string; handoffToUser?: boolean; reason?: string } | null;
   lastAgentAction: BrowserAgentAction | null;
   lockedElements: LockedUiElement[];
   suspendedForOverlay: boolean;
@@ -547,6 +547,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const [statusNotice, setStatusNotice] = useState<{ text: string; tone?: "ok" | "warn" | "err" } | null>(null);
   const [vaultBusy, setVaultBusy] = useState(false);
   const [signInBusy, setSignInBusy] = useState(false);
+  const [followKiran, setFollowKiran] = useState(true);
 
   // Handoff Banner state
   const [handoffBanner, setHandoffBanner] = useState<{ reason?: string; tabId?: string } | null>(null);
@@ -956,12 +957,30 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       setClickCursor(action);
       setClickCursorVisible(true);
     }
+
+    // Live Follow-Kiran: auto-switch off any local iframe tab onto Kiran's active Chrome tab & refresh frame!
+    if (followKiran && !isNative) {
+      setActiveLocalTabId(null);
+      if (action.tabId && action.tabId !== props.browser.activeTabId) {
+        void api
+          .browserSelectTab(action.tabId)
+          .then(() => props.onRefresh())
+          .catch(() => {});
+      }
+      void api
+        .browserScreenshot(action.tabId ?? props.browser.activeTabId ?? undefined)
+        .then((r) => {
+          if (r.frame?.dataBase64) setFrame(r.frame);
+        })
+        .catch(() => {});
+    }
+
     const t = setTimeout(() => {
       setVisibleAction(null);
       setClickCursorVisible(false);
-    }, 3600);
+    }, 5500);
     return () => clearTimeout(t);
-  }, [props.lastAgentAction?.id]);
+  }, [props.lastAgentAction?.id, followKiran, isNative]);
 
   // Clear transient marks / net drawer when switching tabs
   useEffect(() => {
@@ -1075,17 +1094,42 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     ],
   );
 
-  // Handle incoming pendingUrl requests (including handoffToUser for 2FA/CAPTCHA/Checkout!)
+  // Handle incoming pendingUrl / tabId requests (including handoffToUser & Follow-Kiran!)
   useEffect(() => {
     const p = props.pendingUrl;
-    if (!p || !p.url) return;
+    if (!p || (!p.url && !p.tabId && !p.handoffToUser)) return;
     if (lastHandledPendingIdRef.current === p.id) return;
     lastHandledPendingIdRef.current = p.id;
 
     if (p.handoffToUser) {
-      setHandoffBanner({ reason: p.reason });
+      setHandoffBanner({ reason: p.reason, tabId: p.tabId });
       if (isNative) setNativeDriver("user");
     }
+
+    // If a specific real Chrome tabId is targeted (e.g. Kiran ran neev-browser click/open/type),
+    // immediately follow it when Follow-Kiran is ON or a human handoff is required!
+    if (!isNative && p.tabId) {
+      const matchedTab = props.browser.tabs.find((t) => t.id === p.tabId);
+      if (matchedTab || !p.url) {
+        if (followKiran || p.handoffToUser) {
+          setActiveLocalTabId(null);
+          void api
+            .browserSelectTab(p.tabId)
+            .then(async () => {
+              if (p.handoffToUser) {
+                await api.browserSetDriver(p.tabId!, "user").catch(() => {});
+              }
+              const shot = await api.browserScreenshot(p.tabId!).catch(() => null);
+              if (shot?.frame?.dataBase64) setFrame(shot.frame);
+              props.onRefresh();
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+    }
+
+    if (!p.url) return;
 
     // In Electron Native mode, select matching tab if already open, else open new tab
     if (nativeStage) {
@@ -1104,16 +1148,18 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     const existingCdp = props.browser.tabs.find((t) => t.url === normalized);
     if (existingCdp) {
       setActiveLocalTabId(null);
-      void api.browserSelectTab(existingCdp.id).then(() => {
+      void api.browserSelectTab(existingCdp.id).then(async () => {
         if (p.handoffToUser) {
-          void api.browserSetDriver(existingCdp.id, "user");
+          await api.browserSetDriver(existingCdp.id, "user").catch(() => {});
         }
+        const shot = await api.browserScreenshot(existingCdp.id).catch(() => null);
+        if (shot?.frame?.dataBase64) setFrame(shot.frame);
         props.onRefresh();
       });
       return;
     }
     void openOrNavigate(p.url, { newTab: true, driver: p.handoffToUser ? "user" : "agent" });
-  }, [props.pendingUrl, isNative, nativeStage, nativeTabs, props.browser.tabs, props.onRefresh, openOrNavigate]);
+  }, [props.pendingUrl, isNative, nativeStage, nativeTabs, props.browser.tabs, props.onRefresh, openOrNavigate, followKiran]);
 
   // ─── Tab Strip Actions ────────────────────────────────────────────────────────────────────────
   const handleSelectTab = (tab: UnifiedTabView) => {
@@ -2032,6 +2078,31 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           <button
             type="button"
             className="micro-action-btn"
+            onClick={() => setFollowKiran((v) => !v)}
+            title={
+              followKiran
+                ? "Follow Kiran ON — automatically switches to Kiran's live Chrome tab so you watch clicks & typing in real time"
+                : "Follow Kiran OFF — stay on your current tab while Kiran works in the background"
+            }
+            style={{
+              height: 27,
+              padding: "0 8px",
+              borderRadius: 3,
+              border: followKiran ? "1px solid var(--agent-accent)" : "1px solid var(--border-subtle)",
+              background: followKiran
+                ? "color-mix(in srgb, var(--agent-accent) 13%, var(--bg-elevated))"
+                : "var(--bg-elevated)",
+              color: followKiran ? "var(--agent-accent)" : "var(--ink-muted)",
+              fontWeight: 800,
+              fontSize: 11,
+            }}
+          >
+            {followKiran ? "🎯 Follow" : "🎯 Unpinned"}
+          </button>
+
+          <button
+            type="button"
+            className="micro-action-btn"
             disabled={vaultBusy || !activeTab}
             onClick={() => void handleVaultBlindFill()}
             title="Zero-Leak Blind Autofill: fill credentials from Neev Vault without exposing secrets to the LLM"
@@ -2157,6 +2228,45 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           <button type="button" className="micro-action-btn" onClick={() => setErrorMsg(null)}>
             ✕
           </button>
+        </div>
+      )}
+
+      {/* ─── 🤖 LIVE KIRAN ACTION TICKER STRIP ─── */}
+      {visibleAction && !signInActive && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "4px 12px",
+            background: "color-mix(in srgb, var(--agent-accent) 11%, var(--bg-elevated))",
+            borderBottom: "1px solid var(--agent-accent)",
+            fontSize: 11.5,
+            fontWeight: 700,
+            color: "var(--ink-primary)",
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+            <span
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: "50%",
+                background: "var(--agent-accent)",
+                boxShadow: "0 0 0 3px color-mix(in srgb, var(--agent-accent) 28%, transparent)",
+                flexShrink: 0,
+              }}
+            />
+            <span style={{ color: "var(--agent-accent)", fontWeight: 900 }}>Kiran Live</span>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {visibleAction.label || `${visibleAction.kind} action`}
+            </span>
+          </span>
+          <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)", flexShrink: 0 }}>
+            {followKiran ? "Following live" : "Background"}
+          </span>
         </div>
       )}
 

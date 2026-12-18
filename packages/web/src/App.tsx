@@ -38,6 +38,7 @@ declare global {
 type PendingBrowserUrl = {
   id: number;
   url: string;
+  tabId?: string;
   handoffToUser?: boolean;
   reason?: string;
 };
@@ -229,6 +230,11 @@ export function App() {
         });
       } else if (notice.type === "browser_action") {
         setLastBrowserAction(notice.action);
+        if (!browserOpenRef.current && autoOpenModeRef.current !== "manual") {
+          setActiveDrawer(null);
+          setBrowserOpen(true);
+          setQuietBrowsing(null);
+        }
       } else if (notice.type === "browser_open_requested") {
         const mode = autoOpenModeRef.current;
         const shouldOpen =
@@ -236,10 +242,11 @@ export function App() {
           mode === "always" ||
           (mode === "smart" && notice.interactive !== false);
 
-        if (notice.url || notice.handoffToUser) {
+        if (notice.url || notice.tabId || notice.handoffToUser) {
           setPendingBrowserUrl({
             id: Date.now() + Math.floor(Math.random() * 1000),
             url: notice.url ?? "",
+            ...(notice.tabId ? { tabId: notice.tabId } : {}),
             handoffToUser: notice.handoffToUser,
             reason: notice.reason,
           });
