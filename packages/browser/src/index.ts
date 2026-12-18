@@ -1,11 +1,17 @@
 /**
- * @neev/browser — Shared Raw-CDP Real Chromium Browser Seam.
+ * @neev/browser — Shared Real Chromium Browser Device (Raw CDP Pipe).
  *
- * Milestone 1 establishes the engine-agnostic `BrowserDevice` contract aligned
- * with `ocean-v1`'s `packages/browser/` so Milestone 3 drops in the full CDP
- * driver, viewport auto-diff snapshots, cubic-Bézier hands, and Browser Control
- * with zero changes to `neevd`'s NodeTransport interface.
+ * Powers Neev's Right-Wing Shared Browser (`WEB`):
+ * - Persistent user profile (`~/neev/browser-profile`) so real Gmail, GitHub,
+ *   Calendar, Notion, Figma, and Stripe sessions stay signed in
+ * - Live JPEG screencast streaming (`Page.startScreencast`) + interactive mouse,
+ *   scroll, and keyboard forwarding
+ * - Co-working Handover (`driver: "user" | "agent"`) + Private Tab shield
+ * - Structured DOM extraction & action primitives for Kiran
  */
+import { findChromium, launchChromium, type LaunchedChromium } from "./chromium.ts";
+
+export { findChromium };
 
 export interface BrowserTabSummary {
   id: string;
@@ -13,18 +19,727 @@ export interface BrowserTabSummary {
   title: string;
   driver: "agent" | "user";
   private: boolean;
+  active: boolean;
+}
+
+export interface BrowserFrame {
+  tabId: string;
+  dataBase64: string;
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
+export interface BrowserPageSnapshot {
+  tabId: string;
+  url: string;
+  title: string;
+  text: string;
+  elements: {
+    index: number;
+    tag: string;
+    role: string;
+    label: string;
+    href?: string;
+    x: number;
+    y: number;
+  }[];
+}
+
+export interface BrowserStatus {
+  running: boolean;
+  available: boolean;
+  binaryPath: string | null;
+  activeTabId: string | null;
+  viewport: { width: number; height: number };
+  tabs: BrowserTabSummary[];
+  error?: string;
 }
 
 export interface BrowserDevice {
   readonly engine: "chromium" | "electron";
-  status(): { running: boolean; tabs: BrowserTabSummary[] };
+  status(): BrowserStatus;
+  ensureStarted(): Promise<BrowserStatus>;
+  openTab(url?: string, opts?: { driver?: "user" | "agent"; private?: boolean }): Promise<BrowserTabSummary>;
+  selectTab(tabId: string): Promise<BrowserTabSummary>;
+  closeTab(tabId: string): Promise<void>;
+  setDriver(tabId: string, driver: "user" | "agent"): BrowserTabSummary;
+  setPrivate(tabId: string, isPrivate: boolean): BrowserTabSummary;
+  navigate(tabId: string, url: string, caller?: "user" | "agent"): Promise<BrowserTabSummary>;
+  back(tabId: string): Promise<void>;
+  forward(tabId: string): Promise<void>;
+  reload(tabId: string): Promise<void>;
+  resize(width: number, height: number): Promise<void>;
+  mouseEvent(
+    tabId: string,
+    ev: { type: "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel"; x: number; y: number; button?: "left" | "right" | "middle"; clickCount?: number; deltaX?: number; deltaY?: number },
+    caller?: "user" | "agent",
+  ): Promise<void>;
+  keyEvent(
+    tabId: string,
+    ev: { type: "keyDown" | "keyUp" | "char"; key?: string; code?: string; text?: string; modifiers?: number; windowsVirtualKeyCode?: number },
+    caller?: "user" | "agent",
+  ): Promise<void>;
+  insertText(tabId: string, text: string, caller?: "user" | "agent"): Promise<void>;
+  captureScreenshot(tabId?: string): Promise<BrowserFrame>;
+  subscribeFrames(listener: (frame: BrowserFrame) => void): () => void;
+  readPage(tabId?: string, caller?: "user" | "agent"): Promise<BrowserPageSnapshot>;
+  clickByQuery(tabId: string, query: string, caller?: "user" | "agent"): Promise<{ clicked: string; x: number; y: number }>;
   closeAll(): Promise<void>;
 }
 
+interface TabRecord {
+  targetId: string;
+  sessionId: string;
+  url: string;
+  title: string;
+  driver: "user" | "agent";
+  private: boolean;
+  screencastActive: boolean;
+}
+
+function normalizeUrl(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "about:blank";
+  if (/^(https?|about|file):\/\//i.test(s) || s === "about:blank") return s;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(s) || /^localhost(:\d+)?(\/|$)/i.test(s) || /^127\.0\.0\.1/.test(s)) {
+    return s.startsWith("localhost") || s.startsWith("127.0.0.1") ? `http://${s}` : `https://${s}`;
+  }
+  return `https://www.google.com/search?q=${encodeURIComponent(s)}`;
+}
+
+export class RealChromiumBrowserDevice implements BrowserDevice {
+  readonly engine = "chromium" as const;
+  private profileDir: string;
+  private launched: LaunchedChromium | null = null;
+  private startPromise: Promise<void> | null = null;
+  private tabs = new Map<string, TabRecord>();
+  private activeTabId: string | null = null;
+  private viewport = { width: 1280, height: 800 };
+  private frameListeners = new Set<(frame: BrowserFrame) => void>();
+  private lastFrameByTab = new Map<string, BrowserFrame>();
+  private lastError?: string;
+  private onStateChange?: () => void;
+
+  constructor(opts: { profileDir: string; onStateChange?: () => void }) {
+    this.profileDir = opts.profileDir;
+    this.onStateChange = opts.onStateChange;
+  }
+
+  status(): BrowserStatus {
+    const bin = findChromium();
+    const running = Boolean(this.launched && !this.launched.cdp.closed);
+    return {
+      running,
+      available: Boolean(bin),
+      binaryPath: bin,
+      activeTabId: this.activeTabId,
+      viewport: { ...this.viewport },
+      tabs: [...this.tabs.values()].map((t) => ({
+        id: t.targetId,
+        url: t.url,
+        title: t.title || t.url || "New Tab",
+        driver: t.driver,
+        private: t.private,
+        active: t.targetId === this.activeTabId,
+      })),
+      error: this.lastError,
+    };
+  }
+
+  private emitChange(): void {
+    try {
+      this.onStateChange?.();
+    } catch {
+      // ignore
+    }
+  }
+
+  async ensureStarted(): Promise<BrowserStatus> {
+    if (this.launched && !this.launched.cdp.closed) {
+      if (this.tabs.size === 0) {
+        await this.openTab("https://github.com", { driver: "user" });
+      }
+      return this.status();
+    }
+    if (!this.startPromise) {
+      this.startPromise = this.boot().finally(() => {
+        this.startPromise = null;
+      });
+    }
+    await this.startPromise;
+    return this.status();
+  }
+
+  private async boot(): Promise<void> {
+    this.lastError = undefined;
+    this.tabs.clear();
+    this.activeTabId = null;
+
+    const launched = launchChromium(this.profileDir, { headless: true });
+    this.launched = launched;
+
+    // Listen to live screencast frames & target lifecycle across all attached tabs
+    launched.cdp.on("Page.screencastFrame", (params, sessionId) => {
+      const data = String(params.data ?? "");
+      const sid = Number(params.sessionId ?? 0);
+      const meta = (params.metadata as { deviceWidth?: number; deviceHeight?: number } | undefined) ?? {};
+      const tab = [...this.tabs.values()].find((t) => t.sessionId === sessionId);
+      if (tab && sid) {
+        void launched.cdp.send("Page.screencastFrameAck", { sessionId: sid }, sessionId).catch(() => {});
+      }
+      if (!tab || !data) return;
+      const frame: BrowserFrame = {
+        tabId: tab.targetId,
+        dataBase64: data,
+        width: Number(meta.deviceWidth ?? this.viewport.width),
+        height: Number(meta.deviceHeight ?? this.viewport.height),
+        timestamp: Date.now(),
+      };
+      this.lastFrameByTab.set(tab.targetId, frame);
+      for (const fn of this.frameListeners) {
+        try {
+          fn(frame);
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    launched.cdp.on("Page.frameNavigated", (params, sessionId) => {
+      const frame = params.frame as { parentId?: string; url?: string } | undefined;
+      if (frame?.parentId) return;
+      const tab = [...this.tabs.values()].find((t) => t.sessionId === sessionId);
+      if (tab && frame?.url) {
+        tab.url = frame.url;
+        this.emitChange();
+      }
+    });
+
+    launched.cdp.on("Page.loadEventFired", (_params, sessionId) => {
+      const tab = [...this.tabs.values()].find((t) => t.sessionId === sessionId);
+      if (tab) void this.refreshTabMeta(tab);
+    });
+
+    launched.cdp.on("Target.targetInfoChanged", (params) => {
+      const info = params.targetInfo as { targetId?: string; url?: string; title?: string } | undefined;
+      if (!info?.targetId) return;
+      const tab = this.tabs.get(info.targetId);
+      if (tab) {
+        if (info.url) tab.url = info.url;
+        if (info.title) tab.title = info.title;
+        this.emitChange();
+      }
+    });
+
+    launched.cdp.on("Target.targetDestroyed", (params) => {
+      const tid = String(params.targetId ?? "");
+      if (tid && this.tabs.has(tid)) {
+        this.tabs.delete(tid);
+        if (this.activeTabId === tid) {
+          this.activeTabId = this.tabs.keys().next().value ?? null;
+        }
+        this.emitChange();
+      }
+    });
+
+    // Enable target discovery & attach to the initial page target
+    await launched.cdp.send("Target.setDiscoverTargets", { discover: true });
+    const { targetInfos } = await launched.cdp.send<{ targetInfos: { targetId: string; type: string; url: string; title: string }[] }>(
+      "Target.getTargets",
+    );
+    const firstPage = (targetInfos ?? []).find((t) => t.type === "page");
+    if (firstPage) {
+      await this.attachTarget(firstPage.targetId, firstPage.url, firstPage.title, "user", false);
+      this.activeTabId = firstPage.targetId;
+    } else {
+      await this.openTab("about:blank", { driver: "user" });
+    }
+    this.emitChange();
+  }
+
+  private async attachTarget(
+    targetId: string,
+    url: string,
+    title: string,
+    driver: "user" | "agent",
+    isPrivate: boolean,
+  ): Promise<TabRecord> {
+    const cdp = this.launched!.cdp;
+    const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
+      targetId,
+      flatten: true,
+    });
+    const rec: TabRecord = {
+      targetId,
+      sessionId,
+      url: url || "about:blank",
+      title: title || "New Tab",
+      driver,
+      private: isPrivate,
+      screencastActive: false,
+    };
+    this.tabs.set(targetId, rec);
+
+    await Promise.all([
+      cdp.send("Page.enable", {}, sessionId),
+      cdp.send("Runtime.enable", {}, sessionId),
+      cdp.send(
+        "Emulation.setDeviceMetricsOverride",
+        {
+          width: this.viewport.width,
+          height: this.viewport.height,
+          deviceScaleFactor: 1,
+          mobile: false,
+        },
+        sessionId,
+      ),
+    ]);
+
+    if (this.frameListeners.size > 0 && this.activeTabId === targetId) {
+      await this.syncScreencasts();
+    }
+    return rec;
+  }
+
+  private async refreshTabMeta(tab: TabRecord): Promise<void> {
+    if (!this.launched || this.launched.cdp.closed) return;
+    try {
+      const res = await this.launched.cdp.send<{ result?: { value?: { title?: string; url?: string } } }>(
+        "Runtime.evaluate",
+        { expression: "({ title: document.title, url: location.href })", returnByValue: true },
+        tab.sessionId,
+      );
+      if (res.result?.value?.title) tab.title = res.result.value.title;
+      if (res.result?.value?.url) tab.url = res.result.value.url;
+      this.emitChange();
+    } catch {
+      // ignore during rapid nav
+    }
+  }
+
+  private async syncScreencasts(): Promise<void> {
+    if (!this.launched || this.launched.cdp.closed) return;
+    const wantStream = this.frameListeners.size > 0;
+    for (const tab of this.tabs.values()) {
+      const shouldStream = wantStream && tab.targetId === this.activeTabId;
+      if (shouldStream && !tab.screencastActive) {
+        tab.screencastActive = true;
+        try {
+          await this.launched.cdp.send(
+            "Page.startScreencast",
+            {
+              format: "jpeg",
+              quality: 74,
+              maxWidth: this.viewport.width,
+              maxHeight: this.viewport.height,
+              everyNthFrame: 1,
+            },
+            tab.sessionId,
+          );
+        } catch {
+          tab.screencastActive = false;
+        }
+      } else if (!shouldStream && tab.screencastActive) {
+        tab.screencastActive = false;
+        void this.launched.cdp.send("Page.stopScreencast", {}, tab.sessionId).catch(() => {});
+      }
+    }
+  }
+
+  private getTabOrThrow(tabId?: string): TabRecord {
+    const id = tabId || this.activeTabId || this.tabs.keys().next().value;
+    if (!id) throw new Error("No open browser tab.");
+    const tab = this.tabs.get(id);
+    if (!tab) throw new Error(`Unknown browser tab: ${id}`);
+    return tab;
+  }
+
+  private assertCallerAllowed(tab: TabRecord, caller: "user" | "agent", action: string): void {
+    if (caller === "agent" && tab.private) {
+      throw new Error(`Tab "${tab.title}" is marked Private — Kiran cannot access it.`);
+    }
+    if (caller === "agent" && tab.driver === "user" && action !== "read") {
+      throw new Error(
+        `Founder currently has Take Over control on "${tab.title}". Ask the founder to click "Hand Back to Kiran" first.`,
+      );
+    }
+  }
+
+  async openTab(url = "about:blank", opts: { driver?: "user" | "agent"; private?: boolean } = {}): Promise<BrowserTabSummary> {
+    await this.ensureStarted();
+    const targetUrl = normalizeUrl(url);
+    const { targetId } = await this.launched!.cdp.send<{ targetId: string }>("Target.createTarget", {
+      url: targetUrl,
+    });
+    const rec = await this.attachTarget(targetId, targetUrl, targetUrl, opts.driver ?? "user", Boolean(opts.private));
+    this.activeTabId = targetId;
+    await this.launched!.cdp.send("Target.activateTarget", { targetId });
+    await this.syncScreencasts();
+    this.emitChange();
+    return {
+      id: rec.targetId,
+      url: rec.url,
+      title: rec.title,
+      driver: rec.driver,
+      private: rec.private,
+      active: true,
+    };
+  }
+
+  async selectTab(tabId: string): Promise<BrowserTabSummary> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.activeTabId = tab.targetId;
+    await this.launched!.cdp.send("Target.activateTarget", { targetId: tab.targetId });
+    await this.syncScreencasts();
+    this.emitChange();
+    return {
+      id: tab.targetId,
+      url: tab.url,
+      title: tab.title,
+      driver: tab.driver,
+      private: tab.private,
+      active: true,
+    };
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    if (!this.launched || this.launched.cdp.closed) return;
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+    this.tabs.delete(tabId);
+    this.lastFrameByTab.delete(tabId);
+    if (this.activeTabId === tabId) {
+      this.activeTabId = this.tabs.keys().next().value ?? null;
+    }
+    await this.launched.cdp.send("Target.closeTarget", { targetId: tabId }).catch(() => {});
+    if (this.tabs.size === 0) {
+      await this.openTab("about:blank", { driver: "user" });
+    } else {
+      await this.syncScreencasts();
+      this.emitChange();
+    }
+  }
+
+  setDriver(tabId: string, driver: "user" | "agent"): BrowserTabSummary {
+    const tab = this.getTabOrThrow(tabId);
+    tab.driver = driver;
+    this.emitChange();
+    return {
+      id: tab.targetId,
+      url: tab.url,
+      title: tab.title,
+      driver: tab.driver,
+      private: tab.private,
+      active: tab.targetId === this.activeTabId,
+    };
+  }
+
+  setPrivate(tabId: string, isPrivate: boolean): BrowserTabSummary {
+    const tab = this.getTabOrThrow(tabId);
+    tab.private = isPrivate;
+    if (isPrivate) tab.driver = "user";
+    this.emitChange();
+    return {
+      id: tab.targetId,
+      url: tab.url,
+      title: tab.title,
+      driver: tab.driver,
+      private: tab.private,
+      active: tab.targetId === this.activeTabId,
+    };
+  }
+
+  async navigate(tabId: string, rawUrl: string, caller: "user" | "agent" = "user"): Promise<BrowserTabSummary> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "navigate");
+    const url = normalizeUrl(rawUrl);
+    await this.launched!.cdp.send("Page.navigate", { url }, tab.sessionId);
+    tab.url = url;
+    this.emitChange();
+    setTimeout(() => void this.refreshTabMeta(tab), 1200);
+    return {
+      id: tab.targetId,
+      url: tab.url,
+      title: tab.title,
+      driver: tab.driver,
+      private: tab.private,
+      active: tab.targetId === this.activeTabId,
+    };
+  }
+
+  async back(tabId: string): Promise<void> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    const hist = await this.launched!.cdp.send<{ currentIndex: number; entries: { id: number }[] }>(
+      "Page.getNavigationHistory",
+      {},
+      tab.sessionId,
+    );
+    if (hist.currentIndex > 0) {
+      const prev = hist.entries[hist.currentIndex - 1];
+      if (prev) await this.launched!.cdp.send("Page.navigateToHistoryEntry", { entryId: prev.id }, tab.sessionId);
+    }
+  }
+
+  async forward(tabId: string): Promise<void> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    const hist = await this.launched!.cdp.send<{ currentIndex: number; entries: { id: number }[] }>(
+      "Page.getNavigationHistory",
+      {},
+      tab.sessionId,
+    );
+    if (hist.currentIndex + 1 < hist.entries.length) {
+      const next = hist.entries[hist.currentIndex + 1];
+      if (next) await this.launched!.cdp.send("Page.navigateToHistoryEntry", { entryId: next.id }, tab.sessionId);
+    }
+  }
+
+  async reload(tabId: string): Promise<void> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    await this.launched!.cdp.send("Page.reload", {}, tab.sessionId);
+  }
+
+  async resize(width: number, height: number): Promise<void> {
+    const w = Math.max(420, Math.min(1920, Math.round(width)));
+    const h = Math.max(360, Math.min(1200, Math.round(height)));
+    if (w === this.viewport.width && h === this.viewport.height) return;
+    this.viewport = { width: w, height: h };
+    if (!this.launched || this.launched.cdp.closed) return;
+    for (const tab of this.tabs.values()) {
+      await this.launched.cdp
+        .send(
+          "Emulation.setDeviceMetricsOverride",
+          { width: w, height: h, deviceScaleFactor: 1, mobile: false },
+          tab.sessionId,
+        )
+        .catch(() => {});
+    }
+    // Restart active screencast at new dimensions
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (active?.screencastActive) {
+      active.screencastActive = false;
+      await this.launched.cdp.send("Page.stopScreencast", {}, active.sessionId).catch(() => {});
+      await this.syncScreencasts();
+    }
+  }
+
+  async mouseEvent(
+    tabId: string,
+    ev: {
+      type: "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel";
+      x: number;
+      y: number;
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      deltaX?: number;
+      deltaY?: number;
+    },
+    caller: "user" | "agent" = "user",
+  ): Promise<void> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "mouse");
+    await this.launched!.cdp.send(
+      "Input.dispatchMouseEvent",
+      {
+        type: ev.type,
+        x: Math.round(ev.x),
+        y: Math.round(ev.y),
+        button: ev.button ?? "left",
+        clickCount: ev.clickCount ?? 1,
+        ...(ev.type === "mouseWheel" ? { deltaX: ev.deltaX ?? 0, deltaY: ev.deltaY ?? 0 } : {}),
+      },
+      tab.sessionId,
+    );
+  }
+
+  async keyEvent(
+    tabId: string,
+    ev: {
+      type: "keyDown" | "keyUp" | "char";
+      key?: string;
+      code?: string;
+      text?: string;
+      modifiers?: number;
+      windowsVirtualKeyCode?: number;
+    },
+    caller: "user" | "agent" = "user",
+  ): Promise<void> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "key");
+    await this.launched!.cdp.send(
+      "Input.dispatchKeyEvent",
+      {
+        type: ev.type,
+        ...(ev.key ? { key: ev.key } : {}),
+        ...(ev.code ? { code: ev.code } : {}),
+        ...(ev.text ? { text: ev.text, unmodifiedText: ev.text } : {}),
+        ...(ev.modifiers ? { modifiers: ev.modifiers } : {}),
+        ...(ev.windowsVirtualKeyCode ? { windowsVirtualKeyCode: ev.windowsVirtualKeyCode } : {}),
+      },
+      tab.sessionId,
+    );
+  }
+
+  async insertText(tabId: string, text: string, caller: "user" | "agent" = "user"): Promise<void> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "type");
+    await this.launched!.cdp.send("Input.insertText", { text }, tab.sessionId);
+  }
+
+  async captureScreenshot(tabId?: string): Promise<BrowserFrame> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    const { data } = await this.launched!.cdp.send<{ data: string }>(
+      "Page.captureScreenshot",
+      { format: "jpeg", quality: 78 },
+      tab.sessionId,
+    );
+    const frame: BrowserFrame = {
+      tabId: tab.targetId,
+      dataBase64: data,
+      width: this.viewport.width,
+      height: this.viewport.height,
+      timestamp: Date.now(),
+    };
+    this.lastFrameByTab.set(tab.targetId, frame);
+    return frame;
+  }
+
+  subscribeFrames(listener: (frame: BrowserFrame) => void): () => void {
+    this.frameListeners.add(listener);
+    if (this.activeTabId) {
+      const cached = this.lastFrameByTab.get(this.activeTabId);
+      if (cached) listener(cached);
+    }
+    void this.syncScreencasts();
+    return () => {
+      this.frameListeners.delete(listener);
+      if (this.frameListeners.size === 0) {
+        void this.syncScreencasts();
+      }
+    };
+  }
+
+  async readPage(tabId?: string, caller: "user" | "agent" = "agent"): Promise<BrowserPageSnapshot> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "read");
+    const expr = `(() => {
+      const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+      const text = clean(document.body ? document.body.innerText : '').slice(0, 12000);
+      const els = [];
+      const nodes = document.querySelectorAll('a, button, input, textarea, select, [role="button"], [role="link"], [role="tab"]');
+      for (const el of nodes) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 4 || rect.height < 4 || rect.bottom < 0 || rect.top > window.innerHeight * 2) continue;
+        const label = clean(el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.value || '');
+        if (!label && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') continue;
+        els.push({
+          index: els.length + 1,
+          tag: el.tagName.toLowerCase(),
+          role: el.getAttribute('role') || el.tagName.toLowerCase(),
+          label: label.slice(0, 90),
+          href: el.tagName === 'A' ? (el.href || undefined) : undefined,
+          x: Math.round(rect.left + rect.width / 2),
+          y: Math.round(rect.top + rect.height / 2),
+        });
+        if (els.length >= 60) break;
+      }
+      return { url: location.href, title: document.title, text, elements: els };
+    })()`;
+    const res = await this.launched!.cdp.send<{
+      result?: { value?: { url: string; title: string; text: string; elements: BrowserPageSnapshot["elements"] } };
+    }>("Runtime.evaluate", { expression: expr, returnByValue: true }, tab.sessionId);
+    const val = res.result?.value ?? { url: tab.url, title: tab.title, text: "", elements: [] };
+    tab.url = val.url || tab.url;
+    tab.title = val.title || tab.title;
+    return { tabId: tab.targetId, ...val };
+  }
+
+  async clickByQuery(
+    tabId: string,
+    query: string,
+    caller: "user" | "agent" = "agent",
+  ): Promise<{ clicked: string; x: number; y: number }> {
+    const snap = await this.readPage(tabId, caller);
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "click");
+    const q = query.trim().toLowerCase();
+    const match =
+      snap.elements.find((e) => e.label.toLowerCase() === q) ??
+      snap.elements.find((e) => e.label.toLowerCase().includes(q));
+    if (!match) {
+      throw new Error(`No visible interactive element matching "${query}" on "${snap.title}".`);
+    }
+    await this.mouseEvent(tab.targetId, { type: "mousePressed", x: match.x, y: match.y, button: "left", clickCount: 1 }, caller);
+    await this.mouseEvent(tab.targetId, { type: "mouseReleased", x: match.x, y: match.y, button: "left", clickCount: 1 }, caller);
+    return { clicked: match.label, x: match.x, y: match.y };
+  }
+
+  async closeAll(): Promise<void> {
+    const cur = this.launched;
+    this.launched = null;
+    this.tabs.clear();
+    this.activeTabId = null;
+    this.lastFrameByTab.clear();
+    if (cur) await cur.close();
+  }
+}
+
 export function createStubBrowserDevice(): BrowserDevice {
+  const emptyStatus: BrowserStatus = {
+    running: false,
+    available: false,
+    binaryPath: null,
+    activeTabId: null,
+    viewport: { width: 1280, height: 800 },
+    tabs: [],
+  };
   return {
     engine: "chromium",
-    status: () => ({ running: false, tabs: [] }),
+    status: () => emptyStatus,
+    ensureStarted: async () => emptyStatus,
+    openTab: async () => {
+      throw new Error("Stub browser unavailable in replay mode");
+    },
+    selectTab: async () => {
+      throw new Error("Stub browser unavailable");
+    },
+    closeTab: async () => {},
+    setDriver: () => {
+      throw new Error("Stub browser unavailable");
+    },
+    setPrivate: () => {
+      throw new Error("Stub browser unavailable");
+    },
+    navigate: async () => {
+      throw new Error("Stub browser unavailable");
+    },
+    back: async () => {},
+    forward: async () => {},
+    reload: async () => {},
+    resize: async () => {},
+    mouseEvent: async () => {},
+    keyEvent: async () => {},
+    insertText: async () => {},
+    captureScreenshot: async () => {
+      throw new Error("Stub browser unavailable");
+    },
+    subscribeFrames: () => () => {},
+    readPage: async () => {
+      throw new Error("Stub browser unavailable");
+    },
+    clickByQuery: async () => {
+      throw new Error("Stub browser unavailable");
+    },
     closeAll: async () => {},
   };
 }

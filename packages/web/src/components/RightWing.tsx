@@ -18,14 +18,12 @@ import type {
   TaskItem,
 } from "@neev/core";
 import { SectionLabel, StatusDot } from "@neev/ui-kit";
-import { api } from "../api.ts";
-import { CalendarApp } from "./apps/CalendarApp.tsx";
-import { GitHubApp } from "./apps/GitHubApp.tsx";
-import { MailApp } from "./apps/MailApp.tsx";
+import { api, type BrowserStatusPayload } from "../api.ts";
 import { McpHubApp } from "./apps/McpHubApp.tsx";
+import { WebBrowserApp } from "./apps/WebBrowserApp.tsx";
 import type { LayoutMode } from "./RightShutter.tsx";
 
-export type RightAppId = "home" | "mail" | "calendar" | "github" | "mcp" | "runners" | "browser" | "apps";
+export type RightAppId = "home" | "browser" | "apps" | "mcp" | "runners";
 
 interface Props {
   activeApp: RightAppId;
@@ -38,11 +36,10 @@ interface Props {
   toolCount: number;
   memoryCount: number;
   connectors: ConnectorStatus[];
-  githubData: GitHubData;
-  mailData: MailData;
-  calendarData: CalendarData;
   mcp: McpStatusSnapshot;
   liveEvents: LiveConnectorEvent[];
+  browser: BrowserStatusPayload;
+  pendingBrowserUrl: { id: number; url: string } | null;
   spend: DailySpendSummary;
   node: NodeDescriptor;
   neevHome: string;
@@ -50,6 +47,7 @@ interface Props {
   layout: LayoutMode;
   onLayoutChange: (m: LayoutMode) => void;
   onSelectApp: (app: RightAppId) => void;
+  onOpenInBrowser: (url: string) => void;
   onDraftToChat: (prompt: string) => void;
   onRefresh: () => void;
 }
@@ -77,39 +75,6 @@ export function RightWing(props: Props) {
       activeModel: model ?? r?.models[0]?.id ?? "",
     });
     props.onRefresh();
-  }
-
-  if (props.activeApp === "github") {
-    return (
-      <GitHubApp
-        status={props.connectors.find((c) => c.id === "github")}
-        data={props.githubData}
-        onDraftToChat={props.onDraftToChat}
-        onRefresh={props.onRefresh}
-      />
-    );
-  }
-
-  if (props.activeApp === "mail") {
-    return (
-      <MailApp
-        status={props.connectors.find((c) => c.id === "gmail")}
-        data={props.mailData}
-        onDraftToChat={props.onDraftToChat}
-        onRefresh={props.onRefresh}
-      />
-    );
-  }
-
-  if (props.activeApp === "calendar") {
-    return (
-      <CalendarApp
-        status={props.connectors.find((c) => c.id === "calendar")}
-        data={props.calendarData}
-        onDraftToChat={props.onDraftToChat}
-        onRefresh={props.onRefresh}
-      />
-    );
   }
 
   if (props.activeApp === "mcp") {
@@ -195,19 +160,12 @@ export function RightWing(props: Props) {
 
   if (props.activeApp === "browser") {
     return (
-      <div className="right-viewport">
-        <div>
-          <SectionLabel>Shared Residential Chromium (Milestone 3)</SectionLabel>
-          <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Mini Browser & Browser Control</h2>
-        </div>
-        <div className="neev-card-quiet" style={{ padding: 16, lineHeight: 1.6, fontSize: 13 }}>
-          The engine-agnostic <code>@neev/browser</code> contract and <code>NodeTransport</code> seam are active
-          in <code>neevd</code>. In <b>Milestone 3</b>, this viewport mounts the live shared raw-CDP Chromium
-          driver adapted from <code>ocean-v1</code> (working Google Sign-In, instant Take Over / Handoff,
-          auto-diff viewport snapshots, role/name <code>.routine</code> files, subdomain-walking Browser Control,
-          and zero-LLM OS-keyring Password Vault).
-        </div>
-      </div>
+      <WebBrowserApp
+        browser={props.browser}
+        pendingUrl={props.pendingBrowserUrl}
+        onDraftToChat={props.onDraftToChat}
+        onRefresh={props.onRefresh}
+      />
     );
   }
 
@@ -215,15 +173,14 @@ export function RightWing(props: Props) {
     return (
       <div className="right-viewport">
         <div>
-          <SectionLabel>Right-Wing Living Software Platform (Milestone 3)</SectionLabel>
-          <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Custom Self-Updating Apps</h2>
+          <SectionLabel>Bespoke Living Software Platform · Built by Kiran for Your Company</SectionLabel>
+          <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800 }}>Custom Company Apps &amp; Deliverables</h2>
         </div>
         <div className="neev-card-quiet" style={{ padding: 16, lineHeight: 1.6, fontSize: 13 }}>
-          Your portable apps directory is bootstrapped at <code className="tabular">{props.neevHome}/apps/</code>.
-          In <b>Milestone 3</b>, Neev compiles 3-file apps (<code>manifest.json</code> + zero-LLM{" "}
-          <code>sync.ts</code> + React <code>App.tsx</code>) in ~80ms via <code>esbuild</code>, mounts them
-          inside <code>&lt;iframe sandbox="allow-scripts"&gt;</code> with <code>window.neevBridge</code>, and
-          ships your first live <b>Custom Mail App</b>.
+          Instead of cloning commodity SaaS tools (use the <b>Real Shared Browser (`WEB`)</b> for Gmail, Calendar, Drive,
+          GitHub, Notion &amp; Figma), <b>APPS</b> is dedicated to bespoke software that doesn’t exist off-the-shelf —
+          custom unit-economics calculators, manufacturing/inventory trackers, hiring scorecards, and interactive
+          deliverable viewers stored in <code className="tabular">{props.neevHome}/apps/</code>.
         </div>
       </div>
     );
@@ -302,15 +259,30 @@ export function RightWing(props: Props) {
       </div>
 
       <div className="neev-card-quiet" style={{ padding: 14 }}>
-        <SectionLabel>Connected Native Apps (Sign In Once · 0 LLM Tokens)</SectionLabel>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 8 }}>
-          {props.connectors.map((c) => {
-            const targetApp: RightAppId = c.id === "github" ? "github" : c.id === "gmail" ? "mail" : "calendar";
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+          <SectionLabel>Real Web Apps (Shared Browser) &amp; MCP Gateway</SectionLabel>
+          <button
+            type="button"
+            className="micro-action-btn"
+            style={{ border: "1px solid var(--border-subtle)" }}
+            onClick={() => props.onSelectApp("mcp")}
+          >
+            MCP Gateway ({props.toolCount} tools) →
+          </button>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
+          {[
+            { id: "gmail", label: "Gmail", url: "https://mail.google.com" },
+            { id: "calendar", label: "Calendar", url: "https://calendar.google.com" },
+            { id: "drive", label: "Google Drive", url: "https://drive.google.com" },
+            { id: "github", label: "GitHub", url: "https://github.com" },
+          ].map((item) => {
+            const conn = props.connectors.find((c) => c.id === item.id);
             return (
               <button
-                key={c.id}
+                key={item.id}
                 type="button"
-                onClick={() => props.onSelectApp(targetApp)}
+                onClick={() => props.onOpenInBrowser(item.url)}
                 style={{
                   textAlign: "left",
                   padding: "9px 11px",
@@ -323,13 +295,13 @@ export function RightWing(props: Props) {
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontWeight: 800, fontSize: 12.5 }}>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <StatusDot tone={c.connected ? "emerald" : c.needsReauth ? "turmeric" : "muted"} />
-                    {c.label}
+                    <StatusDot tone={conn ? (conn.connected ? "emerald" : "turmeric") : "emerald"} />
+                    {item.label}
                   </span>
-                  <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>Open →</span>
+                  <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>WEB ↗</span>
                 </div>
                 <div className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)", marginTop: 4 }}>
-                  {c.connected ? c.account ?? "Connected" : c.needsReauth ? "Needs reconnect" : "Not connected"}
+                  {conn ? (conn.connected ? `MCP: ${conn.account ?? "Live"}` : "Open real web app") : "Open in Shared Browser"}
                 </div>
               </button>
             );

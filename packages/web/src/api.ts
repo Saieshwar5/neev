@@ -43,6 +43,33 @@ export interface CredentialStatus {
   source: "vault" | "env" | "none";
 }
 
+export interface BrowserTabSummary {
+  id: string;
+  url: string;
+  title: string;
+  driver: "agent" | "user";
+  private: boolean;
+  active: boolean;
+}
+
+export interface BrowserStatusPayload {
+  running: boolean;
+  available: boolean;
+  binaryPath: string | null;
+  activeTabId: string | null;
+  viewport: { width: number; height: number };
+  tabs: BrowserTabSummary[];
+  error?: string;
+}
+
+export interface BrowserFramePayload {
+  tabId: string;
+  dataBase64: string;
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
 export interface BootstrapPayload {
   version: string;
   safeMode: boolean;
@@ -52,7 +79,7 @@ export interface BootstrapPayload {
   identity: AgentIdentity;
   runners: RunnerHealth[];
   node: NodeDescriptor;
-  browser: { running: boolean; tabs: unknown[] };
+  browser: BrowserStatusPayload;
   spend: DailySpendSummary;
   credentials: CredentialStatus[];
   topics: TopicChapter[];
@@ -327,6 +354,94 @@ export const api = {
     req<{ ok: boolean; entries: McpRegistryEntry[] }>(
       `/api/mcp/registry?q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
+
+  // Pass 3B: Shared Real Chromium Browser (`WEB`)
+  browserStart: (url?: string) =>
+    req<{ ok: boolean; browser: BrowserStatusPayload }>("/api/browser/start", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  browserOpenTab: (url?: string, opts?: { driver?: "user" | "agent"; private?: boolean }) =>
+    req<{ ok: boolean; tab: BrowserTabSummary; browser: BrowserStatusPayload }>("/api/browser/tabs", {
+      method: "POST",
+      body: JSON.stringify({ url, ...(opts ?? {}) }),
+    }),
+  browserSelectTab: (tabId: string) =>
+    req<{ ok: boolean; tab: BrowserTabSummary; browser: BrowserStatusPayload }>(
+      `/api/browser/tabs/${encodeURIComponent(tabId)}/select`,
+      { method: "POST" },
+    ),
+  browserCloseTab: (tabId: string) =>
+    req<{ ok: boolean; browser: BrowserStatusPayload }>(`/api/browser/tabs/${encodeURIComponent(tabId)}`, {
+      method: "DELETE",
+    }),
+  browserNavigate: (tabId: string, url: string) =>
+    req<{ ok: boolean; tab: BrowserTabSummary; browser: BrowserStatusPayload }>(
+      `/api/browser/tabs/${encodeURIComponent(tabId)}/navigate`,
+      { method: "POST", body: JSON.stringify({ url }) },
+    ),
+  browserNavAction: (tabId: string, action: "back" | "forward" | "reload") =>
+    req<{ ok: boolean }>(`/api/browser/tabs/${encodeURIComponent(tabId)}/${action}`, { method: "POST" }),
+  browserSetDriver: (tabId: string, driver: "user" | "agent") =>
+    req<{ ok: boolean; tab: BrowserTabSummary; browser: BrowserStatusPayload }>(
+      `/api/browser/tabs/${encodeURIComponent(tabId)}/driver`,
+      { method: "POST", body: JSON.stringify({ driver }) },
+    ),
+  browserSetPrivate: (tabId: string, isPrivate: boolean) =>
+    req<{ ok: boolean; tab: BrowserTabSummary; browser: BrowserStatusPayload }>(
+      `/api/browser/tabs/${encodeURIComponent(tabId)}/private`,
+      { method: "POST", body: JSON.stringify({ private: isPrivate }) },
+    ),
+  browserMouse: (
+    tabId: string,
+    ev: {
+      type: "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel";
+      x: number;
+      y: number;
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      deltaX?: number;
+      deltaY?: number;
+    },
+  ) =>
+    req<{ ok: boolean }>(`/api/browser/tabs/${encodeURIComponent(tabId)}/mouse`, {
+      method: "POST",
+      body: JSON.stringify(ev),
+    }),
+  browserKey: (
+    tabId: string,
+    ev: {
+      type: "keyDown" | "keyUp" | "char";
+      key?: string;
+      code?: string;
+      text?: string;
+      modifiers?: number;
+      windowsVirtualKeyCode?: number;
+    },
+  ) =>
+    req<{ ok: boolean }>(`/api/browser/tabs/${encodeURIComponent(tabId)}/key`, {
+      method: "POST",
+      body: JSON.stringify(ev),
+    }),
+  browserText: (tabId: string, text: string) =>
+    req<{ ok: boolean }>(`/api/browser/tabs/${encodeURIComponent(tabId)}/text`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  browserResize: (width: number, height: number) =>
+    req<{ ok: boolean; browser: BrowserStatusPayload }>("/api/browser/resize", {
+      method: "POST",
+      body: JSON.stringify({ width, height }),
+    }),
+  browserScreenshot: (tabId?: string) =>
+    req<{ ok: boolean; frame: BrowserFramePayload }>(
+      `/api/browser/screenshot${tabId ? `?tabId=${encodeURIComponent(tabId)}` : ""}`,
+    ),
+  browserReadPage: (tabId: string) =>
+    req<{
+      ok: boolean;
+      snapshot: { tabId: string; url: string; title: string; text: string; elements: unknown[] };
+    }>(`/api/browser/tabs/${encodeURIComponent(tabId)}/read`),
 };
 
 export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {

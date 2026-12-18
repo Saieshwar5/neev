@@ -17,6 +17,7 @@ import {
   type EventOrigin,
   type NodeTransport,
 } from "@neev/core";
+import type { BrowserDevice } from "@neev/browser";
 import type { ConnectorHub } from "../connectors/hub.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { ActionGate } from "../gate.ts";
@@ -33,6 +34,7 @@ export interface ToolContext {
   broker: EventBroker;
   nodeTransport: NodeTransport;
   connectors?: ConnectorHub;
+  browser?: BrowserDevice;
   origin: EventOrigin;
   turnId?: string | null;
   jobId?: string | null;
@@ -105,6 +107,7 @@ export class ToolRegistry {
     broker: EventBroker;
     nodeTransport: NodeTransport;
     connectors?: ConnectorHub;
+    browser?: BrowserDevice;
   };
 
   constructor(deps: {
@@ -114,6 +117,7 @@ export class ToolRegistry {
     broker: EventBroker;
     nodeTransport: NodeTransport;
     connectors?: ConnectorHub;
+    browser?: BrowserDevice;
   }) {
     this.deps = deps;
     this.registerBuiltins();
@@ -550,6 +554,121 @@ export class ToolRegistry {
     for (const tool of buildConnectorTools()) {
       this.register(tool);
     }
+
+    // Shared Real Chromium Browser Tools (respects User Take Over + Private Tab shield!)
+    this.register({
+      name: "browser_open_url",
+      description: "Open or navigate a URL in Neev's Shared Real Chromium Browser (`WEB` tab).",
+      actionKind: "read",
+      schema: z.object({
+        url: z.string().min(1),
+        newTab: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["url"],
+        properties: { url: { type: "string" }, newTab: { type: "boolean" } },
+      },
+      summarize: (a) => `Open URL in Shared Browser: ${a.url}`,
+      execute: async (args, ctx) => {
+        if (!ctx.browser) throw new Error("Shared browser unavailable");
+        await ctx.browser.ensureStarted();
+        const st = ctx.browser.status();
+        const tab =
+          args.newTab || !st.activeTabId
+            ? await ctx.browser.openTab(args.url, { driver: "agent" })
+            : await ctx.browser.navigate(st.activeTabId, args.url, "agent");
+        return { data: tab, summary: `Opened ${tab.url} in Shared Browser` };
+      },
+    });
+
+    this.register({
+      name: "browser_read_page",
+      description: "Read visible text, title, URL, and clickable elements from the active Shared Browser tab (blocked on Private tabs).",
+      actionKind: "read",
+      schema: z.object({ tabId: z.string().optional() }),
+      jsonSchema: { type: "object", properties: { tabId: { type: "string" } } },
+      summarize: () => "Read active Shared Browser page",
+      execute: async (args, ctx) => {
+        if (!ctx.browser) throw new Error("Shared browser unavailable");
+        const snap = await ctx.browser.readPage(args.tabId, "agent");
+        return {
+          data: {
+            tabId: snap.tabId,
+            url: snap.url,
+            title: snap.title,
+            text: wrapUntrustedData(`browser:${snap.url}`, snap.text),
+            elements: snap.elements,
+          },
+          summary: `Read "${snap.title}" (${snap.elements.length} interactive elements)`,
+        };
+      },
+    });
+
+    this.register({
+      name: "browser_click",
+      description: "Click a visible button or link by label text or (x, y) coordinates in the Shared Browser (blocked during User Take Over).",
+      actionKind: "write",
+      schema: z.object({
+        query: z.string().optional(),
+        x: z.number().optional(),
+        y: z.number().optional(),
+        tabId: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          x: { type: "number" },
+          y: { type: "number" },
+          tabId: { type: "string" },
+        },
+      },
+      summarize: (a) => (a.query ? `Click "${a.query}" in Shared Browser` : `Click (${a.x}, ${a.y}) in Shared Browser`),
+      execute: async (args, ctx) => {
+        if (!ctx.browser) throw new Error("Shared browser unavailable");
+        const tabId = args.tabId || ctx.browser.status().activeTabId || "";
+        if (!tabId) throw new Error("No active browser tab");
+        if (args.query) {
+          const out = await ctx.browser.clickByQuery(tabId, args.query, "agent");
+          return { data: out, summary: `Clicked "${out.clicked}" at (${out.x}, ${out.y})` };
+        }
+        if (typeof args.x === "number" && typeof args.y === "number") {
+          await ctx.browser.mouseEvent(tabId, { type: "mousePressed", x: args.x, y: args.y, button: "left", clickCount: 1 }, "agent");
+          await ctx.browser.mouseEvent(tabId, { type: "mouseReleased", x: args.x, y: args.y, button: "left", clickCount: 1 }, "agent");
+          return { data: { x: args.x, y: args.y }, summary: `Clicked (${args.x}, ${args.y})` };
+        }
+        throw new Error("Provide either `query` or numeric `x` and `y`.");
+      },
+    });
+
+    this.register({
+      name: "browser_type",
+      description: "Type text into the currently focused field in the Shared Browser (blocked during User Take Over).",
+      actionKind: "write",
+      schema: z.object({
+        text: z.string().min(1),
+        pressEnter: z.boolean().optional(),
+        tabId: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["text"],
+        properties: { text: { type: "string" }, pressEnter: { type: "boolean" }, tabId: { type: "string" } },
+      },
+      summarize: (a) => `Type "${a.text.slice(0, 40)}" into Shared Browser`,
+      execute: async (args, ctx) => {
+        if (!ctx.browser) throw new Error("Shared browser unavailable");
+        const tabId = args.tabId || ctx.browser.status().activeTabId || "";
+        if (!tabId) throw new Error("No active browser tab");
+        await ctx.browser.insertText(tabId, args.text, "agent");
+        if (args.pressEnter) {
+          await ctx.browser.keyEvent(tabId, { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, "agent");
+          await ctx.browser.keyEvent(tabId, { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }, "agent");
+        }
+        return { data: { typed: args.text.length }, summary: `Typed ${args.text.length} chars into Shared Browser` };
+      },
+    });
   }
 
   countToolsInPack(pack: ConnectorPackId): number {

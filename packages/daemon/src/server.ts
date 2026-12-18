@@ -16,7 +16,7 @@ import {
   type NodeCapability,
   type RunnerId,
 } from "@neev/core";
-import { createStubBrowserDevice, type BrowserDevice } from "@neev/browser";
+import { createStubBrowserDevice, RealChromiumBrowserDevice, type BrowserDevice } from "@neev/browser";
 import { assembleContext } from "./context.ts";
 import { ConnectorHub } from "./connectors/hub.ts";
 import { LiveConnectorEngine } from "./connectors/live-engine.ts";
@@ -146,6 +146,12 @@ export class NeevDaemon {
     this.gate = new ActionGate(this.store, this.broker);
     this.runners = new RunnerRegistry(this.store, this.creds);
     this.nodeTransport = new InProcessNodeTransport(this.paths.filesDir);
+    this.browser = this.replayMode
+      ? createStubBrowserDevice()
+      : new RealChromiumBrowserDevice({
+          profileDir: join(this.paths.home, "browser-profile"),
+          onStateChange: () => this.broker.publish({ type: "browser_changed" }),
+        });
     this.tools = new ToolRegistry({
       paths: this.paths,
       store: this.store,
@@ -153,6 +159,7 @@ export class NeevDaemon {
       broker: this.broker,
       nodeTransport: this.nodeTransport,
       connectors: this.connectors,
+      browser: this.browser,
     });
     this.upstreamMcp = new UpstreamMcpProxy({
       store: this.store,
@@ -181,7 +188,6 @@ export class NeevDaemon {
       getToolGuide: () => this.tools.renderCliGuide(),
       getRuntimeEnv: (origin, jobId) => this.runnerEnv(origin, null, jobId),
     });
-    this.browser = createStubBrowserDevice();
     this.config = loadConfig(this.paths);
     this.identity = loadIdentity(this.paths);
 
@@ -1436,6 +1442,171 @@ export class NeevDaemon {
         const ev = await this.liveEngine.ingestWebhook(source, eventHdr, body);
         sendJson(res, 202, { ok: true, event: ev });
         return;
+      }
+
+      // ─── Pass 3B: Shared Real Chromium Browser (`WEB` Tab) ───
+      if (p === "/api/browser/status" && method === "GET") {
+        sendJson(res, 200, { ok: true, browser: this.browser.status() });
+        return;
+      }
+
+      if (p === "/api/browser/start" && method === "POST") {
+        const body = await readJsonBody(req);
+        const st = await this.browser.ensureStarted();
+        if (typeof body.url === "string" && body.url.trim()) {
+          if (st.activeTabId && st.tabs.length === 1 && st.tabs[0]?.url === "about:blank") {
+            await this.browser.navigate(st.activeTabId, body.url.trim(), "user");
+          } else {
+            await this.browser.openTab(body.url.trim(), { driver: "user" });
+          }
+        }
+        sendJson(res, 200, { ok: true, browser: this.browser.status() });
+        return;
+      }
+
+      if (p === "/api/browser/stream" && method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        const unsub = this.browser.subscribeFrames((frame) => {
+          try {
+            res.write(`data: ${JSON.stringify(frame)}\n\n`);
+          } catch {
+            // closed
+          }
+        });
+        const ping = setInterval(() => {
+          try {
+            res.write(": ping\n\n");
+          } catch {
+            clearInterval(ping);
+          }
+        }, 20_000);
+        ping.unref?.();
+        res.on("close", () => {
+          clearInterval(ping);
+          unsub();
+        });
+        return;
+      }
+
+      if (p === "/api/browser/screenshot" && method === "GET") {
+        const tabId = url.searchParams.get("tabId") ?? undefined;
+        const frame = await this.browser.captureScreenshot(tabId);
+        sendJson(res, 200, { ok: true, frame });
+        return;
+      }
+
+      if (p === "/api/browser/resize" && method === "POST") {
+        const body = await readJsonBody(req);
+        await this.browser.resize(Number(body.width ?? 1280), Number(body.height ?? 800));
+        sendJson(res, 200, { ok: true, browser: this.browser.status() });
+        return;
+      }
+
+      if (p === "/api/browser/tabs" && method === "POST") {
+        const body = await readJsonBody(req);
+        const tab = await this.browser.openTab(typeof body.url === "string" ? body.url : "about:blank", {
+          driver: body.driver === "agent" ? "agent" : "user",
+          private: Boolean(body.private),
+        });
+        sendJson(res, 201, { ok: true, tab, browser: this.browser.status() });
+        return;
+      }
+
+      const browserTabMatch = /^\/api\/browser\/tabs\/([^/]+)(?:\/(select|navigate|back|forward|reload|driver|private|mouse|key|text|read))?$/.exec(p);
+      if (browserTabMatch) {
+        const tabId = decodeURIComponent(browserTabMatch[1]!);
+        const action = browserTabMatch[2];
+        if (!action && method === "DELETE") {
+          await this.browser.closeTab(tabId);
+          sendJson(res, 200, { ok: true, browser: this.browser.status() });
+          return;
+        }
+        if (action === "read" && method === "GET") {
+          const snap = await this.browser.readPage(tabId, "user");
+          sendJson(res, 200, { ok: true, snapshot: snap });
+          return;
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req);
+          if (action === "select") {
+            const tab = await this.browser.selectTab(tabId);
+            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            return;
+          }
+          if (action === "navigate") {
+            const tab = await this.browser.navigate(tabId, String(body.url ?? ""), "user");
+            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            return;
+          }
+          if (action === "back") {
+            await this.browser.back(tabId);
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (action === "forward") {
+            await this.browser.forward(tabId);
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (action === "reload") {
+            await this.browser.reload(tabId);
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (action === "driver") {
+            const tab = this.browser.setDriver(tabId, body.driver === "agent" ? "agent" : "user");
+            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            return;
+          }
+          if (action === "private") {
+            const tab = this.browser.setPrivate(tabId, Boolean(body.private));
+            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            return;
+          }
+          if (action === "mouse") {
+            await this.browser.mouseEvent(
+              tabId,
+              {
+                type: (body.type as "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel") ?? "mousePressed",
+                x: Number(body.x ?? 0),
+                y: Number(body.y ?? 0),
+                button: (body.button as "left" | "right" | "middle") ?? "left",
+                clickCount: Number(body.clickCount ?? 1),
+                deltaX: Number(body.deltaX ?? 0),
+                deltaY: Number(body.deltaY ?? 0),
+              },
+              "user",
+            );
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (action === "key") {
+            await this.browser.keyEvent(
+              tabId,
+              {
+                type: (body.type as "keyDown" | "keyUp" | "char") ?? "keyDown",
+                key: typeof body.key === "string" ? body.key : undefined,
+                code: typeof body.code === "string" ? body.code : undefined,
+                text: typeof body.text === "string" ? body.text : undefined,
+                modifiers: typeof body.modifiers === "number" ? body.modifiers : undefined,
+                windowsVirtualKeyCode: typeof body.windowsVirtualKeyCode === "number" ? body.windowsVirtualKeyCode : undefined,
+              },
+              "user",
+            );
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (action === "text") {
+            await this.browser.insertText(tabId, String(body.text ?? ""), "user");
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+        }
       }
 
       if (!p.startsWith("/api/") && this.serveStatic(res, p)) {

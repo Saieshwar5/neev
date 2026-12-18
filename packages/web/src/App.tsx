@@ -6,7 +6,7 @@ import { LeftShutter } from "./components/LeftShutter.tsx";
 import { LeftWing } from "./components/LeftWing.tsx";
 import { RightShutter, type LayoutMode } from "./components/RightShutter.tsx";
 import { RightWing, type RightAppId } from "./components/RightWing.tsx";
-import { AppsIcon, CalIcon, CliIcon, GitIcon, HomeIcon, MailIcon, MaxLeftIcon, MaxRightIcon, McpIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
+import { AppsIcon, CliIcon, HomeIcon, MaxLeftIcon, MaxRightIcon, McpIcon, SplitIcon, WebIcon } from "./components/SpineIcons.tsx";
 
 export function App() {
   const [data, setData] = useState<BootstrapPayload | null>(null);
@@ -23,6 +23,7 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
   const [draftFromApp, setDraftFromApp] = useState<{ id: number; text: string } | null>(null);
+  const [pendingBrowserUrl, setPendingBrowserUrl] = useState<{ id: number; url: string } | null>(null);
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("neev:splitRatio"));
@@ -134,7 +135,8 @@ export function App() {
         notice.type === "jobs_changed" ||
         notice.type === "memory_changed" ||
         notice.type === "connectors_changed" ||
-        notice.type === "mcp_changed"
+        notice.type === "mcp_changed" ||
+        notice.type === "browser_changed"
       ) {
         void reload();
       }
@@ -198,6 +200,12 @@ export function App() {
     if (layout === "max-right") setFloatingOpen(true);
   }, [layout]);
 
+  const handleOpenInBrowser = useCallback((url: string) => {
+    setRightApp("browser");
+    if (layout === "max-left") setLayout("split");
+    setPendingBrowserUrl({ id: Date.now(), url });
+  }, [layout]);
+
   if (loadError) {
     return (
       <div style={{ padding: 32 }}>
@@ -222,13 +230,10 @@ export function App() {
 
   const spineItems: { id: RightAppId; icon: React.ReactNode; label: string }[] = [
     { id: "home", icon: <HomeIcon />, label: "HOME" },
-    { id: "mail", icon: <MailIcon />, label: "MAIL" },
-    { id: "calendar", icon: <CalIcon />, label: "CAL" },
-    { id: "github", icon: <GitIcon />, label: "GIT" },
-    { id: "mcp", icon: <McpIcon />, label: "MCP" },
-    { id: "runners", icon: <CliIcon />, label: "CLI" },
     { id: "browser", icon: <WebIcon />, label: "WEB" },
     { id: "apps", icon: <AppsIcon />, label: "APPS" },
+    { id: "mcp", icon: <McpIcon />, label: "MCP" },
+    { id: "runners", icon: <CliIcon />, label: "CLI" },
   ];
 
   const shellStyle =
@@ -459,11 +464,10 @@ export function App() {
           toolCount={data.tools.length}
           memoryCount={data.memories.length}
           connectors={data.connectors}
-          githubData={data.githubData}
-          mailData={data.mailData}
-          calendarData={data.calendarData}
           mcp={data.mcp}
           liveEvents={data.liveEvents}
+          browser={data.browser}
+          pendingBrowserUrl={pendingBrowserUrl}
           spend={data.spend}
           node={data.node}
           neevHome={data.neevHome}
@@ -471,6 +475,7 @@ export function App() {
           layout={layout}
           onLayoutChange={setLayout}
           onSelectApp={setRightApp}
+          onOpenInBrowser={handleOpenInBrowser}
           onDraftToChat={handleDraftToChat}
           onRefresh={() => void reload()}
         />

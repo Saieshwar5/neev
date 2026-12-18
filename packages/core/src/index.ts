@@ -272,7 +272,8 @@ export type ServerNotice =
   | { type: "memory_changed" }
   | { type: "connectors_changed"; connectorId?: string }
   | { type: "connector_event"; event: LiveConnectorEvent }
-  | { type: "mcp_changed" };
+  | { type: "mcp_changed" }
+  | { type: "browser_changed" };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";
