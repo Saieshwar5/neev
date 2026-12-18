@@ -23,6 +23,7 @@ export interface NeevPaths {
   productsDir: string;
   knowhowDir: string;
   appsDir: string;
+  articlesDir: string;
   routinesDir: string;
   browserProfileDir: string;
 }
@@ -130,6 +131,7 @@ export function resolvePaths(overrideHome?: string): NeevPaths {
     productsDir: join(home, "workspace", "products"),
     knowhowDir: join(home, "knowhow"),
     appsDir: join(home, "apps"),
+    articlesDir: join(home, "articles"),
     routinesDir: join(home, "routines"),
     browserProfileDir: join(home, "browser-profile"),
   };
@@ -160,6 +162,7 @@ export function bootstrapNeevHome(paths: NeevPaths): void {
   for (const dir of [
     paths.home,
     paths.filesDir,
+    paths.articlesDir,
     paths.workspaceDir,
     join(paths.workspaceDir, "inbox"),
     join(paths.workspaceDir, "docs"),

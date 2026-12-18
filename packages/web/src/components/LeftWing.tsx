@@ -389,6 +389,7 @@ interface Props {
   approvals: ApprovalCard[];
   jobs: AsyncJob[];
   agentTasks?: AgentTask[];
+  onOpenArticle?: (articleId: string) => void;
   chatEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
   activeTopicTitle: string | null;
@@ -876,6 +877,59 @@ export function LeftWing(props: Props) {
                 const chapterBanner = dateDivider;
 
                 if (ev.role === "assistant") {
+                  const articleId = typeof ev.meta?.articleId === "string" ? ev.meta.articleId : null;
+                  if (articleId) {
+                    const artTitle = typeof ev.meta?.title === "string" ? ev.meta.title : ev.content;
+                    const artCategory = typeof ev.meta?.category === "string" ? ev.meta.category : "Visual Guide";
+                    const artMins = typeof ev.meta?.readMinutes === "number" ? ev.meta.readMinutes : 2;
+                    const artHighlights = typeof ev.meta?.highlights === "string" ? ev.meta.highlights : "Visual guide · PDF ready";
+                    const coverSvg = typeof ev.meta?.coverSvg === "string" && ev.meta.coverSvg.trim().startsWith("<svg") ? ev.meta.coverSvg : null;
+                    return (
+                      <React.Fragment key={ev.id}>
+                        {chapterBanner}
+                        <div className={`article-chat-wrap ${grouped ? "is-grouped" : ""}`}>
+                          <button
+                            type="button"
+                            className="article-chat-card"
+                            onClick={() => props.onOpenArticle?.(articleId)}
+                            title={`Open "${artTitle}"`}
+                          >
+                            <div className="article-chat-thumb" aria-hidden="true">
+                              {coverSvg ? (
+                                <div className="article-chat-thumb-svg" dangerouslySetInnerHTML={{ __html: coverSvg }} />
+                              ) : (
+                                <svg viewBox="0 0 120 76" width="100%" height="100%" style={{ display: "block" }}>
+                                  <rect x="8" y="26" width="26" height="22" rx="6" fill="var(--bg-surface)" stroke="var(--glass-border-outer)" />
+                                  <rect x="46" y="18" width="32" height="38" rx="7" fill="var(--agent-accent-soft)" stroke="var(--agent-accent)" />
+                                  <rect x="90" y="12" width="22" height="14" rx="4" fill="var(--emerald-soft)" stroke="var(--pigment-emerald)" />
+                                  <rect x="90" y="31" width="22" height="14" rx="4" fill="var(--bg-surface)" stroke="var(--glass-border-outer)" />
+                                  <rect x="90" y="50" width="22" height="14" rx="4" fill="var(--bg-surface)" stroke="var(--glass-border-outer)" />
+                                  <line x1="34" y1="37" x2="46" y2="37" stroke="var(--agent-accent)" strokeWidth="1.5" />
+                                  <line x1="78" y1="28" x2="90" y2="19" stroke="var(--agent-accent)" strokeWidth="1.2" />
+                                  <line x1="78" y1="38" x2="90" y2="38" stroke="var(--agent-accent)" strokeWidth="1.2" />
+                                  <line x1="78" y1="48" x2="90" y2="57" stroke="var(--agent-accent)" strokeWidth="1.2" />
+                                </svg>
+                              )}
+                            </div>
+                            <div className="article-chat-info">
+                              <div className="article-chat-meta tabular">
+                                <span style={{ fontWeight: 700, color: "var(--agent-accent)" }}>{artCategory}</span>
+                                <span>{artMins} min read</span>
+                              </div>
+                              <div className="article-chat-title">{artTitle}</div>
+                              <div className="article-chat-highlights">{artHighlights}</div>
+                              <div className="article-chat-foot">
+                                <span style={{ fontWeight: 700, color: "var(--agent-accent)" }}>Read article →</span>
+                                <span className="tabular" style={{ color: "var(--ink-muted)", fontSize: 10.5 }}>
+                                  {formatClock(ev.createdAt)}
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        </div>
+                      </React.Fragment>
+                    );
+                  }
                   const isProgressNote = ev.meta?.taskEvent === "progress";
                   return (
                     <React.Fragment key={ev.id}>

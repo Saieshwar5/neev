@@ -405,6 +405,22 @@ export class NeevStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_task_messages_task ON agent_task_messages(task_id, created_at);
+      CREATE TABLE IF NOT EXISTS articles (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        subtitle TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'Visual Guide',
+        read_minutes INTEGER NOT NULL DEFAULT 1,
+        summary TEXT NOT NULL DEFAULT '',
+        highlights TEXT NOT NULL DEFAULT '',
+        cover_svg TEXT,
+        file_path TEXT NOT NULL,
+        message_event_id TEXT,
+        task_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_articles_created ON articles(created_at DESC);
     `);
     if (!this.hasColumn("schedules", "created_by")) {
       this.db.exec("ALTER TABLE schedules ADD COLUMN created_by TEXT NOT NULL DEFAULT 'user'");
@@ -2201,5 +2217,76 @@ export class NeevStore {
     const next = { ...this.getHeartbeatConfig(), ...patch };
     this.setKv("heartbeat_config", JSON.stringify(next));
     return next;
+  }
+
+  // ─── Rich Visual Articles ─────────────────────────────────────────────────
+  private mapArticleRow(r: Record<string, unknown>): import("@neev/core").AgentArticle {
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      subtitle: String(r.subtitle ?? ""),
+      category: String(r.category ?? "Visual Guide"),
+      readMinutes: Number(r.read_minutes ?? 1),
+      summary: String(r.summary ?? ""),
+      highlights: String(r.highlights ?? ""),
+      coverSvg: typeof r.cover_svg === "string" ? r.cover_svg : null,
+      filePath: String(r.file_path ?? ""),
+      messageEventId: typeof r.message_event_id === "string" ? r.message_event_id : null,
+      taskId: typeof r.task_id === "string" ? r.task_id : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  upsertArticle(article: import("@neev/core").AgentArticle): import("@neev/core").AgentArticle {
+    this.db
+      .prepare(
+        `INSERT INTO articles (id, title, subtitle, category, read_minutes, summary, highlights, cover_svg, file_path, message_event_id, task_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           subtitle = excluded.subtitle,
+           category = excluded.category,
+           read_minutes = excluded.read_minutes,
+           summary = excluded.summary,
+           highlights = excluded.highlights,
+           cover_svg = excluded.cover_svg,
+           file_path = excluded.file_path,
+           message_event_id = COALESCE(excluded.message_event_id, articles.message_event_id),
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        article.id,
+        article.title,
+        article.subtitle,
+        article.category,
+        article.readMinutes,
+        article.summary,
+        article.highlights,
+        article.coverSvg,
+        article.filePath,
+        article.messageEventId,
+        article.taskId,
+        article.createdAt,
+        article.updatedAt,
+      );
+    return this.getArticle(article.id)!;
+  }
+
+  getArticle(id: string): import("@neev/core").AgentArticle | null {
+    const row = this.db.prepare("SELECT * FROM articles WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapArticleRow(row) : null;
+  }
+
+  listArticles(limit = 50): import("@neev/core").AgentArticle[] {
+    const rows = this.db
+      .prepare("SELECT * FROM articles ORDER BY created_at DESC LIMIT ?")
+      .all(Math.max(1, Math.min(200, limit))) as Record<string, unknown>[];
+    return rows.map((r) => this.mapArticleRow(r));
+  }
+
+  deleteArticle(id: string): boolean {
+    const res = this.db.prepare("DELETE FROM articles WHERE id = ?").run(id);
+    return Number(res.changes) > 0;
   }
 }

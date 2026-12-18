@@ -4,6 +4,15 @@ import { delimiter, dirname, extname, join, normalize, relative, resolve } from 
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import {
+  deleteArticleFile,
+  detectHighlights,
+  estimateReadMinutes,
+  makeArticleId,
+  readArticleHtml,
+  renderArticleDocument,
+  saveArticleHtml,
+} from "./articles.ts";
+import {
   AgentIdentitySchema,
   RunnerIdSchema,
   type AgentIdentity,
@@ -511,6 +520,127 @@ export class NeevDaemon {
   }
 
   private async handleTaskRoutes(req: IncomingMessage, res: ServerResponse, p: string, method: string, url: URL): Promise<boolean> {
+    if (p === "/api/articles" && method === "GET") {
+      const limit = Number(url.searchParams.get("limit") ?? 50);
+      sendJson(res, 200, { articles: this.store.listArticles(limit) });
+      return true;
+    }
+    if (p === "/api/articles" && method === "POST") {
+      const body = await readJsonBody(req);
+      const title = String(body.title ?? "").trim();
+      const html = String(body.html ?? "").trim();
+      if (!title || !html) {
+        sendJson(res, 400, { error: "title and html are required" });
+        return true;
+      }
+      const id = makeArticleId(title);
+      const subtitle = String(body.subtitle ?? "").trim();
+      const category = String(body.category ?? "Visual Guide").trim() || "Visual Guide";
+      const readMinutes = estimateReadMinutes(html);
+      const highlights = String(body.highlights ?? "").trim() || detectHighlights(html);
+      const summary = String(body.summary ?? "").trim() || `I wrote an article: **${title}**`;
+      const coverSvg = typeof body.coverSvg === "string" && body.coverSvg.trim() ? body.coverSvg.trim() : null;
+      const now = Date.now();
+      const filePath = saveArticleHtml(this.paths, id, html);
+      const ev = this.store.appendEvent({
+        origin: "interactive",
+        role: "assistant",
+        content: summary,
+        offRecord: false,
+        meta: { articleId: id, title, subtitle, category, readMinutes, highlights, coverSvg },
+      });
+      const article = this.store.upsertArticle({
+        id,
+        title,
+        subtitle,
+        category,
+        readMinutes,
+        summary,
+        highlights,
+        coverSvg,
+        filePath,
+        messageEventId: ev.id,
+        taskId: typeof body.taskId === "string" ? body.taskId : null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      this.broker.publish({ type: "article_changed", articleId: id });
+      this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+      sendJson(res, 201, { ok: true, article, event: ev });
+      return true;
+    }
+    const artRenderMatch = /^\/api\/articles\/([^/]+)\/render$/.exec(p);
+    if (artRenderMatch && method === "GET") {
+      const id = decodeURIComponent(artRenderMatch[1]!);
+      const article = this.store.getArticle(id);
+      if (!article) {
+        sendJson(res, 404, { error: "Article not found" });
+        return true;
+      }
+      const theme = url.searchParams.get("theme") === "basalt" ? "basalt" : "limestone";
+      const download = url.searchParams.get("download") === "1";
+      const doc = renderArticleDocument(article, readArticleHtml(article), theme);
+      const slug = article.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || article.id;
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...(download ? { "Content-Disposition": `attachment; filename="${slug}.html"` } : {}),
+      });
+      res.end(doc);
+      return true;
+    }
+    const artItemMatch = /^\/api\/articles\/([^/]+)$/.exec(p);
+    if (artItemMatch) {
+      const id = decodeURIComponent(artItemMatch[1]!);
+      const article = this.store.getArticle(id);
+      if (!article) {
+        sendJson(res, 404, { error: "Article not found" });
+        return true;
+      }
+      if (method === "GET") {
+        sendJson(res, 200, { article, html: readArticleHtml(article) });
+        return true;
+      }
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        const nextHtml = typeof body.html === "string" && body.html.trim() ? body.html.trim() : readArticleHtml(article);
+        const filePath = saveArticleHtml(this.paths, article.id, nextHtml);
+        const updated = this.store.upsertArticle({
+          ...article,
+          title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : article.title,
+          subtitle: typeof body.subtitle === "string" ? body.subtitle.trim() : article.subtitle,
+          category: typeof body.category === "string" && body.category.trim() ? body.category.trim() : article.category,
+          summary: typeof body.summary === "string" && body.summary.trim() ? body.summary.trim() : article.summary,
+          highlights: typeof body.highlights === "string" && body.highlights.trim() ? body.highlights.trim() : detectHighlights(nextHtml),
+          coverSvg: typeof body.coverSvg === "string" ? body.coverSvg.trim() || null : article.coverSvg,
+          readMinutes: estimateReadMinutes(nextHtml),
+          filePath,
+          updatedAt: Date.now(),
+        });
+        if (updated.messageEventId) {
+          this.store.patchEventMeta(updated.messageEventId, {
+            articleId: updated.id,
+            title: updated.title,
+            subtitle: updated.subtitle,
+            category: updated.category,
+            readMinutes: updated.readMinutes,
+            highlights: updated.highlights,
+            coverSvg: updated.coverSvg,
+          });
+        }
+        this.broker.publish({ type: "article_changed", articleId: updated.id });
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        sendJson(res, 200, { ok: true, article: updated });
+        return true;
+      }
+      if (method === "DELETE") {
+        deleteArticleFile(article);
+        this.store.deleteArticle(article.id);
+        this.broker.publish({ type: "article_changed", articleId: article.id });
+        sendJson(res, 200, { ok: true });
+        return true;
+      }
+    }
     if (p === "/api/agent-tasks" && method === "GET") {
       const limit = Number(url.searchParams.get("limit") ?? 60);
       sendJson(res, 200, { tasks: this.tasks.list(limit), engine: this.engineStatus() });
@@ -703,6 +833,7 @@ export class NeevDaemon {
           outboundAudit: this.store.listOutboundAudit(30),
           tasks: this.store.listTasks(),
           agentTasks: this.tasks.list(60),
+          articles: this.store.listArticles(50),
           engine: this.engineStatus(),
           approvals: this.store.listApprovals({ limit: 40 }),
           deliverables: this.store.listDeliverables(undefined, 40),

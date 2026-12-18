@@ -1110,6 +1110,135 @@ export class ToolRegistry {
       },
     });
 
+    // Rich Visual Articles — save an editorial HTML/SVG/interactive article & post a clickable card in chat
+    this.register({
+      name: "write_article",
+      description:
+        "Write a rich visual article (HTML body with inline SVGs, diagrams, KPI stat-grids, tables, callouts, images, or interactive JS widgets) when explaining something deeply instead of dumping a huge wall of text into chat. Automatically styled in Neev's editorial Limestone/Basalt theme with PDF export. Posts a compact clickable card into chat (never auto-opens). Available CSS helpers: .stat-grid, .stat-card, .stat-label, .stat-value, .stat-sub, .diagram-box, .card, .callout (.accent/.ochre), and semantic vars --paper, --well, --rim, --ink, --ink2, --muted, --accent, --accent-soft, --sage, --sage-soft.",
+      actionKind: "write",
+      schema: z.object({
+        title: z.string().min(2).max(160),
+        subtitle: z.string().max(320).optional(),
+        category: z.string().max(48).optional(),
+        html: z.string().min(20),
+        coverSvg: z.string().optional(),
+        summary: z.string().max(400).optional(),
+        highlights: z.string().max(120).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["title", "html"],
+        properties: {
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          category: { type: "string" },
+          html: { type: "string" },
+          coverSvg: { type: "string" },
+          summary: { type: "string" },
+          highlights: { type: "string" },
+        },
+      },
+      summarize: (a) => `Write article: "${a.title}"`,
+      execute: async (args, ctx) => {
+        const { detectHighlights, estimateReadMinutes, makeArticleId, saveArticleHtml } = await import("../articles.ts");
+        const id = makeArticleId(args.title);
+        const subtitle = (args.subtitle ?? "").trim();
+        const category = (args.category ?? "Visual Guide").trim() || "Visual Guide";
+        const readMinutes = estimateReadMinutes(args.html);
+        const highlights = (args.highlights ?? "").trim() || detectHighlights(args.html);
+        const summary = (args.summary ?? "").trim() || `I wrote a visual article: "${args.title}". Open it whenever you're ready to read.`;
+        const coverSvg = args.coverSvg?.trim() || null;
+        const now = Date.now();
+        const filePath = saveArticleHtml(ctx.paths, id, args.html);
+        const ev = ctx.store.appendEvent({
+          origin: ctx.origin ?? "interactive",
+          role: "assistant",
+          content: summary,
+          offRecord: false,
+          meta: { articleId: id, title: args.title, subtitle, category, readMinutes, highlights, coverSvg },
+        });
+        const article = ctx.store.upsertArticle({
+          id,
+          title: args.title,
+          subtitle,
+          category,
+          readMinutes,
+          summary,
+          highlights,
+          coverSvg,
+          filePath,
+          messageEventId: ev.id,
+          taskId: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        ctx.broker.publish({ type: "article_changed", articleId: id });
+        ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        return { data: { article }, summary: `Published article "${article.title}" (${readMinutes} min read)` };
+      },
+    });
+
+    this.register({
+      name: "update_article",
+      description: "Update an existing Neev visual article in place by id (revising HTML, title, subtitle, or coverSvg).",
+      actionKind: "write",
+      schema: z.object({
+        id: z.string().min(2),
+        title: z.string().min(2).max(160).optional(),
+        subtitle: z.string().max(320).optional(),
+        category: z.string().max(48).optional(),
+        html: z.string().min(20).optional(),
+        coverSvg: z.string().optional(),
+        highlights: z.string().max(120).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["id"],
+        properties: {
+          id: { type: "string" },
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          category: { type: "string" },
+          html: { type: "string" },
+          coverSvg: { type: "string" },
+          highlights: { type: "string" },
+        },
+      },
+      summarize: (a) => `Update article: ${a.id}`,
+      execute: async (args, ctx) => {
+        const { detectHighlights, estimateReadMinutes, readArticleHtml, saveArticleHtml } = await import("../articles.ts");
+        const existing = ctx.store.getArticle(args.id);
+        if (!existing) throw new Error(`Article not found: ${args.id}`);
+        const nextHtml = args.html ?? readArticleHtml(existing);
+        const filePath = saveArticleHtml(ctx.paths, existing.id, nextHtml);
+        const updated = ctx.store.upsertArticle({
+          ...existing,
+          title: args.title?.trim() || existing.title,
+          subtitle: args.subtitle !== undefined ? args.subtitle.trim() : existing.subtitle,
+          category: args.category?.trim() || existing.category,
+          highlights: args.highlights?.trim() || detectHighlights(nextHtml),
+          coverSvg: args.coverSvg !== undefined ? args.coverSvg.trim() || null : existing.coverSvg,
+          readMinutes: estimateReadMinutes(nextHtml),
+          filePath,
+          updatedAt: Date.now(),
+        });
+        if (updated.messageEventId) {
+          ctx.store.patchEventMeta(updated.messageEventId, {
+            articleId: updated.id,
+            title: updated.title,
+            subtitle: updated.subtitle,
+            category: updated.category,
+            readMinutes: updated.readMinutes,
+            highlights: updated.highlights,
+            coverSvg: updated.coverSvg,
+          });
+        }
+        ctx.broker.publish({ type: "article_changed", articleId: updated.id });
+        ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        return { data: { article: updated }, summary: `Updated article "${updated.title}"` };
+      },
+    });
+
     // Pass 5: Unified high-reliability browser_cmd tool (mirrors `neev-browser` CLI)
     this.register({
       name: "browser_cmd",

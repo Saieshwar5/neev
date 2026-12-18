@@ -14,6 +14,7 @@ import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
 import { getStoredAvatarId, setStoredAvatarId, type AgentAvatarId } from "./avatars/catalog.ts";
 import { AgentAvatar3D, type AgentPresenceState } from "./components/AgentAvatar3D.tsx";
 import { AgentOsModal, type AgentOsTab } from "./components/AgentOsModal.tsx";
+import { ArticleReaderModal } from "./components/ArticleReaderModal.tsx";
 import { CommandSearchModal } from "./components/CommandSearchModal.tsx";
 import { CompanionPresenceCard } from "./components/CompanionPresenceCard.tsx";
 import { LeftWing, type AttachedChatFile } from "./components/LeftWing.tsx";
@@ -89,6 +90,7 @@ export function App() {
   const [agentOsOpen, setAgentOsOpen] = useState(false);
   const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("now");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [openArticleId, setOpenArticleId] = useState<string | null>(null);
 
   // Dynamic On-Demand Right Agent Surface (empty at rest!)
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -337,7 +339,7 @@ export function App() {
             ),
           };
         });
-      } else if (notice.type === "task_routed") {
+      } else if (notice.type === "task_routed" || notice.type === "article_changed") {
         void reload();
       } else if (
         notice.type === "turn_finished" ||
@@ -404,6 +406,7 @@ export function App() {
       if (e.key === "Escape") {
         setAgentOsOpen(false);
         setSearchOpen(false);
+        setOpenArticleId(null);
         setFloatingOpen(false);
         return;
       }
@@ -641,7 +644,8 @@ export function App() {
 
   const tabCount = Math.max(stageTabCount, data.browser.tabs.length);
   const autoOpenMode: BrowserAutoOpenMode = data.config.browserAutoOpen ?? "smart";
-  const suspendedForOverlay = agentOsOpen || searchOpen || (browserMaximized && floatingOpen);
+  const suspendedForOverlay = agentOsOpen || searchOpen || Boolean(openArticleId) || (browserMaximized && floatingOpen);
+  const activeArticle = openArticleId ? (data.articles ?? []).find((a) => a.id === openArticleId) ?? null : null;
 
   const shellModeClass = !browserOpen
     ? "living-mode-rest"
@@ -662,7 +666,7 @@ export function App() {
       {/* ─── WORKSPACE LAYER (Blurs smoothly whenever the Centered Agent OS Sheet opens!) ─── */}
       <div
         style={shellStyle}
-        className={`living-workspace-shell ${shellModeClass} ${agentOsOpen ? "is-blurred" : ""}`}
+        className={`living-workspace-shell ${shellModeClass} ${agentOsOpen || Boolean(openArticleId) ? "is-blurred" : ""}`}
       >
         {/* 1. VERTICAL LIVING LIQUID GLASS COMPANION CARD (Open left margin in Rest Mode on desktop >= 1080px) */}
         {!browserMaximized && !browserOpen && viewportWidth >= 1080 && (
@@ -794,6 +798,11 @@ export function App() {
             approvals={data.approvals}
             jobs={data.jobs}
             agentTasks={data.agentTasks ?? []}
+            onOpenArticle={(id) => {
+              setAgentOsOpen(false);
+              setSearchOpen(false);
+              setOpenArticleId(id);
+            }}
             chatEvents={data.chatEvents}
             activeTurn={data.activeTurn}
             activeTopicTitle={activeTopicTitle}
@@ -816,7 +825,7 @@ export function App() {
             onStageTarget={handleStageTarget}
             onListeningChange={setVoiceListening}
             focusSignal={focusComposerSignal}
-            enableTypeAnywhere={!browserMaximized && !agentOsOpen && !searchOpen}
+            enableTypeAnywhere={!browserMaximized && !agentOsOpen && !searchOpen && !openArticleId}
             draftFromApp={draftFromApp}
             onRefresh={() => void reload()}
           />
@@ -1011,11 +1020,13 @@ export function App() {
         open={searchOpen}
         topics={data.topics}
         agentTasks={data.agentTasks ?? []}
+        articles={data.articles ?? []}
         selectedTopicId={selectedTopicId}
         onSelectTopic={(topicId) => {
           setSelectedTopicId(topicId);
           void reload(topicId);
         }}
+        onOpenArticle={(id) => setOpenArticleId(id)}
         onNewChat={() => {
           setSelectedTopicId(null);
           setFocusComposerSignal((n) => n + 1);
@@ -1023,6 +1034,18 @@ export function App() {
         }}
         onOpenNow={() => openAgentOs("now")}
         onClose={() => setSearchOpen(false)}
+      />
+
+      {/* 8. FULL-ATTENTION EDITORIAL ARTICLE READER */}
+      <ArticleReaderModal
+        article={activeArticle}
+        agentName={data.identity.name}
+        theme={data.config.theme === "basalt" ? "basalt" : "limestone"}
+        onDiscuss={(art) => {
+          setOpenArticleId(null);
+          handleDraftToChat(`About the article "${art.title}": `);
+        }}
+        onClose={() => setOpenArticleId(null)}
       />
     </div>
   );

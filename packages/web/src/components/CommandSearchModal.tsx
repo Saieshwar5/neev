@@ -1,13 +1,15 @@
 import React, { useEffect, useState } from "react";
-import type { AgentTask, TimelineEvent, TopicChapter } from "@neev/core";
+import type { AgentArticle, AgentTask, TimelineEvent, TopicChapter } from "@neev/core";
 import { api } from "../api.ts";
 
 interface Props {
   open: boolean;
   topics: TopicChapter[];
   agentTasks: AgentTask[];
+  articles: AgentArticle[];
   selectedTopicId: string | null;
   onSelectTopic: (topicId: string | null) => void;
+  onOpenArticle: (articleId: string) => void;
   onNewChat: () => void;
   onOpenNow: () => void;
   onClose: () => void;
@@ -36,6 +38,14 @@ export function CommandSearchModal(props: Props) {
   if (!props.open) return null;
 
   const qLower = query.trim().toLowerCase();
+  const matchingArticles = qLower
+    ? props.articles.filter(
+        (a) =>
+          a.title.toLowerCase().includes(qLower) ||
+          a.subtitle.toLowerCase().includes(qLower) ||
+          a.category.toLowerCase().includes(qLower),
+      )
+    : props.articles.slice(0, 4);
   const matchingTasks = qLower
     ? props.agentTasks.filter(
         (t) =>
@@ -83,6 +93,29 @@ export function CommandSearchModal(props: Props) {
         </div>
 
         <div className="cmd-search-body">
+          {matchingArticles.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="cmd-search-label">Articles</div>
+              {matchingArticles.slice(0, 5).map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  className="cmd-search-row"
+                  onClick={() => {
+                    props.onOpenArticle(a.id);
+                    props.onClose();
+                  }}
+                >
+                  <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    📄 {a.title}
+                  </span>
+                  <span className="neev-badge tabular" style={{ flexShrink: 0 }}>
+                    {a.readMinutes} min
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           {matchingTasks.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div className="cmd-search-label">Tasks</div>

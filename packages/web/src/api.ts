@@ -1,6 +1,7 @@
 import type {
   ActionKind,
   ActiveTurnState,
+  AgentArticle,
   AgentIdentity,
   AgentTask,
   AgentTaskMessage,
@@ -189,6 +190,8 @@ export interface BootstrapPayload {
   tasks: TaskItem[];
   /** Async Agent Engine tasks (newest first). */
   agentTasks?: AgentTask[];
+  /** Rich visual articles authored by the agent (newest first). */
+  articles?: AgentArticle[];
   engine?: EngineStatus;
   approvals: ApprovalCard[];
   deliverables: DeliverableItem[];
@@ -284,6 +287,11 @@ export const api = {
     req<{ ok: boolean; cronExpr: string; description: string; nextRunAt: number | null }>("/api/autonomy/schedules/parse", { method: "POST", body: JSON.stringify({ when }) }),
   createScheduleNl: (payload: { name: string; prompt: string; when?: string; cronExpr?: string; enabled?: boolean }) =>
     req<{ ok: boolean; schedule: ScheduleRule }>("/api/autonomy/schedules", { method: "POST", body: JSON.stringify(payload) }),
+  // Rich visual articles
+  listArticles: (limit = 50) => req<{ articles: AgentArticle[] }>(`/api/articles?limit=${limit}`),
+  getArticle: (id: string) => req<{ article: AgentArticle; html: string }>(`/api/articles/${encodeURIComponent(id)}`),
+  articleRenderUrl: (id: string, theme: "limestone" | "basalt", download = false) =>
+    `/api/articles/${encodeURIComponent(id)}/render?theme=${theme}${download ? "&download=1" : ""}`,
   steerChat: (text: string) =>
     req<{ ok: boolean; steered: boolean }>("/api/chat/steer", { method: "POST", body: JSON.stringify({ text }) }),
   abortChat: () => req<{ ok: boolean }>("/api/chat/abort", { method: "POST" }),

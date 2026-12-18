@@ -259,6 +259,22 @@ export interface TaskRouteDecision {
   via?: "explicit" | "llm" | "fallback";
 }
 
+export interface AgentArticle {
+  id: string;
+  title: string;
+  subtitle: string;
+  category: string;
+  readMinutes: number;
+  summary: string;
+  highlights: string;
+  coverSvg: string | null;
+  filePath: string;
+  messageEventId: string | null;
+  taskId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TimelineEvent {
   id: string;
   seq: number;
@@ -643,7 +659,8 @@ export type ServerNotice =
   | { type: "task_progress"; taskId: string; progress: string; progressPct?: number | null; delta?: string }
   | { type: "task_routed"; taskId: string; eventId: string; decision: TaskRouteDecision; previousTaskId?: string | null }
   | { type: "task_finished"; task: AgentTask; eventId?: string }
-  | { type: "frontdesk_delta"; turnId: string; delta: string; decision?: TaskRouteDecision };
+  | { type: "frontdesk_delta"; turnId: string; delta: string; decision?: TaskRouteDecision }
+  | { type: "article_changed"; articleId: string };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";
