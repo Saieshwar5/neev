@@ -1,0 +1,678 @@
+/**
+ * Persistent session layer for provider CLIs (subscription-only).
+ *
+ * Transport preference per provider (auto-detected, cached):
+ *   1. ACP     — long-lived JSON-RPC agent server (`agy acp`, `claude-code-acp`, `codex-acp`).
+ *                One process per (provider, origin) hosts many concurrent sessions.
+ *   2. stream-json — long-lived `agy --print= --input-format stream-json --output-format stream-json`
+ *                process, one turn per stdin line (one process per session).
+ *   3. spawn   — legacy spawn-per-turn RunnerAdapter (always works; also used by the replay runner).
+ */
+import { spawn, type ChildProcessWithoutNullStreams, execFileSync } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import type { RunnerId, SessionTransport } from "@neev/core";
+import type { AssembledPrompt } from "../context.ts";
+import type { RunnerRegistry } from "../runners/registry.ts";
+import { resolveWorkingBinary } from "../runners/resolve-bin.ts";
+import { looksRateLimited, type RunnerRunResult } from "../runners/types.ts";
+import { killProcessGroup } from "../sandbox.ts";
+import {
+  AcpConnection,
+  acpProgressFromUpdate,
+  acpTextFromUpdate,
+  type AcpPermissionRequest,
+  type AcpSessionUpdate,
+} from "./acp.ts";
+
+export interface TurnInput {
+  /** Incremental text for persistent sessions (after the first turn). */
+  text: string;
+  /** Full self-contained prompt (identity + memory + tools + history + text). Used on the first turn and by spawn sessions. */
+  buildFullPrompt: () => AssembledPrompt;
+  model: string;
+  signal: AbortSignal;
+}
+
+export interface TurnCallbacks {
+  onDelta: (text: string) => void;
+  onProgress?: (label: string) => void;
+  onRaw?: (line: string) => void;
+  /** Fires once with ms from send() to first streamed token. */
+  onFirstToken?: (ms: number) => void;
+}
+
+export interface TurnResult extends RunnerRunResult {
+  stopReason?: string;
+  cancelled?: boolean;
+}
+
+export interface AgentSession {
+  readonly providerId: RunnerId;
+  readonly transport: SessionTransport;
+  readonly sessionId: string | null;
+  readonly turns: number;
+  readonly busy: boolean;
+  send(input: TurnInput, cb: TurnCallbacks): Promise<TurnResult>;
+  isAlive(): boolean;
+  close(): void;
+}
+
+const emptyResult = (started: number, extra: Partial<TurnResult> = {}): TurnResult => ({
+  text: "",
+  inputTokens: 0,
+  outputTokens: 0,
+  costUsd: 0,
+  durationMs: Date.now() - started,
+  rawCli: "",
+  ...extra,
+});
+
+// ─── Spawn (legacy, last resort) ─────────────────────────────────────────────
+
+export class SpawnSession implements AgentSession {
+  readonly transport = "spawn" as const;
+  readonly sessionId: string | null = null;
+  turns = 0;
+  busy = false;
+  private closed = false;
+  readonly providerId: RunnerId;
+  private runners: RunnerRegistry;
+  private cwd: string;
+  private env: Record<string, string>;
+
+  constructor(providerId: RunnerId, runners: RunnerRegistry, cwd: string, env: Record<string, string>) {
+    this.providerId = providerId;
+    this.runners = runners;
+    this.cwd = cwd;
+    this.env = env;
+  }
+
+  async send(input: TurnInput, cb: TurnCallbacks): Promise<TurnResult> {
+    this.busy = true;
+    const started = Date.now();
+    let first = false;
+    try {
+      const adapter = this.runners.get(this.providerId);
+      const res = await adapter.run(
+        { prompt: input.buildFullPrompt(), model: input.model, cwd: this.cwd, signal: input.signal, env: this.env },
+        {
+          onDelta: (d) => {
+            if (!first && d) {
+              first = true;
+              cb.onFirstToken?.(Date.now() - started);
+            }
+            cb.onDelta(d);
+          },
+          onRaw: cb.onRaw,
+        },
+      );
+      this.turns += 1;
+      return { ...res, cancelled: input.signal.aborted };
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  isAlive(): boolean {
+    return !this.closed;
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+// ─── ACP ─────────────────────────────────────────────────────────────────────
+
+const NEEV_CMD_ALLOW = /^\s*(?:[\w./-]*\/)?(neev-(?:browser|view|studio|tool)|tvashter)\b/;
+const SAFE_READ_CMD = /^\s*(ls|cat|head|tail|wc|pwd|date|echo|grep|rg|find|stat|file|which|tree|du|df|jq|sort|uniq|cut|diff)\b[^;&|`$<>]*$/;
+
+/** Mirror the spawn runner's headless allowlist: Neev CLIs + read-ish tools auto-approved; everything else denied. */
+export function neevPermissionPolicy(mode: "allowlist" | "auto") {
+  return (req: AcpPermissionRequest): string | null => {
+    const allow = req.options?.find((o) => String(o.kind ?? "").startsWith("allow_once")) ??
+      req.options?.find((o) => String(o.kind ?? "").startsWith("allow"));
+    if (!allow) return null;
+    if (mode === "auto") return allow.optionId;
+    const kind = String(req.toolCall?.kind ?? "");
+    if (["read", "search", "fetch", "think"].includes(kind)) return allow.optionId;
+    if (kind === "execute") {
+      const raw = req.toolCall?.rawInput ?? {};
+      const cmd = String(raw.CommandLine ?? raw.command ?? raw.cmd ?? req.toolCall?.title ?? "");
+      if (NEEV_CMD_ALLOW.test(cmd) || SAFE_READ_CMD.test(cmd)) return allow.optionId;
+      return null;
+    }
+    if (kind === "edit") return allow.optionId; // workspace-scoped by the agent (cwd / add-dir)
+    return null;
+  };
+}
+
+export class AcpAgentSession implements AgentSession {
+  readonly transport = "acp" as const;
+  readonly providerId: RunnerId;
+  readonly sessionId: string;
+  turns = 0;
+  busy = false;
+  private conn: AcpConnection;
+  private currentModel: string | null = null;
+  private closed = false;
+  readonly createdAt = Date.now();
+
+  constructor(providerId: RunnerId, conn: AcpConnection, sessionId: string, initialModel: string | null) {
+    this.providerId = providerId;
+    this.conn = conn;
+    this.sessionId = sessionId;
+    this.currentModel = initialModel;
+  }
+
+  async send(input: TurnInput, cb: TurnCallbacks): Promise<TurnResult> {
+    const started = Date.now();
+    if (!this.isAlive()) return emptyResult(started, { error: "ACP session is not alive" });
+    this.busy = true;
+    let text = "";
+    let first = false;
+    const raw: string[] = [];
+    const onAbort = () => this.conn.cancel(this.sessionId);
+    try {
+      if (input.model && input.model !== this.currentModel) {
+        try {
+          await this.conn.setModel(this.sessionId, input.model);
+          this.currentModel = input.model;
+        } catch (e) {
+          cb.onRaw?.(`[acp] set_model ${input.model} failed: ${(e as Error).message}`);
+        }
+      }
+      const promptText = this.turns === 0 ? input.buildFullPrompt().cliPrompt : input.text;
+      if (input.signal.aborted) return emptyResult(started, { cancelled: true, stopReason: "cancelled" });
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      let inputTokens = 0;
+      let outputTokens = 0;
+      const res = await this.conn.prompt(this.sessionId, promptText, (u: AcpSessionUpdate) => {
+        const line = JSON.stringify(u);
+        if (raw.length < 400) raw.push(line.slice(0, 2000));
+        cb.onRaw?.(line.length > 600 ? `${line.slice(0, 600)}…` : line);
+        const d = acpTextFromUpdate(u);
+        if (d) {
+          if (!first) {
+            first = true;
+            cb.onFirstToken?.(Date.now() - started);
+          }
+          text += d;
+          cb.onDelta(d);
+          return;
+        }
+        if (u.sessionUpdate === "neev_permission_decision") {
+          const tc = u.toolCall as { title?: string; name?: string } | undefined;
+          if (!u.optionId) cb.onProgress?.(`Blocked (needs permission): ${tc?.title || tc?.name || "tool"}`.slice(0, 160));
+          return;
+        }
+        if (u.sessionUpdate === "usage_update") {
+          const tu = (u._meta as { antigravity?: { turnUsage?: { inputTokens?: number; outputTokens?: number } } } | undefined)
+            ?.antigravity?.turnUsage;
+          if (tu) {
+            inputTokens += tu.inputTokens ?? 0;
+            outputTokens += tu.outputTokens ?? 0;
+          }
+          return;
+        }
+        const progress = acpProgressFromUpdate(u);
+        if (progress) cb.onProgress?.(progress);
+      });
+      this.turns += 1;
+      const usage = res.usage ?? {};
+      const cancelled = res.stopReason === "cancelled";
+      const refusal = res.stopReason === "refusal" ? "Agent refused the request" : undefined;
+      return {
+        text: text.trim(),
+        inputTokens: usage.inputTokens ?? inputTokens,
+        outputTokens: usage.outputTokens ?? outputTokens,
+        costUsd: 0,
+        durationMs: Date.now() - started,
+        rawCli: raw.join("\n"),
+        stopReason: res.stopReason,
+        cancelled,
+        ...(refusal ? { error: refusal } : {}),
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        ...emptyResult(started, { text: text.trim(), rawCli: raw.join("\n") }),
+        error: msg,
+        ...(looksRateLimited(msg) ? { rateLimited: true } : {}),
+        cancelled: input.signal.aborted,
+      };
+    } finally {
+      input.signal.removeEventListener("abort", onAbort);
+      this.busy = false;
+    }
+  }
+
+  isAlive(): boolean {
+    return !this.closed && this.conn.alive;
+  }
+
+  markModel(model: string): void {
+    this.currentModel = model;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    void this.conn.closeSession(this.sessionId);
+  }
+}
+
+// ─── stream-json (agy long-lived print mode) ─────────────────────────────────
+
+export class StreamJsonSession implements AgentSession {
+  readonly transport = "stream-json" as const;
+  readonly providerId: RunnerId = "agy";
+  sessionId: string | null = null;
+  turns = 0;
+  busy = false;
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private buf = "";
+  private dead = false;
+  private lineHandler: ((obj: Record<string, unknown>, line: string) => void) | null = null;
+  private model: string;
+  private bin: string;
+  private cwd: string;
+  private env: Record<string, string>;
+  private extraArgs: string[];
+
+  constructor(
+    bin: string,
+    cwd: string,
+    env: Record<string, string>,
+    model: string,
+    extraArgs: string[] = [],
+    resumeId: string | null = null,
+  ) {
+    this.bin = bin;
+    this.cwd = cwd;
+    this.env = env;
+    this.extraArgs = extraArgs;
+    this.model = model;
+    this.sessionId = resumeId;
+  }
+
+  start(): void {
+    const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--print=", "--disable-slash-commands", ...this.extraArgs];
+    if (this.model) args.push("--model", this.model);
+    if (this.sessionId) args.push("--conversation", this.sessionId);
+    const child = spawn(this.bin, args, {
+      cwd: this.cwd,
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...this.env },
+    });
+    this.child = child;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d: string) => {
+      this.buf += d;
+      let i: number;
+      while ((i = this.buf.indexOf("\n")) >= 0) {
+        const line = this.buf.slice(0, i).trim();
+        this.buf = this.buf.slice(i + 1);
+        if (!line) continue;
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>;
+          if (obj.event === "init" && typeof obj.conversation_id === "string") this.sessionId = obj.conversation_id;
+          this.lineHandler?.(obj, line);
+        } catch {
+          // non-JSON noise
+        }
+      }
+    });
+    child.stdin.on("error", () => {});
+    child.on("exit", () => {
+      this.dead = true;
+      this.lineHandler?.({ event: "__exit__" }, "");
+    });
+  }
+
+  async send(input: TurnInput, cb: TurnCallbacks): Promise<TurnResult> {
+    const started = Date.now();
+    if (!this.child) this.start();
+    if (this.dead || !this.child) return emptyResult(started, { error: "stream-json session is not alive" });
+    if (input.model && input.model !== this.model && this.turns > 0) {
+      cb.onRaw?.(`[stream-json] model switch to ${input.model} requires a new session; continuing on ${this.model}`);
+    }
+    this.busy = true;
+    const promptText = this.turns === 0 && !this.sessionId ? input.buildFullPrompt().cliPrompt : input.text;
+    const raw: string[] = [];
+    let text = "";
+    let first = false;
+    return new Promise<TurnResult>((resolve) => {
+      const finish = (extra: Partial<TurnResult>) => {
+        this.lineHandler = null;
+        input.signal.removeEventListener("abort", onAbort);
+        this.busy = false;
+        this.turns += 1;
+        resolve({ ...emptyResult(started), text: text.trim(), rawCli: raw.join("\n"), ...extra });
+      };
+      const onAbort = () => {
+        // No protocol-level cancel in stream-json: kill the process; next turn resumes via --conversation.
+        if (this.child) killProcessGroup(this.child, 300);
+        this.dead = true;
+        finish({ cancelled: true, stopReason: "cancelled" });
+      };
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      this.lineHandler = (obj, line) => {
+        if (obj.event === "__exit__") {
+          finish({ error: "stream-json agent exited" });
+          return;
+        }
+        if (raw.length < 400) raw.push(line.slice(0, 2000));
+        cb.onRaw?.(line.length > 600 ? `${line.slice(0, 600)}…` : line);
+        if (obj.event === "step_update") {
+          const su = obj.step_update as Record<string, unknown>;
+          if (su.step_type === "agent_response" && typeof su.text_delta === "string" && su.text_delta) {
+            if (!first) {
+              first = true;
+              cb.onFirstToken?.(Date.now() - started);
+            }
+            text += su.text_delta;
+            cb.onDelta(su.text_delta);
+          } else if (typeof su.step_type === "string" && su.step_type !== "user_input" && su.state === "ACTIVE") {
+            cb.onProgress?.(`Working: ${String(su.step_type).replace(/_/g, " ")}`);
+          }
+        } else if (obj.event === "result") {
+          const r = obj.result as Record<string, unknown>;
+          const usage = (r.usage ?? {}) as Record<string, number>;
+          const err = r.status && r.status !== "SUCCESS" ? String(r.error ?? r.status) : undefined;
+          if (!text && typeof r.response === "string") text = r.response;
+          finish({
+            inputTokens: usage.input_tokens ?? 0,
+            outputTokens: usage.output_tokens ?? 0,
+            stopReason: String(r.finished_reason ?? "end_turn"),
+            ...(err ? { error: err, ...(looksRateLimited(err) ? { rateLimited: true } : {}) } : {}),
+          });
+        }
+      };
+      this.child!.stdin.write(`${JSON.stringify({ event: "user", message: { role: "user", content: promptText } })}\n`);
+    });
+  }
+
+  isAlive(): boolean {
+    return !this.dead;
+  }
+
+  close(): void {
+    this.dead = true;
+    if (this.child) {
+      try {
+        this.child.stdin.end();
+      } catch {
+        // ignore
+      }
+      killProcessGroup(this.child, 500);
+    }
+  }
+}
+
+// ─── Session manager / warm pool ─────────────────────────────────────────────
+
+function onPath(name: string): string | null {
+  const dirs = [...(process.env.PATH ?? "").split(delimiter).filter(Boolean), join(homedir(), ".local", "bin"), "/usr/local/bin", "/usr/bin"];
+  for (const d of dirs) {
+    const p = join(d, name);
+    try {
+      accessSync(p, constants.X_OK);
+      return p;
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+/** Known ACP entry points (only used when the binary is actually installed). */
+const ACP_COMMANDS: Partial<Record<RunnerId, { bin: string; args: string[] }[]>> = {
+  agy: [{ bin: "agy", args: ["acp"] }],
+  claude: [{ bin: "claude-code-acp", args: [] }, { bin: "claude-agent-acp", args: [] }],
+  codex: [{ bin: "codex-acp", args: [] }],
+};
+
+export interface SessionManagerDeps {
+  runners: RunnerRegistry;
+  cwd: string;
+  addDirs: () => string[];
+  env: (origin: "interactive" | "autonomous") => Record<string, string>;
+  warmEnabled: () => boolean;
+  permissionMode?: "allowlist" | "auto";
+  log?: (line: string) => void;
+}
+
+interface AcpHost {
+  conn: AcpConnection | null;
+  starting: Promise<AcpConnection> | null;
+  restarts: number;
+  lastFailureAt: number;
+  idle: AcpAgentSession[];
+}
+
+export interface SessionStatus {
+  providerId: RunnerId;
+  origin: string;
+  transport: SessionTransport;
+  alive: boolean;
+  pid?: number;
+  idleWarm: number;
+  restarts: number;
+}
+
+export class SessionManager {
+  private deps: SessionManagerDeps;
+  private transportCache = new Map<RunnerId, { transport: SessionTransport; bin?: string; args?: string[] }>();
+  private hosts = new Map<string, AcpHost>();
+  private stopped = false;
+
+  constructor(deps: SessionManagerDeps) {
+    this.deps = deps;
+  }
+
+  /** Detect best transport for a provider (cached). */
+  detectTransport(providerId: RunnerId): { transport: SessionTransport; bin?: string; args?: string[] } {
+    const cached = this.transportCache.get(providerId);
+    if (cached) return cached;
+    let found: { transport: SessionTransport; bin?: string; args?: string[] } = { transport: "spawn" };
+    if (this.deps.warmEnabled() && providerId !== "replay" && providerId !== "pi") {
+      for (const cand of ACP_COMMANDS[providerId] ?? []) {
+        const bin = cand.bin === "agy" ? resolveWorkingBinary("agy")?.path ?? null : onPath(cand.bin);
+        if (!bin) continue;
+        if (cand.bin === "agy") {
+          try {
+            const help = execFileSync(bin, ["acp", "--help"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
+            if (!/Agent Client Protocol/i.test(help)) continue;
+          } catch (e) {
+            const out = String((e as { stdout?: string }).stdout ?? "");
+            if (!/Agent Client Protocol/i.test(out)) continue;
+          }
+        }
+        found = { transport: "acp", bin, args: cand.args };
+        break;
+      }
+      if (found.transport === "spawn" && providerId === "agy") {
+        const bin = resolveWorkingBinary("agy")?.path;
+        if (bin) found = { transport: "stream-json", bin };
+      }
+    }
+    this.transportCache.set(providerId, found);
+    return found;
+  }
+
+  invalidateDetection(): void {
+    this.transportCache.clear();
+  }
+
+  private hostKey(providerId: RunnerId, origin: string): string {
+    return `${providerId}:${origin}`;
+  }
+
+  private async ensureHost(providerId: RunnerId, origin: "interactive" | "autonomous"): Promise<AcpConnection> {
+    const key = this.hostKey(providerId, origin);
+    let host = this.hosts.get(key);
+    if (!host) {
+      host = { conn: null, starting: null, restarts: 0, lastFailureAt: 0, idle: [] };
+      this.hosts.set(key, host);
+    }
+    if (host.conn?.alive) return host.conn;
+    if (host.starting) return host.starting;
+    const det = this.detectTransport(providerId);
+    if (det.transport !== "acp" || !det.bin) throw new Error(`${providerId} has no ACP transport`);
+    if (host.conn && !host.conn.alive) {
+      host.restarts += 1;
+      host.idle = [];
+    }
+    const sinceFail = Date.now() - host.lastFailureAt;
+    if (host.lastFailureAt && sinceFail < 2_000) await new Promise((r) => setTimeout(r, 2_000 - sinceFail));
+    const h = host;
+    const args = [...(det.args ?? [])];
+    for (const d of this.deps.addDirs()) args.push("--add-dir", d);
+    const conn = new AcpConnection({
+      command: det.bin,
+      args,
+      cwd: this.deps.cwd,
+      env: this.deps.env(origin),
+      onPermission: neevPermissionPolicy(this.deps.permissionMode ?? "allowlist"),
+      onExit: (code) => {
+        this.deps.log?.(`[acp] ${key} exited code=${code}`);
+        h.lastFailureAt = Date.now();
+        h.idle = [];
+      },
+    });
+    h.starting = conn
+      .start()
+      .then(() => {
+        h.conn = conn;
+        this.deps.log?.(`[acp] ${key} ready pid=${conn.pid}`);
+        return conn;
+      })
+      .catch((e) => {
+        h.lastFailureAt = Date.now();
+        conn.dispose();
+        throw e;
+      })
+      .finally(() => {
+        h.starting = null;
+      });
+    return h.starting;
+  }
+
+  private async newAcpSession(providerId: RunnerId, origin: "interactive" | "autonomous", systemPromptAppend?: string, model?: string): Promise<AcpAgentSession> {
+    const conn = await this.ensureHost(providerId, origin);
+    const res = await conn.newSession({ cwd: this.deps.cwd, mcpServers: [], ...(systemPromptAppend ? { systemPromptAppend } : {}) });
+    const s = new AcpAgentSession(providerId, conn, res.sessionId, res.models?.currentModelId ?? null);
+    if (model) {
+      try {
+        await conn.setModel(res.sessionId, model);
+        s.markModel(model);
+      } catch {
+        // keep default model
+      }
+    }
+    return s;
+  }
+
+  /**
+   * Get a worker session for a task. Uses a pre-warmed idle ACP session when available.
+   * Falls back ACP → stream-json → spawn.
+   */
+  async acquire(providerId: RunnerId, opts: { origin: "interactive" | "autonomous"; model: string; resumeSessionId?: string | null; systemPromptAppend?: string }): Promise<AgentSession> {
+    const det = this.detectTransport(providerId);
+    const env = this.deps.env(opts.origin);
+    if (det.transport === "acp") {
+      try {
+        const host = this.hosts.get(this.hostKey(providerId, opts.origin));
+        if (!opts.systemPromptAppend && host?.conn?.alive) {
+          while (host.idle.length > 0) {
+            const s = host.idle.shift()!;
+            if (s.isAlive()) {
+              void this.prewarm(providerId, opts.origin, 1);
+              return s;
+            }
+          }
+        }
+        const s = await this.newAcpSession(providerId, opts.origin, opts.systemPromptAppend, opts.model);
+        void this.prewarm(providerId, opts.origin, 1);
+        return s;
+      } catch (e) {
+        this.deps.log?.(`[acp] ${providerId} unavailable, falling back: ${(e as Error).message}`);
+      }
+    }
+    if ((det.transport === "stream-json" || det.transport === "acp") && providerId === "agy") {
+      const bin = resolveWorkingBinary("agy")?.path;
+      if (bin) {
+        const extra: string[] = [];
+        for (const d of this.deps.addDirs()) extra.push("--add-dir", d);
+        const s = new StreamJsonSession(bin, this.deps.cwd, env, opts.model, extra, opts.resumeSessionId ?? null);
+        s.start();
+        return s;
+      }
+    }
+    return new SpawnSession(providerId, this.deps.runners, this.deps.cwd, env);
+  }
+
+  /** Keep `count` idle pre-created ACP sessions ready (instant task start). */
+  async prewarm(providerId: RunnerId, origin: "interactive" | "autonomous", count: number): Promise<void> {
+    if (this.stopped) return;
+    if (this.detectTransport(providerId).transport !== "acp") return;
+    const key = this.hostKey(providerId, origin);
+    try {
+      await this.ensureHost(providerId, origin);
+      const host = this.hosts.get(key)!;
+      host.idle = host.idle.filter((s) => s.isAlive());
+      while (host.idle.length < count && !this.stopped) {
+        const s = await this.newAcpSession(providerId, origin);
+        host.idle.push(s);
+      }
+    } catch (e) {
+      this.deps.log?.(`[acp] prewarm ${key} failed: ${(e as Error).message}`);
+    }
+  }
+
+  /** Dedicated Front Desk session (with system prompt baked in when the transport supports it). */
+  async createFrontDeskSession(providerId: RunnerId, model: string, systemPromptAppend: string): Promise<AgentSession> {
+    return this.acquire(providerId, { origin: "interactive", model, systemPromptAppend });
+  }
+
+  /** Health check: restart dead ACP hosts that still have demand. */
+  async healthCheck(): Promise<void> {
+    for (const [key, host] of this.hosts) {
+      if (host.conn && !host.conn.alive && !host.starting) {
+        const [providerId, origin] = key.split(":") as [RunnerId, "interactive" | "autonomous"];
+        this.deps.log?.(`[acp] health: restarting ${key}`);
+        await this.prewarm(providerId, origin, 1);
+      }
+    }
+  }
+
+  status(): SessionStatus[] {
+    const out: SessionStatus[] = [];
+    for (const [key, host] of this.hosts) {
+      const [providerId, origin] = key.split(":") as [RunnerId, string];
+      out.push({
+        providerId,
+        origin,
+        transport: "acp",
+        alive: Boolean(host.conn?.alive),
+        ...(host.conn?.pid ? { pid: host.conn.pid } : {}),
+        idleWarm: host.idle.filter((s) => s.isAlive()).length,
+        restarts: host.restarts,
+      });
+    }
+    return out;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const host of this.hosts.values()) {
+      host.idle = [];
+      host.conn?.dispose();
+    }
+    this.hosts.clear();
+  }
+}

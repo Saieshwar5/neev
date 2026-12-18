@@ -62,6 +62,35 @@ export class ReplayRunner implements RunnerAdapter {
       };
     }
 
+    const slow = /\/simulate-slow(?:\s+(\d+))?/.exec(lastMsg);
+    if (slow) {
+      // Long-running deterministic task: streams a tick every 20ms until done or aborted.
+      const total = Math.min(Number(slow[1] ?? 400), 60_000);
+      let out = "";
+      const until = Date.now() + total;
+      let i = 0;
+      while (Date.now() < until && !req.signal.aborted) {
+        const chunk = `step ${i++} `;
+        out += chunk;
+        cb.onDelta(chunk);
+        await sleep(20);
+      }
+      const ask = /\/simulate-ask/.test(lastMsg) && !/Founder notes|Founder follow-up|\[Founder note\]/.test(req.prompt.cliPrompt);
+      const tail = ask ? "\nNEEDS_INPUT: Which city should I focus on?" : `\nFinished slow work (${i} steps).`;
+      if (!req.signal.aborted) {
+        out += tail;
+        cb.onDelta(tail);
+      }
+      return {
+        text: out.trim(),
+        inputTokens: 10,
+        outputTokens: Math.ceil(out.length / 4),
+        costUsd: 0,
+        durationMs: Date.now() - started,
+        rawCli: "[replay] simulated slow task",
+      };
+    }
+
     const chunks = [
       `[Replay · ${req.model || "deterministic"}] `,
       `Received your prompt ("${lastMsg.slice(0, 64)}"). `,

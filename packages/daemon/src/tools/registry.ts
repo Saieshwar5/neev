@@ -27,6 +27,7 @@ import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
 import { computeNextRunAt, validateCronExpr } from "../autonomy/cron.ts";
+import { naturalLanguageToCron } from "../engine/nl-cron.ts";
 import type { NeevDrive } from "../files/drive.ts";
 import type { TvashterManager } from "../tvashter/manager.ts";
 import type { BlindFillOptions, BlindFillResult } from "../vault/blind-fill.ts";
@@ -1177,39 +1178,47 @@ export class ToolRegistry {
     this.register({
       name: "schedule_create",
       description:
-        "Create or update a recurring 5-field cron schedule (e.g. '30 8 * * 1-5' for weekdays 8:30 AM) that runs Kiran autonomously in the background.",
+        "Create or update a recurring schedule that runs Kiran autonomously in the background as a Task. Give either a 5-field cronExpr (e.g. '30 8 * * 1-5') or plain-English `when` (e.g. 'weekdays at 8:30am', 'every 2 hours', 'every monday at 6pm'). You may create schedules proactively when the founder asks for recurring work; they are labelled as agent-created.",
       actionKind: "write",
       schema: z.object({
         id: z.string().optional(),
         name: z.string().min(2).max(80),
         description: z.string().max(180).optional(),
-        cronExpr: z.string().min(5).max(60),
+        cronExpr: z.string().min(5).max(60).optional(),
+        when: z.string().min(3).max(120).optional(),
         prompt: z.string().min(5).max(2000),
         enabled: z.boolean().optional(),
         respectQuietHours: z.boolean().optional(),
       }),
       jsonSchema: {
         type: "object",
-        required: ["name", "cronExpr", "prompt"],
+        required: ["name", "prompt"],
         properties: {
           id: { type: "string" },
           name: { type: "string" },
           description: { type: "string" },
           cronExpr: { type: "string" },
+          when: { type: "string", description: "Plain-English schedule, used when cronExpr is omitted" },
           prompt: { type: "string" },
           enabled: { type: "boolean" },
           respectQuietHours: { type: "boolean" },
         },
       },
-      summarize: (a) => `Create schedule "${a.name}" (${a.cronExpr})`,
+      summarize: (a) => `Create schedule "${a.name}" (${a.cronExpr ?? a.when ?? "?"})`,
       execute: async (args, ctx) => {
-        const check = validateCronExpr(args.cronExpr);
-        if (!check.valid) throw new Error(`Invalid cron expression "${args.cronExpr}": ${check.error}`);
-        const nextRunAt = computeNextRunAt(args.cronExpr, Date.now());
+        const cronExpr = args.cronExpr?.trim() || (args.when ? naturalLanguageToCron(args.when)?.cronExpr : undefined);
+        if (!cronExpr) throw new Error(`Provide cronExpr or a parseable 'when' (got "${args.when ?? ""}")`);
+        const check = validateCronExpr(cronExpr);
+        if (!check.valid) throw new Error(`Invalid cron expression "${cronExpr}": ${check.error}`);
+        const nextRunAt = computeNextRunAt(cronExpr, Date.now());
+        const { when: _when, ...rest } = args;
+        void _when;
         const schedule = ctx.store.upsertSchedule({
-          ...args,
+          ...rest,
+          cronExpr,
           enabled: args.enabled ?? true,
           nextRunAt,
+          createdBy: "agent",
         });
         ctx.broker.publish({ type: "autonomy_changed" });
         return { data: { schedule }, summary: `Scheduled "${schedule.name}" (${schedule.cronExpr})` };

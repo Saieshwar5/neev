@@ -39,9 +39,13 @@ export interface GuardrailDecision {
 export interface ScheduleRunResult {
   ok: boolean;
   jobId?: string;
+  /** AgentTask created for this run (schedules run as tasks through the shared queue). */
+  taskId?: string;
   note: string;
   schedule?: ScheduleRule;
 }
+
+export type ScheduleTaskSink = (schedule: ScheduleRule) => { id: string; number: number };
 
 export interface TriggerTestSample {
   title?: string;
@@ -113,9 +117,15 @@ export class AutonomyEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private unsubBroker: (() => void) | null = null;
   private ticking = false;
+  private taskSink: ScheduleTaskSink | null = null;
 
   constructor(deps: AutonomyEngineDeps) {
     this.deps = deps;
+  }
+
+  /** Route schedule runs into the Async Agent Engine task queue instead of legacy jobs. */
+  setTaskSink(sink: ScheduleTaskSink | null): void {
+    this.taskSink = sink;
   }
 
   start(): void {
@@ -317,6 +327,21 @@ export class AutonomyEngine {
 
     const config = this.deps.getConfig();
     const runnerId = schedule.runnerId ?? config.activeRunner;
+    if (this.taskSink) {
+      const task = this.taskSink(schedule);
+      const note = `Started Task #${task.number} (${runnerId}).`;
+      const updated = this.deps.store.updateSchedule(schedule.id, {
+        runCount: schedule.runCount + 1,
+        lastRunAt: now,
+        lastStatus: "ok",
+        lastJobId: null,
+        lastTaskId: task.id,
+        lastNote: note,
+        nextRunAt,
+      });
+      this.deps.broker.publish({ type: "autonomy_changed" });
+      return { ok: true, taskId: task.id, note, schedule: updated ?? schedule };
+    }
     const job = this.deps.jobs.enqueue({
       title: `[Schedule] ${schedule.name}`,
       prompt: schedule.prompt,

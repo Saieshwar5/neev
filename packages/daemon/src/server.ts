@@ -5,10 +5,7 @@ import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import {
   AgentIdentitySchema,
-  LoopWatch,
-  NoteQueue,
   RunnerIdSchema,
-  type ActiveTurnState,
   type AgentIdentity,
   type BrowserAutoOpenMode,
   type ConnectorPackId,
@@ -30,7 +27,6 @@ import {
 import { CustomAppPlatform } from "./apps/runtime.ts";
 import { computeNextRunAt, validateCronExpr } from "./autonomy/cron.ts";
 import { AutonomyEngine } from "./autonomy/engine.ts";
-import { assembleContext } from "./context.ts";
 import { ConnectorHub } from "./connectors/hub.ts";
 import { LiveConnectorEngine } from "./connectors/live-engine.ts";
 import { CredentialStore } from "./credentials.ts";
@@ -54,6 +50,10 @@ import {
   type NeevPaths,
 } from "./paths.ts";
 import { RunnerRegistry } from "./runners/registry.ts";
+import { FrontDeskRuntime } from "./engine/front-desk-runtime.ts";
+import { naturalLanguageToCron } from "./engine/nl-cron.ts";
+import { SessionManager } from "./engine/sessions.ts";
+import { TaskEngine } from "./engine/task-engine.ts";
 import { InProcessNodeTransport } from "./sandbox.ts";
 import { NeevStore } from "./store.ts";
 import { ToolRegistry } from "./tools/registry.ts";
@@ -162,13 +162,10 @@ export class NeevDaemon {
     activeApp: "home",
     updatedAt: Date.now(),
   };
-  private activeTurn: {
-    state: ActiveTurnState;
-    abort: AbortController;
-    notes: NoteQueue;
-    offRecord: boolean;
-    topicId: string | null;
-  } | null = null;
+  private lastInteractiveAt = Date.now();
+  readonly sessions: SessionManager;
+  readonly tasks: TaskEngine;
+  readonly frontDesk: FrontDeskRuntime;
 
   constructor(opts: NeevDaemonOptions = {}) {
     this.paths = resolvePaths(opts.neevHome);
@@ -275,6 +272,83 @@ export class NeevDaemon {
       this.config.activeRunner = "replay";
       this.config.activeModel = "replay-deterministic";
     }
+
+    // ─── Async Agent Engine: warm sessions + task queue + Front Desk ───
+    this.sessions = new SessionManager({
+      runners: this.runners,
+      cwd: this.paths.workspaceDir,
+      addDirs: () => [this.paths.home, this.binDir],
+      env: (origin) => this.runnerEnv(origin, null, null),
+      warmEnabled: () => this.config.warmSessions !== false && !this.replayMode,
+      log: (line) => {
+        if (process.env.NEEV_ENGINE_DEBUG === "1") console.error(line);
+      },
+    });
+    const doctor = () => this.runners.cachedDoctor;
+    this.tasks = new TaskEngine({
+      store: this.store,
+      broker: this.broker,
+      sessions: this.sessions,
+      paths: this.paths,
+      getConfig: () => this.config,
+      getIdentity: () => this.identity,
+      getToolGuide: () => this.tools.renderCliGuide(),
+      getMemories: () => this.store.listMemories({ limit: 14 }),
+      getDoctor: doctor,
+      isUserAway: () => this.broker.clientCount === 0 || Date.now() - this.lastInteractiveAt > 10 * 60_000,
+      raiseNeedsMe: (input) => {
+        try {
+          const item = this.store.createNeedsMeItem({
+            category: "blocked_job",
+            severity: "high",
+            title: input.title,
+            impact: input.impact,
+            recommendation: input.recommendation,
+            primaryLabel: "Answer in chat",
+            secondaryLabel: "Dismiss",
+            rightTarget: { app: "home", label: "Open chat" },
+          });
+          this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+          return item.id;
+        } catch {
+          return null;
+        }
+      },
+      onRateLimited: (id) => {
+        this.store.setRunnerCooldown(id, Date.now() + 10 * 60_000);
+        void this.refreshNodeCapabilities();
+      },
+      safeMode: this.safeMode,
+      isAutonomousPaused: () => this.config.autonomousPaused,
+    });
+    this.frontDesk = new FrontDeskRuntime({
+      store: this.store,
+      broker: this.broker,
+      sessions: this.sessions,
+      tasks: this.tasks,
+      paths: this.paths,
+      getConfig: () => this.config,
+      getIdentity: () => this.identity,
+      getToolGuide: () => this.tools.renderCliGuide(),
+      getMemories: () => this.store.listMemories({ limit: 14 }),
+      getRightWingContext: () => this.rightWingContext,
+      getLockedUi: () => this.lockedUiElements,
+      getDoctor: doctor,
+      onRateLimited: (id) => {
+        this.store.setRunnerCooldown(id, Date.now() + 10 * 60_000);
+        void this.refreshNodeCapabilities();
+      },
+    });
+    this.autonomy.setTaskSink((schedule) => {
+      const task = this.tasks.create({
+        prompt: schedule.prompt,
+        title: `[Schedule] ${schedule.name}`,
+        origin: "schedule",
+        ...(schedule.runnerId ? { providerId: schedule.runnerId } : {}),
+        scheduleId: schedule.id,
+      });
+      return task;
+    });
   }
 
   private runnerEnv(origin: EventOrigin, turnId: string | null, jobId: string | null): Record<string, string> {
@@ -323,34 +397,25 @@ export class NeevDaemon {
       sendJson(res, 423, { error: "Autonomous execution is paused (Kill Switch / Safe Mode active)." });
       return;
     }
+    if (origin === "interactive") this.lastInteractiveAt = Date.now();
 
-    // If an interactive turn is already running, treat incoming message as mid-turn steering!
-    if (this.activeTurn && this.activeTurn.state.status === "running") {
-      if (body.steer === true) {
-        this.activeTurn.notes.say(text);
-        this.activeTurn.state.steersQueued = this.activeTurn.notes.pendingCount;
-        this.store.appendEvent({
-          origin,
-          role: "steer",
-          content: text,
-          topicId: this.activeTurn.topicId,
-          offRecord: this.activeTurn.offRecord,
-        });
-        this.broker.publish({ type: "turn_steered", turnId: this.activeTurn.state.turnId, note: text });
+    // Explicit mid-turn steering of the running Front Desk answer.
+    if (body.steer === true) {
+      const active = this.frontDesk.activeState;
+      const steered = this.frontDesk.steer(text);
+      if (active && steered) {
+        this.store.appendEvent({ origin, role: "steer", content: text, topicId: null, offRecord: body.offRecord === true });
+        this.broker.publish({ type: "turn_steered", turnId: steered.turnId, note: text });
         this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
-        sendJson(res, 202, { ok: true, steered: true, turnId: this.activeTurn.state.turnId });
+        sendJson(res, 202, { ok: true, steered: true, turnId: steered.turnId });
         return;
       }
-      sendJson(res, 409, {
-        error: "A turn is currently running. Use Steer to guide it mid-turn or Stop to abort.",
-        turnId: this.activeTurn.state.turnId,
-      });
-      return;
+      // Nothing running → treat as a normal message below.
     }
 
     const parsedRunner = RunnerIdSchema.safeParse(body.runnerId ?? this.config.activeRunner);
     const runnerId: RunnerId = parsedRunner.success ? parsedRunner.data : this.config.activeRunner;
-    const model = String(body.model ?? this.config.activeModel ?? "").trim();
+    const model = typeof body.model === "string" ? body.model.trim() : "";
     const offRecord = body.offRecord === true;
 
     const userEvent = this.store.appendEvent({
@@ -358,35 +423,22 @@ export class NeevDaemon {
       role: "user",
       content: text,
       runnerId,
-      model,
+      model: model || this.config.activeModel,
       offRecord,
     });
     this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
 
-    const turnId = `turn_${randomBytes(5).toString("hex")}`;
-    const abort = new AbortController();
-    const notes = new NoteQueue();
-    const state: ActiveTurnState = {
-      turnId,
-      runnerId,
-      model,
-      origin,
-      startedAt: Date.now(),
-      text: "",
-      status: "running",
-      steersQueued: 0,
-      rawLines: [],
-    };
-    this.activeTurn = { state, abort, notes, offRecord, topicId: userEvent.topicId };
-    this.broker.publish({ type: "turn_started", turn: state });
-
-    // Return immediately so the HTTP request never blocks; stream deltas over SSE!
-    sendJson(res, 202, { ok: true, turnId, userEvent });
-
     const feedbackChips = Array.isArray(body.feedbackChips) ? (body.feedbackChips as UiFeedbackChip[]) : [];
-    void this.executeTurnLoop(turnId, runnerId, model, origin, offRecord, userEvent.topicId, text, [], feedbackChips);
+    // Never block: the Front Desk routes (answer / new task / note to task) asynchronously over SSE.
+    const intake = this.frontDesk.submit({ userEvent, text, origin, offRecord, runnerId, model, feedbackChips });
+    sendJson(res, 202, {
+      ok: true,
+      userEvent,
+      queued: intake.queued,
+      position: intake.position,
+      turnId: this.frontDesk.activeState?.turnId ?? null,
+    });
   }
-
   private buildBlindFillDeps(): BlindFillDeps {
     const injectCredentialsIntoTab = createCdpBlindInjector(async (tabId, method, params) => {
       if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
@@ -439,166 +491,133 @@ export class NeevDaemon {
     };
   }
 
-  private async executeTurnLoop(
-    turnId: string,
-    runnerId: RunnerId,
-    model: string,
-    origin: EventOrigin,
-    offRecord: boolean,
-    topicId: string | null,
-    userText: string,
-    steers: string[] = [],
-    feedbackChips: UiFeedbackChip[] = [],
-  ): Promise<void> {
-    const active = this.activeTurn;
-    if (!active || active.state.turnId !== turnId) return;
-
-    const recent = this.store.listEvents({ origin, limit: 24 }).filter((e) => e.role !== "steer");
-    // Drop the just-inserted user message from history list since assembleContext appends current userMessage
-    const historyWithoutCurrent = recent.slice(0, -1);
-    const prompt = assembleContext({
-      paths: this.paths,
-      identity: this.identity,
-      recentEvents: historyWithoutCurrent,
-      userMessage: userText,
-      offRecord,
-      steers,
-      toolsGuide: this.tools.renderCliGuide(),
-      memories: this.store.listMemories({ limit: 14 }),
-      rightWingContext: this.rightWingContext,
-      lockedUiElements: this.lockedUiElements,
-      feedbackChips,
-    });
-
-    const adapter = this.runners.get(runnerId);
-    const loopWatch = new LoopWatch();
-    let loopBroken = false;
-    let loopSample = "";
-
-    const result = await adapter.run(
-      {
-        prompt,
-        model,
-        cwd: this.paths.workspaceDir,
-        signal: active.abort.signal,
-        env: this.runnerEnv(origin, turnId, null),
+  private engineStatus(): Record<string, unknown> {
+    return {
+      maxParallel: this.tasks.maxParallel,
+      running: this.tasks.runningCount,
+      queued: this.store.listQueuedAgentTasks().length,
+      frontDeskBusy: this.frontDesk.busy,
+      frontDeskQueue: this.frontDesk.queuedCount,
+      sessions: this.sessions.status(),
+      transports: Object.fromEntries(
+        (["agy", "claude", "codex"] as RunnerId[]).map((id) => [id, this.replayMode ? "spawn" : this.sessions.detectTransport(id).transport]),
+      ),
+      providerFallbackOrder: this.config.providerFallbackOrder ?? ["agy", "claude", "codex"],
+      latency: {
+        frontDeskFirstTokenMs: this.frontDesk.firstTokenMs.slice(-10),
+        taskFirstTokenMs: this.tasks.firstTokenMs.slice(-10),
       },
-      {
-        onDelta: (delta) => {
-          if (loopBroken) return;
-          active.state.text += delta;
-          this.broker.publish({ type: "turn_delta", turnId, delta });
-          if (loopWatch.feed(delta)) {
-            loopBroken = true;
-            loopSample = loopWatch.sample();
-            active.state.status = "loop_broken";
-            active.abort.abort();
-          }
-        },
-        onRaw: (line) => {
-          if (active.state.rawLines.length < 300) {
-            active.state.rawLines.push(line);
-          }
-        },
-      },
-    );
+    };
+  }
 
-    if (this.stopping) return;
-
-    if (result.rateLimited) {
-      // Set a 10-minute cooldown window for the rate-limited runner
-      this.store.setRunnerCooldown(runnerId, Date.now() + 10 * 60_000);
-      void this.refreshNodeCapabilities();
+  private async handleTaskRoutes(req: IncomingMessage, res: ServerResponse, p: string, method: string, url: URL): Promise<boolean> {
+    if (p === "/api/agent-tasks" && method === "GET") {
+      const limit = Number(url.searchParams.get("limit") ?? 60);
+      sendJson(res, 200, { tasks: this.tasks.list(limit), engine: this.engineStatus() });
+      return true;
     }
-
-    // Check if the founder dropped steering notes while the runner was mid-flight!
-    const drained = active.notes.drain();
-    if (!loopBroken && !active.abort.signal.aborted && !result.error && drained.steers.length > 0) {
-      active.state.text += "\n\n---\n*(Applying your steering note…)*\n\n";
-      this.broker.publish({
-        type: "turn_delta",
-        turnId,
-        delta: "\n\n---\n*(Applying your steering note…)*\n\n",
+    if (p === "/api/agent-tasks" && method === "POST") {
+      const body = await readJsonBody(req);
+      const prompt = String(body.prompt ?? body.text ?? "").trim();
+      if (!prompt) {
+        sendJson(res, 400, { error: "prompt is required" });
+        return true;
+      }
+      const parsedRunner = RunnerIdSchema.safeParse(body.providerId);
+      const task = this.tasks.create({
+        prompt,
+        ...(typeof body.title === "string" ? { title: body.title } : {}),
+        origin: body.origin === "autonomous" ? "autonomous" : "interactive",
+        ...(parsedRunner.success ? { providerId: parsedRunner.data } : {}),
+        ...(typeof body.model === "string" ? { model: body.model } : {}),
+        sourceEventId: typeof body.eventId === "string" ? body.eventId : null,
       });
-      // Save partial assistant reply, then seamlessly run follow-up incorporating steer notes
-      if (result.text) {
-        this.store.appendEvent({
-          origin,
-          role: "assistant",
-          content: result.text,
-          topicId,
-          runnerId,
-          model,
-          offRecord,
-          costUsd: result.costUsd,
-          inputTokens: result.inputTokens,
-          outputTokens: result.outputTokens,
-          durationMs: result.durationMs,
-          rawCli: result.rawCli,
-          contextSlices: prompt.slices,
+      if (typeof body.eventId === "string") {
+        this.store.patchEventMeta(body.eventId, { taskId: task.id, route: { kind: "new_task", taskId: task.id, title: task.title, reason: "Founder made it a task", via: "explicit" } });
+        this.broker.publish({
+          type: "task_routed",
+          taskId: task.id,
+          eventId: body.eventId,
+          decision: { kind: "new_task", taskId: task.id, title: task.title, reason: "Founder made it a task", via: "explicit" },
         });
       }
-      await this.executeTurnLoop(
-        turnId,
-        runnerId,
-        model,
-        origin,
-        offRecord,
-        topicId,
-        `Continue and revise based on the founder's steering notes.`,
-        drained.steers,
-      );
-      return;
+      sendJson(res, 201, { ok: true, task });
+      return true;
     }
-
-    let finalStatus: ActiveTurnState["status"] = "done";
-    let finalContent = result.text || active.state.text.trim();
-    if (loopBroken) {
-      finalStatus = "loop_broken";
-      finalContent += `\n\n[Neev LoopWatch] Stopped runaway repetition ("${loopSample}").`;
-    } else if (active.abort.signal.aborted) {
-      finalStatus = "aborted";
-      finalContent = finalContent ? `${finalContent}\n\n[Stopped by founder]` : "[Stopped by founder]";
-    } else if (result.error) {
-      finalStatus = "error";
-      finalContent = finalContent
-        ? `${finalContent}\n\n[Runner error: ${result.error}]`
-        : `[Runner error: ${result.error}]`;
+    if (p === "/api/engine" && method === "GET") {
+      sendJson(res, 200, this.engineStatus());
+      return true;
     }
-
-    const assistantEvent = this.store.appendEvent({
-      origin,
-      role: "assistant",
-      content: finalContent || "(empty response)",
-      topicId,
-      runnerId,
-      model,
-      offRecord,
-      costUsd: result.costUsd,
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
-      durationMs: result.durationMs,
-      rawCli: result.rawCli,
-      contextSlices: prompt.slices,
-      meta: {
-        status: finalStatus,
-        ...(result.rateLimited ? { rateLimited: true } : {}),
-        ...(result.error ? { error: result.error } : {}),
-      },
-    });
-
-    active.state.status = finalStatus;
-    this.activeTurn = null;
-
-    this.broker.publish({
-      type: "turn_finished",
-      turnId,
-      eventId: assistantEvent.id,
-      status: finalStatus,
-      ...(result.error ? { error: result.error } : {}),
-      ...(result.rateLimited ? { rateLimited: true } : {}),
-    });
-    this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+    const m = /^\/api\/agent-tasks\/([^/]+)(?:\/(cancel|reroute|note|messages))?$/.exec(p);
+    if (!m) return false;
+    const id = decodeURIComponent(m[1]!);
+    const action = m[2] ?? null;
+    const task = this.store.getAgentTask(id);
+    if (!task) {
+      sendJson(res, 404, { error: "Task not found" });
+      return true;
+    }
+    if (!action && method === "GET") {
+      sendJson(res, 200, { task, messages: this.store.listAgentTaskMessages(task.id, 200) });
+      return true;
+    }
+    if (action === "messages" && method === "GET") {
+      sendJson(res, 200, { messages: this.store.listAgentTaskMessages(task.id, 500) });
+      return true;
+    }
+    if (action === "cancel" && method === "POST") {
+      sendJson(res, 200, { ok: true, task: this.tasks.cancel(task.id) });
+      return true;
+    }
+    if (action === "reroute" && method === "POST") {
+      const body = await readJsonBody(req);
+      const eventId = String(body.eventId ?? "");
+      if (!eventId) {
+        sendJson(res, 400, { error: "eventId (the routed user message) is required" });
+        return true;
+      }
+      const out = this.tasks.reroute(task.id, eventId);
+      if (!out) {
+        sendJson(res, 404, { error: "Event not found" });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, task: out.task, previousTaskId: task.id, removedFromPrevious: out.removedFromPrevious });
+      return true;
+    }
+    if (action === "note" && method === "POST") {
+      const body = await readJsonBody(req);
+      const text = String(body.text ?? "").trim();
+      if (!text) {
+        sendJson(res, 400, { error: "text is required" });
+        return true;
+      }
+      const ev = this.store.appendEvent({ origin: "interactive", role: "user", content: text, meta: { taskId: task.id, route: { kind: "route_to_task", taskId: task.id, title: task.title, reason: "Sent directly to task", via: "explicit" } } });
+      const updated = this.tasks.deliverNote(task.id, text, ev.id);
+      this.broker.publish({ type: "task_routed", taskId: task.id, eventId: ev.id, decision: { kind: "route_to_task", taskId: task.id, title: task.title, reason: "Sent directly to task", via: "explicit" } });
+      this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+      sendJson(res, 200, { ok: true, task: updated, event: ev });
+      return true;
+    }
+    if (!action && method === "PATCH") {
+      const body = await readJsonBody(req);
+      let updated = task;
+      if (body.providerId !== undefined) {
+        const parsed = RunnerIdSchema.safeParse(body.providerId);
+        if (!parsed.success) {
+          sendJson(res, 400, { error: "Unknown providerId" });
+          return true;
+        }
+        updated = this.tasks.setProvider(task.id, parsed.data, typeof body.model === "string" ? body.model : undefined) ?? updated;
+      } else if (typeof body.model === "string") {
+        updated = this.tasks.setProvider(task.id, task.providerId, body.model) ?? updated;
+      }
+      if (typeof body.title === "string" && body.title.trim()) {
+        updated = this.tasks.rename(task.id, body.title.trim()) ?? updated;
+      }
+      sendJson(res, 200, { ok: true, task: updated });
+      return true;
+    }
+    return false;
   }
 
   private serveStatic(res: ServerResponse, pathname: string): boolean {
@@ -680,9 +699,11 @@ export class NeevDaemon {
           topics: this.store.listTopics(40),
           chatEvents: this.store.listEvents({ origin: "interactive", limit: 120 }),
           activityEvents: this.store.listEvents({ origin: "autonomous", limit: 80 }),
-          activeTurn: this.activeTurn?.state ?? null,
+          activeTurn: this.frontDesk.activeState,
           outboundAudit: this.store.listOutboundAudit(30),
           tasks: this.store.listTasks(),
+          agentTasks: this.tasks.list(60),
+          engine: this.engineStatus(),
           approvals: this.store.listApprovals({ limit: 40 }),
           deliverables: this.store.listDeliverables(undefined, 40),
           jobs: this.store.listJobs({ limit: 30 }),
@@ -722,7 +743,7 @@ export class NeevDaemon {
           events: this.store.listEvents({ origin, topicId, limit }),
           topics: this.store.listTopics(40),
           spend: this.store.getDailySpend(this.config.dailyApiSpendCapUsd),
-          activeTurn: this.activeTurn?.state ?? null,
+          activeTurn: this.frontDesk.activeState,
         });
         return;
       }
@@ -755,14 +776,12 @@ export class NeevDaemon {
       }
 
       if (p === "/api/chat/abort" && method === "POST") {
-        if (this.activeTurn) {
-          this.activeTurn.abort.abort();
-          sendJson(res, 200, { ok: true, aborted: this.activeTurn.state.turnId });
-        } else {
-          sendJson(res, 200, { ok: true, aborted: null });
-        }
+        sendJson(res, 200, { ok: true, aborted: this.frontDesk.abort() });
         return;
       }
+
+      // ─── Async Agent Engine: Tasks ───
+      if (await this.handleTaskRoutes(req, res, p, method, url)) return;
 
       if (p === "/api/config" && method === "PATCH") {
         const body = await readJsonBody(req);
@@ -783,8 +802,23 @@ export class NeevDaemon {
           ...(body.tiers && typeof body.tiers === "object"
             ? { tiers: { ...this.config.tiers, ...(body.tiers as NeevConfig["tiers"]) } }
             : {}),
+          ...(Array.isArray(body.providerFallbackOrder)
+            ? {
+              providerFallbackOrder: (body.providerFallbackOrder as unknown[]).filter(
+                (x): x is RunnerId => RunnerIdSchema.safeParse(x).success,
+              ),
+            }
+            : {}),
+          ...(typeof body.maxParallelTasks === "number" && body.maxParallelTasks >= 1 && body.maxParallelTasks <= 8
+            ? { maxParallelTasks: Math.floor(body.maxParallelTasks) }
+            : {}),
+          ...(typeof body.frontDeskModel === "string" ? { frontDeskModel: body.frontDeskModel } : {}),
+          ...(typeof body.taskTimeoutMs === "number" && body.taskTimeoutMs >= 10_000 ? { taskTimeoutMs: body.taskTimeoutMs } : {}),
+          ...(typeof body.warmSessions === "boolean" ? { warmSessions: body.warmSessions } : {}),
         };
+        if (typeof body.warmSessions === "boolean") this.sessions.invalidateDetection();
         saveConfig(this.paths, this.config);
+        this.tasks.pump();
         this.broker.publish({ type: "config_changed" });
         sendJson(res, 200, { ok: true, config: this.config });
         return;
@@ -2507,11 +2541,29 @@ export class NeevDaemon {
         return;
       }
 
+      if (p === "/api/autonomy/schedules/parse" && method === "POST") {
+        const body = await readJsonBody(req);
+        const parsed = naturalLanguageToCron(String(body.when ?? body.text ?? ""));
+        if (!parsed) {
+          sendJson(res, 400, { ok: false, error: "Could not parse schedule" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...parsed, nextRunAt: computeNextRunAt(parsed.cronExpr, Date.now()) });
+        return;
+      }
+
       if (p === "/api/autonomy/schedules" && method === "POST") {
         const body = await readJsonBody(req);
         const name = String(body.name ?? "").trim();
-        const cronExpr = String(body.cronExpr ?? "").trim();
+        let cronExpr = String(body.cronExpr ?? "").trim();
         const prompt = String(body.prompt ?? "").trim();
+        if (!cronExpr && typeof body.when === "string") {
+          cronExpr = naturalLanguageToCron(body.when)?.cronExpr ?? "";
+          if (!cronExpr) {
+            sendJson(res, 400, { error: `Could not understand schedule "${body.when}" — try e.g. "weekdays at 9am" or a cron expression.` });
+            return;
+          }
+        }
         if (!name || !cronExpr || !prompt) {
           sendJson(res, 400, { error: "name, cronExpr, and prompt are required" });
           return;
@@ -2530,6 +2582,7 @@ export class NeevDaemon {
           enabled: body.enabled !== false,
           respectQuietHours: body.respectQuietHours !== false,
           nextRunAt: computeNextRunAt(cronExpr, Date.now()),
+          createdBy: body.createdBy === "agent" ? "agent" : "user",
         });
         this.broker.publish({ type: "autonomy_changed" });
         sendJson(res, 201, { ok: true, schedule, autonomy: this.autonomy.getSnapshot() });
@@ -2718,6 +2771,15 @@ export class NeevDaemon {
 
     // Warm Doctor + Connectors asynchronously after listen so startup is instant
     void this.refreshNodeCapabilities();
+    // Async Agent Engine: resume crash-interrupted tasks, then warm the Front Desk + 1 worker session.
+    this.tasks.start();
+    if (!this.replayMode && this.config.warmSessions !== false) {
+      setTimeout(() => {
+        if (this.stopping) return;
+        void this.frontDesk.prewarm();
+        void this.sessions.prewarm(this.config.activeRunner, "interactive", 1);
+      }, 50).unref?.();
+    }
     if (!this.replayMode) {
       void this.connectors.refreshStatuses().then((list) => {
         if (this.stopping) return;
@@ -2758,10 +2820,9 @@ export class NeevDaemon {
       clearInterval(this.connectorPollTimer);
       this.connectorPollTimer = null;
     }
-    if (this.activeTurn) {
-      this.activeTurn.abort.abort();
-      this.activeTurn = null;
-    }
+    this.frontDesk.stop();
+    this.tasks.stop();
+    this.sessions.stop();
     this.jobs.killAll();
     this.nodeTransport.reapAll();
     await this.tvashter.stop();
