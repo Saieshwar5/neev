@@ -100,16 +100,16 @@ describe("Pass 6 24/7 Proactive Autonomy Engine (Schedules, Event Triggers & Hea
     assert.equal(sleepRun.schedule.runCount, 1);
     assert.equal(sleepRun.schedule.lastStatus, "ok");
 
-    // 4. Custom schedule enqueues a real autonomous Async Job
+    // 4. Custom schedule runs as an AgentTask (origin "schedule") through the shared task queue
     const jobRun = (await (
       await fetch(`${baseUrl}/api/autonomy/schedules/price_watch/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ force: true }),
       })
-    ).json()) as { ok: boolean; jobId?: string };
+    ).json()) as { ok: boolean; jobId?: string; taskId?: string };
     assert.equal(jobRun.ok, true);
-    assert.ok(jobRun.jobId, "Expected schedule run to enqueue an autonomous Async Job");
+    assert.ok(jobRun.taskId, "Expected schedule run to create an AgentTask");
   });
 
   it("fires real-time Event Triggers and runs 0-token Smart Founder Heartbeat suggesting proactive moves into Needs Me", async () => {
