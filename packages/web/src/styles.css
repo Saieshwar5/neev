@@ -2417,6 +2417,14 @@ html[data-theme="basalt"] {
   top: 14px;
   left: 16px;
   z-index: 32;
+  transition: opacity 190ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.living-agent-portal-anchor.is-morphed-away,
+.living-split-portal-row.is-morphed-away .living-agent-portal {
+  opacity: 0;
+  transform: scale(0.92);
+  pointer-events: none;
 }
 
 .living-agent-portal {
@@ -2560,7 +2568,7 @@ html[data-theme="basalt"] {
   50% { transform: scale(1.16); opacity: 0.26; }
 }
 
-/* ─── CENTERED LIQUID GLASS AGENT OS SHEET (BLURS WORKSPACE BEHIND!) ─── */
+/* ─── CENTERED LIQUID GLASS AGENT OS SHEET (LIQUID MORPH + LIVING 3D COMPANION + STAGGER) ─── */
 .agent-os-backdrop {
   position: fixed;
   inset: 0;
@@ -2571,34 +2579,76 @@ html[data-theme="basalt"] {
   justify-content: center;
   padding: 22px;
   cursor: pointer;
-  animation: lgOverlayFade 180ms ease;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 280ms ease;
+}
+
+.agent-os-backdrop.is-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Expanding Refractive Glass Iris Wave originating from the Top-Left 3D Portal */
+.agent-os-iris-wave {
+  position: fixed;
+  top: 40px;
+  left: 90px;
+  width: 64px;
+  height: 64px;
+  border-radius: 999px;
+  border: 1.5px solid color-mix(in srgb, var(--agent-accent) 44%, transparent);
+  box-shadow:
+    0 0 36px color-mix(in srgb, var(--agent-accent) 22%, transparent),
+    inset 0 0 24px rgba(255, 255, 255, 0.38);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.4);
+}
+
+.agent-os-iris-wave.is-running {
+  animation: lgIrisRipple 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes lgIrisRipple {
+  0%   { opacity: 0.85; transform: translate(-50%, -50%) scale(0.45); }
+  60%  { opacity: 0.32; }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(24); }
 }
 
 .agent-os-sheet {
   width: 100%;
-  max-width: 1040px;
-  height: min(86vh, 740px);
+  max-width: 1060px;
+  height: min(87vh, 750px);
   background: var(--glass-strong-bg);
   backdrop-filter: blur(30px) saturate(130%);
   -webkit-backdrop-filter: blur(30px) saturate(130%);
   border: 1px solid var(--glass-border);
-  border-radius: 26px;
   box-shadow: var(--glass-modal-shadow), var(--glass-inner-rim);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   cursor: default;
-  animation: lgSheetPop 210ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform, opacity, border-radius;
+  /* Liquid Morph starting origin anchored toward top-left 3D Avatar Pill */
+  transform-origin: 4% 4%;
+  opacity: 0;
+  border-radius: 999px;
+  transform: translate(-32%, -34%) scale(0.18, 0.12);
+  transition:
+    transform 360ms cubic-bezier(0.32, 0, 0.24, 1),
+    border-radius 320ms cubic-bezier(0.32, 0, 0.24, 1),
+    opacity 220ms ease;
 }
 
-@keyframes lgOverlayFade {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-@keyframes lgSheetPop {
-  from { opacity: 0; transform: translateY(12px) scale(0.97); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+.agent-os-backdrop.is-open .agent-os-sheet {
+  opacity: 1;
+  border-radius: 26px;
+  transform: translate(0, 0) scale(1, 1);
+  transition:
+    transform 480ms cubic-bezier(0.22, 1.09, 0.32, 1),
+    border-radius 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms ease;
 }
 
 .agent-os-header {
@@ -2606,7 +2656,7 @@ html[data-theme="basalt"] {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 20px;
+  padding: 13px 20px;
   border-bottom: 1px solid var(--glass-border-outer);
   flex-shrink: 0;
   flex-wrap: wrap;
@@ -2616,7 +2666,7 @@ html[data-theme="basalt"] {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 220px 1fr;
+  grid-template-columns: 236px 1fr;
   overflow: hidden;
 }
 
@@ -2624,9 +2674,100 @@ html[data-theme="basalt"] {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 14px 12px;
+  padding: 12px 12px 14px;
   border-right: 1px solid var(--glass-border-outer);
   overflow-y: auto;
+}
+
+/* Persistent Living 3D Companion Hero Card on Left Rail */
+.agent-os-companion-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 7px;
+  padding: 12px 10px 11px;
+  margin-bottom: 6px;
+  border-radius: 20px;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-inner-rim), 0 8px 20px -10px rgba(34, 31, 28, 0.14);
+  color: var(--ink-primary);
+  cursor: pointer;
+  opacity: 0;
+  transform: translateX(-14px) scale(0.88);
+  transition:
+    transform 520ms cubic-bezier(0.22, 1.1, 0.36, 1) 80ms,
+    opacity 320ms ease 60ms,
+    border-color 150ms ease;
+}
+
+.agent-os-backdrop.is-open .agent-os-companion-card {
+  opacity: 1;
+  transform: translateX(0) scale(1);
+}
+
+.agent-os-companion-card:hover {
+  border-color: var(--agent-accent);
+}
+
+.agent-os-companion-whisper {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+  max-width: 196px;
+}
+
+/* Staggered Micro-Choreography on Rail Nav Items */
+.agent-os-stagger {
+  opacity: 0;
+  transform: translateY(9px);
+  filter: blur(3px);
+  transition:
+    opacity 280ms ease var(--stagger-d, 60ms),
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1) var(--stagger-d, 60ms),
+    filter 280ms ease var(--stagger-d, 60ms),
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.agent-os-backdrop.is-open .agent-os-stagger {
+  opacity: 1;
+  transform: translateY(0);
+  filter: blur(0px);
+}
+
+/* Smooth Blur-to-Sharp Glide on Every Tab Switch */
+.agent-os-tab-pane {
+  animation: lgTabGlide 270ms cubic-bezier(0.22, 1, 0.36, 1);
+  height: 100%;
+}
+
+@keyframes lgTabGlide {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-os-sheet,
+  .agent-os-companion-card,
+  .agent-os-stagger,
+  .agent-os-tab-pane,
+  .agent-os-iris-wave {
+    transition: opacity 120ms ease !important;
+    animation: none !important;
+    transform: none !important;
+    filter: none !important;
+  }
 }
 
 .agent-os-nav-btn {

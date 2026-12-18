@@ -75,12 +75,36 @@ export interface AgentOsModalProps {
 }
 
 export function AgentOsModal(props: AgentOsModalProps) {
+  const [mounted, setMounted] = useState(props.open);
+  const [shown, setShown] = useState(false);
   const [tab, setTab] = useState<AgentOsTab>(props.initialTab);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
   const [previewState, setPreviewState] = useState<AgentPresenceState>("idle");
   const [avatarSubTab, setAvatarSubTab] = useState<"studio" | "memory" | "safety">("studio");
   const [brainSubTab, setBrainSubTab] = useState<"connectors" | "runners">("connectors");
+
+  // Two-phase mount/reveal lifecycle so BOTH opening Liquid Morph AND reverse-close collapse animate cleanly
+  useEffect(() => {
+    if (props.open) {
+      setMounted(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setShown(true);
+        });
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setShown(false);
+    const timer = window.setTimeout(() => {
+      setMounted(false);
+    }, 390);
+    return () => window.clearTimeout(timer);
+  }, [props.open]);
 
   // Identity / Memory / Runner form states
   const [draft, setDraft] = useState<AgentIdentity>(props.identity);
@@ -116,17 +140,54 @@ export function AgentOsModal(props: AgentOsModalProps) {
   }, [props.open, tab, searchQuery]);
 
   useEffect(() => {
-    if (props.open && tab === "avatar") {
+    if (mounted && tab === "avatar") {
       void warmAllAvatarSnapshots();
     }
-  }, [props.open, tab]);
+  }, [mounted, tab]);
 
-  if (!props.open) return null;
+  if (!mounted) return null;
 
   const activePreset = getAvatarPreset(props.avatarId);
   const enabledScheduleCount = props.autonomy.schedules.filter((s) => s.enabled).length;
   const connectedMcpCount = props.mcp.upstreamServers.filter((u) => u.connected).length;
   const vaultUnlocked = Boolean(props.vaultStatus?.unlocked);
+  const bigStudioActive = tab === "avatar" && avatarSubTab === "studio";
+
+  const companionState: AgentPresenceState =
+    tab === "avatar"
+      ? previewState
+      : tab === "needs"
+        ? props.needsMe.length > 0
+          ? "away"
+          : "idle"
+        : tab === "autonomy"
+          ? props.config.autonomousPaused
+            ? "away"
+            : "working"
+          : tab === "drive" || tab === "mcp"
+            ? "working"
+            : props.presenceState;
+
+  const companionWhisper =
+    tab === "needs"
+      ? props.needsMe.length > 0
+        ? `${props.needsMe.length} away decision${props.needsMe.length === 1 ? "" : "s"} waiting for your call.`
+        : "Inbox zero — autonomous work is clear."
+      : tab === "sessions"
+        ? `${props.topics.length || "All"} chapters & SQLite FTS5 ready to search.`
+        : tab === "drive"
+          ? "Workspace & local mounts ready to stage in 1 click."
+          : tab === "vault"
+            ? vaultUnlocked
+              ? "Zero-leak AES-256 vault armed locally."
+              : "Vault locked — unlock for blind autofill."
+            : tab === "mcp"
+              ? `${connectedMcpCount} live MCP · CLI visual toolkit ready.`
+              : tab === "autonomy"
+                ? props.config.autonomousPaused
+                  ? "Autonomy paused by kill switch."
+                  : `${enabledScheduleCount} 24/7 runs watching in background.`
+                : "Drag 3D stage to orbit or pick your companion.";
 
   async function saveIdentity() {
     setSaving(true);
@@ -219,20 +280,22 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
   return (
     <div
-      className="agent-os-backdrop"
+      className={`agent-os-backdrop ${shown ? "is-open" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-label={`${props.identity.name} Agent OS`}
       onClick={props.onClose}
     >
+      {/* Subtle Expanding Optical Glass Iris Wave */}
+      <div className={`agent-os-iris-wave ${shown ? "is-running" : ""}`} aria-hidden="true" />
+
       <div className="agent-os-sheet" onClick={(e) => e.stopPropagation()}>
         {/* ─── CENTERED LIQUID GLASS HEADER ─── */}
         <div className="agent-os-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-            <AgentAvatar3D avatarId={props.avatarId} state={props.presenceState} size={42} live3d={false} />
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span style={{ fontWeight: 700, fontSize: 15, letterSpacing: "-0.01em" }}>
+                <span style={{ fontWeight: 700, fontSize: 15.5, letterSpacing: "-0.015em" }}>
                   {props.identity.name} · Agent OS
                 </span>
                 <span className="neev-badge tabular" style={{ color: "var(--agent-accent)" }}>
@@ -245,7 +308,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 )}
               </div>
               <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 1 }}>
-                Your workspace stays paused behind the frosted glass — click outside or press Esc to return.
+                Click outside on the blurred glass or press Esc to collapse back into {props.identity.name}.
               </div>
             </div>
           </div>
@@ -290,15 +353,39 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
         {/* ─── SPACIOUS 2-COLUMN AGENT OS BODY ─── */}
         <div className="agent-os-body">
-          {/* Left Frosted Category Rail */}
+          {/* Left Frosted Category Rail with Persistent Living 3D Companion Card */}
           <nav className="agent-os-rail" aria-label="Agent OS Sections">
-            {navItems.map((item) => {
+            <button
+              type="button"
+              className="agent-os-companion-card"
+              onClick={() => {
+                setTab("avatar");
+                setAvatarSubTab("studio");
+              }}
+              title={`Customize ${activePreset.name} 3D Companion`}
+            >
+              <AgentAvatar3D
+                avatarId={props.avatarId}
+                state={companionState}
+                size={84}
+                live3d={shown && !bigStudioActive}
+              />
+              <div style={{ fontWeight: 700, fontSize: 12.5, lineHeight: 1.15 }}>
+                {activePreset.name}
+              </div>
+              <div className="agent-os-companion-whisper">
+                &ldquo;{companionWhisper}&rdquo;
+              </div>
+            </button>
+
+            {navItems.map((item, idx) => {
               const active = tab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  className={`agent-os-nav-btn ${active ? "is-active" : ""}`}
+                  className={`agent-os-nav-btn agent-os-stagger ${active ? "is-active" : ""}`}
+                  style={{ ["--stagger-d" as string]: `${55 + idx * 28}ms` }}
                   onClick={() => setTab(item.id)}
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -325,8 +412,9 @@ export function AgentOsModal(props: AgentOsModalProps) {
             </div>
           </nav>
 
-          {/* Right Spacious Detail Canvas */}
+          {/* Right Spacious Detail Canvas with Smooth Tab Choreography */}
           <div className="agent-os-content">
+            <div key={tab} className="agent-os-tab-pane">
             {notice && (
               <div className="neev-card-quiet" style={{ padding: "8px 12px", marginBottom: 12, fontSize: 12, fontWeight: 600, color: "var(--agent-accent)" }}>
                 {notice}
@@ -1002,6 +1090,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 )}
               </div>
             )}
+            </div>
           </div>
         </div>
       </div>

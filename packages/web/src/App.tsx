@@ -613,7 +613,7 @@ export function App() {
       >
         {/* 1. FLOATING TOP-LEFT 3D LIVING AGENT PORTAL (Open air in Rest Mode; clean top slot in Split Mode) */}
         {!browserMaximized && !browserOpen && (
-          <div className="living-agent-portal-anchor">
+          <div className={`living-agent-portal-anchor ${agentOsOpen ? "is-morphed-away" : ""}`}>
             <button
               type="button"
               className="living-agent-portal"
@@ -723,7 +723,7 @@ export function App() {
         <section className="living-stream-col">
           {/* In Split Mode, keep Kiran's 3D Portal cleanly docked above the scroll container so messages never overlap it */}
           {browserOpen && !browserMaximized && (
-            <div className="living-split-portal-row">
+            <div className={`living-split-portal-row ${agentOsOpen ? "is-morphed-away" : ""}`}>
               <button
                 type="button"
                 className="living-agent-portal"
