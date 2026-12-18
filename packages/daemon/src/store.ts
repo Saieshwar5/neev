@@ -3,6 +3,11 @@ import { randomBytes } from "node:crypto";
 import {
   redactSecrets,
   type ActionKind,
+  type AgentTask,
+  type AgentTaskMessage,
+  type AgentTaskOrigin,
+  type AgentTaskStatus,
+  type SessionTransport,
   type ApprovalCard,
   type AsyncJob,
   type ContextSlice,
@@ -352,6 +357,62 @@ export class NeevStore {
     `);
     this.seedDefaultHomePanelsIfEmpty();
     this.seedDefaultAutonomyIfEmpty();
+    this.migrateAgentTasks();
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    return cols.some((c) => c.name === column);
+  }
+
+  /** Async Agent Engine: durable tasks + per-task transcript, schedule provenance. */
+  private migrateAgentTasks(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_tasks (
+        id TEXT PRIMARY KEY,
+        number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        provider_override INTEGER NOT NULL DEFAULT 0,
+        session_id TEXT,
+        transport TEXT,
+        origin TEXT NOT NULL,
+        schedule_id TEXT,
+        topic_id TEXT,
+        source_event_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        last_progress TEXT NOT NULL DEFAULT '',
+        progress_pct INTEGER,
+        result_summary TEXT,
+        error TEXT,
+        question TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status, created_at);
+      CREATE TABLE IF NOT EXISTS agent_task_messages (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES agent_tasks(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        pending INTEGER NOT NULL DEFAULT 0,
+        event_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_task_messages_task ON agent_task_messages(task_id, created_at);
+    `);
+    if (!this.hasColumn("schedules", "created_by")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN created_by TEXT NOT NULL DEFAULT 'user'");
+      this.db.exec("UPDATE schedules SET created_by = 'system' WHERE id IN ('sched_morning_brief', 'sched_nightly_sleep')");
+    }
+    if (!this.hasColumn("schedules", "last_task_id")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN last_task_id TEXT");
+    }
   }
 
   private seedDefaultAutonomyIfEmpty(): void {
@@ -1621,6 +1682,8 @@ export class NeevStore {
       lastJobId: r.last_job_id ? String(r.last_job_id) : null,
       lastNote: String(r.last_note ?? ""),
       runCount: Number(r.run_count ?? 0),
+      createdBy: r.created_by === "agent" ? "agent" : r.created_by === "system" ? "system" : "user",
+      lastTaskId: r.last_task_id ? String(r.last_task_id) : null,
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
     };
@@ -1647,6 +1710,7 @@ export class NeevStore {
     enabled?: boolean;
     respectQuietHours?: boolean;
     nextRunAt?: number | null;
+    createdBy?: "user" | "agent" | "system";
   }): ScheduleRule {
     const id =
       (input.id ?? "")
@@ -1678,7 +1742,7 @@ export class NeevStore {
 
     this.db
       .prepare(
-        "INSERT INTO schedules (id, name, description, cron_expr, prompt, builtin_action, runner_id, enabled, respect_quiet_hours, next_run_at, last_run_at, last_status, last_job_id, last_note, run_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, '', 0, ?, ?)",
+        "INSERT INTO schedules (id, name, description, cron_expr, prompt, builtin_action, runner_id, enabled, respect_quiet_hours, next_run_at, last_run_at, last_status, last_job_id, last_note, run_count, created_at, updated_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, '', 0, ?, ?, ?)",
       )
       .run(
         id,
@@ -1693,6 +1757,7 @@ export class NeevStore {
         input.nextRunAt ?? null,
         now,
         now,
+        input.createdBy ?? "user",
       );
     return this.getSchedule(id)!;
   }
@@ -1712,11 +1777,15 @@ export class NeevStore {
       lastJobId: string | null;
       lastNote: string;
       runCount: number;
+      lastTaskId: string | null;
     }>,
   ): ScheduleRule | null {
     const existing = this.getSchedule(id);
     if (!existing) return null;
     const now = Date.now();
+    if (patch.lastTaskId !== undefined) {
+      this.db.prepare("UPDATE schedules SET last_task_id = ? WHERE id = ?").run(patch.lastTaskId, id);
+    }
     this.db
       .prepare(
         "UPDATE schedules SET name = ?, description = ?, cron_expr = ?, prompt = ?, enabled = ?, respect_quiet_hours = ?, next_run_at = ?, last_run_at = ?, last_status = ?, last_job_id = ?, last_note = ?, run_count = ?, updated_at = ? WHERE id = ?",
@@ -1743,6 +1812,241 @@ export class NeevStore {
   deleteSchedule(id: string): boolean {
     const info = this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
     return Number(info.changes ?? 0) > 0;
+  }
+
+  // ─── Async Agent Engine: durable AgentTasks ──────────────────────────────────────
+  private mapAgentTaskRow(r: Record<string, unknown>): AgentTask {
+    const id = String(r.id);
+    const pendingNotes = Number(
+      (this.db.prepare("SELECT COUNT(*) AS c FROM agent_task_messages WHERE task_id = ? AND pending = 1").get(id) as { c: number })?.c ?? 0,
+    );
+    return {
+      id,
+      number: Number(r.number),
+      title: String(r.title),
+      prompt: String(r.prompt),
+      status: String(r.status) as AgentTaskStatus,
+      providerId: String(r.provider_id) as RunnerId,
+      model: String(r.model ?? ""),
+      providerOverride: Number(r.provider_override) === 1,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      transport: r.transport ? (String(r.transport) as SessionTransport) : null,
+      origin: String(r.origin) as AgentTaskOrigin,
+      scheduleId: r.schedule_id ? String(r.schedule_id) : null,
+      topicId: r.topic_id ? String(r.topic_id) : null,
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+      startedAt: r.started_at != null ? Number(r.started_at) : null,
+      finishedAt: r.finished_at != null ? Number(r.finished_at) : null,
+      lastProgress: String(r.last_progress ?? ""),
+      progressPct: r.progress_pct != null ? Number(r.progress_pct) : null,
+      resultSummary: r.result_summary != null ? String(r.result_summary) : null,
+      error: r.error != null ? String(r.error) : null,
+      question: r.question != null ? String(r.question) : null,
+      pendingNotes,
+      attempts: Number(r.attempts ?? 0),
+    };
+  }
+
+  createAgentTask(input: {
+    title: string;
+    prompt: string;
+    providerId: RunnerId;
+    model: string;
+    origin: AgentTaskOrigin;
+    providerOverride?: boolean;
+    scheduleId?: string | null;
+    topicId?: string | null;
+    sourceEventId?: string | null;
+  }): AgentTask {
+    const id = `task_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    const number =
+      Number((this.db.prepare("SELECT MAX(number) AS n FROM agent_tasks").get() as { n: number | null })?.n ?? 0) + 1;
+    this.db
+      .prepare(
+        `INSERT INTO agent_tasks (id, number, title, prompt, status, provider_id, model, provider_override, origin, schedule_id, topic_id, source_event_id, created_at, updated_at, last_progress)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Queued')`,
+      )
+      .run(
+        id,
+        number,
+        input.title.slice(0, 120),
+        redactSecrets(input.prompt),
+        input.providerId,
+        input.model,
+        input.providerOverride ? 1 : 0,
+        input.origin,
+        input.scheduleId ?? null,
+        input.topicId ?? null,
+        input.sourceEventId ?? null,
+        now,
+        now,
+      );
+    this.addAgentTaskMessage(id, "user", input.prompt, { eventId: input.sourceEventId ?? null });
+    return this.getAgentTask(id)!;
+  }
+
+  getAgentTask(idOrNumber: string): AgentTask | null {
+    const asNum = /^#?\d+$/.test(idOrNumber) ? Number(idOrNumber.replace("#", "")) : null;
+    const r = (asNum !== null
+      ? this.db.prepare("SELECT * FROM agent_tasks WHERE number = ?").get(asNum)
+      : this.db.prepare("SELECT * FROM agent_tasks WHERE id = ?").get(idOrNumber)) as Record<string, unknown> | undefined;
+    return r ? this.mapAgentTaskRow(r) : null;
+  }
+
+  listAgentTasks(opts: { statuses?: AgentTaskStatus[]; limit?: number } = {}): AgentTask[] {
+    const limit = opts.limit ?? 60;
+    let rows: Record<string, unknown>[];
+    if (opts.statuses && opts.statuses.length > 0) {
+      const marks = opts.statuses.map(() => "?").join(",");
+      rows = this.db
+        .prepare(`SELECT * FROM agent_tasks WHERE status IN (${marks}) ORDER BY created_at DESC LIMIT ?`)
+        .all(...opts.statuses, limit) as Record<string, unknown>[];
+    } else {
+      rows = this.db.prepare("SELECT * FROM agent_tasks ORDER BY created_at DESC LIMIT ?").all(limit) as Record<string, unknown>[];
+    }
+    return rows.map((r) => this.mapAgentTaskRow(r));
+  }
+
+  /** Oldest-first queue of tasks waiting for a worker slot. */
+  listQueuedAgentTasks(): AgentTask[] {
+    const rows = this.db
+      .prepare("SELECT * FROM agent_tasks WHERE status = 'queued' ORDER BY created_at ASC, number ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapAgentTaskRow(r));
+  }
+
+  updateAgentTask(
+    id: string,
+    patch: Partial<{
+      title: string;
+      status: AgentTaskStatus;
+      providerId: RunnerId;
+      model: string;
+      providerOverride: boolean;
+      sessionId: string | null;
+      transport: SessionTransport | null;
+      startedAt: number | null;
+      finishedAt: number | null;
+      lastProgress: string;
+      progressPct: number | null;
+      resultSummary: string | null;
+      error: string | null;
+      question: string | null;
+      attempts: number;
+      topicId: string | null;
+    }>,
+  ): AgentTask | null {
+    const cur = this.getAgentTask(id);
+    if (!cur) return null;
+    const pick = <K extends keyof typeof patch>(k: K, fallback: unknown) => (patch[k] !== undefined ? patch[k] : fallback);
+    this.db
+      .prepare(
+        `UPDATE agent_tasks SET title = ?, status = ?, provider_id = ?, model = ?, provider_override = ?, session_id = ?, transport = ?,
+          started_at = ?, finished_at = ?, last_progress = ?, progress_pct = ?, result_summary = ?, error = ?, question = ?, attempts = ?,
+          topic_id = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        String(pick("title", cur.title)).slice(0, 120),
+        pick("status", cur.status) as string,
+        pick("providerId", cur.providerId) as string,
+        pick("model", cur.model) as string,
+        pick("providerOverride", cur.providerOverride) ? 1 : 0,
+        pick("sessionId", cur.sessionId) as string | null,
+        pick("transport", cur.transport) as string | null,
+        pick("startedAt", cur.startedAt) as number | null,
+        pick("finishedAt", cur.finishedAt) as number | null,
+        redactSecrets(String(pick("lastProgress", cur.lastProgress) ?? "")).slice(0, 400),
+        pick("progressPct", cur.progressPct ?? null) as number | null,
+        (() => {
+          const v = pick("resultSummary", cur.resultSummary ?? null) as string | null;
+          return v === null ? null : redactSecrets(v);
+        })(),
+        pick("error", cur.error ?? null) as string | null,
+        pick("question", cur.question ?? null) as string | null,
+        pick("attempts", cur.attempts) as number,
+        pick("topicId", cur.topicId ?? null) as string | null,
+        Date.now(),
+        id,
+      );
+    return this.getAgentTask(id);
+  }
+
+  addAgentTaskMessage(
+    taskId: string,
+    role: AgentTaskMessage["role"],
+    content: string,
+    opts: { pending?: boolean; eventId?: string | null } = {},
+  ): AgentTaskMessage {
+    const id = `tmsg_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    this.db
+      .prepare("INSERT INTO agent_task_messages (id, task_id, role, content, pending, event_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(id, taskId, role, redactSecrets(content).slice(0, 200_000), opts.pending ? 1 : 0, opts.eventId ?? null, now);
+    return { id, taskId, role, content, pending: Boolean(opts.pending), eventId: opts.eventId ?? null, createdAt: now };
+  }
+
+  listAgentTaskMessages(taskId: string, limit = 200): AgentTaskMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM (SELECT * FROM agent_task_messages WHERE task_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?) ORDER BY created_at ASC")
+      .all(taskId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      taskId: String(r.task_id),
+      role: String(r.role) as AgentTaskMessage["role"],
+      content: String(r.content),
+      pending: Number(r.pending) === 1,
+      eventId: r.event_id ? String(r.event_id) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  /** Atomically take all undelivered notes for a task (marks them delivered). */
+  drainPendingAgentTaskNotes(taskId: string): AgentTaskMessage[] {
+    const pending = this.listAgentTaskMessages(taskId, 500).filter((m) => m.pending);
+    if (pending.length > 0) {
+      this.db.prepare("UPDATE agent_task_messages SET pending = 0 WHERE task_id = ? AND pending = 1").run(taskId);
+    }
+    return pending;
+  }
+
+  /** Move a message (and its timeline link) from one task to another — used by "make it a new task" undo. */
+  deleteAgentTaskMessageByEvent(taskId: string, eventId: string): number {
+    const info = this.db.prepare("DELETE FROM agent_task_messages WHERE task_id = ? AND event_id = ?").run(taskId, eventId);
+    return Number(info.changes ?? 0);
+  }
+
+  getEvent(id: string): TimelineEvent | null {
+    const r = this.db.prepare("SELECT * FROM events WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.hydrateEvent(r) : null;
+  }
+
+  /** Merge extra keys into an event's meta JSON (e.g. attach taskId / routing decision to a user message). */
+  patchEventMeta(id: string, extra: Record<string, unknown>): void {
+    const r = this.db.prepare("SELECT meta FROM events WHERE id = ?").get(id) as { meta: string | null } | undefined;
+    if (!r) return;
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = r.meta ? (JSON.parse(r.meta) as Record<string, unknown>) : {};
+    } catch {
+      meta = {};
+    }
+    this.db.prepare("UPDATE events SET meta = ? WHERE id = ?").run(JSON.stringify({ ...meta, ...extra }), id);
+  }
+
+  /**
+   * Crash reconciliation on boot: tasks that were `running` when the daemon died go back to `queued`
+   * so the engine resumes them (their persistent session id is kept for provider-side resume).
+   */
+  reconcileAgentTasks(): number {
+    const info = this.db
+      .prepare(
+        "UPDATE agent_tasks SET status = 'queued', last_progress = 'Resuming after daemon restart', updated_at = ? WHERE status = 'running'",
+      )
+      .run(Date.now());
+    return Number(info.changes ?? 0);
   }
 
   private mapTriggerRow(r: Record<string, unknown>): EventTriggerRule {

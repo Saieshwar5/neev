@@ -182,6 +182,81 @@ export interface NeevConfig {
   dailyApiSpendCapUsd: number;
   quietHours: { enabled: boolean; start: string; end: string };
   browserAutoOpen?: BrowserAutoOpenMode;
+  /** Provider order tried when a task's provider is rate-limited / unavailable (subscription CLIs only). */
+  providerFallbackOrder?: RunnerId[];
+  /** Max concurrently running agent tasks (default 3). Extra tasks wait in the queue. */
+  maxParallelTasks?: number;
+  /** Optional fast model for the always-free Front Desk session (defaults to tiers.fast when same runner). */
+  frontDeskModel?: string;
+  /** Per-task wall-clock timeout in ms (default 30 min). */
+  taskTimeoutMs?: number;
+  /** Use persistent warm sessions (ACP / stream-json) instead of spawn-per-turn (default true). */
+  warmSessions?: boolean;
+}
+
+// ─── Async Agent Engine: Tasks, Front Desk routing ─────────────────────────
+
+export const AgentTaskStatusSchema = z.enum(["queued", "running", "waiting_on_you", "done", "failed", "cancelled"]);
+export type AgentTaskStatus = z.infer<typeof AgentTaskStatusSchema>;
+
+export type AgentTaskOrigin = "interactive" | "schedule" | "autonomous";
+
+/** Transport used to drive a provider CLI. */
+export type SessionTransport = "acp" | "stream-json" | "spawn";
+
+export interface AgentTask {
+  id: string;
+  /** Human-friendly sequential number ("Task #12"). */
+  number: number;
+  title: string;
+  /** Original instruction that created the task. */
+  prompt: string;
+  status: AgentTaskStatus;
+  providerId: RunnerId;
+  model: string;
+  /** True when the provider was explicitly chosen for this task (PATCH override). */
+  providerOverride: boolean;
+  /** Provider CLI conversation / ACP session id, when known. */
+  sessionId: string | null;
+  transport: SessionTransport | null;
+  origin: AgentTaskOrigin;
+  scheduleId?: string | null;
+  topicId?: string | null;
+  /** Timeline event (user message) that spawned this task. */
+  sourceEventId?: string | null;
+  createdAt: number;
+  updatedAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  lastProgress: string;
+  progressPct?: number | null;
+  resultSummary?: string | null;
+  error?: string | null;
+  /** Pending question for the founder when status = waiting_on_you. */
+  question?: string | null;
+  /** Notes delivered while the task was not running, applied at next turn. */
+  pendingNotes: number;
+  attempts: number;
+}
+
+export interface AgentTaskMessage {
+  id: string;
+  taskId: string;
+  role: "user" | "note" | "assistant" | "progress" | "system";
+  content: string;
+  /** Note not yet delivered to the worker session. */
+  pending: boolean;
+  eventId: string | null;
+  createdAt: number;
+}
+
+export interface TaskRouteDecision {
+  kind: "answer" | "new_task" | "route_to_task";
+  taskId?: string;
+  title?: string;
+  reason: string;
+  /** How the decision was made: explicit user syntax, LLM header, or heuristic fallback. */
+  via?: "explicit" | "llm" | "fallback";
 }
 
 export interface TimelineEvent {
@@ -255,6 +330,12 @@ export interface ActiveTurnState {
   steersQueued: number;
   rawLines: string[];
   error?: string;
+  /** "frontdesk" when produced by the always-free Front Desk session. */
+  kind?: "frontdesk" | "legacy";
+  /** Routing decision once the Front Desk header was parsed. */
+  decision?: TaskRouteDecision;
+  /** Messages waiting for the Front Desk behind this turn. */
+  queuedMessages?: number;
 }
 
 export interface VisualPin {
@@ -384,6 +465,10 @@ export interface ScheduleRule {
   lastJobId: string | null;
   lastNote: string;
   runCount: number;
+  /** Who created this schedule. Agent-created schedules can be reviewed/undone in the UI. */
+  createdBy?: "user" | "agent" | "system";
+  /** Last AgentTask created by this schedule (when schedules run as tasks). */
+  lastTaskId?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -552,7 +637,13 @@ export type ServerNotice =
   | { type: "vault_changed" }
   | { type: "tvashter_changed" }
   | { type: "ui_feedback_chip"; chip: UiFeedbackChip }
-  | { type: "browser_open_requested"; reason: string; url?: string; tabId?: string; handoffToUser?: boolean; interactive?: boolean };
+  | { type: "browser_open_requested"; reason: string; url?: string; tabId?: string; handoffToUser?: boolean; interactive?: boolean }
+  | { type: "task_created"; task: AgentTask; eventId?: string }
+  | { type: "task_updated"; task: AgentTask }
+  | { type: "task_progress"; taskId: string; progress: string; progressPct?: number | null; delta?: string }
+  | { type: "task_routed"; taskId: string; eventId: string; decision: TaskRouteDecision; previousTaskId?: string | null }
+  | { type: "task_finished"; task: AgentTask; eventId?: string }
+  | { type: "frontdesk_delta"; turnId: string; delta: string; decision?: TaskRouteDecision };
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";
