@@ -663,7 +663,7 @@ export class TaskEngine {
         ? `${cleanText ? `${cleanText}\n\n` : ""}**Question:** ${out.question}`
         : status === "failed"
           ? `${cleanText ? `${cleanText}\n\n` : ""}[Error: ${out.error ?? "unknown"}]`
-          : cleanText || "(no output)";
+          : cleanText || (cur.lastProgress?.startsWith("Blocked") ? cur.lastProgress : "Completed.");
     const ev = this.postEvent(
       task,
       "assistant",

@@ -1114,7 +1114,7 @@ export class ToolRegistry {
     this.register({
       name: "write_article",
       description:
-        "Write a rich visual article (HTML body with inline SVGs, diagrams, KPI stat-grids, tables, callouts, images, or interactive JS widgets) when explaining something deeply instead of dumping a huge wall of text into chat. Automatically styled in Neev's editorial Limestone/Basalt theme with PDF export. Posts a compact clickable card into chat (never auto-opens). Available CSS helpers: .stat-grid, .stat-card, .stat-label, .stat-value, .stat-sub, .diagram-box, .card, .callout (.accent/.ochre), and semantic vars --paper, --well, --rim, --ink, --ink2, --muted, --accent, --accent-soft, --sage, --sage-soft.",
+        "Write a rich visual article (HTML body with inline SVGs, diagrams, KPI stat-grids, tables, callouts, images, or interactive JS widgets) when explaining something deeply instead of dumping a huge wall of text into chat. Automatically styled in Neev's editorial Limestone/Basalt theme with PDF export. Posts a compact clickable card into chat (never auto-opens). Tip: for long HTML/SVG, write JSON to a temp file and run `neev-tool write_article @/tmp/article.json`. Available CSS helpers: .stat-grid, .stat-card, .stat-label, .stat-value, .stat-sub, .diagram-box, .card, .callout (.accent/.ochre), and semantic vars --paper, --well, --rim, --ink, --ink2, --muted, --accent, --accent-soft, --sage, --sage-soft.",
       actionKind: "write",
       schema: z.object({
         title: z.string().min(2).max(160),

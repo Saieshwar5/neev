@@ -3,11 +3,12 @@
  * neev-tool — Universal harness-agnostic CLI bridge placed on PATH for agy, claude, and codex.
  * Usage: neev-tool <tool_name> '<json_args>'
  */
+import { readFileSync } from "node:fs";
 import { neevRequest } from "./_neev-rpc.mjs";
 
-const [, , toolName, rawJson] = process.argv;
+const [, , toolName, rawArg, extraArg] = process.argv;
 if (!toolName || toolName === "--help" || toolName === "-h") {
-  console.log("Usage: neev-tool <tool_name> '<json_args>'");
+  console.log("Usage: neev-tool <tool_name> '<json_args>' | @file.json | --file file.json | < file.json");
   console.log("Example: neev-tool task_create '{\"title\":\"Call supplier\",\"priority\":\"high\"}'");
   process.exit(0);
 }
@@ -15,6 +16,15 @@ if (!toolName || toolName === "--help" || toolName === "-h") {
 const origin = process.env.NEEV_ORIGIN || "interactive";
 const turnId = process.env.NEEV_TURN_ID || null;
 const jobId = process.env.NEEV_JOB_ID || null;
+
+let rawJson = rawArg;
+if (rawArg === "--file" && extraArg) {
+  rawJson = readFileSync(extraArg, "utf8");
+} else if (rawArg && rawArg.startsWith("@")) {
+  rawJson = readFileSync(rawArg.slice(1), "utf8");
+} else if (!rawArg && !process.stdin.isTTY) {
+  rawJson = readFileSync(0, "utf8").trim();
+}
 
 let args = {};
 if (rawJson) {

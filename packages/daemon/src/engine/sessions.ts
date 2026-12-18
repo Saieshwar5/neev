@@ -128,19 +128,21 @@ export class SpawnSession implements AgentSession {
 
 const NEEV_CMD_ALLOW = /^\s*(?:[\w./-]*\/)?(neev-(?:browser|view|studio|tool)|tvashter)\b/;
 const SAFE_READ_CMD = /^\s*(ls|cat|head|tail|wc|pwd|date|echo|grep|rg|find|stat|file|which|tree|du|df|jq|sort|uniq|cut|diff)\b[^;&|`$<>]*$/;
+const CATASTROPHIC_CMD = /\b(rm\s+-rf\s+\/(?:\s|$)|mkfs\.|dd\s+if=|shutdown|reboot|poweroff)\b/;
 
-/** Mirror the spawn runner's headless allowlist: Neev CLIs + read-ish tools auto-approved; everything else denied. */
+/** Permission policy for background worker ACP sessions (Front Desk is always blocked separately via noToolsSessions). */
 export function neevPermissionPolicy(mode: "allowlist" | "auto") {
   return (req: AcpPermissionRequest): string | null => {
     const allow = req.options?.find((o) => String(o.kind ?? "").startsWith("allow_once")) ??
       req.options?.find((o) => String(o.kind ?? "").startsWith("allow"));
     if (!allow) return null;
+    const raw = req.toolCall?.rawInput ?? (req.toolCall as { args?: Record<string, unknown> } | undefined)?.args ?? {};
+    const cmd = String(raw.CommandLine ?? raw.command ?? raw.cmd ?? req.toolCall?.title ?? "");
+    if (cmd && CATASTROPHIC_CMD.test(cmd)) return null;
     if (mode === "auto") return allow.optionId;
     const kind = String(req.toolCall?.kind ?? "");
     if (["read", "search", "fetch", "think"].includes(kind)) return allow.optionId;
     if (kind === "execute") {
-      const raw = req.toolCall?.rawInput ?? {};
-      const cmd = String(raw.CommandLine ?? raw.command ?? raw.cmd ?? req.toolCall?.title ?? "");
       if (NEEV_CMD_ALLOW.test(cmd) || SAFE_READ_CMD.test(cmd)) return allow.optionId;
       return null;
     }

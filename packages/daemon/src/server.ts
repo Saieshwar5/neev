@@ -288,6 +288,7 @@ export class NeevDaemon {
       cwd: this.paths.workspaceDir,
       addDirs: () => [this.paths.home, this.binDir],
       env: (origin) => this.runnerEnv(origin, null, null),
+      permissionMode: "auto",
       warmEnabled: () => this.config.warmSessions !== false && !this.replayMode,
       log: (line) => {
         if (process.env.NEEV_ENGINE_DEBUG === "1") console.error(line);
