@@ -624,7 +624,8 @@ export function App() {
                 avatarId={avatarId}
                 state={presenceState}
                 size={44}
-                live3d={!agentOsOpen && !browserMaximized}
+                live3d={!browserMaximized}
+                paused={agentOsOpen}
               />
               <div style={{ textAlign: "left", minWidth: 0 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -734,7 +735,8 @@ export function App() {
                   avatarId={avatarId}
                   state={presenceState}
                   size={38}
-                  live3d={!agentOsOpen && !browserMaximized}
+                  live3d={!browserMaximized}
+                  paused={agentOsOpen}
                 />
                 <div style={{ textAlign: "left", minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

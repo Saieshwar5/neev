@@ -2358,15 +2358,22 @@ html[data-theme="basalt"] {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  will-change: transform;
-  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease;
+  will-change: transform, opacity;
+  /* Calm, predictable return on close (380ms) */
+  transition:
+    transform 380ms cubic-bezier(0.32, 0.08, 0.24, 1),
+    opacity 340ms cubic-bezier(0.32, 0.08, 0.24, 1);
 }
 
 .living-workspace-shell.is-blurred {
-  opacity: 0.72;
-  transform: scale(0.985);
+  opacity: 0.76;
+  transform: scale(0.984);
   pointer-events: none;
   user-select: none;
+  /* Synchronized measured recess on open (420ms) */
+  transition:
+    transform 420ms cubic-bezier(0.22, 0.72, 0.22, 1),
+    opacity 380ms cubic-bezier(0.22, 0.72, 0.22, 1);
 }
 
 .living-mode-rest {
@@ -2417,14 +2424,20 @@ html[data-theme="basalt"] {
   top: 14px;
   left: 16px;
   z-index: 32;
-  transition: opacity 190ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  /* Smooth re-entry on close so portal greets the returning sheet */
+  transition:
+    opacity 320ms cubic-bezier(0.22, 0.72, 0.22, 1) 60ms,
+    transform 360ms cubic-bezier(0.22, 0.72, 0.22, 1) 40ms;
 }
 
 .living-agent-portal-anchor.is-morphed-away,
 .living-split-portal-row.is-morphed-away .living-agent-portal {
   opacity: 0;
-  transform: scale(0.92);
+  transform: scale(0.93);
   pointer-events: none;
+  transition:
+    opacity 260ms cubic-bezier(0.22, 0.72, 0.22, 1),
+    transform 300ms cubic-bezier(0.22, 0.72, 0.22, 1);
 }
 
 .living-agent-portal {
@@ -2568,27 +2581,41 @@ html[data-theme="basalt"] {
   50% { transform: scale(1.16); opacity: 0.26; }
 }
 
-/* ─── CENTERED LIQUID GLASS AGENT OS SHEET (100% GPU-COMPOSITED, CONSTANT 26px RADIUS) ─── */
-.agent-os-backdrop {
+/* ─── CENTERED LIQUID GLASS AGENT OS SHEET (100% GPU-COMPOSITED, SIBLING SCRIM, CALIBRATED GOLDILOCKS TIMING) ─── */
+.agent-os-layer {
   position: fixed;
   inset: 0;
   z-index: 90;
-  background: var(--backdrop-veil);
-  backdrop-filter: blur(12px) saturate(115%);
-  -webkit-backdrop-filter: blur(12px) saturate(115%);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 22px;
-  cursor: pointer;
-  opacity: 0;
   pointer-events: none;
-  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.agent-os-backdrop.is-open {
-  opacity: 1;
+.agent-os-layer.is-open {
   pointer-events: auto;
+}
+
+/* Independent sibling scrim — prevents parent×child opacity squaring on close/open */
+.agent-os-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: var(--backdrop-veil);
+  backdrop-filter: blur(11px) saturate(114%);
+  -webkit-backdrop-filter: blur(11px) saturate(114%);
+  cursor: pointer;
+  opacity: 0;
+  will-change: opacity;
+  /* Calm, steady fade-out on close (360ms) */
+  transition: opacity 360ms cubic-bezier(0.32, 0.08, 0.24, 1);
+}
+
+.agent-os-layer.is-open .agent-os-scrim {
+  opacity: 1;
+  /* Smooth, deliberate veil on open (380ms) */
+  transition: opacity 380ms cubic-bezier(0.22, 0.72, 0.22, 1);
 }
 
 /* Subtle Pure-GPU Refractive Halo Wave from Top-Left 3D Portal */
@@ -2596,10 +2623,11 @@ html[data-theme="basalt"] {
   position: fixed;
   top: 40px;
   left: 90px;
+  z-index: 1;
   width: 64px;
   height: 64px;
   border-radius: 999px;
-  border: 1.5px solid color-mix(in srgb, var(--agent-accent) 36%, transparent);
+  border: 1.5px solid color-mix(in srgb, var(--agent-accent) 34%, transparent);
   pointer-events: none;
   opacity: 0;
   transform: translate3d(-50%, -50%, 0) scale(0.45);
@@ -2607,22 +2635,24 @@ html[data-theme="basalt"] {
 }
 
 .agent-os-iris-wave.is-running {
-  animation: lgIrisRipple 460ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: lgIrisRipple 620ms cubic-bezier(0.22, 0.72, 0.22, 1) forwards;
 }
 
 @keyframes lgIrisRipple {
-  0%   { opacity: 0.72; transform: translate3d(-50%, -50%, 0) scale(0.5); }
-  55%  { opacity: 0.24; }
+  0%   { opacity: 0.64; transform: translate3d(-50%, -50%, 0) scale(0.5); }
+  55%  { opacity: 0.22; }
   100% { opacity: 0; transform: translate3d(-50%, -50%, 0) scale(18); }
 }
 
 .agent-os-sheet {
+  position: relative;
+  z-index: 2;
   width: 100%;
   max-width: 1060px;
   height: min(87vh, 750px);
   background: var(--glass-strong-bg);
-  backdrop-filter: blur(28px) saturate(128%);
-  -webkit-backdrop-filter: blur(28px) saturate(128%);
+  backdrop-filter: blur(26px) saturate(126%);
+  -webkit-backdrop-filter: blur(26px) saturate(126%);
   border: 1px solid var(--glass-border);
   border-radius: 26px;
   box-shadow: var(--glass-modal-shadow), var(--glass-inner-rim);
@@ -2631,21 +2661,23 @@ html[data-theme="basalt"] {
   overflow: hidden;
   cursor: default;
   will-change: transform, opacity;
-  /* Pure uniform GPU glide anchored cleanly toward top-left 3D Avatar — zero border-radius distortion! */
-  transform-origin: 12% 10%;
+  /* Pure uniform GPU glide anchored cleanly toward top-left 3D Avatar — constant 26px radius */
+  transform-origin: 18% 12%;
   opacity: 0;
-  transform: translate3d(-38px, -24px, 0) scale(0.93);
+  transform: translate3d(-40px, -26px, 0) scale(0.94);
+  /* Predictable, smooth decelerating close (360ms — never abrupt, never sluggish) */
   transition:
-    transform 210ms cubic-bezier(0.4, 0, 1, 1),
-    opacity 180ms ease;
+    transform 360ms cubic-bezier(0.32, 0.08, 0.24, 1),
+    opacity 310ms cubic-bezier(0.32, 0.08, 0.24, 1);
 }
 
-.agent-os-backdrop.is-open .agent-os-sheet {
+.agent-os-layer.is-open .agent-os-sheet {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
+  /* Calm, weighted liquid open glide (420ms — visible path, soft cushion, zero jump) */
   transition:
-    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 200ms ease;
+    transform 420ms cubic-bezier(0.22, 0.72, 0.22, 1),
+    opacity 320ms cubic-bezier(0.22, 0.72, 0.22, 1);
 }
 
 .agent-os-header {
@@ -2692,16 +2724,24 @@ html[data-theme="basalt"] {
   color: var(--ink-primary);
   cursor: pointer;
   opacity: 0;
-  transform: translate3d(-8px, 0, 0) scale(0.96);
+  transform: translate3d(-6px, 4px, 0) scale(0.97);
+  transition: border-color 150ms ease;
+}
+
+.agent-os-layer.is-open .agent-os-companion-card {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
   transition:
-    transform 280ms cubic-bezier(0.22, 1, 0.36, 1) 45ms,
-    opacity 220ms ease 40ms,
+    transform 380ms cubic-bezier(0.22, 0.72, 0.22, 1) 60ms,
+    opacity 300ms cubic-bezier(0.22, 0.72, 0.22, 1) 50ms,
     border-color 150ms ease;
 }
 
-.agent-os-backdrop.is-open .agent-os-companion-card {
+/* Keep inner rail solid while closing so the entire glass sheet retreats as one cohesive object */
+.agent-os-layer.is-closing .agent-os-companion-card {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
+  transition: none;
 }
 
 .agent-os-companion-card:hover {
@@ -2715,33 +2755,43 @@ html[data-theme="basalt"] {
   max-width: 196px;
 }
 
-/* Staggered Pure-GPU Micro-Choreography on Rail Nav Items */
+/* Staggered Pure-GPU Micro-Choreography on Rail Nav Items (Open Only) */
 .agent-os-stagger {
   opacity: 0;
-  transform: translate3d(0, 7px, 0);
+  transform: translate3d(0, 6px, 0);
   transition:
-    opacity 200ms ease var(--stagger-d, 40ms),
-    transform 260ms cubic-bezier(0.22, 1, 0.36, 1) var(--stagger-d, 40ms),
     background 140ms ease,
     border-color 140ms ease,
     color 140ms ease;
 }
 
-.agent-os-backdrop.is-open .agent-os-stagger {
+.agent-os-layer.is-open .agent-os-stagger {
   opacity: 1;
   transform: translate3d(0, 0, 0);
+  transition:
+    opacity 280ms cubic-bezier(0.22, 0.72, 0.22, 1) var(--stagger-d, 45ms),
+    transform 340ms cubic-bezier(0.22, 0.72, 0.22, 1) var(--stagger-d, 45ms),
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.agent-os-layer.is-closing .agent-os-stagger {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition: none;
 }
 
 /* Smooth Pure-GPU Glide on Every Tab Switch */
 .agent-os-tab-pane {
-  animation: lgTabGlide 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: lgTabGlide 260ms cubic-bezier(0.22, 0.72, 0.22, 1);
   height: 100%;
 }
 
 @keyframes lgTabGlide {
   from {
     opacity: 0;
-    transform: translate3d(0, 8px, 0);
+    transform: translate3d(0, 7px, 0);
   }
   to {
     opacity: 1;
@@ -2750,12 +2800,13 @@ html[data-theme="basalt"] {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .agent-os-scrim,
   .agent-os-sheet,
   .agent-os-companion-card,
   .agent-os-stagger,
   .agent-os-tab-pane,
   .agent-os-iris-wave {
-    transition: opacity 120ms ease !important;
+    transition: opacity 140ms ease !important;
     animation: none !important;
     transform: none !important;
     filter: none !important;

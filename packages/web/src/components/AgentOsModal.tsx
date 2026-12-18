@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   AgentIdentity,
   AutonomySnapshot,
@@ -76,8 +76,9 @@ export interface AgentOsModalProps {
 
 export function AgentOsModal(props: AgentOsModalProps) {
   const [mounted, setMounted] = useState(props.open);
-  const [shown, setShown] = useState(false);
-  const [settled, setSettled] = useState(false);
+  const [phase, setPhase] = useState<"entering" | "open" | "closing">(props.open ? "open" : "entering");
+  const [companionBooted, setCompanionBooted] = useState(false);
+  const mountedRef = useRef(props.open);
   const [tab, setTab] = useState<AgentOsTab>(props.initialTab);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState<TimelineEvent[]>([]);
@@ -85,31 +86,49 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [avatarSubTab, setAvatarSubTab] = useState<"studio" | "memory" | "safety">("studio");
   const [brainSubTab, setBrainSubTab] = useState<"connectors" | "runners">("connectors");
 
-  // 3-stage GPU-native lifecycle: mount -> 280ms pure-GPU glide -> boot live WebGL 3D after settle (zero mid-flight jank!)
+  // Predictable 3-phase GPU lifecycle:
+  // - Open (420ms): pure-GPU glide with cached 3D portrait; live WebGL boots only AFTER settle (450ms)
+  // - Close (360ms): pause WebGL rAF without tearing down; unmount cleanly offscreen after 410ms
   useEffect(() => {
     if (props.open) {
+      const wasMounted = mountedRef.current;
+      mountedRef.current = true;
       setMounted(true);
-      setSettled(false);
+
+      let raf1 = 0;
       let raf2 = 0;
-      const raf1 = requestAnimationFrame(() => {
-        raf2 = requestAnimationFrame(() => {
-          setShown(true);
+      if (!wasMounted) {
+        setPhase("entering");
+        raf1 = requestAnimationFrame(() => {
+          raf2 = requestAnimationFrame(() => {
+            setPhase("open");
+          });
         });
-      });
-      const settleTimer = window.setTimeout(() => {
-        setSettled(true);
-      }, 310);
+      } else {
+        // Mid-close interruption: reverse smoothly from current pixel without resetting
+        raf1 = requestAnimationFrame(() => {
+          setPhase("open");
+        });
+      }
+
+      const bootTimer = window.setTimeout(() => {
+        setCompanionBooted(true);
+      }, 450);
+
       return () => {
         cancelAnimationFrame(raf1);
         cancelAnimationFrame(raf2);
-        window.clearTimeout(settleTimer);
+        window.clearTimeout(bootTimer);
       };
     }
-    setShown(false);
-    setSettled(false);
+
+    if (!mountedRef.current) return;
+    setPhase("closing");
     const unmountTimer = window.setTimeout(() => {
+      mountedRef.current = false;
       setMounted(false);
-    }, 240);
+      setCompanionBooted(false);
+    }, 410);
     return () => window.clearTimeout(unmountTimer);
   }, [props.open]);
 
@@ -287,14 +306,16 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
   return (
     <div
-      className={`agent-os-backdrop ${shown ? "is-open" : ""}`}
+      className={`agent-os-layer ${phase === "open" ? "is-open" : ""} ${phase === "closing" ? "is-closing" : ""}`}
       role="dialog"
       aria-modal="true"
       aria-label={`${props.identity.name} Agent OS`}
-      onClick={props.onClose}
     >
+      {/* Independent Frosted Scrim (sibling of sheet so opacities never multiply!) */}
+      <div className="agent-os-scrim" onClick={props.onClose} />
+
       {/* Subtle Expanding Optical Glass Iris Wave */}
-      <div className={`agent-os-iris-wave ${shown ? "is-running" : ""}`} aria-hidden="true" />
+      <div className={`agent-os-iris-wave ${phase === "open" ? "is-running" : ""}`} aria-hidden="true" />
 
       <div className="agent-os-sheet" onClick={(e) => e.stopPropagation()}>
         {/* ─── CENTERED LIQUID GLASS HEADER ─── */}
@@ -375,7 +396,8 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 avatarId={props.avatarId}
                 state={companionState}
                 size={84}
-                live3d={settled && !bigStudioActive}
+                live3d={companionBooted && !bigStudioActive}
+                paused={phase !== "open" || bigStudioActive}
               />
               <div style={{ fontWeight: 700, fontSize: 12.5, lineHeight: 1.15 }}>
                 {activePreset.name}
@@ -392,7 +414,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                   key={item.id}
                   type="button"
                   className={`agent-os-nav-btn agent-os-stagger ${active ? "is-active" : ""}`}
-                  style={{ ["--stagger-d" as string]: `${55 + idx * 28}ms` }}
+                  style={{ ["--stagger-d" as string]: `${45 + idx * 20}ms` }}
                   onClick={() => setTab(item.id)}
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -766,7 +788,8 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             size={230}
                             shape="stage"
                             bust
-                            live3d={settled}
+                            live3d={companionBooted}
+                            paused={phase !== "open"}
                             interactiveOrbit
                           />
                           <div

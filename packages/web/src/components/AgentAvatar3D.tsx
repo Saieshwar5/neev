@@ -12,6 +12,8 @@ export interface AgentAvatar3DProps {
   size?: number;
   /** When true, runs a live 60 FPS Three.js VRM WebGL scene; when false, uses cached 3D snapshot (safe for lists/messages). */
   live3d?: boolean;
+  /** When true while live3d is mounted, pauses the rAF loop without destroying or re-parsing the WebGL/VRM scene. */
+  paused?: boolean;
   /** Rounded studio bust card (for Avatar Studio) vs circular Liquid Glass medallion (for top-left portal / pills). */
   shape?: "circle" | "stage";
   /** Wider bust framing for large Avatar Studio showcase. */
@@ -189,6 +191,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     state = "idle",
     size = 42,
     live3d = true,
+    paused = false,
     shape = "circle",
     bust = false,
     interactiveOrbit = false,
@@ -198,6 +201,8 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
   const preset = getAvatarPreset(avatarId);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<AgentPresenceState>(state);
+  const pausedRef = useRef<boolean>(paused);
+  const resumeLoopRef = useRef<(() => void) | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [thumbTick, setThumbTick] = useState(0);
@@ -209,6 +214,13 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+    if (!paused) {
+      resumeLoopRef.current?.();
+    }
+  }, [paused]);
 
   // Subscribe static badge instances to snapshot updates
   useEffect(() => {
@@ -222,7 +234,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
 
   // Global gentle pointer look-at tracking for live 3D avatars
   useEffect(() => {
-    if (!live3d) return;
+    if (!live3d || paused) return;
     const onMove = (e: PointerEvent) => {
       const w = window.innerWidth || 1280;
       const h = window.innerHeight || 800;
@@ -231,7 +243,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     };
     window.addEventListener("pointermove", onMove, { passive: true });
     return () => window.removeEventListener("pointermove", onMove);
-  }, [live3d]);
+  }, [live3d, paused]);
 
   // Real-time 60 FPS Three.js + @pixiv/three-vrm Renderer
   useEffect(() => {
@@ -348,7 +360,10 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
             rootGroup.add(vrm.scene);
             currentVrm = vrm;
             frameVrmCamera(vrm);
+            vrm.update(0.016);
+            renderer?.render(scene, camera);
             setLoaded(true);
+            startLoop();
           },
           () => {
             if (!disposed) setLoadFailed(true);
@@ -369,8 +384,17 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     });
     ro.observe(container);
 
+    let loopRunning = false;
+
     function animate() {
-      if (disposed || !renderer) return;
+      if (disposed || !renderer) {
+        loopRunning = false;
+        return;
+      }
+      if (pausedRef.current) {
+        loopRunning = false;
+        return;
+      }
       rafId = requestAnimationFrame(animate);
 
       const dt = Math.min(clock.getDelta(), 0.05);
@@ -465,10 +489,20 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
       }
     }
 
-    rafId = requestAnimationFrame(animate);
+    function startLoop() {
+      if (disposed || !renderer || loopRunning || pausedRef.current) return;
+      loopRunning = true;
+      clock.getDelta();
+      rafId = requestAnimationFrame(animate);
+    }
+
+    resumeLoopRef.current = startLoop;
+    startLoop();
 
     return () => {
       disposed = true;
+      loopRunning = false;
+      resumeLoopRef.current = null;
       cancelAnimationFrame(rafId);
       ro.disconnect();
       if (currentVrm) {
