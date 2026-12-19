@@ -72,33 +72,7 @@ export interface HeartbeatRunResult {
 
 const TICK_INTERVAL_MS = 30_000;
 const STALE_TASK_MS = 48 * 60 * 60_000;
-
-const HEARTBEAT_STOP_WORDS = new Set([
-  "about", "after", "again", "also", "always", "another", "around", "because", "before",
-  "being", "between", "build", "check", "could", "create", "daily", "doing", "draft",
-  "every", "first", "follow", "founder", "from", "general", "have", "help", "into",
-  "just", "keep", "kiran", "latest", "make", "more", "most", "need", "neev", "next",
-  "note", "notes", "only", "open", "other", "over", "plan", "please", "quick", "really",
-  "review", "send", "should", "some", "start", "still", "summary", "take", "task",
-  "tasks", "that", "their", "them", "then", "there", "these", "they", "thing", "things",
-  "this", "those", "through", "time", "today", "tomorrow", "update", "using", "very",
-  "want", "week", "weekly", "what", "when", "where", "which", "while", "with", "work",
-  "would", "your",
-]);
-
-function extractThemeTokens(text: string): Set<string> {
-  const tokens = new Set<string>();
-  const words = text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, " ")
-    .split(/\s+/);
-  for (const w of words) {
-    if (w.length >= 4 && !/^\d+$/.test(w) && !HEARTBEAT_STOP_WORDS.has(w)) {
-      tokens.add(w);
-    }
-  }
-  return tokens;
-}
+const HEARTBEAT_DEDUP_WINDOW_MS = 30 * 24 * 60 * 60_000;
 
 function isTaskOverdue(dueDate: string | null, nowMs: number): boolean {
   if (!dueDate || !dueDate.trim()) return false;
@@ -562,10 +536,10 @@ export class AutonomyEngine {
     const openTasks = this.deps.store.listTasks("open");
     const topics = this.deps.store.listTopics(20);
     const connectorEvents = this.deps.store.listConnectorEvents(15);
-    const existingNeedsMe = this.deps.store.listNeedsMeItems();
-    const schedules = this.deps.store.listSchedules();
 
-    const existingTitles = new Set(existingNeedsMe.map((item) => item.title.trim().toLowerCase()));
+    // Deduplicate across ALL open, snoozed, and recently dismissed/approved items (30-day window)
+    // so snoozed or dismissed suggestions NEVER respawn duplicates!
+    const existingTitles = this.deps.store.listRecentNeedsMeTitles(now - HEARTBEAT_DEDUP_WINDOW_MS);
     let suggestionsRaised = 0;
 
     // 1. Detect overdue or stale high-priority open tasks, or high-priority pileup (>= 3)
@@ -610,64 +584,6 @@ export class AutonomyEngine {
           primaryLabel: "Open Tasks",
           secondaryLabel: "Dismiss",
           rightTarget: { app: "home", label: "Company Tasks Ledger" },
-        });
-        existingTitles.add(title.toLowerCase());
-        suggestionsRaised += 1;
-      }
-    }
-
-    // 2. Detect repeated founder asks (>= 3 topics or >= 2 open tasks sharing a theme without a schedule)
-    const topicCounts = new Map<string, number>();
-    for (const topic of topics) {
-      const toks = extractThemeTokens(`${topic.title} ${topic.summary}`);
-      for (const tok of toks) {
-        topicCounts.set(tok, (topicCounts.get(tok) ?? 0) + 1);
-      }
-    }
-
-    const taskCounts = new Map<string, number>();
-    for (const task of openTasks) {
-      const toks = extractThemeTokens(task.title);
-      for (const tok of toks) {
-        taskCounts.set(tok, (taskCounts.get(tok) ?? 0) + 1);
-      }
-    }
-
-    const candidates: Array<{ token: string; score: number; detail: string }> = [];
-    const allTokens = new Set([...topicCounts.keys(), ...taskCounts.keys()]);
-    for (const tok of allTokens) {
-      const tCount = topicCounts.get(tok) ?? 0;
-      const kCount = taskCounts.get(tok) ?? 0;
-      if (tCount < 3 && kCount < 2) continue;
-      const alreadyScheduled = schedules.some((s) =>
-        `${s.name} ${s.description} ${s.prompt}`.toLowerCase().includes(tok),
-      );
-      if (alreadyScheduled) continue;
-      const parts: string[] = [];
-      if (tCount >= 3) parts.push(`${tCount} recent topics`);
-      if (kCount >= 2) parts.push(`${kCount} open tasks`);
-      candidates.push({
-        token: tok,
-        score: tCount * 2 + kCount * 3,
-        detail: parts.join(" & "),
-      });
-    }
-
-    candidates.sort((a, b) => b.score - a.score);
-    const topTheme = candidates[0];
-    if (topTheme) {
-      const pretty = topTheme.token[0]!.toUpperCase() + topTheme.token.slice(1);
-      const title = `Automate recurring "${pretty}" workflow`;
-      if (!existingTitles.has(title.toLowerCase())) {
-        this.deps.store.createNeedsMeItem({
-          category: "proactive_move",
-          severity: "low",
-          title,
-          impact: `Detected repeated focus on "${topTheme.token}" across ${topTheme.detail}, with no matching Schedule rule yet.`,
-          recommendation: `Add a recurring Schedule rule for "${pretty}" so Kiran prepares updates automatically.`,
-          primaryLabel: "Set Up Schedule",
-          secondaryLabel: "Dismiss",
-          rightTarget: { app: "home", label: "Autonomy Schedules" },
         });
         existingTitles.add(title.toLowerCase());
         suggestionsRaised += 1;

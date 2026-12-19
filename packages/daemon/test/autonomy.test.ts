@@ -178,5 +178,41 @@ describe("Pass 6 24/7 Proactive Autonomy Engine (Schedules, Event Triggers & Hea
     ).json()) as { ok: boolean; suggestionsRaised: number };
     assert.equal(hb2.ok, true);
     assert.equal(hb2.suggestionsRaised, 0, "Heartbeat must deduplicate existing Needs Me suggestions");
+
+    // Snoozing or dismissing a Heartbeat suggestion must NEVER cause it to respawn on the next Heartbeat run!
+    const bootAfter = (await (await fetch(`${baseUrl}/api/bootstrap`)).json()) as {
+      needsMe: { id: string; title: string }[];
+    };
+    const hbItem = bootAfter.needsMe.find((n) => n.title.toLowerCase().includes("high-priority"));
+    assert.ok(hbItem, "Expected high-priority Heartbeat Needs Me item");
+    await fetch(`${baseUrl}/api/needs-me/${encodeURIComponent(hbItem.id)}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: "snooze" }),
+    });
+    const hb3 = (await (
+      await fetch(`${baseUrl}/api/autonomy/heartbeat/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { ok: boolean; suggestionsRaised: number };
+    assert.equal(hb3.ok, true);
+    assert.equal(hb3.suggestionsRaised, 0, "Snoozed Heartbeat suggestion must not respawn a duplicate");
+
+    await fetch(`${baseUrl}/api/needs-me/${encodeURIComponent(hbItem.id)}/decide`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: "decline" }),
+    });
+    const hb4 = (await (
+      await fetch(`${baseUrl}/api/autonomy/heartbeat/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { ok: boolean; suggestionsRaised: number };
+    assert.equal(hb4.ok, true);
+    assert.equal(hb4.suggestionsRaised, 0, "Dismissed Heartbeat suggestion must not respawn a duplicate");
   });
 });

@@ -2359,6 +2359,19 @@ export class NeevStore {
     return [...approvalItems, ...customItems];
   }
 
+  /**
+   * Returns normalized titles of all open, snoozed, or recently decided (approved/declined/resolved)
+   * Needs Me items so background Heartbeat scans never respawn dismissed or snoozed cards.
+   */
+  listRecentNeedsMeTitles(sinceMs: number): Set<string> {
+    const rows = this.db
+      .prepare(
+        "SELECT title FROM needs_me_items WHERE status IN ('open', 'snoozed') OR updated_at >= ?",
+      )
+      .all(sinceMs) as { title?: string }[];
+    return new Set(rows.map((r) => String(r.title ?? "").trim().toLowerCase()).filter(Boolean));
+  }
+
   decideNeedsMeItem(
     id: string,
     outcome: "approved" | "declined" | "resolved" | "snoozed",

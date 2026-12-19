@@ -597,6 +597,13 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                 className="neev-btn neev-btn-accent"
                                 style={{ padding: "6px 13px", fontSize: 12 }}
                                 onClick={async () => {
+                                  if (/schedule|automation/i.test(`${item.primaryLabel ?? ""} ${item.rightTarget?.label ?? ""}`)) {
+                                    await api.needsMeDecide(item.id, "approve");
+                                    setSchedInput(item.title.replace(/^Automate recurring\s+/i, "").replace(/\s+workflow$/i, ""));
+                                    setView("automations");
+                                    props.onRefresh();
+                                    return;
+                                  }
                                   if (item.rightTarget && /sign in|login|stage|inspect|review/i.test(item.primaryLabel || item.title)) {
                                     props.onClose();
                                     props.onOpenRightTarget(item.rightTarget);
@@ -613,11 +620,16 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                 className="neev-btn"
                                 style={{ padding: "6px 11px", fontSize: 12 }}
                                 onClick={async () => {
-                                  await api.needsMeDecide(item.id, item.source === "custom" ? "snooze" : "decline");
+                                  const isDismiss = item.source === "custom" && (item.category === "proactive_move" || /dismiss/i.test(item.secondaryLabel || ""));
+                                  await api.needsMeDecide(item.id, isDismiss ? "decline" : item.source === "custom" ? "snooze" : "decline");
                                   props.onRefresh();
                                 }}
                               >
-                                {item.source === "custom" ? "Snooze" : item.secondaryLabel || "Decline"}
+                                {item.source === "custom" && (item.category === "proactive_move" || /dismiss/i.test(item.secondaryLabel || ""))
+                                  ? "Dismiss"
+                                  : item.source === "custom"
+                                    ? "Snooze"
+                                    : item.secondaryLabel || "Decline"}
                               </button>
                             </div>
                           </div>
