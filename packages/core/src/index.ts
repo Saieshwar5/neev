@@ -113,6 +113,14 @@ export interface MemoryFact {
   validUntil: number | null;
   archived: boolean;
   sleepRunId: string | null;
+  /** Stored base memory strength (0.0–1.0), boosted on recall/reinforcement. */
+  strength?: number;
+  /** Time-decayed effective strength computed via tier half-life (0.0–1.0). */
+  effectiveStrength?: number;
+  /** How many times this memory has been actively recalled & reinforced. */
+  recallCount?: number;
+  /** ID of the newer memory that superseded this one, if any. */
+  supersededBy?: string | null;
   createdAt: number;
   lastUsedAt: number;
 }
@@ -136,10 +144,23 @@ export interface KnowHowEntry {
   source: string;
 }
 
+export const AgentRoleIdSchema = z.enum(["personal", "cofounder", "engineer", "designer", "researcher", "custom"]);
+export type AgentRoleId = z.infer<typeof AgentRoleIdSchema>;
+
+export interface AgentRolePreset {
+  id: AgentRoleId;
+  name: string;
+  tagline: string;
+  roleTitle: string;
+  contextLabel: string;
+  roleMarkdown: string;
+}
+
 export interface AgentIdentity {
   name: string;
   avatar: string;
   pigment: PigmentId;
+  roleId?: AgentRoleId;
   roleTitle: string;
   traits: {
     conciseness: number; // 1-10
@@ -153,6 +174,7 @@ export const AgentIdentitySchema = z.object({
   name: z.string().min(1).max(40),
   avatar: z.string().min(1).max(8),
   pigment: PigmentIdSchema,
+  roleId: AgentRoleIdSchema.optional(),
   roleTitle: z.string().min(1).max(80),
   traits: z.object({
     conciseness: z.number().int().min(1).max(10),
@@ -196,6 +218,8 @@ export interface NeevConfig {
   voiceModel?: VoiceModelId;
   /** Enable Google gemini-decision-2 ($0 output cost) for closed-ended routing & classification when GEMINI_API_KEY is set. */
   decisionModelEnabled?: boolean;
+  /** Hard token budget for curated injected memory (USER.md + MEMORY.md + LESSONS.md + active short notes; default 8000). */
+  memoryBudgetTokens?: number;
   /** Whether the user has completed the first-run setup wizard (CLI or Web UI). */
   setupCompleted?: boolean;
 }
@@ -375,8 +399,26 @@ export interface EmbeddingEngineStatus {
   lastError: string | null;
 }
 
+export interface CuratedMemoryBudgetSnapshot {
+  usedTokens: number;
+  capTokens: number;
+  pct: number;
+  activeCount: number;
+  archivedCount: number;
+  byTier: Record<MemoryPermanence, number>;
+}
+
+export interface ArchiveStatsSnapshot {
+  totalTopics: number;
+  totalEpisodes: number;
+  totalEntities: number;
+  unsortedEvents: number;
+}
+
 export interface MemoryOverviewSnapshot {
   budget: ContextBudgetSnapshot;
+  memoryBudget?: CuratedMemoryBudgetSnapshot;
+  archiveStats?: ArchiveStatsSnapshot;
   embeddings: EmbeddingEngineStatus;
   compactions: ContextCompaction[];
   lastSleepRun: SleepRunSummary | null;

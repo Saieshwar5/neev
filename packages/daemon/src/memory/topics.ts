@@ -20,7 +20,9 @@ import {
   type DailyTopicSortBatch,
   type FastLlmRunner,
 } from "./classifier.ts";
+import type { GeminiDecisionClient } from "./decision-model.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
+import { extractEntities } from "./sleep.ts";
 
 export const MAX_ACTIVE_TOPICS = 500;
 const BLOCK_GAP_MS = 20 * 60_000;
@@ -45,7 +47,7 @@ export function groupEventsIntoBlocks(events: TimelineEvent[]): ConversationBloc
   const flush = () => {
     if (current.length === 0) return;
     const preview = current
-      .map((e) => `${e.role === "user" ? "Founder" : "Agent"}: ${e.content.replace(/\s+/g, " ").trim().slice(0, 180)}`)
+      .map((e) => `${e.role === "user" ? "User" : "Agent"}: ${e.content.replace(/\s+/g, " ").trim().slice(0, 180)}`)
       .join(" | ")
       .slice(0, 680);
     blocks.push({
@@ -62,11 +64,46 @@ export function groupEventsIntoBlocks(events: TimelineEvent[]): ConversationBloc
     const prev = current[current.length - 1];
     if (prev && (ev.createdAt - prev.createdAt > BLOCK_GAP_MS || current.length >= MAX_MSGS_PER_BLOCK)) {
       flush();
+    } else if (prev && ev.role === "user" && current.length >= 2) {
+      // Semantic Topic-Shift Detection: split a continuous session cleanly when the user
+      // pivots to a completely distinct subject (zero lexical overlap on substantial turns).
+      const prevUserText = current
+        .filter((x) => x.role === "user")
+        .slice(-2)
+        .map((x) => x.content)
+        .join(" ");
+      const curText = ev.content.trim();
+      if (curText.length >= 28 && !CHITCHAT_RE.test(curText) && prevUserText.length >= 24) {
+        const prevToks = tokenize(prevUserText);
+        const curToks = tokenize(curText);
+        if (prevToks.size >= 4 && curToks.size >= 4) {
+          let shared = 0;
+          for (const w of curToks) if (prevToks.has(w)) shared += 1;
+          if (shared === 0) {
+            flush();
+          }
+        }
+      }
     }
     current.push(ev);
   }
   flush();
   return blocks;
+}
+
+const FILE_ENTITY_RE = /\b[\w.-]+\.(?:ts|tsx|js|json|md|stl|pdf|csv|html|py|sql|yaml|yml)\b/gi;
+
+function indexEntitiesForBlock(store: NeevStore, block: ConversationBlock): void {
+  for (const ev of block.events) {
+    if (ev.offRecord) continue;
+    const ents = new Set<string>(extractEntities(ev.content));
+    for (const m of ev.content.matchAll(FILE_ENTITY_RE)) {
+      ents.add(m[0]);
+    }
+    if (ents.size > 0) {
+      store.indexEventEntities(ev.id, [...ents], ev.createdAt);
+    }
+  }
 }
 
 function tokenize(text: string): Set<string> {
@@ -177,11 +214,18 @@ function fallbackTopicSort(blocks: ConversationBlock[], candidates: TopicChapter
 
 /**
  * Run the daily (or on-demand) silent backend topic organizer.
- * Sorts unsorted chronological exchanges into up to 500 crisp, searchable topics.
+ * Sorts unsorted chronological exchanges into up to 500 crisp, searchable topics,
+ * indexes Axis 2 entities (`event_entities`), and uses `gemini-decision-2` + fast LLM when available.
  */
 export async function runDailyTopicOrganization(
   store: NeevStore,
-  opts: { runLlm?: FastLlmRunner; embeddings?: NeevEmbeddingEngine } = {},
+  opts: {
+    runLlm?: FastLlmRunner;
+    embeddings?: NeevEmbeddingEngine;
+    decisionClient?: GeminiDecisionClient;
+    /** When true (fast near-real-time filing), only file closed blocks older than 12m so active chats stay fluid. */
+    onlyClosedBlocks?: boolean;
+  } = {},
 ): Promise<TopicOrganizationSummary> {
   const unsorted = store.getUnsortedEvents(250);
   if (unsorted.length === 0) {
@@ -196,42 +240,106 @@ export async function runDailyTopicOrganization(
     };
   }
 
-  const blocks = groupEventsIntoBlocks(unsorted);
+  let blocks = groupEventsIntoBlocks(unsorted);
+  if (opts.onlyClosedBlocks) {
+    const cutoff = Date.now() - 12 * 60_000;
+    blocks = blocks
+      .filter((b) => (b.events[b.events.length - 1]?.createdAt ?? 0) <= cutoff)
+      .map((b, i) => ({ ...b, index: i }));
+    if (blocks.length === 0) {
+      return {
+        messagesSorted: 0,
+        topicsCreated: 0,
+        topicsMerged: 0,
+        topicsArchived: 0,
+        totalActiveTopics: store.listTopics(MAX_ACTIVE_TOPICS).length,
+        notes: "No closed blocks ready for fast filing yet.",
+      };
+    }
+  }
+  for (const b of blocks) {
+    indexEntitiesForBlock(store, b);
+  }
   const candidates = await shortlistCandidateTopics(store, blocks, opts.embeddings, 25);
   const candidateIds = new Set(candidates.map((c) => c.id));
 
-  const prompt = [
-    "You are Neev's Daily Conversation Topic Organizer. Silently file today's chronological chat blocks into clean, searchable Topics/Projects (max 500 total topics).",
-    "",
-    "RULES:",
-    "- Output ONLY valid JSON matching the exact schema below.",
-    "- If a block clearly belongs to one of the EXISTING TOPICS, use `attach_existing` with its `topicId` and optionally provide a concise updated 1–2 sentence `summaryUpdate`.",
-    "- If a block is a genuinely new project, feature, or distinct subject, use `create_new` with a crisp 3–6 word `newTitle`, `newKind` (`project|topic|person|ops`), and a 1–2 sentence `summaryUpdate`.",
-    "- If a block is purely greetings/chitchat/short reactions, use `general` (NEVER create a topic called 'Hi' or 'Hello').",
-    "- If a block touches a second existing topic, include its ID in `secondaryTopicIds`.",
-    "- If two EXISTING TOPICS are obvious duplicates of the same project, add them to `merges` (`sourceId` merged into `targetId`).",
-    "",
-    "EXISTING TOPICS (shortlist):",
-    candidates.length > 0
-      ? candidates.map((t) => `- [${t.id}] (${t.kind ?? "topic"}) "${t.title}" — ${t.summary || "(no summary)"}`).join("\n")
-      : "(none yet)",
-    "",
-    "TODAY'S CONVERSATION BLOCKS TO SORT:",
-    blocks.map((b) => `Block ${b.index} (events #${b.fromSeq}–#${b.toSeq}): ${b.preview}`).join("\n"),
-    "",
-    "OUTPUT JSON SCHEMA:",
-    `{"assignments":[{"blockIndex":0,"action":"attach_existing|create_new|general","topicId":"top_...|null","newTitle":"...|null","newKind":"project|topic|person|ops","summaryUpdate":"...|null","secondaryTopicIds":[]}],"merges":[{"sourceId":"top_...","targetId":"top_...","reason":"..."}]}`,
-  ].join("\n");
+  // Fast $0-output Gemini Decision Model pre-match when configured (matches clear existing topics before LLM!)
+  const decisionPreAssigned = new Map<number, string>();
+  if (opts.decisionClient?.isReady() && candidates.length > 0 && blocks.length <= 12) {
+    const topCands = candidates.filter((t) => t.kind !== "general").slice(0, 12);
+    if (topCands.length > 0) {
+      const criteria: Record<string, string> = {
+        general: "Casual greeting, small talk, or quick acknowledgement",
+        new_topic: "Clearly a brand-new subject or project not listed below",
+      };
+      for (const t of topCands) {
+        criteria[t.id] = `${t.title}: ${(t.summary || "").slice(0, 90)}`;
+      }
+      const questions: Record<string, { type: "choice"; instructions: string; criteria: Record<string, string> }> = {};
+      for (const b of blocks) {
+        questions[`b_${b.index}`] = {
+          type: "choice",
+          instructions: `Classify conversation block: ${b.preview.slice(0, 320)}`,
+          criteria,
+        };
+      }
+      const decided = await opts.decisionClient
+        .decide("Classify conversation blocks into existing topics, general, or new_topic.", questions)
+        .catch(() => null);
+      if (decided) {
+        for (const b of blocks) {
+          const ans = decided[`b_${b.index}`];
+          if (ans && ans.confidence >= 0.72 && typeof ans.value === "string" && ans.value !== "new_topic") {
+            decisionPreAssigned.set(b.index, ans.value);
+          }
+        }
+      }
+    }
+  }
 
-  const classified = await classifyStructured<DailyTopicSortBatch>({
-    name: "daily_topic_organization",
-    schema: DailyTopicSortSchema,
-    prompt,
-    runLlm: opts.runLlm,
-    fallback: () => fallbackTopicSort(blocks, candidates),
-  });
+  const remainingForLlm = blocks.filter((b) => !decisionPreAssigned.has(b.index));
+  let plan: DailyTopicSortBatch = { assignments: [], merges: [] };
+  if (remainingForLlm.length > 0) {
+    const prompt = [
+      "You are Neev's Conversation Topic Organizer. Silently file chronological chat blocks into clean, searchable Topics/Projects (max 500 total topics).",
+      "",
+      "RULES:",
+      "- Output ONLY valid JSON matching the exact schema below.",
+      "- If a block clearly belongs to one of the EXISTING TOPICS, use `attach_existing` with its `topicId` and optionally provide a concise updated 1–2 sentence `summaryUpdate`.",
+      "- If a block is a genuinely new project, feature, or distinct subject, use `create_new` with a crisp 3–6 word `newTitle`, `newKind` (`project|topic|person|ops`), and a 1–2 sentence `summaryUpdate`.",
+      "- If a block is purely greetings/chitchat/short reactions, use `general` (NEVER create a topic called 'Hi' or 'Hello').",
+      "- If a block touches a second existing topic, include its ID in `secondaryTopicIds`.",
+      "- If two EXISTING TOPICS are obvious duplicates of the same project, add them to `merges` (`sourceId` merged into `targetId`).",
+      "",
+      "EXISTING TOPICS (shortlist):",
+      candidates.length > 0
+        ? candidates.map((t) => `- [${t.id}] (${t.kind ?? "topic"}) "${t.title}" — ${t.summary || "(no summary)"}`).join("\n")
+        : "(none yet)",
+      "",
+      "CONVERSATION BLOCKS TO SORT:",
+      remainingForLlm.map((b) => `Block ${b.index} (events #${b.fromSeq}–#${b.toSeq}): ${b.preview}`).join("\n"),
+      "",
+      "OUTPUT JSON SCHEMA:",
+      `{"assignments":[{"blockIndex":0,"action":"attach_existing|create_new|general","topicId":"top_...|null","newTitle":"...|null","newKind":"project|topic|person|ops","summaryUpdate":"...|null","secondaryTopicIds":[]}],"merges":[{"sourceId":"top_...","targetId":"top_...","reason":"..."}]}`,
+    ].join("\n");
 
-  const plan = classified.data;
+    const classified = await classifyStructured<DailyTopicSortBatch>({
+      name: "daily_topic_organization",
+      schema: DailyTopicSortSchema,
+      prompt,
+      runLlm: opts.runLlm,
+      fallback: () => fallbackTopicSort(remainingForLlm, candidates),
+    });
+    plan = classified.data;
+  }
+
+  for (const [blockIndex, choice] of decisionPreAssigned) {
+    if (choice === "general") {
+      plan.assignments.push({ blockIndex, action: "general", secondaryTopicIds: [] });
+    } else if (candidateIds.has(choice)) {
+      plan.assignments.push({ blockIndex, action: "attach_existing", topicId: choice, secondaryTopicIds: [] });
+    }
+  }
   const assignedBlocks = new Set<number>();
   const createdByTitle = new Map<string, TopicChapter>();
 

@@ -5497,6 +5497,59 @@ html[data-theme="basalt"] .composer-popover {
   font-weight: 800;
 }
 
+.os-mem-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.os-mem-tier {
+  font-size: 10px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--glass-well);
+  color: var(--ink-secondary);
+}
+
+.os-mem-tier.is-immutable {
+  background: var(--agent-accent-soft);
+  color: var(--agent-accent);
+}
+
+.os-mem-strength {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.os-mem-strength-track {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--glass-well);
+  overflow: hidden;
+}
+
+.os-mem-strength-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--pigment-emerald);
+  transition: width 220ms ease;
+}
+
+.os-mem-strength-fill.is-mid {
+  background: #d9822b;
+}
+
+.os-mem-strength-fill.is-low {
+  background: var(--pigment-vermilion);
+}
+
 .os-mem-add-form {
   display: flex;
   align-items: center;

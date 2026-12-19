@@ -394,27 +394,47 @@ export class FrontDeskRuntime {
     if (recalled.knowhow.length > 0) {
       recallHintLines.push(...recalled.knowhow.map((k) => `- [lesson] ${k}`));
     }
-    const recallHint = recallHintLines.length > 0 ? `\n\nRECALLED MEMORY:\n${recallHintLines.join("\n")}` : "";
+    // Sub-30ms Past-Reference Pre-Recall: when the user references past conversations, dates,
+    // or earlier decisions, automatically surface the Top 2 verbatim archive hits before Front Desk replies!
+    const PAST_REF_RE =
+      /\b(last week|yesterday|earlier|remember when|what did we|previously|days? ago|weeks? ago|months? ago|last month|before we|earlier today|we decided|we discussed|we talked)\b/i;
+    if (PAST_REF_RE.test(userText)) {
+      const archiveHits = this.deps.store
+        .searchEvents(userText, 6)
+        .filter((ev) => ev.id !== msg.userEvent.id && !ev.offRecord && (ev.role === "user" || ev.role === "assistant"))
+        .slice(0, 2);
+      for (const hit of archiveHits) {
+        const dStr = new Date(hit.createdAt).toISOString().slice(0, 10);
+        recallHintLines.push(
+          `- [archive ${dStr} #${hit.seq} ${hit.role}] ${hit.content.replace(/\s+/g, " ").trim().slice(0, 200)}`,
+        );
+      }
+    }
+    const recallHint = recallHintLines.length > 0 ? `\n\nRECALLED MEMORY & ARCHIVE:\n${recallHintLines.join("\n")}` : "";
 
     const rwBlock = formatRightWingContext(this.deps.getRightWingContext());
     const coDesignBlock = formatFeedbackChipsForPrompt(msg.feedbackChips ?? [], this.deps.getLockedUi());
     const spatialHint = [rwBlock, coDesignBlock].filter(Boolean).join("\n\n");
 
     const latestCompaction = this.deps.store.getLatestCompaction();
-    const incremental = `${tasksBlock}${recallHint}${spatialHint ? `\n\n${spatialHint}` : ""}\n\nFounder: ${userText}${steerText}\n\n(Start with the ROUTE header.)`;
+    const incremental = `${tasksBlock}${recallHint}${spatialHint ? `\n\n${spatialHint}` : ""}\n\nUser: ${userText}${steerText}\n\n(Start with the ROUTE header.)`;
     let result: Awaited<ReturnType<AgentSession["send"]>>;
     try {
       result = await session.send(
         {
           text: forceAnswer ? `${incremental}\n(Answer directly: ROUTE: answer.)` : incremental,
           buildFullPrompt: () => {
+            // Shared Checkpoint + Warm Seed: seed up to 32 recent clean turns (scaled dynamically to model),
+            // then grow turn-by-turn inside the warm persistent session with zero re-upload until compaction!
             const recent = this.deps.store
               .getEventsSinceSeq(latestCompaction?.toSeq ?? 0, {
                 origin: msg.origin,
                 includeOffRecord: msg.offRecord,
-                limit: 16,
+                limit: 32,
               })
               .filter((e) => e.role !== "steer" && e.id !== msg.userEvent.id);
+            const dynamicCap = getTargetRawBudget(model);
+            const warmSeedCap = Math.min(Math.max(6_000, Math.floor(dynamicCap * 0.18)), 16_000);
             return assembleContext({
               paths: this.deps.paths,
               identity: this.deps.getIdentity(),
@@ -426,7 +446,9 @@ export class FrontDeskRuntime {
               memories: this.deps.getMemories(),
               recalled,
               compaction: latestCompaction,
-              maxRawTokens: Math.min(3_200, getTargetRawBudget(model)),
+              maxRawTokens: warmSeedCap,
+              memoryBudgetTokens: cfg.memoryBudgetTokens ?? 8_000,
+              frozenSessionKey: msg.offRecord ? null : `frontdesk:${runnerId}`,
               turnNote: `${protocol}\n\n${tasksBlock}`,
               rightWingContext: this.deps.getRightWingContext(),
               lockedUiElements: this.deps.getLockedUi(),

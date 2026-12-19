@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import type {
   ActiveTurnState,
   AgentIdentity,
+  AgentRoleId,
+  AgentRolePreset,
   AgentTask,
   AutonomySnapshot,
   BrowserAutoOpenMode,
@@ -214,10 +216,13 @@ export function AgentOsModal(props: AgentOsModalProps) {
   // Memory state
   const [memInput, setMemInput] = useState("");
   const [memCategory, setMemCategory] = useState<"preference" | "constraint" | "project" | "fact">("preference");
-  const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes">("all");
+  const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes" | "archive">("all");
   const [memSearch, setMemSearch] = useState("");
+  const [archivedMemories, setArchivedMemories] = useState<MemoryFact[]>([]);
   const [consolidating, setConsolidating] = useState(false);
+  const [organizingTopics, setOrganizingTopics] = useState(false);
   const [compacting, setCompacting] = useState(false);
+  const [savingBudget, setSavingBudget] = useState(false);
   const [showCheckpoint, setShowCheckpoint] = useState(false);
   const [enablingVectors, setEnablingVectors] = useState(false);
 
@@ -225,6 +230,9 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [nameDraft, setNameDraft] = useState(props.identity.name);
   const [personaDraft, setPersonaDraft] = useState(props.identity.personaMarkdown);
   const [savingId, setSavingId] = useState(false);
+  const [rolePresets, setRolePresets] = useState<AgentRolePreset[]>([]);
+  const [activeRoleId, setActiveRoleId] = useState<AgentRoleId>(props.identity.roleId ?? "personal");
+  const [switchingRole, setSwitchingRole] = useState(false);
   const [brainMode, setBrainMode] = useState<"subscription" | "api">(props.config.activeRunner === "pi" ? "api" : "subscription");
   const [testingDecision, setTestingDecision] = useState(false);
   const [apiKeyDraftName, setApiKeyDraftName] = useState("GEMINI_API_KEY");
@@ -353,8 +361,35 @@ export function AgentOsModal(props: AgentOsModalProps) {
   useEffect(() => {
     if (mounted && view === "preferences" && prefTab === "persona") {
       void warmAllAvatarSnapshots();
+      let alive = true;
+      void api
+        .roles()
+        .then((res) => {
+          if (alive) {
+            setRolePresets(res.presets);
+            setActiveRoleId(res.activeRoleId);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        alive = false;
+      };
     }
-  }, [mounted, view, prefTab]);
+  }, [mounted, view, prefTab, props.identity.roleId]);
+
+  useEffect(() => {
+    if (!props.open || view !== "memory") return;
+    let alive = true;
+    void api
+      .archivedMemories()
+      .then((res) => {
+        if (alive) setArchivedMemories(res.memories ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [props.open, view, props.memories.length, props.memoryOverview?.memoryBudget?.archivedCount]);
 
   // Load files & content search cleanly when the Files view is open
   useEffect(() => {
@@ -1153,6 +1188,10 @@ export function AgentOsModal(props: AgentOsModalProps) {
                           { id: "rules", label: "Preferences & Rules" },
                           { id: "projects", label: "Projects" },
                           { id: "episodes", label: `Past Work (${(props.episodes ?? []).length})` },
+                          {
+                            id: "archive",
+                            label: `Cold Archive (${props.memoryOverview?.memoryBudget?.archivedCount ?? archivedMemories.length})`,
+                          },
                         ] as const
                       ).map((p) => (
                         <button
@@ -1213,6 +1252,47 @@ export function AgentOsModal(props: AgentOsModalProps) {
                         </div>
                       )}
                     </div>
+                  ) : memFilter === "archive" ? (
+                    <div className="os-section">
+                      {archivedMemories
+                        .filter((m) => {
+                          const q = memSearch.trim().toLowerCase();
+                          return !q || m.content.toLowerCase().includes(q) || m.category.toLowerCase().includes(q);
+                        })
+                        .slice(0, 30)
+                        .map((m) => (
+                          <div key={m.id} className="os-card os-mem-row">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "flex-start", gap: 9 }}>
+                                <span className={`os-mem-cat is-${m.category}`}>{m.category}</span>
+                                <span style={{ fontSize: 13, lineHeight: 1.5, color: "var(--ink-secondary)" }}>{m.content}</span>
+                              </div>
+                              <div className="os-mem-meta tabular">
+                                <span className="os-mem-tier">{m.permanence}</span>
+                                <span>Archived · {formatPastShort(m.lastUsedAt)}</span>
+                                {(m.recallCount ?? 0) > 0 && <span>recalled {m.recallCount}×</span>}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 10px", fontSize: 11.5, flexShrink: 0 }}
+                              onClick={async () => {
+                                await api.restoreMemory(m.id);
+                                setArchivedMemories((prev) => prev.filter((x) => x.id !== m.id));
+                                await flash("Restored memory back to active curated memory.");
+                              }}
+                            >
+                              Restore
+                            </button>
+                          </div>
+                        ))}
+                      {archivedMemories.length === 0 && (
+                        <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          No archived memories yet. When old unused memories fade or make room for newer ones, they move here safely for 1-click restore.
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <div className="os-section">
                       {props.memories
@@ -1225,19 +1305,47 @@ export function AgentOsModal(props: AgentOsModalProps) {
                         .slice(0, 24)
                         .map((m) => {
                           const pinned = m.permanence === "immutable";
+                          const strengthPct = pinned
+                            ? 100
+                            : Math.max(5, Math.min(100, Math.round((m.effectiveStrength ?? m.strength ?? 1) * 100)));
+                          const tierLabel =
+                            m.permanence === "immutable"
+                              ? "∞ pinned"
+                              : m.permanence === "long"
+                                ? "180d long"
+                                : m.permanence === "medium"
+                                  ? "45d med"
+                                  : "10d short";
+                          const fillTone = strengthPct >= 65 ? "" : strengthPct >= 35 ? "is-mid" : "is-low";
                           return (
                             <div key={m.id} className="os-card os-mem-row">
-                              <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "flex-start", gap: 9 }}>
-                                <span className={`os-mem-cat is-${m.category}`}>{m.category}</span>
-                                <span style={{ fontSize: 13, lineHeight: 1.5 }}>{m.content}</span>
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: "flex", alignItems: "flex-start", gap: 9 }}>
+                                  <span className={`os-mem-cat is-${m.category}`}>{m.category}</span>
+                                  <span style={{ fontSize: 13, lineHeight: 1.5 }}>{m.content}</span>
+                                </div>
+                                <div className="os-mem-meta tabular">
+                                  <span className={`os-mem-tier ${pinned ? "is-immutable" : ""}`}>{tierLabel}</span>
+                                  <span className="os-mem-strength" title={`Memory strength: ${strengthPct}% (recalled ${m.recallCount ?? 0} times)`}>
+                                    <span className="os-mem-strength-track">
+                                      <span className={`os-mem-strength-fill ${fillTone}`} style={{ width: `${strengthPct}%` }} />
+                                    </span>
+                                    <span>{strengthPct}%</span>
+                                  </span>
+                                  {(m.recallCount ?? 0) > 0 && <span>recalled {m.recallCount}×</span>}
+                                </div>
                               </div>
                               <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                                 <button
                                   type="button"
                                   className={`micro-action-btn os-mem-pin ${pinned ? "is-pinned" : ""}`}
-                                  title={pinned ? "Pinned forever (click to unpin)" : "Pin forever"}
+                                  title={pinned ? "Pinned forever (click to unpin)" : "Pin forever (never decays)"}
                                   onClick={async () => {
-                                    await api.updateMemory(m.id, { permanence: pinned ? "long" : "immutable" });
+                                    if (pinned) {
+                                      await api.updateMemory(m.id, { permanence: "long" });
+                                    } else {
+                                      await api.pinMemory(m.id);
+                                    }
                                     props.onRefresh();
                                   }}
                                 >
@@ -1266,19 +1374,76 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     </div>
                   )}
 
-                  {/* Collapsible Memory Health — keeps token math & vectors out of daily view */}
+                  {/* Collapsible Memory Health — Curated Memory Cap, Dynamic Context Budget & 4-Axis Archive */}
                   {props.memoryOverview && (
                     <details className="studio-disclosure">
                       <summary>
                         Memory health ·{" "}
                         <span style={{ color: "var(--pigment-emerald)" }}>Healthy</span> ·{" "}
-                        {props.memoryOverview.budget.pct}% context used · auto-organizes nightly
+                        {props.memoryOverview.memoryBudget
+                          ? `Curated ${(props.memoryOverview.memoryBudget.usedTokens / 1000).toFixed(1)}k/${Math.round(props.memoryOverview.memoryBudget.capTokens / 1000)}k · `
+                          : ""}
+                        Context {props.memoryOverview.budget.pct}% ·{" "}
+                        {props.memoryOverview.archiveStats
+                          ? `${props.memoryOverview.archiveStats.totalTopics} topics`
+                          : "auto-organizes nightly"}
                       </summary>
-                      <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <span className="tabular">
-                            Context: {(props.memoryOverview.budget.usedTokens / 1000).toFixed(1)}k /{" "}
-                            {Math.round(props.memoryOverview.budget.targetBudgetTokens / 1000)}k tok · {props.memoryOverview.budget.rawTurnsCount} raw turns
+                      <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
+                        {/* Curated Memory Cap (6k / 8k / 10k) */}
+                        {props.memoryOverview.memoryBudget && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                              <span className="tabular" style={{ fontSize: 12 }}>
+                                <strong>Curated Memory:</strong>{" "}
+                                {(props.memoryOverview.memoryBudget.usedTokens / 1000).toFixed(1)}k /{" "}
+                                {Math.round(props.memoryOverview.memoryBudget.capTokens / 1000)}k tok ({props.memoryOverview.memoryBudget.pct}%) ·{" "}
+                                {props.memoryOverview.memoryBudget.activeCount} active · {props.memoryOverview.memoryBudget.archivedCount} archived
+                              </span>
+                              <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                                {[6000, 8000, 10000].map((cap) => {
+                                  const isCur = (props.config.memoryBudgetTokens ?? 8000) === cap;
+                                  return (
+                                    <button
+                                      key={cap}
+                                      type="button"
+                                      className={`studio-pill ${isCur ? "is-active" : ""}`}
+                                      style={{ padding: "2px 8px", fontSize: 11 }}
+                                      disabled={savingBudget}
+                                      onClick={async () => {
+                                        setSavingBudget(true);
+                                        try {
+                                          await api.updateConfig({ memoryBudgetTokens: cap });
+                                          await flash(`Curated memory cap set to ${cap / 1000}k tokens.`);
+                                        } finally {
+                                          setSavingBudget(false);
+                                        }
+                                      }}
+                                    >
+                                      {cap / 1000}k
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                            <div className="os-ctx-bar">
+                              <div
+                                className={`os-ctx-fill ${props.memoryOverview.memoryBudget.pct >= 85 ? "is-hot" : ""}`}
+                                style={{ width: `${Math.max(2, props.memoryOverview.memoryBudget.pct)}%` }}
+                              />
+                            </div>
+                            <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                              ∞ {props.memoryOverview.memoryBudget.byTier.immutable} pinned · {props.memoryOverview.memoryBudget.byTier.long} long (180d) · {props.memoryOverview.memoryBudget.byTier.medium} med (45d) · {props.memoryOverview.memoryBudget.byTier.short} short (10d)
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Dynamic Working Context Budget */}
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+                          <span className="tabular" style={{ fontSize: 12 }}>
+                            <strong>Working Context:</strong>{" "}
+                            {(props.memoryOverview.budget.usedTokens / 1000).toFixed(1)}k /{" "}
+                            {Math.round(props.memoryOverview.budget.targetBudgetTokens / 1000)}k tok (auto-scales to {Math.round(props.memoryOverview.budget.modelWindow / 1000)}k model window) ·{" "}
+                            {props.memoryOverview.budget.rawTurnsCount} raw turns
                           </span>
                           <div style={{ display: "flex", gap: 6 }}>
                             {props.memoryOverview.budget.latestCompaction && (
@@ -1335,6 +1500,36 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             <div style={{ fontSize: 12, lineHeight: 1.5, color: "var(--ink-primary)" }}>
                               {props.memoryOverview.budget.latestCompaction.summary}
                             </div>
+                          </div>
+                        )}
+
+                        {/* 4-Axis Archive Stats */}
+                        {props.memoryOverview.archiveStats && (
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+                            <span className="tabular" style={{ fontSize: 12 }}>
+                              <strong>4-Axis Archive:</strong>{" "}
+                              {props.memoryOverview.archiveStats.totalTopics} topics ·{" "}
+                              {props.memoryOverview.archiveStats.totalEpisodes} episodes ·{" "}
+                              {props.memoryOverview.archiveStats.totalEntities} entities ·{" "}
+                              {props.memoryOverview.archiveStats.unsortedEvents} unsorted
+                            </span>
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              disabled={organizingTopics}
+                              onClick={async () => {
+                                setOrganizingTopics(true);
+                                try {
+                                  const res = await api.organizeTopics();
+                                  await flash(res.summary.notes);
+                                } finally {
+                                  setOrganizingTopics(false);
+                                }
+                              }}
+                            >
+                              {organizingTopics ? "Filing…" : "File topics now"}
+                            </button>
                           </div>
                         )}
 
@@ -1624,7 +1819,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                   <div className="studio-pill-bar">
                     {(
                       [
-                        { id: "persona", label: "Persona & Avatar" },
+                        { id: "persona", label: "Role & Avatar" },
                         { id: "brain", label: "AI Brain" },
                         { id: "voice", label: "Voice" },
                         { id: "safety", label: "Safety" },
@@ -1661,6 +1856,65 @@ export function AgentOsModal(props: AgentOsModalProps) {
                         >
                           {savingId ? "Saving…" : "Save"}
                         </button>
+                      </div>
+
+                      <div>
+                        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginBottom: 8 }}>
+                          <div className="os-section-title" style={{ marginBottom: 0 }}>Agent Role Pack</div>
+                          <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                            Swaps role behavior only — memory, profile &amp; chat stay unified
+                          </span>
+                        </div>
+                        <div className="studio-grid-3">
+                          {(rolePresets.length > 0
+                            ? rolePresets
+                            : [
+                                { id: "personal" as AgentRoleId, name: "Personal Assistant", tagline: "Everyday research, inbox & tasks", roleTitle: "Personal AI Agent", contextLabel: "Personal", roleMarkdown: "" },
+                                { id: "cofounder" as AgentRoleId, name: "Co-Founder", tagline: "Strategy, ops & company execution", roleTitle: "Co-Founder", contextLabel: "Company", roleMarkdown: "" },
+                                { id: "engineer" as AgentRoleId, name: "Coding Partner", tagline: "Architecture, debugging & shipping", roleTitle: "Coding Partner", contextLabel: "Engineering", roleMarkdown: "" },
+                                { id: "designer" as AgentRoleId, name: "Design Partner", tagline: "UI craft, critique & systems", roleTitle: "Design Partner", contextLabel: "Design", roleMarkdown: "" },
+                                { id: "researcher" as AgentRoleId, name: "Research Partner", tagline: "Deep synthesis & verification", roleTitle: "Research Partner", contextLabel: "Research", roleMarkdown: "" },
+                                { id: "custom" as AgentRoleId, name: "Custom Role", tagline: "Your own role instructions below", roleTitle: "Custom Companion", contextLabel: "Custom", roleMarkdown: "" },
+                              ]
+                          ).map((preset) => {
+                            const roleIcon: Record<AgentRoleId, string> = {
+                              personal: "✦",
+                              cofounder: "🚀",
+                              engineer: "⚡",
+                              designer: "🎨",
+                              researcher: "🔬",
+                              custom: "🧩",
+                            };
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                className={`studio-mode-card ${activeRoleId === preset.id ? "is-selected" : ""}`}
+                                disabled={switchingRole}
+                                onClick={async () => {
+                                  setSwitchingRole(true);
+                                  try {
+                                    const res = await api.selectRole({
+                                      roleId: preset.id,
+                                      ...(preset.id === "custom" ? { personaMarkdown: personaDraft } : {}),
+                                    });
+                                    setActiveRoleId(res.activeRoleId);
+                                    setPersonaDraft(res.identity.personaMarkdown);
+                                    await flash(`Switched role to ${preset.name}. Memory & chat stay unified.`);
+                                  } finally {
+                                    setSwitchingRole(false);
+                                  }
+                                }}
+                              >
+                                <div style={{ fontWeight: 680, fontSize: 13 }}>
+                                  <span style={{ marginRight: 5 }}>{roleIcon[preset.id]}</span>
+                                  {preset.name}
+                                </div>
+                                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 3 }}>{preset.tagline}</div>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       <div>

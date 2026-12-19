@@ -17,18 +17,21 @@ import type {
   ContextCompaction,
   TimelineEvent,
 } from "@neev/core";
-import { readOptionalText, type NeevPaths } from "../paths.ts";
+import { readOptionalText, readUserProfileText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import {
   classifyStructured,
   CompactionCheckpointSchema,
   type FastLlmRunner,
 } from "./classifier.ts";
+import type { NeevEmbeddingEngine } from "./embeddings.ts";
+import { extractEntities, isNoisyPaste, syncMemoryMarkdown } from "./sleep.ts";
 
-export const COMPACT_THRESHOLD_PCT = 72;
-// Cap active working context at 128k tokens so even 1M-window models stay fast and snappy,
-// while still holding hundreds of raw verbatim turns before ever needing compaction.
-const MAX_ACTIVE_RAW_BUDGET = 128_000;
+export const COMPACT_THRESHOLD_PCT = 75;
+// Smart model-aware Working Context ceiling: ~35% of the active model's window, capped at 96k tokens
+// (e.g. 128k → 44.8k, 200k → 70k, 1M → 96k) so every model gets generous verbatim runway while staying fast.
+const MAX_ACTIVE_RAW_BUDGET = 96_000;
+const WORKING_WINDOW_FRACTION = 0.35;
 
 export function estimateTokens(text: string): number {
   return Math.ceil((text?.length ?? 0) / 4);
@@ -50,7 +53,7 @@ export function getModelContextWindow(model: string): number {
 
 export function getTargetRawBudget(model: string): number {
   const win = getModelContextWindow(model);
-  return Math.min(Math.floor(win * 0.75), MAX_ACTIVE_RAW_BUDGET);
+  return Math.min(Math.floor(win * WORKING_WINDOW_FRACTION), MAX_ACTIVE_RAW_BUDGET);
 }
 
 /**
@@ -97,10 +100,10 @@ export function computeContextBudget(
   const allCompactions = store.listCompactions(50);
 
   const prefixText = [
-    readOptionalText(paths.identityMdPath, 4_000),
-    readOptionalText(paths.profileMdPath, 4_000),
-    readOptionalText(paths.companyMdPath, 4_000),
-    readOptionalText(paths.memoryMdPath, 4_000),
+    readOptionalText(paths.roleMdPath, 4_000) || readOptionalText(paths.identityMdPath, 4_000),
+    readUserProfileText(paths, 6_400),
+    readOptionalText(paths.companyMdPath, 6_400),
+    readOptionalText(paths.memoryMdPath, 14_000),
   ].join("\n");
   const prefixTokens = estimateTokens(prefixText) + 400; // base protocol overhead
   const checkpointTokens = latestCompaction ? estimateTokens(formatCompactionForPrompt(latestCompaction)) : 0;
@@ -180,16 +183,87 @@ function deterministicCompactionFallback(
   };
 }
 
+const FLUSH_DURABLE_RE =
+  /\b(remember|always|never|i prefer|prefer |don't |do not |my name is|call me|i am building|we are building|constraint|rule:|important:|from now on)\b/i;
+
+/**
+ * OpenClaw-style Pre-Compaction Memory Flush:
+ * Before sealing older dialogue turns into a summary checkpoint, extract any unsaved durable
+ * preferences, rules, or facts from high-trust user turns directly into Curated Memory so
+ * compaction can never erase them.
+ */
+export function flushMemoriesBeforeCompaction(
+  store: NeevStore,
+  paths: NeevPaths,
+  slice: TimelineEvent[],
+  structuredPrefs: string[],
+): number {
+  const existing = store.listMemories({ includeArchived: false, limit: 250 });
+  const existingLow = new Set(existing.map((m) => m.content.toLowerCase().trim().slice(0, 64)));
+  let added = 0;
+
+  // 1) Explicit high-trust user statements in the slice being compacted
+  for (const ev of slice) {
+    if (ev.role !== "user" || ev.offRecord) continue;
+    const text = ev.content.replace(/\s+/g, " ").trim();
+    if (text.length < 18 || isNoisyPaste(text) || !FLUSH_DURABLE_RE.test(text)) continue;
+    const candidate = text.slice(0, 240);
+    const sig = candidate.toLowerCase().slice(0, 64);
+    if (existingLow.has(sig)) continue;
+    existingLow.add(sig);
+    const isImmutable = /\b(my name is|call me|always|never|legal|bank|gstin)\b/i.test(text);
+    store.addMemory({
+      content: candidate,
+      category: /\b(prefer|always|never|don't|do not|call me)\b/i.test(text) ? "preference" : "fact",
+      permanence: isImmutable ? "immutable" : "medium",
+      entities: extractEntities(text),
+      sourceEventId: ev.id,
+      sourceQuote: text.slice(0, 180),
+    });
+    added += 1;
+    if (added >= 6) break;
+  }
+
+  // 2) Structured user preferences surfaced by the LLM compaction pass
+  for (const pref of structuredPrefs.slice(0, 4)) {
+    const clean = pref.replace(/\s+/g, " ").trim();
+    if (clean.length < 12 || isNoisyPaste(clean)) continue;
+    const sig = clean.toLowerCase().slice(0, 64);
+    if (existingLow.has(sig)) continue;
+    existingLow.add(sig);
+    store.addMemory({
+      content: clean.slice(0, 240),
+      category: "preference",
+      permanence: "medium",
+      entities: extractEntities(clean),
+      sourceEventId: slice[slice.length - 1]?.id ?? null,
+      sourceQuote: clean.slice(0, 180),
+    });
+    added += 1;
+  }
+
+  if (added > 0) {
+    syncMemoryMarkdown(paths, store);
+  }
+  return added;
+}
+
 /**
  * Run engineered 6-section compaction on the oldest ~75% of raw events since the last checkpoint,
- * keeping the newest ~25% raw verbatim for seamless continuity.
+ * flushing durable memories FIRST (OpenClaw pattern), sealing an immutable Episode (zero drift!),
+ * and keeping the newest ~25% raw verbatim for seamless continuity.
  */
 export async function runContextCompaction(
   store: NeevStore,
   paths: NeevPaths,
   model: string,
-  opts: { force?: boolean; runLlm?: FastLlmRunner } = {},
-): Promise<{ compacted: boolean; compaction: ContextCompaction | null; budget: ContextBudgetSnapshot }> {
+  opts: { force?: boolean; runLlm?: FastLlmRunner; embeddings?: NeevEmbeddingEngine } = {},
+): Promise<{
+  compacted: boolean;
+  compaction: ContextCompaction | null;
+  budget: ContextBudgetSnapshot;
+  flushedMemories?: number;
+}> {
   const before = computeContextBudget(store, paths, model);
   if (!opts.force && !before.shouldCompact) {
     return { compacted: false, compaction: before.latestCompaction, budget: before };
@@ -253,6 +327,14 @@ export async function runContextCompaction(
   });
 
   const structured = classified.data;
+  // Step 1: Pre-Compaction Memory Flush — never lose durable preferences/facts during compression
+  const flushedMemories = flushMemoriesBeforeCompaction(
+    store,
+    paths,
+    sliceToCompact,
+    structured.userPreferences ?? [],
+  );
+
   const summary =
     structured.narrativeSummary ||
     `Compacted ${sliceToCompact.length} turns (#${fromSeq}–#${toSeq}).`;
@@ -268,6 +350,41 @@ export async function runContextCompaction(
     modelWindow: before.modelWindow,
   });
 
+  // Step 2: Seal this compacted slice as an immutable Episodic Memory node (eliminates multi-cycle summary drift!)
+  try {
+    const sliceFrom = sliceToCompact[0]!.seq;
+    const sliceTo = sliceToCompact[sliceToCompact.length - 1]!.seq;
+    const epTitle =
+      structured.activeGoals[0]?.slice(0, 72) ||
+      `Conversation Chapter #${sliceFrom}–#${sliceTo}`;
+    const epEntities = extractEntities(
+      `${summary} ${structured.activeGoals.join(" ")} ${structured.filesAndIds.join(" ")}`,
+    );
+    const ep = store.addEpisode({
+      title: epTitle,
+      summary: [
+        summary,
+        structured.decisionsAndConstraints.length
+          ? `Decisions: ${structured.decisionsAndConstraints.slice(0, 3).join("; ")}`
+          : "",
+        structured.filesAndIds.length
+          ? `Files/IDs: ${structured.filesAndIds.slice(0, 5).join(", ")}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+        .slice(0, 600),
+      kind: "conversation",
+      entities: epEntities,
+      sourceId: compaction.id,
+    });
+    if (opts.embeddings) {
+      void opts.embeddings.indexOne(store, "episode", ep.id, `${ep.title} ${ep.summary}`).catch(() => {});
+    }
+  } catch {
+    // non-fatal
+  }
+
   const after = computeContextBudget(store, paths, model);
-  return { compacted: true, compaction, budget: after };
+  return { compacted: true, compaction, budget: after, flushedMemories };
 }

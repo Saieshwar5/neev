@@ -8,16 +8,18 @@
  * NEVER reads raw web page text or untrusted external tool outputs, making user profile
  * and long-term memory immune to prompt-injection poisoning.
  */
-import type { MemoryPermanence, SleepRunSummary } from "@neev/core";
-import { atomicWriteText, readOptionalText, type NeevPaths } from "../paths.ts";
-import type { NeevStore } from "../store.ts";
+import type { CuratedMemoryBudgetSnapshot, MemoryPermanence, SleepRunSummary } from "@neev/core";
+import { invalidateFrozenSnapshots } from "../context.ts";
+import { atomicWriteText, readOptionalText, readUserProfileText, writeUserProfileText, type NeevPaths } from "../paths.ts";
+import { computeEffectiveMemoryStrength, type NeevStore } from "../store.ts";
 import {
   classifyStructured,
   DailyConsolidationBatchSchema,
   type DailyConsolidationBatch,
   type FastLlmRunner,
 } from "./classifier.ts";
-import { addKnowHowEntry } from "./knowhow.ts";
+import type { GeminiDecisionClient, DecisionQuestion } from "./decision-model.ts";
+import { addKnowHowEntry, renderKnowHowForPrompt } from "./knowhow.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
 import { runDailyTopicOrganization } from "./topics.ts";
 
@@ -237,29 +239,174 @@ const PROMOTE_NEXT: Record<MemoryPermanence, MemoryPermanence> = {
   immutable: "immutable",
 };
 
+const approxTok = (chars: number) => Math.ceil(chars / 4);
+
 /**
- * Typesafe Classifier-Driven Daily Consolidation (Neev Memory v3).
+ * Compute live Curated Memory token budget across USER.md + Role Context + MEMORY.md + LESSONS.md.
+ */
+export function computeCuratedMemoryBudget(
+  paths: NeevPaths,
+  store: NeevStore,
+  capTokens = 8_000,
+): CuratedMemoryBudgetSnapshot {
+  const safeCap = Math.max(4_000, Math.min(16_000, capTokens));
+  const active = store.listMemories({ includeArchived: false, limit: 400 });
+  const archivedCount = store.countArchivedMemories();
+  const byTier: Record<MemoryPermanence, number> = { immutable: 0, long: 0, medium: 0, short: 0 };
+  for (const m of active) byTier[m.permanence] = (byTier[m.permanence] ?? 0) + 1;
+
+  const userChars = readUserProfileText(paths, 24_000).length;
+  const roleCtxChars = readOptionalText(paths.companyMdPath, 24_000).length;
+  const memMdChars = readOptionalText(paths.memoryMdPath, 48_000).length;
+  const lessonsChars = renderKnowHowForPrompt(paths, 24_000).length;
+  const usedTokens = approxTok(userChars + roleCtxChars + memMdChars + lessonsChars);
+  const pct = Math.min(100, Math.round((usedTokens / safeCap) * 100));
+
+  return {
+    usedTokens,
+    capTokens: safeCap,
+    pct,
+    activeCount: active.length,
+    archivedCount,
+    byTier,
+  };
+}
+
+/**
+ * Apply Ebbinghaus exponential half-life decay + optional `gemini-decision-2` borderline triage
+ * + strict Curated Memory size-cap pruning (soft-archives lowest-strength non-immutable memories
+ * to searchable Cold Archive — never hard-deletes!).
+ */
+export async function applyEbbinghausDecayAndBudgetPruning(
+  paths: NeevPaths,
+  store: NeevStore,
+  opts: {
+    now?: number;
+    mutatedIds?: Set<string>;
+    capTokens?: number;
+    decisionClient?: GeminiDecisionClient;
+  } = {},
+): Promise<{ decayed: number; prunedForBudget: number; promotedByDecision: number }> {
+  const now = opts.now ?? Date.now();
+  const mutated = opts.mutatedIds ?? new Set<string>();
+  const capTokens = Math.max(4_000, Math.min(16_000, opts.capTokens ?? 8_000));
+  const active = store.listMemories({ includeArchived: false, limit: 400 });
+
+  let decayed = 0;
+  let promotedByDecision = 0;
+  const borderline: typeof active = [];
+
+  for (const m of active) {
+    if (mutated.has(m.id) || m.permanence === "immutable") continue;
+    const eff = computeEffectiveMemoryStrength(m.permanence, m.strength ?? 0.78, m.lastUsedAt, now);
+    const threshold = m.permanence === "long" ? 0.15 : 0.20;
+    if (eff < threshold) {
+      store.archiveMemory(m.id);
+      mutated.add(m.id);
+      decayed += 1;
+    } else if (eff < 0.42 && borderline.length < 10) {
+      borderline.push(m);
+    }
+  }
+
+  // Optional $0-output Gemini Decision Model triage on borderline aging memories
+  if (opts.decisionClient?.isReady() && borderline.length > 0) {
+    const questions: Record<string, DecisionQuestion> = {};
+    for (const m of borderline) {
+      questions[m.id] = {
+        type: "choice",
+        instructions: `Lifecycle decision for aging ${m.permanence} memory (${m.category}, recalled ${m.recallCount ?? 0}x): "${m.content.slice(0, 180)}"`,
+        criteria: {
+          keep: "Still useful active context; keep as-is",
+          promote: "Durable user preference/identity/core project rule; promote to longer tier",
+          archive: "Temporary or likely stale; move to searchable Cold Archive",
+        },
+      };
+    }
+    const answers = await opts.decisionClient
+      .decide(
+        `Evaluate ${borderline.length} aging personal-agent memories for lifecycle management.`,
+        questions,
+      )
+      .catch(() => null);
+    if (answers) {
+      for (const m of borderline) {
+        const ans = answers[m.id];
+        if (!ans || ans.confidence < 0.65 || mutated.has(m.id)) continue;
+        if (ans.value === "archive") {
+          store.archiveMemory(m.id);
+          mutated.add(m.id);
+          decayed += 1;
+        } else if (ans.value === "promote") {
+          store.updateMemory(m.id, { permanence: PROMOTE_NEXT[m.permanence], strength: 0.9 });
+          mutated.add(m.id);
+          promotedByDecision += 1;
+        }
+      }
+    }
+  }
+
+  // Hard Curated Memory Budget Enforcement: keep MEMORY.md comfortably inside ~48% of total curated budget
+  const memorySliceCharCap = Math.floor(capTokens * 4 * 0.48);
+  const remaining = store.listMemories({ includeArchived: false, limit: 400 });
+  const totalMemChars = remaining.reduce((sum, m) => sum + m.content.length + 28, 0);
+  let prunedForBudget = 0;
+
+  if (totalMemChars > memorySliceCharCap) {
+    const prunable = remaining
+      .filter((m) => m.permanence !== "immutable")
+      .map((m) => ({
+        m,
+        eff: computeEffectiveMemoryStrength(m.permanence, m.strength ?? 0.78, m.lastUsedAt, now),
+      }))
+      .sort((a, b) => a.eff - b.eff);
+
+    let currentChars = totalMemChars;
+    for (const entry of prunable) {
+      if (currentChars <= Math.floor(memorySliceCharCap * 0.9)) break;
+      store.archiveMemory(entry.m.id);
+      currentChars -= entry.m.content.length + 28;
+      prunedForBudget += 1;
+    }
+  }
+
+  return { decayed, prunedForBudget, promotedByDecision };
+}
+
+/**
+ * Typesafe Classifier-Driven Daily Consolidation (Neev Memory v4).
  *
- * Uses `DailyConsolidationBatchSchema` (Zod-validated) in ONE batched fast-tier call to:
- *   1. Distill clean atomic facts (`preference`, `constraint`, `project`, `person`, `fact`)
- *   2. Resolve contradictions by superseding outdated memories
- *   3. Manage memory life (`reinforce`, `promote` short→medium→long→immutable, or `archive`)
- *   4. Save episodic summaries & implicit Know-How lessons
- *   5. Keep `PROFILE.md`, `COMPANY.md`, `DECISIONS.md` and `MEMORY.md` fresh and compact
- *   6. Re-index local semantic embeddings
+ * Combines:
+ *   1. Silent 4-Axis Topic Organizer (with semantic topic-shift splitting)
+ *   2. Zod-validated LLM synthesis (`add`, `supersede`, `lifecycle`, `episodes`, `knowhowLessons`)
+ *   3. Ebbinghaus half-life decay across short (10d) / medium (45d) / long (180d) / immutable (∞)
+ *   4. Optional `$0`-output `gemini-decision-2` triage on borderline aging memories
+ *   5. Hard Curated Memory budget enforcement (default 8,000 tokens → Cold Archive pruning)
  */
 export async function runSmartSleepConsolidation(
   paths: NeevPaths,
   store: NeevStore,
-  opts: { runLlm?: FastLlmRunner; embeddings?: NeevEmbeddingEngine } = {},
+  opts: {
+    runLlm?: FastLlmRunner;
+    embeddings?: NeevEmbeddingEngine;
+    decisionClient?: GeminiDecisionClient;
+    memoryBudgetTokens?: number;
+  } = {},
 ): Promise<SleepRunSummary> {
   const topicSummary = await runDailyTopicOrganization(store, {
     runLlm: opts.runLlm,
     embeddings: opts.embeddings,
+    decisionClient: opts.decisionClient,
   }).catch(() => null);
 
   if (!opts.runLlm) {
     const run = runSleepConsolidation(paths, store);
+    await applyEbbinghausDecayAndBudgetPruning(paths, store, {
+      capTokens: opts.memoryBudgetTokens,
+      decisionClient: opts.decisionClient,
+    });
+    syncMemoryMarkdown(paths, store);
+    invalidateFrozenSnapshots();
     if (opts.embeddings) {
       await opts.embeddings.syncIndex(store).catch(() => {});
     }
@@ -286,23 +433,23 @@ export async function runSmartSleepConsolidation(
   }
 
   const prompt = [
-    "You are Neev's Typesafe Daily Memory Consolidation Classifier. Distill clean, atomic, durable memories from ONLY the founder's own high-trust signals below.",
+    "You are Neev's Typesafe Daily Memory Consolidation Classifier. Distill clean, atomic, durable memories from ONLY the user's own high-trust signals below.",
     "",
     "STRICT RULES:",
     "- Output ONLY valid JSON matching the exact schema below (no prose).",
-    "- Extract ONLY durable preferences, standing constraints/rules, active projects, key people, or biographical facts.",
+    "- Extract ONLY durable preferences, communication style, standing constraints/rules, active projects, key people, pitfalls/issues faced, or biographical facts.",
     "- NEVER store greetings, pasted emails, temporary chatter, or noisy quotes.",
     "- If a new fact updates or contradicts an EXISTING memory, put its id in `supersede`.",
     "- Use `lifecycle` to `promote` repeatedly useful short/medium facts to longer permanence, `reinforce` active ones, or `archive` obsolete ones.",
-    "- Put concise 1-line founder identity updates in `profileBullets`, current project/company focus in `companyBullets`, major architectural/business choices in `decisionBullets`, and implicit workflow lessons/corrections in `knowhowLessons`.",
+    "- Put concise 1-line user profile/style updates in `profileBullets`, current active project/domain focus in `companyBullets`, major choices in `decisionBullets`, and workflow lessons/pitfalls in `knowhowLessons`.",
     "- Return empty arrays for any section with nothing genuinely new.",
     "",
     "EXISTING MEMORIES:",
     existing.length > 0
-      ? existing.map((m) => `- [${m.id}] (${m.category}/${m.permanence}) ${m.content}`).join("\n")
+      ? existing.map((m) => `- [${m.id}] (${m.category}/${m.permanence} · str=${Math.round((m.effectiveStrength ?? 0.78) * 100)}%) ${m.content}`).join("\n")
       : "(none)",
     "",
-    "RECENT FOUNDER MESSAGES (last 48h):",
+    "RECENT USER MESSAGES (last 48h):",
     recentEvents.map((e) => `- ${e.content.replace(/\s+/g, " ").trim().slice(0, 260)}`).join("\n"),
     declined.length > 0
       ? `\nDECLINED APPROVALS (boundaries):\n${declined.map((d) => `- Declined ${d.toolName}: ${d.summary}`).join("\n")}`
@@ -406,9 +553,12 @@ export async function runSmartSleepConsolidation(
   }
 
   let docsUpdated = false;
-  if (appendUniqueBullets(paths.profileMdPath, "## learned preferences & facts", plan.profileBullets)) docsUpdated = true;
-  if (appendUniqueBullets(paths.companyMdPath, "## Active Focus", plan.companyBullets)) docsUpdated = true;
-  if (appendUniqueBullets(paths.decisionsMdPath, "## Consolidated Decisions", plan.decisionBullets)) docsUpdated = true;
+  if (appendUniqueBullets(paths.profileMdPath, "## learned preferences & facts", plan.profileBullets, 4800)) {
+    writeUserProfileText(paths, readOptionalText(paths.profileMdPath, 16_000));
+    docsUpdated = true;
+  }
+  if (appendUniqueBullets(paths.companyMdPath, "## Active Focus", plan.companyBullets, 4800)) docsUpdated = true;
+  if (appendUniqueBullets(paths.decisionsMdPath, "## Consolidated Decisions", plan.decisionBullets, 4800)) docsUpdated = true;
   for (const lesson of plan.knowhowLessons) {
     if (lesson.trim().length >= 8) {
       addKnowHowEntry(paths, "rules", lesson.trim(), "sleep");
@@ -416,16 +566,16 @@ export async function runSmartSleepConsolidation(
     }
   }
 
-  // Decay stale `short` memories older than 14 days (skip any promoted/reinforced/archived/superseded above!)
-  const fourteenDaysAgo = ranAt - 14 * 24 * 60 * 60_000;
-  let decayed = 0;
-  for (const m of existing) {
-    if (mutatedIds.has(m.id)) continue;
-    if (m.permanence === "short" && m.lastUsedAt < fourteenDaysAgo) {
-      store.archiveMemory(m.id);
-      decayed += 1;
-    }
-  }
+  // Ebbinghaus half-life decay (short 10d / medium 45d / long 180d / immutable ∞)
+  // + optional $0-output Decision Model triage + hard curated budget pruning
+  const decayRes = await applyEbbinghausDecayAndBudgetPruning(paths, store, {
+    now: ranAt,
+    mutatedIds,
+    capTokens: opts.memoryBudgetTokens,
+    decisionClient: opts.decisionClient,
+  });
+  const decayed = decayRes.decayed + decayRes.prunedForBudget;
+  promoted += decayRes.promotedByDecision;
 
   const notesParts: string[] = [];
   if (topicSummary && topicSummary.messagesSorted > 0) {
@@ -438,7 +588,11 @@ export async function runSmartSleepConsolidation(
   if (superseded > 0) notesParts.push(`updated ${superseded} outdated`);
   if (episodesAdded > 0) notesParts.push(`saved ${episodesAdded} episode(s)`);
   if (docsUpdated) notesParts.push("refreshed profile/know-how");
-  if (decayed + archivedByClassifier > 0) notesParts.push(`archived ${decayed + archivedByClassifier} stale`);
+  if (decayed + archivedByClassifier > 0) {
+    notesParts.push(
+      `archived ${decayed + archivedByClassifier} stale${decayRes.prunedForBudget > 0 ? ` (${decayRes.prunedForBudget} budget-pruned)` : ""}`,
+    );
+  }
 
   const run = store.recordSleepRun({
     ranAt,
@@ -457,6 +611,7 @@ export async function runSmartSleepConsolidation(
   }
 
   syncMemoryMarkdown(paths, store);
+  invalidateFrozenSnapshots();
   if (opts.embeddings) {
     await opts.embeddings.syncIndex(store).catch(() => {});
   }

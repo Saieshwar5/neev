@@ -25,7 +25,7 @@ import type { ConnectorHub } from "../connectors/hub.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { ActionGate } from "../gate.ts";
 import { addKnowHowEntry } from "../memory/knowhow.ts";
-import { syncMemoryMarkdown } from "../memory/sleep.ts";
+import { extractEntities, syncMemoryMarkdown } from "../memory/sleep.ts";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
@@ -743,6 +743,210 @@ export class ToolRegistry {
           },
           summary: turns.length > 0 ? `Loaded ${turns.length} verbatim turn(s) around ${args.eventId}.` : `Event ${args.eventId} not found.`,
         };
+      },
+    });
+
+    // 11g. archive_search — Unified 4-Axis Archive Search (Keywords + Topics + Entities + Dates + Episodes)
+    this.register({
+      name: "archive_search",
+      description:
+        "Search the entire past conversation archive across 4 axes: keywords/meaning, topicId, entity/person/file name, and date range (YYYY-MM-DD). Returns matching verbatim messages, topics, and sealed episodes.",
+      actionKind: "read",
+      schema: z.object({
+        query: z.string().optional(),
+        topicId: z.string().optional(),
+        entity: z.string().optional(),
+        dateFrom: z.string().optional(),
+        dateTo: z.string().optional(),
+        limit: z.number().int().min(1).max(40).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Keywords or subject to search" },
+          topicId: { type: "string", description: "Optional topic ID filter" },
+          entity: { type: "string", description: "Optional person, project, tool, or filename filter" },
+          dateFrom: { type: "string", description: "Optional start date (ISO YYYY-MM-DD)" },
+          dateTo: { type: "string", description: "Optional end date (ISO YYYY-MM-DD)" },
+          limit: { type: "number" },
+        },
+      },
+      summarize: (a) =>
+        `Search conversation archive${a.query ? ` for "${a.query}"` : ""}${a.entity ? ` [entity:${a.entity}]` : ""}`,
+      execute: async (args, ctx) => {
+        const parseDate = (s?: string, endOfDay = false): number | undefined => {
+          if (!s?.trim()) return undefined;
+          const ms = Date.parse(s.trim());
+          if (!Number.isFinite(ms)) return undefined;
+          return endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(s.trim()) ? ms + 24 * 60 * 60_000 - 1 : ms;
+        };
+        const dateFrom = parseDate(args.dateFrom, false);
+        const dateTo = parseDate(args.dateTo, true);
+        const limit = args.limit ?? 15;
+        const hits = ctx.store.searchEventsFiltered({
+          query: args.query,
+          topicId: args.topicId,
+          entity: args.entity,
+          dateFrom,
+          dateTo,
+          limit,
+        });
+        const topicMatches = args.query
+          ? ctx.store.listTopics(8, { query: args.query })
+          : args.topicId
+            ? [ctx.store.getTopic(args.topicId)].filter(Boolean)
+            : [];
+        const episodeMatches = args.query ? ctx.store.searchEpisodes(args.query, 6) : [];
+        return {
+          data: {
+            messages: hits.map((e) => ({
+              eventId: e.id,
+              seq: e.seq,
+              role: e.role,
+              topicId: e.topicId,
+              at: new Date(e.createdAt).toISOString(),
+              snippet: e.content.slice(0, 500),
+            })),
+            topics: topicMatches,
+            episodes: episodeMatches,
+          },
+          summary: `Found ${hits.length} archived message(s), ${topicMatches.length} topic(s), and ${episodeMatches.length} episode(s).`,
+        };
+      },
+    });
+
+    // 11h. archive_read — Unified Verbatim Reader (around eventId OR full topicId playback)
+    this.register({
+      name: "archive_read",
+      description:
+        "Read verbatim conversation history either around a specific eventId (±window messages) or chronologically for a topicId.",
+      actionKind: "read",
+      schema: z.object({
+        eventId: z.string().optional(),
+        topicId: z.string().optional(),
+        window: z.number().int().min(1).max(25).optional(),
+        limit: z.number().int().min(1).max(120).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          eventId: { type: "string" },
+          topicId: { type: "string" },
+          window: { type: "number" },
+          limit: { type: "number" },
+        },
+      },
+      summarize: (a) => (a.topicId ? `Read archived topic ${a.topicId}` : `Read archive around ${a.eventId ?? "event"}`),
+      execute: async (args, ctx) => {
+        if (args.eventId) {
+          const turns = ctx.store.getEventsAround(args.eventId, args.window ?? 8);
+          return {
+            data: {
+              turns: turns.map((e) => ({
+                id: e.id,
+                seq: e.seq,
+                role: e.role,
+                content: e.content.slice(0, 900),
+                at: new Date(e.createdAt).toISOString(),
+              })),
+            },
+            summary: `Loaded ${turns.length} verbatim turn(s) around ${args.eventId}.`,
+          };
+        }
+        if (args.topicId) {
+          const topic = ctx.store.getTopic(args.topicId);
+          const turns = ctx.store.getTopicEvents(args.topicId, { limit: args.limit ?? 50 });
+          return {
+            data: {
+              topic,
+              turns: turns.map((e) => ({
+                id: e.id,
+                seq: e.seq,
+                role: e.role,
+                content: e.content.slice(0, 900),
+                at: new Date(e.createdAt).toISOString(),
+              })),
+            },
+            summary: `Loaded ${turns.length} turn(s) from topic "${topic?.title ?? args.topicId}".`,
+          };
+        }
+        return { data: { turns: [] }, summary: "Provide either eventId or topicId to archive_read." };
+      },
+    });
+
+    // 11i. memory_manage — Unified Curated Memory Manager (remember / update / forget / restore / pin / inspect)
+    this.register({
+      name: "memory_manage",
+      description:
+        "Manage curated long-term memory: remember a new durable fact, update/pin an existing memory as immutable, archive/forget an outdated memory, restore from Cold Archive, or inspect active memories.",
+      actionKind: "write",
+      schema: z.object({
+        action: z.enum(["remember", "update", "forget", "restore", "pin", "inspect"]),
+        id: z.string().optional(),
+        content: z.string().max(600).optional(),
+        category: z.string().optional(),
+        permanence: z.enum(["immutable", "long", "medium", "short"]).optional(),
+        query: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: { type: "string", enum: ["remember", "update", "forget", "restore", "pin", "inspect"] },
+          id: { type: "string" },
+          content: { type: "string" },
+          category: { type: "string" },
+          permanence: { type: "string", enum: ["immutable", "long", "medium", "short"] },
+          query: { type: "string" },
+        },
+      },
+      summarize: (a) => `Memory ${a.action}${a.content ? `: ${a.content.slice(0, 60)}` : a.id ? ` (${a.id})` : ""}`,
+      execute: async (args, ctx) => {
+        if (args.action === "inspect") {
+          const items = args.query
+            ? ctx.store.searchMemories(args.query, 20)
+            : ctx.store.listMemories({ limit: 30 });
+          return { data: { memories: items }, summary: `Listed ${items.length} curated memory item(s).` };
+        }
+        if (args.action === "remember") {
+          if (!args.content?.trim()) return { data: { ok: false }, summary: "content is required for remember." };
+          const mem = ctx.store.addMemory({
+            content: args.content.trim(),
+            category: args.category ?? "fact",
+            permanence: args.permanence ?? "long",
+            entities: extractEntities(args.content),
+          });
+          syncMemoryMarkdown(ctx.paths, ctx.store);
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { memory: mem }, summary: `Saved memory (${mem.permanence}): ${mem.content}` };
+        }
+        if (!args.id) return { data: { ok: false }, summary: `id is required for action=${args.action}.` };
+        if (args.action === "update") {
+          const mem = ctx.store.updateMemory(args.id, {
+            ...(args.content ? { content: args.content } : {}),
+            ...(args.category ? { category: args.category } : {}),
+            ...(args.permanence ? { permanence: args.permanence } : {}),
+          });
+          syncMemoryMarkdown(ctx.paths, ctx.store);
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { memory: mem }, summary: mem ? `Updated memory ${mem.id}.` : `Memory ${args.id} not found.` };
+        }
+        if (args.action === "pin") {
+          const mem = ctx.store.pinMemoryImmutable(args.id);
+          syncMemoryMarkdown(ctx.paths, ctx.store);
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { memory: mem }, summary: mem ? `Pinned memory ${mem.id} as immutable (∞).` : `Memory ${args.id} not found.` };
+        }
+        if (args.action === "restore") {
+          const mem = ctx.store.restoreMemory(args.id);
+          syncMemoryMarkdown(ctx.paths, ctx.store);
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { memory: mem }, summary: mem ? `Restored memory ${mem.id} from Cold Archive.` : `Memory ${args.id} not found.` };
+        }
+        ctx.store.archiveMemory(args.id);
+        syncMemoryMarkdown(ctx.paths, ctx.store);
+        ctx.broker.publish({ type: "memory_changed" });
+        return { data: { ok: true, id: args.id }, summary: `Moved memory ${args.id} to Cold Archive.` };
       },
     });
 

@@ -88,6 +88,32 @@ function tokenizeTopic(text: string): Set<string> {
   );
 }
 
+export const MEMORY_HALF_LIFE_DAYS: Record<MemoryPermanence, number> = {
+  short: 10,
+  medium: 45,
+  long: 180,
+  immutable: Number.POSITIVE_INFINITY,
+};
+
+/**
+ * Ebbinghaus exponential half-life decay curve.
+ * `immutable` memories never decay (always 1.0); active recalls boost base `strength`
+ * and reset `lastUsedAt` so frequently used memories stay sharp indefinitely.
+ */
+export function computeEffectiveMemoryStrength(
+  permanence: MemoryPermanence,
+  baseStrength: number,
+  lastUsedAt: number,
+  now = Date.now(),
+): number {
+  if (permanence === "immutable") return 1.0;
+  const halfLife = MEMORY_HALF_LIFE_DAYS[permanence] ?? 45;
+  const ageDays = Math.max(0, (now - lastUsedAt) / (24 * 60 * 60_000));
+  const clampedBase = Math.max(0.05, Math.min(1.0, Number.isFinite(baseStrength) ? baseStrength : 0.78));
+  const eff = clampedBase * Math.pow(0.5, ageDays / halfLife);
+  return Math.round(Math.max(0, Math.min(1, eff)) * 1000) / 1000;
+}
+
 export class NeevStore {
   private db: DatabaseSync;
 
@@ -562,6 +588,25 @@ export class NeevStore {
     if (!this.hasColumn("events", "topic_sorted")) {
       this.db.exec("ALTER TABLE events ADD COLUMN topic_sorted INTEGER NOT NULL DEFAULT 0");
     }
+    if (!this.hasColumn("memories", "strength")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN strength REAL NOT NULL DEFAULT 0.78");
+    }
+    if (!this.hasColumn("memories", "recall_count")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN recall_count INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.hasColumn("memories", "superseded_by")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN superseded_by TEXT");
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS event_entities (
+        event_id TEXT NOT NULL,
+        entity TEXT NOT NULL,
+        entity_norm TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (event_id, entity_norm)
+      );
+      CREATE INDEX IF NOT EXISTS idx_event_entities_norm ON event_entities(entity_norm, created_at DESC);
+    `);
     const ftsRebuilt = this.db.prepare("SELECT value FROM kv_state WHERE key = 'fts_au_rebuilt_v1'").get() as
       | { value: string }
       | undefined;
@@ -1685,19 +1730,27 @@ export class NeevStore {
     } catch {
       entities = [];
     }
+    const permanence = r.permanence as MemoryPermanence;
+    const baseStrength =
+      r.strength !== undefined && r.strength !== null ? Number(r.strength) : permanence === "immutable" ? 1.0 : 0.78;
+    const lastUsedAt = Number(r.last_used_at);
     return {
       id: String(r.id),
       content: String(r.content),
       category: String(r.category),
-      permanence: r.permanence as MemoryPermanence,
+      permanence,
       entities,
       sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
       sourceQuote: r.source_quote ? String(r.source_quote) : null,
       validUntil: r.valid_until ? Number(r.valid_until) : null,
       archived: Number(r.archived) === 1,
       sleepRunId: r.sleep_run_id ? String(r.sleep_run_id) : null,
+      strength: baseStrength,
+      effectiveStrength: computeEffectiveMemoryStrength(permanence, baseStrength, lastUsedAt),
+      recallCount: r.recall_count !== undefined && r.recall_count !== null ? Number(r.recall_count) : 0,
+      supersededBy: r.superseded_by ? String(r.superseded_by) : null,
       createdAt: Number(r.created_at),
-      lastUsedAt: Number(r.last_used_at),
+      lastUsedAt,
     };
   }
 
@@ -1736,14 +1789,16 @@ export class NeevStore {
     }
   }
 
-  supersedeMemory(id: string): void {
-    this.db.prepare("UPDATE memories SET valid_until = ? WHERE id = ?").run(Date.now(), id);
+  supersedeMemory(id: string, supersededById?: string | null): void {
+    this.db
+      .prepare("UPDATE memories SET valid_until = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?")
+      .run(Date.now(), supersededById ?? null, id);
     this.deleteEmbedding("memory", id);
   }
 
   updateMemory(
     id: string,
-    patch: { content?: string; category?: string; permanence?: MemoryPermanence; entities?: string[] },
+    patch: { content?: string; category?: string; permanence?: MemoryPermanence; entities?: string[]; strength?: number },
   ): MemoryFact | null {
     const existing = this.getMemory(id);
     if (!existing) return null;
@@ -1752,20 +1807,178 @@ export class NeevStore {
     const nextCategory = patch.category !== undefined ? patch.category.trim() || existing.category : existing.category;
     const nextPerm = patch.permanence !== undefined ? patch.permanence : existing.permanence;
     const nextEntities = patch.entities !== undefined ? patch.entities : existing.entities;
+    const nextStrength =
+      patch.strength !== undefined
+        ? Math.max(0.05, Math.min(1.0, patch.strength))
+        : nextPerm === "immutable"
+          ? 1.0
+          : existing.strength ?? 0.78;
     this.db
       .prepare(
-        "UPDATE memories SET content = ?, category = ?, permanence = ?, entities_json = ?, last_used_at = ? WHERE id = ?",
+        "UPDATE memories SET content = ?, category = ?, permanence = ?, entities_json = ?, strength = ?, last_used_at = ? WHERE id = ?",
       )
-      .run(nextContent, nextCategory, nextPerm, JSON.stringify(nextEntities), Date.now(), id);
+      .run(nextContent, nextCategory, nextPerm, JSON.stringify(nextEntities), nextStrength, Date.now(), id);
     return this.getMemory(id);
   }
 
+  /**
+   * Ebbinghaus Spacing Reinforcement: when a memory is recalled and useful,
+   * bump its `recall_count`, reset `last_used_at`, and reinforce `strength` up toward 1.0.
+   */
   touchMemories(ids: string[]): void {
     if (ids.length === 0) return;
     const now = Date.now();
-    const stmt = this.db.prepare("UPDATE memories SET last_used_at = ? WHERE id = ?");
+    const stmt = this.db.prepare(
+      "UPDATE memories SET last_used_at = ?, recall_count = recall_count + 1, strength = MIN(1.0, strength + 0.18) WHERE id = ?",
+    );
     for (const id of ids) {
       stmt.run(now, id);
+    }
+  }
+
+  restoreMemory(id: string): MemoryFact | null {
+    const existing = this.getMemory(id);
+    if (!existing) return null;
+    const now = Date.now();
+    const restoredStrength = Math.max(existing.strength ?? 0.75, 0.78);
+    this.db
+      .prepare("UPDATE memories SET archived = 0, valid_until = NULL, strength = ?, last_used_at = ? WHERE id = ?")
+      .run(restoredStrength, now, id);
+    return this.getMemory(id);
+  }
+
+  pinMemoryImmutable(id: string): MemoryFact | null {
+    const existing = this.getMemory(id);
+    if (!existing) return null;
+    this.db
+      .prepare("UPDATE memories SET permanence = 'immutable', strength = 1.0, archived = 0, valid_until = NULL, last_used_at = ? WHERE id = ?")
+      .run(Date.now(), id);
+    return this.getMemory(id);
+  }
+
+  listArchivedMemories(limit = 80): MemoryFact[] {
+    const rows = this.db
+      .prepare("SELECT * FROM memories WHERE archived = 1 OR valid_until IS NOT NULL ORDER BY last_used_at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateMemory(r));
+  }
+
+  countArchivedMemories(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS c FROM memories WHERE archived = 1 OR valid_until IS NOT NULL")
+      .get() as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  // ─── 4-Axis Invisible Conversation Archive (Entities, Time, Topics, FTS5) ─
+
+  indexEventEntities(eventId: string, entities: string[], createdAt = Date.now()): void {
+    if (!eventId || entities.length === 0) return;
+    const stmt = this.db.prepare(
+      "INSERT OR IGNORE INTO event_entities (event_id, entity, entity_norm, created_at) VALUES (?, ?, ?, ?)",
+    );
+    for (const raw of entities.slice(0, 12)) {
+      const entity = raw.trim().slice(0, 80);
+      const norm = entity.toLowerCase();
+      if (norm.length < 2) continue;
+      stmt.run(eventId, entity, norm, createdAt);
+    }
+  }
+
+  countIndexedEntities(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(DISTINCT entity_norm) AS c FROM event_entities")
+      .get() as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  countUnsortedEvents(): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM events WHERE origin = 'interactive' AND off_record = 0 AND role IN ('user', 'assistant') AND topic_sorted = 0",
+      )
+      .get() as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  searchEventsFiltered(opts: {
+    query?: string;
+    topicId?: string;
+    entity?: string;
+    dateFrom?: number;
+    dateTo?: number;
+    limit?: number;
+  }): TimelineEvent[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
+    const where: string[] = ["e.off_record = 0", "e.role IN ('user', 'assistant')"];
+    const params: (string | number)[] = [];
+    let joinSql = "";
+
+    if (opts.topicId) {
+      where.push("(e.topic_id = ? OR EXISTS (SELECT 1 FROM event_topics et WHERE et.event_id = e.id AND et.topic_id = ?))");
+      params.push(opts.topicId, opts.topicId);
+    }
+    if (opts.entity && opts.entity.trim()) {
+      const entLike = `%${opts.entity.trim().toLowerCase()}%`;
+      where.push(
+        "(EXISTS (SELECT 1 FROM event_entities ee WHERE ee.event_id = e.id AND ee.entity_norm LIKE ?) OR LOWER(e.content) LIKE ?)",
+      );
+      params.push(entLike, entLike);
+    }
+    if (typeof opts.dateFrom === "number" && Number.isFinite(opts.dateFrom)) {
+      where.push("e.created_at >= ?");
+      params.push(opts.dateFrom);
+    }
+    if (typeof opts.dateTo === "number" && Number.isFinite(opts.dateTo)) {
+      where.push("e.created_at <= ?");
+      params.push(opts.dateTo);
+    }
+
+    const cleanQuery = (opts.query ?? "").trim().replace(/['"]/g, " ");
+    if (cleanQuery) {
+      const ftsQuery = cleanQuery
+        .split(/\s+/)
+        .filter((w) => w.length >= 2)
+        .map((w) => `"${w}"*`)
+        .join(" OR ");
+      if (ftsQuery) {
+        joinSql = "JOIN events_fts f ON e.rowid = f.rowid";
+        where.push("events_fts MATCH ?");
+        params.push(ftsQuery);
+      }
+    }
+
+    const sql = `SELECT e.rowid AS seq, e.* FROM events e ${joinSql} WHERE ${where.join(" AND ")} ORDER BY e.created_at DESC LIMIT ?`;
+    params.push(limit);
+
+    try {
+      const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEvent(r));
+    } catch {
+      // Safe LIKE fallback if FTS syntax is unusual
+      const likeWhere: string[] = ["e.off_record = 0", "e.role IN ('user', 'assistant')"];
+      const likeParams: (string | number)[] = [];
+      if (cleanQuery) {
+        likeWhere.push("e.content LIKE ?");
+        likeParams.push(`%${cleanQuery}%`);
+      }
+      if (opts.topicId) {
+        likeWhere.push("e.topic_id = ?");
+        likeParams.push(opts.topicId);
+      }
+      if (typeof opts.dateFrom === "number") {
+        likeWhere.push("e.created_at >= ?");
+        likeParams.push(opts.dateFrom);
+      }
+      if (typeof opts.dateTo === "number") {
+        likeWhere.push("e.created_at <= ?");
+        likeParams.push(opts.dateTo);
+      }
+      likeParams.push(limit);
+      const rows = this.db
+        .prepare(`SELECT e.rowid AS seq, e.* FROM events e WHERE ${likeWhere.join(" AND ")} ORDER BY e.created_at DESC LIMIT ?`)
+        .all(...likeParams) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEvent(r));
     }
   }
 

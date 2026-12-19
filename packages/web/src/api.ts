@@ -3,6 +3,8 @@ import type {
   ActiveTurnState,
   AgentArticle,
   AgentIdentity,
+  AgentRoleId,
+  AgentRolePreset,
   AgentTask,
   AgentTaskMessage,
   ApprovalCard,
@@ -502,6 +504,35 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   deleteMemory: (id: string) => req<{ ok: boolean }>(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  archivedMemories: () => req<{ memories: MemoryFact[] }>("/api/memories/archived"),
+  restoreMemory: (id: string) =>
+    req<{ ok: boolean; memory: MemoryFact; overview: MemoryOverviewSnapshot }>(
+      `/api/memories/${encodeURIComponent(id)}/restore`,
+      { method: "POST" },
+    ),
+  pinMemory: (id: string) =>
+    req<{ ok: boolean; memory: MemoryFact; overview: MemoryOverviewSnapshot }>(
+      `/api/memories/${encodeURIComponent(id)}/pin`,
+      { method: "POST" },
+    ),
+  archiveSearch: (payload: {
+    query?: string;
+    topicId?: string;
+    entity?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    limit?: number;
+  }) =>
+    req<{ ok: boolean; messages: TimelineEvent[]; topics: TopicChapter[]; episodes: MemoryEpisode[] }>(
+      "/api/archive/search",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  roles: () => req<{ presets: AgentRolePreset[]; activeRoleId: AgentRoleId }>("/api/roles"),
+  selectRole: (payload: { roleId: AgentRoleId; roleTitle?: string; personaMarkdown?: string }) =>
+    req<{ ok: boolean; identity: AgentIdentity; activeRoleId: AgentRoleId }>("/api/roles/select", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   deleteEpisode: (id: string) =>
     req<{ ok: boolean }>(`/api/memory/episodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
   purgeMemory: (keyword: string) =>

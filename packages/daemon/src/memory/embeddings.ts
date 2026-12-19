@@ -146,6 +146,22 @@ export class NeevEmbeddingEngine {
     return { modelId: FALLBACK_MODEL_ID, vector: lexicalEmbed(text) };
   }
 
+  /** Incrementally index a single memory, episode, or topic into SQLite embeddings. */
+  async indexOne(
+    store: NeevStore,
+    itemType: "memory" | "episode" | "topic",
+    itemId: string,
+    text: string,
+  ): Promise<void> {
+    const clean = text.trim();
+    if (!clean) return;
+    if (!this.extractor && this.cachedOnDisk && store.countEmbeddings(ONNX_MODEL_ID) > 0) {
+      return;
+    }
+    const { modelId, vector } = await this.embed(clean);
+    store.upsertEmbedding({ itemType, itemId, modelId, vector, textHash: hashText(clean) });
+  }
+
   /** Sync embeddings for all active memories, episodes & topics and prune stale orphans. */
   async syncIndex(store: NeevStore): Promise<number> {
     // Never overwrite existing ONNX vectors with lexical fallback while ONNX is cached on disk and warming up.

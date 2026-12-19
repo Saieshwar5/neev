@@ -438,6 +438,8 @@ export class TaskEngine {
       recalled,
       compaction: latestCompaction,
       maxRawTokens: getTargetRawBudget(task.model),
+      memoryBudgetTokens: this.deps.getConfig().memoryBudgetTokens ?? 8_000,
+      frozenSessionKey: `task:${task.id}`,
       turnNote: `${TASK_WORKER_PROTOCOL}\nWork item: "${task.title}" (internal id ${task.id}).`,
     });
   }

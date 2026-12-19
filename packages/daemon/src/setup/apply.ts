@@ -5,8 +5,10 @@ import {
   loadConfig,
   loadIdentity,
   readOptionalText,
+  readUserProfileText,
   saveConfig,
   saveIdentity,
+  writeUserProfileText,
   type NeevPaths,
 } from "../paths.ts";
 import { PROVIDER_CATALOG, type SetupBrainId } from "./catalog.ts";
@@ -94,37 +96,29 @@ export function applySetupCompletion(
   const companyFocus = (payload.companyFocus ?? "").trim();
 
   if (founderName || companyFocus) {
-    const existingProfile = readOptionalText(paths.profileMdPath, 24_000);
-    const hasCustomAbout =
-      existingProfile &&
-      !existingProfile.includes("Solo founder building and running products with Neev.");
+    const existingProfile = readUserProfileText(paths, 24_000);
+    const defaultAboutRe = /- (?:Personal AI workspace powered by Neev|Solo founder building and running products with Neev)\./;
+    const hasCustomAbout = existingProfile && !defaultAboutRe.test(existingProfile);
     if (!hasCustomAbout) {
       const aboutLines = [
         founderName ? `- Name: ${founderName}` : null,
-        companyFocus ? `- Building / Focus: ${companyFocus}` : "- Solo founder building and running products with Neev.",
+        companyFocus ? `- Focus: ${companyFocus}` : "- Personal AI workspace powered by Neev.",
       ]
         .filter(Boolean)
         .join("\n");
-      const nextProfile = existingProfile.replace(
-        /- Solo founder building and running products with Neev\./,
-        aboutLines,
-      );
+      const nextProfile = existingProfile.replace(defaultAboutRe, aboutLines);
       if (nextProfile !== existingProfile) {
-        atomicWriteText(paths.profileMdPath, nextProfile);
+        writeUserProfileText(paths, nextProfile);
       }
     }
   }
 
   if (companyFocus) {
     const existingCompany = readOptionalText(paths.companyMdPath, 24_000);
-    const hasDefaultMission = existingCompany.includes(
-      "Building and operating solo with Neev as the 24/7 operational foundation.",
-    );
-    if (hasDefaultMission) {
-      const nextCompany = existingCompany.replace(
-        /- Building and operating solo with Neev as the 24\/7 operational foundation\./,
-        `- ${companyFocus}`,
-      );
+    const defaultMissionRe =
+      /- (?:Organizing projects, research, and daily work with Neev|Building and operating solo with Neev as the 24\/7 operational foundation)\./;
+    if (defaultMissionRe.test(existingCompany)) {
+      const nextCompany = existingCompany.replace(defaultMissionRe, `- ${companyFocus}`);
       atomicWriteText(paths.companyMdPath, nextCompany);
     }
   }
