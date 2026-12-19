@@ -14,6 +14,8 @@ import { readOptionalText, renderIdentityMarkdown, type NeevPaths } from "./path
 export interface AssembledPrompt {
   /** Stable cache-friendly system prefix. */
   systemPrefix: string;
+  /** Per-turn dynamic context (recalled memories + turn note) kept out of cached systemPrefix. */
+  dynamicContext?: string;
   /** Full flattened prompt for CLI runners that take a single turn prompt. */
   cliPrompt: string;
   /** Structured messages for API runners (`pi-ai`). */
@@ -46,15 +48,21 @@ export function assembleContext(opts: {
   const companyBlock = readOptionalText(opts.paths.companyMdPath, 4_000).trim();
   const memoryBlock = readOptionalText(opts.paths.memoryMdPath, 3_000).trim();
   const knowhowBlock = renderKnowHowForPrompt(opts.paths, 2_000).trim();
-  const liveMemoryList = (opts.memories ?? []).slice(0, 12);
-  const liveMemoryIds = new Set(liveMemoryList.map((m) => m.id));
+  const memoryBlockLower = memoryBlock.toLowerCase();
+  const knowhowBlockLower = knowhowBlock.toLowerCase();
+  const liveMemoryList = (opts.memories ?? [])
+    .slice(0, 12)
+    .filter((m) => !memoryBlockLower.includes(m.content.toLowerCase().slice(0, 48)));
+  const liveMemoryIds = new Set((opts.memories ?? []).slice(0, 12).map((m) => m.id));
   const liveMemories = liveMemoryList
     .map((m) => `- [${m.category}/${m.permanence}] ${m.content}`)
     .join("\n");
 
   const recalledParts: string[] = [];
   if (opts.recalled) {
-    const extraFacts = opts.recalled.facts.filter((f) => !liveMemoryIds.has(f.id));
+    const extraFacts = opts.recalled.facts.filter(
+      (f) => !liveMemoryIds.has(f.id) && !memoryBlockLower.includes(f.content.toLowerCase().slice(0, 48)),
+    );
     if (extraFacts.length > 0) {
       recalledParts.push(
         "Relevant facts:\n" + extraFacts.map((f) => `- [${f.category}] ${f.content}`).join("\n"),
@@ -68,9 +76,12 @@ export function assembleContext(opts: {
             .join("\n"),
       );
     }
-    if (opts.recalled.knowhow.length > 0) {
+    const extraKnowhow = opts.recalled.knowhow.filter(
+      (k) => !knowhowBlockLower.includes(k.toLowerCase().slice(0, 48)),
+    );
+    if (extraKnowhow.length > 0) {
       recalledParts.push(
-        "Relevant lessons:\n" + opts.recalled.knowhow.map((k) => `- ${k}`).join("\n"),
+        "Relevant lessons:\n" + extraKnowhow.map((k) => `- ${k}`).join("\n"),
       );
     }
   }
@@ -84,6 +95,7 @@ export function assembleContext(opts: {
 
   const compactionBlock = opts.compaction ? formatCompactionForPrompt(opts.compaction) : "";
 
+  // Stable cache-friendly system prefix ONLY — per-turn recalled memories & turn notes go AFTER the cache breakpoint!
   const systemSections = [
     identityBlock,
     securityRule,
@@ -94,8 +106,6 @@ export function assembleContext(opts: {
     memoryBlock ? `--- LONG-TERM MEMORY ---\n${memoryBlock}` : "",
     liveMemories ? `--- RECENT DURABLE FACTS ---\n${liveMemories}` : "",
     compactionBlock ? `--- CONVERSATION CHECKPOINT ---\n${compactionBlock}` : "",
-    recalledBlock ? `--- RECALLED FOR THIS MESSAGE ---\n${recalledBlock}` : "",
-    opts.turnNote ? `--- PINNED TURN NOTE ---\n${opts.turnNote}` : "",
   ].filter(Boolean);
 
   const systemPrefix = systemSections.join("\n\n");
@@ -123,6 +133,12 @@ export function assembleContext(opts: {
 
   const messages: { role: "user" | "assistant"; content: string }[] = [...historyEvents];
 
+  const dynamicTurnBlocks = [
+    opts.turnNote ? `--- PINNED TURN NOTE ---\n${opts.turnNote}` : "",
+    recalledBlock ? `--- RECALLED FOR THIS MESSAGE ---\n${recalledBlock}` : "",
+  ].filter(Boolean);
+  const dynamicContext = dynamicTurnBlocks.join("\n\n");
+
   let finalUserText = opts.userMessage;
   const rwBlock = formatRightWingContext(opts.rightWingContext);
   if (rwBlock) {
@@ -145,6 +161,7 @@ export function assembleContext(opts: {
     systemPrefix,
     "=== CACHE BREAKPOINT / DYNAMIC CONVERSATION ===",
     opts.offRecord ? "(Mode: OFF-RECORD ephemeral turn — do not treat as permanent memory.)" : "",
+    ...dynamicTurnBlocks,
     historyText ? `Recent conversation:\n${historyText}` : "",
     `Founder: ${finalUserText}`,
     `\nRespond directly as ${opts.identity.name}:`,
@@ -161,10 +178,10 @@ export function assembleContext(opts: {
     { label: "Current Prompt", chars: finalUserText.length, approxTokens: approxTokens(finalUserText.length), cachedPrefix: false },
   ];
 
-  return { systemPrefix, cliPrompt, messages, slices };
+  return { systemPrefix, dynamicContext, cliPrompt, messages, slices };
 }
 
-function formatRightWingContext(ctx?: RightWingContext | null): string {
+export function formatRightWingContext(ctx?: RightWingContext | null): string {
   if (!ctx || !ctx.eyeSync) return "";
   const lines: string[] = [`[ACTIVE RIGHT-WING VIEW · Eye Sync ON · Surface: ${ctx.activeApp.toUpperCase()}]`];
   if (ctx.activeApp === "browser" && ctx.web) {

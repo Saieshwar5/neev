@@ -58,6 +58,10 @@ interface RunningTask {
   cancelReason: "cancelled" | "timeout" | "provider_switch" | "loop_broken" | null;
   text: string;
   lastProgressFlush: number;
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  durationMs: number;
 }
 
 interface ParkedSession {
@@ -376,7 +380,7 @@ export class TaskEngine {
       recentEvents: recent,
       userMessage: latestText,
       offRecord: false,
-      toolsGuide: this.deps.getToolGuide(),
+      toolsGuide: task.providerId === "pi" ? "" : this.deps.getToolGuide(),
       memories: this.deps.getMemories(),
       recalled,
       compaction: latestCompaction,
@@ -398,7 +402,14 @@ export class TaskEngine {
     return task.origin === "interactive" ? "interactive" : "autonomous";
   }
 
-  private postEvent(task: AgentTask, role: "job" | "assistant" | "system", content: string, meta: Record<string, unknown>, origin?: EventOrigin): TimelineEvent {
+  private postEvent(
+    task: AgentTask,
+    role: "job" | "assistant" | "system",
+    content: string,
+    meta: Record<string, unknown>,
+    origin?: EventOrigin,
+    usage?: { costUsd?: number; inputTokens?: number; outputTokens?: number; durationMs?: number },
+  ): TimelineEvent {
     const ev = this.deps.store.appendEvent({
       origin: origin ?? this.originFor(task),
       role,
@@ -406,6 +417,10 @@ export class TaskEngine {
       topicId: task.topicId ?? null,
       runnerId: task.providerId,
       model: task.model || null,
+      costUsd: usage?.costUsd ?? 0,
+      inputTokens: usage?.inputTokens ?? 0,
+      outputTokens: usage?.outputTokens ?? 0,
+      durationMs: usage?.durationMs ?? 0,
       meta: { taskId: task.id, taskNumber: task.number, taskOrigin: task.origin, ...meta },
     });
     this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
@@ -441,6 +456,10 @@ export class TaskEngine {
       cancelReason: null,
       text: "",
       lastProgressFlush: 0,
+      costUsd: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      durationMs: 0,
     };
     this.running.set(taskId, run);
     const timeoutMs = cfg.taskTimeoutMs ?? DEFAULT_TASK_TIMEOUT_MS;
@@ -492,8 +511,27 @@ export class TaskEngine {
       for (let turn = 0; turn < 12; turn++) {
         if (run.abort.signal.aborted) break;
         const current = this.deps.store.getAgentTask(taskId)!;
+        // Apply per-task provider hot-swap requested via setProvider() between turns!
+        if (run.session && current.providerId !== run.session.providerId) {
+          run.session.close();
+          run.session = await this.deps.sessions.acquire(current.providerId, {
+            origin: current.origin === "interactive" ? "interactive" : "autonomous",
+            model: current.model,
+          });
+          isFirstTurn = true;
+          const swapped = this.deps.store.updateAgentTask(taskId, {
+            transport: run.session.transport,
+            sessionId: run.session.sessionId ?? null,
+            lastProgress: `Switched to ${current.providerId}`,
+          })!;
+          this.deps.broker.publish({ type: "task_updated", task: swapped });
+        }
         const text = this.composeTurnText(current, isFirstTurn, notes);
         const result = await this.runTurn(current, run, text);
+        run.costUsd += result.costUsd ?? 0;
+        run.inputTokens += result.inputTokens ?? 0;
+        run.outputTokens += result.outputTokens ?? 0;
+        run.durationMs += result.durationMs ?? 0;
         if (this.stopped) return;
         isFirstTurn = false;
 
@@ -696,6 +734,7 @@ export class TaskEngine {
         : status === "failed"
           ? `Hit a snag with "${task.title}" — ${out.error ?? "something went wrong"}.${cleanText ? `\n\n${cleanText}` : ""} Want me to try again?`
           : cleanText || (cur.lastProgress?.startsWith("Blocked") ? cur.lastProgress : "All done.");
+    const run = this.running.get(taskId);
     const ev = this.postEvent(
       task,
       "assistant",
@@ -708,6 +747,14 @@ export class TaskEngine {
         ...(out.error ? { error: out.error } : {}),
       },
       "interactive",
+      run
+        ? {
+            costUsd: run.costUsd,
+            inputTokens: run.inputTokens,
+            outputTokens: run.outputTokens,
+            durationMs: run.durationMs,
+          }
+        : undefined,
     );
 
     // Automatically record a crisp episodic memory whenever meaningful work completes.

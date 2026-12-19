@@ -20,7 +20,8 @@ import {
   type TimelineEvent,
   type UiFeedbackChip,
 } from "@neev/core";
-import { assembleContext } from "../context.ts";
+import { formatFeedbackChipsForPrompt } from "@neev/browser";
+import { assembleContext, formatRightWingContext } from "../context.ts";
 import { getTargetRawBudget } from "../memory/compaction.ts";
 import type { GeminiDecisionClient } from "../memory/decision-model.ts";
 import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
@@ -106,6 +107,11 @@ export class FrontDeskRuntime {
     this.stopped = true;
     this.active?.abort.abort();
     this.queue = [];
+    this.invalidateSessions();
+  }
+
+  /** Close and clear all warm Front Desk sessions so the next turn reloads fresh memory/compaction/identity. */
+  invalidateSessions(): void {
     for (const c of this.sessionsByProvider.values()) c.session.close();
     this.sessionsByProvider.clear();
   }
@@ -216,6 +222,9 @@ export class FrontDeskRuntime {
       });
     }
     this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+    if (!msg.offRecord) {
+      this.deps.onCheckCompaction?.();
+    }
   }
 
   /** Apply a non-answer decision. Returns the ack text for chat. */
@@ -268,7 +277,13 @@ export class FrontDeskRuntime {
     // Fast Decision Model pre-routing (gemini-decision-2, $0 output cost) when enabled & GEMINI_API_KEY is set!
     if (!explicit && this.deps.decisionClient?.isReady()) {
       const openTasks = this.deps.tasks.listOpen();
-      const decided = await this.deps.decisionClient.routeFrontDesk(msg.text, openTasks).catch(() => null);
+      const recentSnippet = this.deps.store
+        .listEvents({ origin: msg.origin, limit: 8 })
+        .filter((e) => (msg.offRecord || !e.offRecord) && (e.role === "user" || e.role === "assistant") && e.id !== msg.userEvent.id)
+        .slice(-4)
+        .map((e) => `${e.role === "user" ? "Founder" : "Agent"}: ${e.content.slice(0, 180)}`)
+        .join("\n");
+      const decided = await this.deps.decisionClient.routeFrontDesk(msg.text, openTasks, recentSnippet).catch(() => null);
       if (decided && decided.confidence >= 0.78) {
         if (decided.kind === "new_task") {
           const { decision, ack } = this.applyDecision(
@@ -358,9 +373,18 @@ export class FrontDeskRuntime {
       ? `${FRONT_DESK_PROTOCOL}\n(This turn: the founder asked for a direct answer — use ROUTE: answer.)`
       : FRONT_DESK_PROTOCOL;
 
+    // Off-record turns NEVER reuse the persistent Front Desk session so private context cannot leak into future turns.
     let session: AgentSession;
+    const isEphemeralSession = msg.offRecord;
     try {
-      session = await this.getSession(runnerId, model);
+      session = isEphemeralSession
+        ? await this.deps.sessions.acquire(runnerId, {
+            origin: "interactive",
+            model,
+            noTools: true,
+            systemPromptAppend: FRONT_DESK_PROTOCOL,
+          })
+        : await this.getSession(runnerId, model);
     } catch (e) {
       this.finishTurn(state, msg, `[Front Desk unavailable: ${(e as Error).message}]`, "error", { error: (e as Error).message });
       return;
@@ -419,59 +443,71 @@ export class FrontDeskRuntime {
     if (recalled.episodes.length > 0) {
       recallHintLines.push(...recalled.episodes.map((ep) => `- [past] ${ep.title}: ${ep.summary.slice(0, 160)}`));
     }
+    if (recalled.knowhow.length > 0) {
+      recallHintLines.push(...recalled.knowhow.map((k) => `- [lesson] ${k}`));
+    }
     const recallHint = recallHintLines.length > 0 ? `\n\nRECALLED MEMORY:\n${recallHintLines.join("\n")}` : "";
 
+    const rwBlock = formatRightWingContext(this.deps.getRightWingContext());
+    const coDesignBlock = formatFeedbackChipsForPrompt(msg.feedbackChips ?? [], this.deps.getLockedUi());
+    const spatialHint = [rwBlock, coDesignBlock].filter(Boolean).join("\n\n");
+
     const latestCompaction = this.deps.store.getLatestCompaction();
-    const incremental = `${tasksBlock}${recallHint}\n\nFounder: ${userText}${steerText}\n\n(Start with the ROUTE header.)`;
-    const result = await session.send(
-      {
-        text: forceAnswer ? `${incremental}\n(Answer directly: ROUTE: answer.)` : incremental,
-        buildFullPrompt: () => {
-          const recent = this.deps.store
-            .getEventsSinceSeq(latestCompaction?.toSeq ?? 0, {
-              origin: msg.origin,
-              includeOffRecord: msg.offRecord,
-              limit: 400,
-            })
-            .filter((e) => e.role !== "steer" && e.id !== msg.userEvent.id);
-          return assembleContext({
-            paths: this.deps.paths,
-            identity: this.deps.getIdentity(),
-            recentEvents: recent,
-            userMessage: userText,
-            offRecord: msg.offRecord,
-            steers,
-            toolsGuide: "",
-            memories: this.deps.getMemories(),
-            recalled,
-            compaction: latestCompaction,
-            maxRawTokens: Math.min(getTargetRawBudget(model), 32_000),
-            turnNote: `${protocol}\n\n${tasksBlock}`,
-            rightWingContext: this.deps.getRightWingContext(),
-            lockedUiElements: this.deps.getLockedUi(),
-            feedbackChips: msg.feedbackChips,
-          });
+    const incremental = `${tasksBlock}${recallHint}${spatialHint ? `\n\n${spatialHint}` : ""}\n\nFounder: ${userText}${steerText}\n\n(Start with the ROUTE header.)`;
+    let result: Awaited<ReturnType<AgentSession["send"]>>;
+    try {
+      result = await session.send(
+        {
+          text: forceAnswer ? `${incremental}\n(Answer directly: ROUTE: answer.)` : incremental,
+          buildFullPrompt: () => {
+            const recent = this.deps.store
+              .getEventsSinceSeq(latestCompaction?.toSeq ?? 0, {
+                origin: msg.origin,
+                includeOffRecord: msg.offRecord,
+                limit: 400,
+              })
+              .filter((e) => e.role !== "steer" && e.id !== msg.userEvent.id);
+            return assembleContext({
+              paths: this.deps.paths,
+              identity: this.deps.getIdentity(),
+              recentEvents: recent,
+              userMessage: userText,
+              offRecord: msg.offRecord,
+              steers,
+              toolsGuide: "",
+              memories: this.deps.getMemories(),
+              recalled,
+              compaction: latestCompaction,
+              maxRawTokens: getTargetRawBudget(model),
+              turnNote: `${protocol}\n\n${tasksBlock}`,
+              rightWingContext: this.deps.getRightWingContext(),
+              lockedUiElements: this.deps.getLockedUi(),
+              feedbackChips: msg.feedbackChips,
+            });
+          },
+          model,
+          signal: abort.signal,
         },
-        model,
-        signal: abort.signal,
-      },
-      {
-        onFirstToken: (ms) => {
-          this.firstTokenMs.push({ transport: session.transport, ms, at: Date.now() });
-          if (this.firstTokenMs.length > 50) this.firstTokenMs.shift();
+        {
+          onFirstToken: (ms) => {
+            this.firstTokenMs.push({ transport: session.transport, ms, at: Date.now() });
+            if (this.firstTokenMs.length > 50) this.firstTokenMs.shift();
+          },
+          onDelta: (d) => {
+            if (loopBroken || routed) return;
+            const hadDecision = parser.hasDecision;
+            const out = parser.feed(d);
+            if (!hadDecision && parser.hasDecision) onDecision();
+            emit(out);
+          },
+          onRaw: (line) => {
+            if (state.rawLines.length < 300) state.rawLines.push(line);
+          },
         },
-        onDelta: (d) => {
-          if (loopBroken || routed) return;
-          const hadDecision = parser.hasDecision;
-          const out = parser.feed(d);
-          if (!hadDecision && parser.hasDecision) onDecision();
-          emit(out);
-        },
-        onRaw: (line) => {
-          if (state.rawLines.length < 300) state.rawLines.push(line);
-        },
-      },
-    );
+      );
+    } finally {
+      if (isEphemeralSession) session.close();
+    }
     if (this.stopped) return;
     if (!parser.hasDecision) {
       const rest = parser.end();
@@ -603,5 +639,8 @@ export class FrontDeskRuntime {
       ...(r?.rateLimited ? { rateLimited: true } : {}),
     });
     this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+    if (!msg.offRecord) {
+      this.deps.onCheckCompaction?.();
+    }
   }
 }

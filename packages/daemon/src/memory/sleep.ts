@@ -182,26 +182,51 @@ export function runSleepConsolidation(paths: NeevPaths, store: NeevStore): Sleep
 function appendUniqueBullets(filePath: string, heading: string, bullets: string[], maxChars = 2800): boolean {
   const clean = bullets.map((b) => b.replace(/\s+/g, " ").trim()).filter((b) => b.length >= 8 && !isNoisyPaste(b));
   if (clean.length === 0) return false;
-  const existing = readOptionalText(filePath, 6000).trim();
+  const existing = readOptionalText(filePath, 16_000).trim();
   const existingLower = existing.toLowerCase();
   const fresh = clean.filter((b) => !existingLower.includes(b.toLowerCase().slice(0, 48)));
   if (fresh.length === 0) return false;
 
-  const addition = fresh.map((b) => `- ${b}`).join("\n");
-  let next = existing
-    ? existing.includes(heading)
-      ? `${existing}\n${addition}\n`
-      : `${existing}\n\n${heading}\n${addition}\n`
-    : `${heading}\n${addition}\n`;
-  if (next.length > maxChars) {
-    // Keep the top header and newest lines within budget
-    const lines = next.split("\n");
-    while (lines.join("\n").length > maxChars && lines.length > 8) {
-      lines.splice(4, 1);
+  const newBulletLines = fresh.map((b) => `- ${b}`);
+  let lines = existing ? existing.split("\n") : [];
+  let headingIdx = lines.findIndex((l) => l.trim().toLowerCase() === heading.trim().toLowerCase());
+
+  if (headingIdx === -1) {
+    if (lines.length > 0 && lines[lines.length - 1]!.trim() !== "") lines.push("");
+    headingIdx = lines.length;
+    lines.push(heading, ...newBulletLines);
+  } else {
+    // Insert right before the next `## ` section (or end of file) so sibling sections stay intact.
+    let sectionEnd = lines.length;
+    for (let i = headingIdx + 1; i < lines.length; i++) {
+      if (/^##\s+/.test(lines[i]!.trim())) {
+        sectionEnd = i;
+        break;
+      }
     }
-    next = `${lines.join("\n")}\n`;
+    let insertAt = sectionEnd;
+    while (insertAt > headingIdx + 1 && lines[insertAt - 1]!.trim() === "") insertAt -= 1;
+    lines.splice(insertAt, 0, ...newBulletLines);
   }
-  atomicWriteText(filePath, next);
+
+  // Only trim the oldest bullets *under `heading`* if over budget — never touch founder-authored sections above it!
+  while (lines.join("\n").length > maxChars) {
+    let sectionEnd = lines.length;
+    for (let i = headingIdx + 1; i < lines.length; i++) {
+      if (/^##\s+/.test(lines[i]!.trim())) {
+        sectionEnd = i;
+        break;
+      }
+    }
+    const bulletIndices: number[] = [];
+    for (let i = headingIdx + 1; i < sectionEnd; i++) {
+      if (lines[i]!.trim().startsWith("- ")) bulletIndices.push(i);
+    }
+    if (bulletIndices.length <= 2) break;
+    lines.splice(bulletIndices[0]!, 1);
+  }
+
+  atomicWriteText(filePath, `${lines.join("\n").trimEnd()}\n`);
   return true;
 }
 
@@ -317,11 +342,13 @@ export async function runSmartSleepConsolidation(
   const plan = classified.data;
   const existingMap = new Map(existing.map((m) => [m.id, m]));
   const existingNorm = new Set(existing.map((m) => m.content.toLowerCase().trim()));
+  const mutatedIds = new Set<string>();
 
   let superseded = 0;
   for (const s of plan.supersede) {
-    if (s.oldId && existingMap.has(s.oldId)) {
+    if (s.oldId && existingMap.has(s.oldId) && !mutatedIds.has(s.oldId)) {
       store.supersedeMemory(s.oldId);
+      mutatedIds.add(s.oldId);
       superseded += 1;
     }
   }
@@ -330,15 +357,18 @@ export async function runSmartSleepConsolidation(
   let archivedByClassifier = 0;
   for (const lc of plan.lifecycle) {
     const target = existingMap.get(lc.id);
-    if (!target) continue;
+    if (!target || mutatedIds.has(target.id)) continue;
     if (lc.action === "archive") {
       store.archiveMemory(target.id);
+      mutatedIds.add(target.id);
       archivedByClassifier += 1;
     } else if (lc.action === "reinforce") {
       store.touchMemories([target.id]);
+      mutatedIds.add(target.id);
     } else if (lc.action === "promote") {
       const nextPerm = lc.nextPermanence ?? PROMOTE_NEXT[target.permanence];
       store.updateMemory(target.id, { permanence: nextPerm });
+      mutatedIds.add(target.id);
       promoted += 1;
     }
   }
@@ -386,10 +416,11 @@ export async function runSmartSleepConsolidation(
     }
   }
 
-  // Decay stale `short` memories older than 14 days
+  // Decay stale `short` memories older than 14 days (skip any promoted/reinforced/archived/superseded above!)
   const fourteenDaysAgo = ranAt - 14 * 24 * 60 * 60_000;
   let decayed = 0;
   for (const m of existing) {
+    if (mutatedIds.has(m.id)) continue;
     if (m.permanence === "short" && m.lastUsedAt < fourteenDaysAgo) {
       store.archiveMemory(m.id);
       decayed += 1;

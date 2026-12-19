@@ -73,7 +73,7 @@ export class NeevEmbeddingEngine {
   private extractor: FeaturePipeline | null = null;
   private downloading = false;
   private lastError: string | null = null;
-  private onnxReady = false;
+  private cachedOnDisk = false;
 
   constructor(cacheDir: string) {
     this.cacheDir = cacheDir;
@@ -81,21 +81,26 @@ export class NeevEmbeddingEngine {
     // Check if quantized ONNX model cache already exists locally
     const cachedDir = `${cacheDir}/${ONNX_MODEL_ID}`;
     if (existsSync(cachedDir)) {
-      this.onnxReady = true;
+      this.cachedOnDisk = true;
     }
   }
 
+  hasCachedOnnxOnDisk(): boolean {
+    return this.cachedOnDisk;
+  }
+
   activeModelId(): string {
-    return this.onnxReady && this.extractor ? ONNX_MODEL_ID : FALLBACK_MODEL_ID;
+    return this.extractor ? ONNX_MODEL_ID : FALLBACK_MODEL_ID;
   }
 
   status(store: NeevStore): EmbeddingEngineStatus {
-    const mode = this.onnxReady ? "onnx" : "lexical-fallback";
-    const modelId = this.onnxReady ? ONNX_MODEL_ID : FALLBACK_MODEL_ID;
+    const ready = Boolean(this.extractor);
+    const mode = ready ? "onnx" : "lexical-fallback";
+    const modelId = ready ? ONNX_MODEL_ID : FALLBACK_MODEL_ID;
     return {
       mode,
       modelId,
-      ready: this.onnxReady,
+      ready,
       downloading: this.downloading,
       indexedCount: store.countEmbeddings(),
       lastError: this.lastError,
@@ -105,7 +110,6 @@ export class NeevEmbeddingEngine {
   /** Download & warm `Xenova/all-MiniLM-L6-v2` (~23 MB quantized ONNX) into ~/neev/models/embeddings/. */
   async enableOnnx(store?: NeevStore): Promise<void> {
     if (this.extractor) {
-      this.onnxReady = true;
       if (store) await this.syncIndex(store);
       return;
     }
@@ -120,11 +124,10 @@ export class NeevEmbeddingEngine {
         dtype: "q8",
       })) as unknown as FeaturePipeline;
       this.extractor = pipe;
-      this.onnxReady = true;
+      this.cachedOnDisk = true;
       if (store) await this.syncIndex(store);
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
-      this.onnxReady = false;
     } finally {
       this.downloading = false;
     }
@@ -143,15 +146,24 @@ export class NeevEmbeddingEngine {
     return { modelId: FALLBACK_MODEL_ID, vector: lexicalEmbed(text) };
   }
 
-  /** Sync embeddings for all active memories & episodes that are missing or changed. */
+  /** Sync embeddings for all active memories, episodes & topics and prune stale orphans. */
   async syncIndex(store: NeevStore): Promise<number> {
+    // Never overwrite existing ONNX vectors with lexical fallback while ONNX is cached on disk and warming up.
+    if (!this.extractor && this.cachedOnDisk && store.countEmbeddings(ONNX_MODEL_ID) > 0) {
+      return 0;
+    }
     const modelId = this.activeModelId();
     const existingMem = new Map(store.getEmbeddingsByType("memory", modelId).map((e) => [e.itemId, e.textHash]));
     const existingEp = new Map(store.getEmbeddingsByType("episode", modelId).map((e) => [e.itemId, e.textHash]));
     const existingTop = new Map(store.getEmbeddingsByType("topic", modelId).map((e) => [e.itemId, e.textHash]));
 
+    const activeMemIds = new Set<string>();
+    const activeEpIds = new Set<string>();
+    const activeTopIds = new Set<string>();
+
     let indexed = 0;
-    for (const m of store.listMemories({ limit: 200 })) {
+    for (const m of store.listMemories({ limit: 500 })) {
+      activeMemIds.add(m.id);
       const text = `${m.category}: ${m.content} ${m.entities.join(" ")}`.trim();
       const h = hashText(text);
       if (existingMem.get(m.id) === h) continue;
@@ -159,8 +171,12 @@ export class NeevEmbeddingEngine {
       store.upsertEmbedding({ itemType: "memory", itemId: m.id, modelId: usedModel, vector, textHash: h });
       indexed += 1;
     }
+    for (const oldId of existingMem.keys()) {
+      if (!activeMemIds.has(oldId)) store.deleteEmbedding("memory", oldId);
+    }
 
-    for (const ep of store.listEpisodes(120)) {
+    for (const ep of store.listEpisodes(250)) {
+      activeEpIds.add(ep.id);
       const text = `${ep.title}. ${ep.summary} ${ep.entities.join(" ")}`.trim();
       const h = hashText(text);
       if (existingEp.get(ep.id) === h) continue;
@@ -168,14 +184,21 @@ export class NeevEmbeddingEngine {
       store.upsertEmbedding({ itemType: "episode", itemId: ep.id, modelId: usedModel, vector, textHash: h });
       indexed += 1;
     }
+    for (const oldId of existingEp.keys()) {
+      if (!activeEpIds.has(oldId)) store.deleteEmbedding("episode", oldId);
+    }
 
     for (const top of store.listTopics(500)) {
+      activeTopIds.add(top.id);
       const text = `${top.title}. ${top.summary}`.trim();
       const h = hashText(text);
       if (existingTop.get(top.id) === h) continue;
       const { modelId: usedModel, vector } = await this.embed(text);
       store.upsertEmbedding({ itemType: "topic", itemId: top.id, modelId: usedModel, vector, textHash: h });
       indexed += 1;
+    }
+    for (const oldId of existingTop.keys()) {
+      if (!activeTopIds.has(oldId)) store.deleteEmbedding("topic", oldId);
     }
     return indexed;
   }

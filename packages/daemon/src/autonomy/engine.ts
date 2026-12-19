@@ -13,6 +13,7 @@ import type {
   LiveConnectorEvent,
   NeevConfig,
   ScheduleRule,
+  SleepRunSummary,
   TriggerSource,
 } from "@neev/core";
 import type { EventBroker } from "../events-bus.ts";
@@ -29,6 +30,8 @@ export interface AutonomyEngineDeps {
   jobs: JobManager;
   getConfig: () => NeevConfig;
   safeMode: boolean;
+  /** Optional smart sleep runner (LLM consolidation + daily topic organizer + embeddings). */
+  onRunSleep?: () => Promise<SleepRunSummary>;
 }
 
 export interface GuardrailDecision {
@@ -288,7 +291,9 @@ export class AutonomyEngine {
 
     if (schedule.builtinAction === "sleep") {
       try {
-        const summary = runSleepConsolidation(this.deps.paths, this.deps.store);
+        const summary = this.deps.onRunSleep
+          ? await this.deps.onRunSleep()
+          : runSleepConsolidation(this.deps.paths, this.deps.store);
         this.deps.store.appendEvent({
           origin: "autonomous",
           role: "system",

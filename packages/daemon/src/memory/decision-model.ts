@@ -41,6 +41,7 @@ export class GeminiDecisionClient {
   private callsCount = 0;
   private lastLatencyMs: number | null = null;
   private lastError: string | null = null;
+  private decisionsApiUnsupported = false;
 
   constructor(
     creds: CredentialStore,
@@ -86,39 +87,43 @@ export class GeminiDecisionClient {
     this.callsCount += 1;
 
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:decide?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: signal ?? AbortSignal.timeout(10_000),
-          body: JSON.stringify({ input: input.slice(0, 12_000), questions }),
-        },
-      );
+      if (!this.decisionsApiUnsupported) {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.model)}:decide?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: signal ?? AbortSignal.timeout(10_000),
+            body: JSON.stringify({ input: input.slice(0, 12_000), questions }),
+          },
+        );
 
-      if (res.ok) {
-        const data = (await res.json()) as {
-          answers?: Record<string, { value?: string | boolean; confidence?: number; probabilities?: Record<string, number> }>;
-        };
-        if (data?.answers && typeof data.answers === "object") {
-          const out: Record<string, DecisionAnswer> = {};
-          for (const [k, v] of Object.entries(data.answers)) {
-            if (v && v.value !== undefined) {
-              out[k] = {
-                value: v.value,
-                confidence: typeof v.confidence === "number" ? v.confidence : 0.9,
-                ...(v.probabilities ? { probabilities: v.probabilities } : {}),
-              };
+        if (res.ok) {
+          const data = (await res.json()) as {
+            answers?: Record<string, { value?: string | boolean; confidence?: number; probabilities?: Record<string, number> }>;
+          };
+          if (data?.answers && typeof data.answers === "object") {
+            const out: Record<string, DecisionAnswer> = {};
+            for (const [k, v] of Object.entries(data.answers)) {
+              if (v && v.value !== undefined) {
+                out[k] = {
+                  value: v.value,
+                  confidence: typeof v.confidence === "number" ? v.confidence : 0.9,
+                  ...(v.probabilities ? { probabilities: v.probabilities } : {}),
+                };
+              }
             }
+            this.lastLatencyMs = Date.now() - started;
+            this.lastError = null;
+            return out;
           }
-          this.lastLatencyMs = Date.now() - started;
-          this.lastError = null;
-          return out;
+        } else if (res.status === 404 || res.status === 400 || res.status === 403) {
+          // Permanently memoize preview unavailability so subsequent turns skip the wasted 404 round-trip!
+          this.decisionsApiUnsupported = true;
         }
       }
 
-      // If `gemini-decision-2:decide` returns 404/400 (e.g., preview not enabled on key),
-      // transparently fall back to Gemini 2.5 Flash-Lite constrained JSON schema so API Mode still works seamlessly!
+      // Transparent fallback to Gemini 2.5 Flash-Lite constrained JSON schema so API Mode works seamlessly!
       const fallback = await this.decideViaFlashLite(apiKey, input, questions, signal);
       this.lastLatencyMs = Date.now() - started;
       this.lastError = null;
@@ -204,6 +209,7 @@ export class GeminiDecisionClient {
   async routeFrontDesk(
     userMessage: string,
     openTasks: AgentTask[],
+    recentContext?: string,
     signal?: AbortSignal,
   ): Promise<{ kind: "answer" | "new_task" | "route_to_task"; taskNumber?: number; confidence: number } | null> {
     if (!this.isReady()) return null;
@@ -216,8 +222,11 @@ export class GeminiDecisionClient {
       criteria[`task_${t.number}`] = `Follow-up, clarification, correction, or answer specifically for active work: "${t.title}" (${t.status}).`;
     }
 
+    const inputText = recentContext
+      ? `Recent conversation:\n${recentContext}\n\nLatest founder message: ${userMessage}`
+      : `Founder message: ${userMessage}`;
     const answers = await this.decide(
-      `Founder message: ${userMessage}`,
+      inputText,
       {
         route: {
           type: "choice",

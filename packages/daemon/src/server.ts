@@ -205,9 +205,7 @@ export class NeevDaemon {
   private socketServer: Server | null = null;
   private socketPath: string | null = null;
   private connectorPollTimer: NodeJS.Timeout | null = null;
-  private dailySleepTimer: NodeJS.Timeout | null = null;
   private compactingInFlight = false;
-  private dailySleepInFlight = false;
   private stopping = false;
   private rightWingContext: RightWingContext = {
     eyeSync: true,
@@ -315,8 +313,15 @@ export class NeevDaemon {
       },
     });
     this.embeddings = new NeevEmbeddingEngine(this.paths.embeddingModelsDir);
-    void this.embeddings.syncIndex(this.store).catch(() => {});
-    this.decisionModel = new GeminiDecisionClient(this.creds, () => this.config.decisionModelEnabled !== false);
+    if (this.embeddings.hasCachedOnnxOnDisk() && !this.replayMode) {
+      void this.embeddings.enableOnnx(this.store).catch(() => {});
+    } else {
+      void this.embeddings.syncIndex(this.store).catch(() => {});
+    }
+    this.decisionModel = new GeminiDecisionClient(
+      this.creds,
+      () => this.config.decisionModelEnabled === true || (this.config.decisionModelEnabled !== false && this.config.activeRunner === "pi"),
+    );
     this.autonomy = new AutonomyEngine({
       paths: this.paths,
       store: this.store,
@@ -324,6 +329,14 @@ export class NeevDaemon {
       jobs: this.jobs,
       getConfig: () => this.config,
       safeMode: this.safeMode,
+      onRunSleep: async () => {
+        const run = await runSmartSleepConsolidation(this.paths, this.store, {
+          runLlm: this.makeFastLlmRunner(),
+          embeddings: this.embeddings,
+        });
+        this.frontDesk?.invalidateSessions();
+        return run;
+      },
     });
 
     // Sync persisted kill-switch state if safeMode is active
@@ -828,38 +841,13 @@ export class NeevDaemon {
         runLlm: this.makeFastLlmRunner(),
       });
       if (res.compacted) {
+        this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "memory_changed" });
       }
     } catch {
       // ignore background compaction errors
     } finally {
       this.compactingInFlight = false;
-    }
-  }
-
-  private async maybeAutoDailySleep(): Promise<void> {
-    if (this.dailySleepInFlight || this.stopping || this.safeMode || this.replayMode || this.config.autonomousPaused) {
-      return;
-    }
-    const last = this.store.listSleepRuns(1)[0];
-    const now = Date.now();
-    const minIntervalMs = 22 * 60 * 60_000;
-    if (last && now - last.ranAt < minIntervalMs) return;
-    const recentUserCount = this.store
-      .listEvents({ limit: 80 })
-      .filter((e) => !e.offRecord && e.role === "user" && e.createdAt > (last?.ranAt ?? 0)).length;
-    if (recentUserCount < 2) return;
-    this.dailySleepInFlight = true;
-    try {
-      await runSmartSleepConsolidation(this.paths, this.store, {
-        runLlm: this.makeFastLlmRunner(),
-        embeddings: this.embeddings,
-      });
-      this.broker.publish({ type: "memory_changed" });
-    } catch {
-      // ignore background sleep errors
-    } finally {
-      this.dailySleepInFlight = false;
     }
   }
 
@@ -1422,6 +1410,9 @@ export class NeevDaemon {
           ...(typeof body.warmSessions === "boolean" ? { warmSessions: body.warmSessions } : {}),
         };
         if (typeof body.warmSessions === "boolean") this.sessions.invalidateDetection();
+        if (body.activeRunner !== undefined || body.activeModel !== undefined || body.frontDeskModel !== undefined) {
+          this.frontDesk.invalidateSessions();
+        }
         saveConfig(this.paths, this.config);
         this.tasks.pump();
         this.broker.publish({ type: "config_changed" });
@@ -1438,6 +1429,7 @@ export class NeevDaemon {
         }
         this.identity = parsed.data;
         saveIdentity(this.paths, this.identity);
+        this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "identity_changed" });
         sendJson(res, 200, { ok: true, identity: this.identity });
         return;
@@ -1724,6 +1716,7 @@ export class NeevDaemon {
         }
         const purged = this.store.purgeEverythingAbout(keyword);
         syncMemoryMarkdown(this.paths, this.store);
+        this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "memory_changed" });
         this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
         sendJson(res, 200, { ok: true, ...purged });
@@ -1819,6 +1812,7 @@ export class NeevDaemon {
           force: true,
           runLlm: this.makeFastLlmRunner(),
         });
+        if (resCmp.compacted) this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 200, { ok: true, ...resCmp, overview: this.memoryOverview() });
         return;
@@ -1896,6 +1890,7 @@ export class NeevDaemon {
           runLlm: this.makeFastLlmRunner(),
           embeddings: this.embeddings,
         });
+        this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 200, { ok: true, run, overview: this.memoryOverview() });
         return;
@@ -1905,6 +1900,7 @@ export class NeevDaemon {
       if (sleepUndoMatch && method === "POST") {
         const removed = this.store.undoSleepRun(sleepUndoMatch[1]!);
         syncMemoryMarkdown(this.paths, this.store);
+        this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 200, { ok: true, removed });
         return;
@@ -3527,13 +3523,8 @@ export class NeevDaemon {
     // Warm Doctor + Connectors asynchronously after listen so startup is instant
     void this.refreshNodeCapabilities();
     // Async Agent Engine: resume crash-interrupted tasks, then warm the Front Desk + 1 worker session.
+    // Nightly smart sleep runs on a single unified schedule via AutonomyEngine (`sched_nightly_sleep`).
     this.tasks.start();
-    if (!this.replayMode && !this.safeMode) {
-      this.dailySleepTimer = setInterval(() => {
-        void this.maybeAutoDailySleep();
-      }, 60 * 60_000);
-      this.dailySleepTimer.unref?.();
-    }
     if (!this.replayMode && this.config.warmSessions !== false) {
       setTimeout(() => {
         if (this.stopping) return;
@@ -3580,10 +3571,6 @@ export class NeevDaemon {
     if (this.connectorPollTimer) {
       clearInterval(this.connectorPollTimer);
       this.connectorPollTimer = null;
-    }
-    if (this.dailySleepTimer) {
-      clearInterval(this.dailySleepTimer);
-      this.dailySleepTimer = null;
     }
     this.frontDesk.stop();
     this.tasks.stop();

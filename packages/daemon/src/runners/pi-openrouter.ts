@@ -54,14 +54,17 @@ export class PiOpenRouterRunner implements RunnerAdapter {
 
     let fullText = "";
     try {
+      const dyn = req.prompt.dynamicContext?.trim() ?? "";
       const ctx: Context = {
         systemPrompt: req.prompt.systemPrefix,
-        messages: req.prompt.messages.map((m) =>
-          m.role === "user"
-            ? { role: "user", content: m.content, timestamp: Date.now() }
+        messages: req.prompt.messages.map((m, idx) => {
+          const isLast = idx === req.prompt.messages.length - 1;
+          const content = isLast && m.role === "user" && dyn ? `${dyn}\n\n${m.content}` : m.content;
+          return m.role === "user"
+            ? { role: "user", content, timestamp: Date.now() }
             : {
                 role: "assistant",
-                content: [{ type: "text", text: m.content }],
+                content: [{ type: "text", text: content }],
                 api: resolved.model.api,
                 provider: resolved.model.provider,
                 model: resolved.model.id,
@@ -75,8 +78,8 @@ export class PiOpenRouterRunner implements RunnerAdapter {
                 },
                 stopReason: "stop",
                 timestamp: Date.now(),
-              },
-        ),
+              };
+        }),
       };
 
       const eventStream = stream(resolved.model, ctx, {

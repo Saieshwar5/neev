@@ -117,6 +117,8 @@ export class NeevStore {
         PRIMARY KEY (event_id, topic_id)
       );
 
+      CREATE INDEX IF NOT EXISTS idx_event_topics_topic ON event_topics(topic_id);
+
       CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         id TEXT NOT NULL UNIQUE,
@@ -153,6 +155,11 @@ export class NeevStore {
 
       CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
         INSERT INTO events_fts(events_fts, rowid, content) VALUES('delete', old.seq, old.content);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE OF content ON events BEGIN
+        INSERT INTO events_fts(events_fts, rowid, content) VALUES('delete', old.seq, old.content);
+        INSERT INTO events_fts(rowid, content) VALUES (new.seq, new.content);
       END;
 
       CREATE TABLE IF NOT EXISTS kv_state (
@@ -309,6 +316,13 @@ export class NeevStore {
       CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
         INSERT INTO episodes_fts(episodes_fts, rowid, title, summary, entities_json)
         VALUES ('delete', old.rowid, old.title, old.summary, old.entities_json);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE OF title, summary, entities_json ON episodes BEGIN
+        INSERT INTO episodes_fts(episodes_fts, rowid, title, summary, entities_json)
+        VALUES ('delete', old.rowid, old.title, old.summary, old.entities_json);
+        INSERT INTO episodes_fts(rowid, title, summary, entities_json)
+        VALUES (new.rowid, new.title, new.summary, new.entities_json);
       END;
 
       CREATE TABLE IF NOT EXISTS sleep_runs (
@@ -508,6 +522,16 @@ export class NeevStore {
     }
     if (!this.hasColumn("events", "topic_sorted")) {
       this.db.exec("ALTER TABLE events ADD COLUMN topic_sorted INTEGER NOT NULL DEFAULT 0");
+    }
+    const ftsRebuilt = this.db.prepare("SELECT value FROM kv_state WHERE key = 'fts_au_rebuilt_v1'").get() as
+      | { value: string }
+      | undefined;
+    if (!ftsRebuilt) {
+      this.db.exec("INSERT INTO events_fts(events_fts) VALUES('rebuild');");
+      this.db.exec("INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild');");
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_state (key, value, updated_at) VALUES ('fts_au_rebuilt_v1', '1', ?)")
+        .run(Date.now());
     }
   }
 
@@ -838,21 +862,23 @@ export class NeevStore {
     }
     const limit = Math.min(Math.max(opts.limit ?? 600, 1), 2000);
     const rows = this.db
-      .prepare(`SELECT * FROM events WHERE ${clauses.join(" AND ")} ORDER BY seq ASC LIMIT ?`)
+      .prepare(`SELECT * FROM (SELECT * FROM events WHERE ${clauses.join(" AND ")} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`)
       .all(...params, limit) as Record<string, unknown>[];
     return rows.map((r) => this.hydrateEvent(r));
   }
 
   /** Returns ±window raw events surrounding a specific event ID (for deep history inspection). */
-  getEventsAround(eventId: string, window = 6): TimelineEvent[] {
+  getEventsAround(eventId: string, window = 6, opts: { includeOffRecord?: boolean } = {}): TimelineEvent[] {
     const anchor = this.getEvent(eventId);
     if (!anchor) return [];
+    if (anchor.offRecord && !opts.includeOffRecord) return [];
     const w = Math.min(Math.max(window, 1), 25);
+    const offClause = opts.includeOffRecord ? "" : " AND off_record = 0";
     const before = this.db
-      .prepare("SELECT * FROM events WHERE origin = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
+      .prepare(`SELECT * FROM events WHERE origin = ? AND seq < ?${offClause} ORDER BY seq DESC LIMIT ?`)
       .all(anchor.origin, anchor.seq, w) as Record<string, unknown>[];
     const after = this.db
-      .prepare("SELECT * FROM events WHERE origin = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+      .prepare(`SELECT * FROM events WHERE origin = ? AND seq > ?${offClause} ORDER BY seq ASC LIMIT ?`)
       .all(anchor.origin, anchor.seq, w) as Record<string, unknown>[];
     return [...before.reverse(), anchor, ...after.map((r) => this.hydrateEvent(r))].map((item) =>
       "seq" in item && typeof (item as TimelineEvent).createdAt === "number"
@@ -979,8 +1005,26 @@ export class NeevStore {
   }
 
   getTopic(id: string): TopicChapter | null {
-    const list = this.listTopics(600, { includeArchived: true });
-    return list.find((t) => t.id === id) ?? null;
+    const r = this.db
+      .prepare(
+        `SELECT t.*,
+          (SELECT COUNT(*) FROM events e WHERE e.topic_id = t.id AND e.off_record = 0)
+          + (SELECT COUNT(*) FROM event_topics et JOIN events e2 ON e2.id = et.event_id WHERE et.topic_id = t.id AND e2.topic_id != t.id AND e2.off_record = 0)
+          AS event_count
+         FROM topics t WHERE t.id = ? LIMIT 1`,
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      summary: String(r.summary ?? ""),
+      kind: (r.kind ? String(r.kind) : "topic") as TopicKind,
+      archived: Number(r.archived ?? 0) === 1,
+      eventCount: Number(r.event_count ?? 0),
+      createdAt: Number(r.created_at),
+      lastEventAt: Number(r.last_event_at),
+    };
   }
 
   createTopic(input: { title: string; summary?: string; kind?: TopicKind }): TopicChapter {
@@ -1009,6 +1053,9 @@ export class NeevStore {
     this.db
       .prepare("UPDATE topics SET title = ?, summary = ?, kind = ?, archived = ?, last_event_at = ? WHERE id = ?")
       .run(title, summary, kind, archived, lastEventAt, id);
+    if (archived === 1) {
+      this.deleteEmbedding("topic", id);
+    }
     return this.getTopic(id);
   }
 
@@ -1634,7 +1681,7 @@ export class NeevStore {
         .prepare(
           `SELECT m.* FROM memories_fts f JOIN memories m ON m.rowid = f.rowid
            WHERE memories_fts MATCH ? AND m.archived = 0 AND m.valid_until IS NULL
-           ORDER BY m.last_used_at DESC LIMIT ?`,
+           ORDER BY bm25(memories_fts), m.last_used_at DESC LIMIT ?`,
         )
         .all(ftsQuery, limit) as Record<string, unknown>[];
       return rows.map((r) => this.hydrateMemory(r));
@@ -1649,6 +1696,7 @@ export class NeevStore {
 
   supersedeMemory(id: string): void {
     this.db.prepare("UPDATE memories SET valid_until = ? WHERE id = ?").run(Date.now(), id);
+    this.deleteEmbedding("memory", id);
   }
 
   updateMemory(
@@ -1761,6 +1809,7 @@ export class NeevStore {
 
   deleteEpisode(id: string): boolean {
     const info = this.db.prepare("DELETE FROM episodes WHERE id = ?").run(id);
+    this.deleteEmbedding("episode", id);
     return Number(info.changes ?? 0) > 0;
   }
 
@@ -1822,7 +1871,7 @@ export class NeevStore {
         input.toSeq,
         input.turnsCompacted,
         redactSecrets(input.summary),
-        JSON.stringify(input.structured),
+        redactSecrets(JSON.stringify(input.structured)),
         input.tokenEstimate,
         input.modelWindow,
         now,
@@ -1906,10 +1955,12 @@ export class NeevStore {
 
   archiveMemory(id: string): void {
     this.db.prepare("UPDATE memories SET archived = 1 WHERE id = ?").run(id);
+    this.deleteEmbedding("memory", id);
   }
 
   deleteMemory(id: string): boolean {
     const info = this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+    this.deleteEmbedding("memory", id);
     return Number(info.changes ?? 0) > 0;
   }
 
@@ -1917,7 +1968,11 @@ export class NeevStore {
   purgeEverythingAbout(keyword: string): { memoriesDeleted: number; eventsDeleted: number } {
     const like = `%${keyword.trim()}%`;
     if (!keyword.trim()) return { memoriesDeleted: 0, eventsDeleted: 0 };
+    const memIds = (
+      this.db.prepare("SELECT id FROM memories WHERE content LIKE ? OR entities_json LIKE ?").all(like, like) as { id: string }[]
+    ).map((r) => r.id);
     const m = this.db.prepare("DELETE FROM memories WHERE content LIKE ? OR entities_json LIKE ?").run(like, like);
+    for (const id of memIds) this.deleteEmbedding("memory", id);
     const e = this.db.prepare("DELETE FROM events WHERE content LIKE ?").run(like);
     return {
       memoriesDeleted: Number(m.changes ?? 0),
@@ -1950,7 +2005,11 @@ export class NeevStore {
   }
 
   undoSleepRun(sleepRunId: string): number {
+    const memIds = (
+      this.db.prepare("SELECT id FROM memories WHERE sleep_run_id = ?").all(sleepRunId) as { id: string }[]
+    ).map((r) => r.id);
     const info = this.db.prepare("DELETE FROM memories WHERE sleep_run_id = ?").run(sleepRunId);
+    for (const id of memIds) this.deleteEmbedding("memory", id);
     this.db.prepare("UPDATE sleep_runs SET undone = 1 WHERE id = ?").run(sleepRunId);
     return Number(info.changes ?? 0);
   }

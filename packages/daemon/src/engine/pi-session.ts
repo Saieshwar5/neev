@@ -148,13 +148,34 @@ export class PiAgentSession implements AgentSession {
     this.history = [];
   }
 
+  private static readonly LEGACY_SKIP_PI_TOOLS = new Set([
+    "file_list",
+    "file_read",
+    "file_write",
+    "file_delete",
+    "task_list",
+    "task_create",
+    "task_update",
+    "outbound_send",
+    "browser_open_url",
+    "browser_read_page",
+    "browser_click",
+    "browser_type",
+    "home_panel_create",
+    "home_panel_update",
+    "home_panel_remove",
+  ]);
+
   private buildPiTools(): Tool[] {
     if (this.deps.noTools) return [];
-    return this.deps.tools.listDefinitions().map((t) => ({
-      name: t.name,
-      description: t.description,
-      parameters: (t.jsonSchema ?? { type: "object", properties: {} }) as Tool["parameters"],
-    }));
+    return this.deps.tools
+      .listDefinitions()
+      .filter((t) => !PiAgentSession.LEGACY_SKIP_PI_TOOLS.has(t.name))
+      .map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: (t.jsonSchema ?? { type: "object", properties: {} }) as Tool["parameters"],
+      }));
   }
 
   async send(input: TurnInput, cb: TurnCallbacks): Promise<TurnResult> {
@@ -188,26 +209,40 @@ export class PiAgentSession implements AgentSession {
       };
     }
 
-    if (this.turns === 0 || !this.systemPrompt) {
+    const hadPriorHistory = this.turns > 0 && Boolean(this.systemPrompt);
+    const historyLenBefore = this.history.length;
+    if (!hadPriorHistory) {
       const assembled = input.buildFullPrompt();
       this.systemPrompt = assembled.systemPrefix;
-      this.history = assembled.messages.map((m) =>
-        m.role === "user"
-          ? { role: "user", content: m.content, timestamp: Date.now() }
+      const dyn = assembled.dynamicContext?.trim() ?? "";
+      this.history = assembled.messages.map((m, idx) => {
+        const isLast = idx === assembled.messages.length - 1;
+        const content = isLast && m.role === "user" && dyn ? `${dyn}\n\n${m.content}` : m.content;
+        return m.role === "user"
+          ? { role: "user", content, timestamp: Date.now() }
           : ({
               role: "assistant",
-              content: [{ type: "text", text: m.content }],
+              content: [{ type: "text", text: content }],
               api: resolved.model.api,
               provider: resolved.model.provider,
               model: resolved.model.id,
               usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
               stopReason: "stop",
               timestamp: Date.now(),
-            } as AssistantMessage),
-      );
+            } as AssistantMessage);
+      });
     } else {
       this.history.push({ role: "user", content: input.text, timestamp: Date.now() });
     }
+
+    const rollbackPendingUserTurn = () => {
+      if (hadPriorHistory) {
+        this.history.length = historyLenBefore;
+      } else {
+        this.history = [];
+        this.systemPrompt = "";
+      }
+    };
 
     const piTools = this.buildPiTools();
     let totalIn = 0;
@@ -217,9 +252,11 @@ export class PiAgentSession implements AgentSession {
     let firstTokenFired = false;
 
     this.busy = true;
+    let assistantCommitted = false;
     try {
       for (let step = 0; step < (this.deps.noTools ? 1 : MAX_TOOL_STEPS); step++) {
         if (input.signal.aborted) {
+          if (!assistantCommitted) rollbackPendingUserTurn();
           return {
             text: finalText,
             inputTokens: totalIn,
@@ -261,6 +298,7 @@ export class PiAgentSession implements AgentSession {
 
         if (msg.stopReason === "error") {
           const errMsg = msg.errorMessage || "pi-ai API error";
+          if (!assistantCommitted) rollbackPendingUserTurn();
           return {
             text: finalText || stepText,
             inputTokens: totalIn,
@@ -273,7 +311,21 @@ export class PiAgentSession implements AgentSession {
           };
         }
 
+        if (input.signal.aborted && !assistantCommitted) {
+          rollbackPendingUserTurn();
+          return {
+            text: finalText || stepText,
+            inputTokens: totalIn,
+            outputTokens: totalOut,
+            costUsd: totalCost,
+            durationMs: Date.now() - started,
+            rawCli: "",
+            cancelled: true,
+          };
+        }
+
         this.history.push(msg);
+        assistantCommitted = true;
         if (stepText) finalText += (finalText ? "\n" : "") + stepText;
 
         const toolCalls = msg.content.filter((b) => b.type === "toolCall");
@@ -289,6 +341,7 @@ export class PiAgentSession implements AgentSession {
           try {
             const res = await this.deps.tools.invoke(toolName, args, {
               origin: this.deps.origin === "interactive" ? "interactive" : "autonomous",
+              waitForApproval: true,
             });
             const resultText = res.summary
               ? `${res.summary}\n${res.data !== undefined ? JSON.stringify(res.data).slice(0, 6000) : ""}`
@@ -324,6 +377,7 @@ export class PiAgentSession implements AgentSession {
         rawCli: "",
       };
     } catch (err) {
+      if (!assistantCommitted) rollbackPendingUserTurn();
       const errMsg = err instanceof Error ? err.message : String(err);
       return {
         text: finalText.trim(),

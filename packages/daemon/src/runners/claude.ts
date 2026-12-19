@@ -95,7 +95,14 @@ export class ClaudeRunner implements RunnerAdapter {
       .slice(0, -1)
       .map((m) => `${m.role === "user" ? "Founder" : "Assistant"}: ${m.content}`)
       .join("\n\n");
-    const stdinPayload = historySnippet ? `Conversation so far:\n${historySnippet}\n\nFounder: ${lastUser}` : lastUser;
+    const dyn = req.prompt.dynamicContext?.trim() ?? "";
+    const stdinPayload = [
+      dyn,
+      historySnippet ? `Conversation so far:\n${historySnippet}` : "",
+      `Founder: ${lastUser}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
     return new Promise((resolve) => {
       const child = spawn(bin.path, args, {

@@ -204,18 +204,31 @@ export async function runContextCompaction(
     return { compacted: false, compaction: before.latestCompaction, budget: before };
   }
 
-  // Keep the newest ~25% (at least 4, at most 16 turns) raw verbatim; compact the older slice.
+  // Keep the newest ~25% (at least 4, at most 16 turns) raw verbatim; compact the older slice,
+  // capped by both turn count and transcript size so `toSeq` NEVER skips turns the model didn't read!
   const keepRecentCount = Math.min(16, Math.max(4, Math.floor(rawEvents.length * 0.25)));
-  const sliceToCompact = rawEvents.slice(0, Math.max(2, rawEvents.length - keepRecentCount));
+  const candidates = rawEvents.slice(0, Math.max(2, rawEvents.length - keepRecentCount));
+  const sliceToCompact: TimelineEvent[] = [];
+  const transcriptLines: string[] = [];
+  let transcriptChars = 0;
+  const MAX_COMPACT_CHARS = 28_000;
+  const MAX_COMPACT_TURNS = 45;
+  for (const e of candidates) {
+    const line = `[#${e.seq} ${e.role}]: ${e.content.replace(/\s+/g, " ").trim().slice(0, 600)}`;
+    if (sliceToCompact.length >= 2 && (sliceToCompact.length >= MAX_COMPACT_TURNS || transcriptChars + line.length + 1 > MAX_COMPACT_CHARS)) {
+      break;
+    }
+    sliceToCompact.push(e);
+    transcriptLines.push(line);
+    transcriptChars += line.length + 1;
+  }
   if (sliceToCompact.length < 2) {
     return { compacted: false, compaction: before.latestCompaction, budget: before };
   }
 
   const fromSeq = before.latestCompaction ? before.latestCompaction.fromSeq : sliceToCompact[0]!.seq;
   const toSeq = sliceToCompact[sliceToCompact.length - 1]!.seq;
-  const transcript = sliceToCompact
-    .map((e) => `[#${e.seq} ${e.role}]: ${e.content.replace(/\s+/g, " ").trim().slice(0, 600)}`)
-    .join("\n");
+  const transcript = transcriptLines.join("\n");
 
   const priorBlock = before.latestCompaction
     ? `PREVIOUS CHECKPOINT (merge & preserve still-relevant facts):\n${formatCompactionForPrompt(before.latestCompaction)}\n\n`
@@ -228,7 +241,7 @@ export async function runContextCompaction(
     `{"activeGoals":["..."],"decisionsAndConstraints":["..."],"filesAndIds":["..."],"openQuestions":["..."],"userPreferences":["..."],"narrativeSummary":"..."}`,
     "",
     priorBlock + "TURNS TO COMPACT:",
-    transcript.slice(0, 32_000),
+    transcript,
   ].join("\n");
 
   const classified = await classifyStructured({
