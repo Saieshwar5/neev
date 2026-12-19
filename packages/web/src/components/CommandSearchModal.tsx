@@ -10,6 +10,7 @@ interface Props {
   selectedTopicId: string | null;
   onSelectTopic: (topicId: string | null) => void;
   onOpenArticle: (articleId: string) => void;
+  onOpenFile?: (rootId: string, relPath: string) => void;
   onNewChat: () => void;
   onOpenNow: () => void;
   onClose: () => void;
@@ -21,19 +22,26 @@ export function CommandSearchModal(props: Props) {
   const [organizing, setOrganizing] = useState(false);
   const [organizeNote, setOrganizeNote] = useState<string | null>(null);
   const [results, setResults] = useState<TimelineEvent[]>([]);
+  const [fileHits, setFileHits] = useState<
+    { rootId: string; relPath: string; name: string; ext: string; snippet: string; sizeBytes: number; mtimeMs: number }[]
+  >([]);
 
   useEffect(() => {
     if (!props.open) {
       setQuery("");
       setResults([]);
+      setFileHits([]);
       return;
     }
     if (!query.trim()) {
       setResults([]);
+      setFileHits([]);
       return;
     }
+    const q = query.trim();
     const t = window.setTimeout(() => {
-      void api.search(query.trim()).then((r) => setResults(r.results)).catch(() => {});
+      void api.search(q).then((r) => setResults(r.results)).catch(() => {});
+      void api.driveSearchContent(q, { limit: 8 }).then((r) => setFileHits(r.results)).catch(() => {});
     }, 140);
     return () => window.clearTimeout(t);
   }, [props.open, query]);
@@ -85,7 +93,7 @@ export function CommandSearchModal(props: Props) {
           <input
             autoFocus
             className="cmd-search-input"
-            placeholder="Search past conversations, tasks, or decisions…"
+            placeholder="Search conversations, inside files/PDFs, tasks, or decisions…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -162,33 +170,66 @@ export function CommandSearchModal(props: Props) {
           )}
 
           {query.trim() ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div className="cmd-search-label">Messages ({results.length})</div>
-              {results.slice(0, 12).map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  className="cmd-search-row"
-                  style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}
-                  onClick={() => {
-                    props.onSelectTopic(r.topicId ?? null);
-                    props.onClose();
-                  }}
-                >
-                  <div className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                    {r.role} · {new Date(r.createdAt).toLocaleString()}
-                  </div>
-                  <div style={{ fontSize: 12.5, textAlign: "left", color: "var(--ink-primary)" }}>
-                    {r.content.slice(0, 180)}
-                  </div>
-                </button>
-              ))}
-              {results.length === 0 && (
-                <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: "8px 4px" }}>
-                  No messages matching &ldquo;{query}&rdquo;.
+            <>
+              {fileHits.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="cmd-search-label">Inside Files ({fileHits.length})</div>
+                  {fileHits.map((f) => (
+                    <button
+                      key={`${f.rootId}:${f.relPath}`}
+                      type="button"
+                      className="cmd-search-row"
+                      style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}
+                      onClick={() => {
+                        props.onOpenFile?.(f.rootId, f.relPath);
+                        props.onClose();
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 8 }}>
+                        <span style={{ fontWeight: 600, fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {f.ext === ".pdf" ? "📕" : f.ext === ".xlsx" || f.ext === ".csv" ? "📊" : f.ext === ".docx" ? "📝" : "📄"} {f.name}
+                        </span>
+                        <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)", flexShrink: 0 }}>
+                          {f.rootId}/{f.relPath}
+                        </span>
+                      </div>
+                      {f.snippet && (
+                        <div style={{ fontSize: 11.5, textAlign: "left", color: "var(--ink-secondary)" }}>
+                          {f.snippet.slice(0, 170)}
+                        </div>
+                      )}
+                    </button>
+                  ))}
                 </div>
               )}
-            </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="cmd-search-label">Messages ({results.length})</div>
+                {results.slice(0, 12).map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className="cmd-search-row"
+                    style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}
+                    onClick={() => {
+                      props.onSelectTopic(r.topicId ?? null);
+                      props.onClose();
+                    }}
+                  >
+                    <div className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                      {r.role} · {new Date(r.createdAt).toLocaleString()}
+                    </div>
+                    <div style={{ fontSize: 12.5, textAlign: "left", color: "var(--ink-primary)" }}>
+                      {r.content.slice(0, 180)}
+                    </div>
+                  </button>
+                ))}
+                {results.length === 0 && fileHits.length === 0 && (
+                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: "8px 4px" }}>
+                    No messages or file contents matching &ldquo;{query}&rdquo;.
+                  </div>
+                )}
+              </div>
+            </>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>

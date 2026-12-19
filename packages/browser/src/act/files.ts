@@ -112,6 +112,18 @@ export async function uploadFilesToInput(
       throw new Error(`uploadFilesToInput: file does not exist: ${candidate}`);
     }
     const real = realpathSync(candidate);
+    const baseLower = basename(real).toLowerCase();
+    if (
+      baseLower === ".env" ||
+      (baseLower.startsWith(".env.") && !baseLower.endsWith(".example") && !baseLower.endsWith(".sample")) ||
+      /\.(pem|key|p12|pfx)$/i.test(baseLower) ||
+      baseLower === "secrets.json" ||
+      baseLower === "vault.enc.json" ||
+      baseLower === "id_rsa" ||
+      baseLower === "id_ed25519"
+    ) {
+      throw new Error(`uploadFilesToInput: blocked upload of sensitive secret/key file (${basename(real)}).`);
+    }
     if (normalizedRoots.length > 0) {
       const inside = normalizedRoots.some((root) => real === root || real.startsWith(root + sep));
       if (!inside) {

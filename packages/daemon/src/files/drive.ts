@@ -13,8 +13,10 @@ import {
   renameSync,
   rmSync,
   statSync,
+  type FSWatcher,
   type Stats,
   unlinkSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -149,6 +151,50 @@ const SKIP_DIRS = new Set(["node_modules", ".git"]);
 const MAX_SEARCH_DEPTH = 4;
 const MAX_SEARCH_RESULTS = 500;
 const DEFAULT_MAX_TEXT_BYTES = 2 * 1024 * 1024;
+
+const SECRET_EXACT_NAMES = new Set([
+  ".env",
+  "secrets.json",
+  "vault.enc.json",
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "credentials.json",
+  "service-account.json",
+  "token.json",
+]);
+
+const SAFE_ENV_SAMPLES = new Set([".env.example", ".env.sample", ".env.template", ".env.dist"]);
+
+/** Returns true if a file path looks like a local secret/credential file that must never be exposed to prompts or uploads. */
+export function isSecretFileName(relPath: string): boolean {
+  const parts = relPath.replace(/\\/g, "/").split("/").filter(Boolean);
+  for (const seg of parts) {
+    const lower = seg.toLowerCase();
+    if (lower === ".ssh" || lower === ".gnupg" || lower === ".aws") return true;
+  }
+  const base = (parts[parts.length - 1] ?? "").toLowerCase();
+  if (!base) return false;
+  if (SAFE_ENV_SAMPLES.has(base)) return false;
+  if (SECRET_EXACT_NAMES.has(base)) return true;
+  if (base.startsWith(".env.")) return true;
+  if (/\.(pem|key|p12|pfx|jks|keystore)$/i.test(base)) return true;
+  return false;
+}
+
+export function assertNotSecretFile(relPath: string): void {
+  if (isSecretFileName(relPath)) {
+    throw new DriveError(
+      403,
+      "SECRET_FILE_BLOCKED",
+      `Access blocked by Neev secret-file guard: "${relPath}" looks like a private key or credential file.`,
+    );
+  }
+}
 
 export class NeevDrive {
   private readonly paths: NeevPaths;
@@ -456,6 +502,55 @@ export class NeevDrive {
     };
   }
 
+  /**
+   * Smart unified resolver across `workspace`, legacy `files`, and any mounted root.
+   * Accepts `workspace/inbox/doc.pdf`, `files/contract.pdf`, `mnt_xxx/a.md`, or a bare relative path
+   * (`inbox/doc.pdf` or `contract.pdf`). When reading and not found in `preferredRootId` (default `workspace`),
+   * automatically falls back to `files` so legacy and new paths work seamlessly together.
+   */
+  resolveAnyPath(
+    pathOrRel: string,
+    preferredRootId?: string,
+    requireWrite = false,
+  ): ResolvedDrivePath {
+    const cleaned = pathOrRel.replace(/\\/g, "/").trim().replace(/^\/+/, "");
+    const knownRootIds = new Set(this.listRoots().map((r) => r.id));
+
+    let explicitRoot = preferredRootId?.trim() || undefined;
+    let rel = cleaned;
+
+    // Strip leading rootId prefix if embedded in path (e.g. "workspace/inbox/a.pdf" or "files/bom.csv")
+    if (!explicitRoot) {
+      const slashIdx = cleaned.indexOf("/");
+      if (slashIdx > 0) {
+        const prefix = cleaned.slice(0, slashIdx);
+        if (knownRootIds.has(prefix)) {
+          explicitRoot = prefix;
+          rel = cleaned.slice(slashIdx + 1);
+        }
+      }
+    } else if (cleaned.startsWith(`${explicitRoot}/`)) {
+      rel = cleaned.slice(explicitRoot.length + 1);
+    }
+
+    if (explicitRoot) {
+      return this.resolvePath(explicitRoot, rel, requireWrite);
+    }
+
+    const wsResolved = this.resolvePath("workspace", rel, requireWrite);
+    if (requireWrite || existsSync(wsResolved.abs)) {
+      return wsResolved;
+    }
+
+    // Read fallback to legacy `files` root so existing files like `founder-contract.pdf` or `steel-bottle/` still resolve
+    const legacyResolved = this.resolvePath("files", rel, false);
+    if (existsSync(legacyResolved.abs)) {
+      return legacyResolved;
+    }
+
+    return wsResolved;
+  }
+
   private buildEntry(root: DriveRoot, rootReal: string, fullAbs: string, st: Stats): DriveFileEntry {
     const isDir = st.isDirectory();
     const name = basename(fullAbs);
@@ -636,8 +731,10 @@ export class NeevDrive {
     rootId: string,
     relPath: string,
     maxBytes = DEFAULT_MAX_TEXT_BYTES,
+    opts?: { allowSecret?: boolean },
   ): { content: string; sizeBytes: number; ext: string; relPath: string; rootId: string; access: "ro" | "rw" } {
     const resolved = this.resolvePath(rootId, relPath, false);
+    if (!opts?.allowSecret) assertNotSecretFile(resolved.rel);
     if (!existsSync(resolved.abs)) {
       throw new DriveError(404, "NOT_FOUND", `File not found: ${resolved.rootId}/${resolved.rel}`);
     }
@@ -671,8 +768,109 @@ export class NeevDrive {
     };
   }
 
-  readFileBuffer(rootId: string, relPath: string): { buffer: Buffer; mime: string; name: string; ext: string } {
+  /** Line-range reader for large text/CSV/code files without truncating at fixed byte caps. */
+  readFileLines(
+    rootId: string,
+    relPath: string,
+    opts: { startLine?: number; endLine?: number; maxChars?: number } = {},
+  ): {
+    content: string;
+    startLine: number;
+    endLine: number;
+    totalLines: number;
+    truncated: boolean;
+    sizeBytes: number;
+    ext: string;
+    relPath: string;
+    rootId: string;
+  } {
+    const file = this.readFileText(rootId, relPath, DEFAULT_MAX_TEXT_BYTES);
+    const lines = file.content.split(/\r?\n/);
+    const totalLines = lines.length;
+    const start = Math.max(1, Math.min(totalLines, Math.floor(opts.startLine ?? 1)));
+    const defaultEnd = Math.min(totalLines, start + 249);
+    const end = Math.max(start, Math.min(totalLines, Math.floor(opts.endLine ?? defaultEnd)));
+    const maxChars = Math.max(1000, opts.maxChars ?? 36_000);
+
+    const slice = lines.slice(start - 1, end);
+    let out = slice.map((line, i) => `${start + i}: ${line}`).join("\n");
+    let truncated = end < totalLines;
+    if (out.length > maxChars) {
+      out = out.slice(0, maxChars);
+      truncated = true;
+    }
+    return {
+      content: out,
+      startLine: start,
+      endLine: end,
+      totalLines,
+      truncated,
+      sizeBytes: file.sizeBytes,
+      ext: file.ext,
+      relPath: file.relPath,
+      rootId: file.rootId,
+    };
+  }
+
+  /** Surgical exact search-and-replace inside an existing text file (atomic write, returns previous content for Undo). */
+  editFileText(
+    rootId: string,
+    relPath: string,
+    oldText: string,
+    newText: string,
+    replaceAll = false,
+  ): { entry: DriveFileEntry; replacements: number; beforeContent: string } {
+    const resolved = this.resolvePath(rootId, relPath, true);
+    assertNotSecretFile(resolved.rel);
+    if (!existsSync(resolved.abs) || !statSync(resolved.abs).isFile()) {
+      throw new DriveError(404, "NOT_FOUND", `File not found: ${resolved.rootId}/${resolved.rel}`);
+    }
+    if (!oldText) {
+      throw new DriveError(400, "INVALID_EDIT", "oldText must be a non-empty string.");
+    }
+    const beforeContent = readFileSync(resolved.abs, "utf8");
+    const firstIdx = beforeContent.indexOf(oldText);
+    if (firstIdx < 0) {
+      throw new DriveError(409, "EDIT_TARGET_NOT_FOUND", `Could not find target snippet in ${resolved.rootId}/${resolved.rel}.`);
+    }
+
+    let nextContent: string;
+    let replacements = 0;
+    if (replaceAll) {
+      const parts = beforeContent.split(oldText);
+      replacements = parts.length - 1;
+      nextContent = parts.join(newText);
+    } else {
+      const secondIdx = beforeContent.indexOf(oldText, firstIdx + oldText.length);
+      if (secondIdx >= 0) {
+        throw new DriveError(
+          409,
+          "EDIT_TARGET_AMBIGUOUS",
+          `Target snippet appears multiple times in ${resolved.rootId}/${resolved.rel}. Include more surrounding context or set replaceAll=true.`,
+        );
+      }
+      replacements = 1;
+      nextContent = beforeContent.slice(0, firstIdx) + newText + beforeContent.slice(firstIdx + oldText.length);
+    }
+
+    atomicWriteText(resolved.abs, nextContent);
+    const root = this.getRootOrThrow(resolved.rootId);
+    const rootReal = realpathSync(root.hostPath);
+    const realFile = realpathSync(resolved.abs);
+    return {
+      entry: this.buildEntry(root, rootReal, realFile, statSync(realFile)),
+      replacements,
+      beforeContent,
+    };
+  }
+
+  readFileBuffer(
+    rootId: string,
+    relPath: string,
+    opts?: { allowSecret?: boolean },
+  ): { buffer: Buffer; mime: string; name: string; ext: string } {
     const resolved = this.resolvePath(rootId, relPath, false);
+    if (!opts?.allowSecret) assertNotSecretFile(resolved.rel);
     if (!existsSync(resolved.abs)) {
       throw new DriveError(404, "NOT_FOUND", `File not found: ${resolved.rootId}/${resolved.rel}`);
     }
@@ -851,5 +1049,61 @@ export class NeevDrive {
     const rootReal = realpathSync(root.hostPath);
     const realDest = realpathSync(destAbs);
     return this.buildEntry(root, rootReal, realDest, statSync(realDest));
+  }
+
+  /**
+   * Watch `workspace/` (and legacy `files/`) for external disk changes (CLI edits, user edits in IDE)
+   * and invoke `onChange` after a 350ms debounce so UI & FTS5 content index stay live.
+   */
+  startWatcher(onChange: (rootId: string, relPath?: string) => void): () => void {
+    const watchers: FSWatcher[] = [];
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const schedule = (rootId: string, filename?: string | Buffer | null) => {
+      const rel = typeof filename === "string" ? filename.replace(/\\/g, "/") : "";
+      if (rel && (rel.endsWith(".tmp") || rel.includes("node_modules/") || rel.includes(".git/"))) return;
+      const key = `${rootId}:${rel}`;
+      const existing = timers.get(key);
+      if (existing) clearTimeout(existing);
+      const t = setTimeout(() => {
+        timers.delete(key);
+        onChange(rootId, rel || undefined);
+      }, 350);
+      t.unref?.();
+      timers.set(key, t);
+    };
+
+    const watchDir = (rootId: string, dir: string) => {
+      if (!existsSync(dir)) return;
+      try {
+        const w = watch(dir, { recursive: true }, (_ev, filename) => schedule(rootId, filename));
+        w.on("error", () => {});
+        watchers.push(w);
+      } catch {
+        // Fallback: watch top-level & standard subdirs if recursive fs.watch is unsupported on this OS
+        try {
+          const w = watch(dir, (_ev, filename) => schedule(rootId, filename));
+          w.on("error", () => {});
+          watchers.push(w);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    watchDir("workspace", this.paths.workspaceDir);
+    watchDir("files", this.paths.filesDir);
+
+    return () => {
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
+      for (const w of watchers) {
+        try {
+          w.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
   }
 }

@@ -827,7 +827,28 @@ export const api = {
     return req<{ ok: boolean; entries: DriveFileEntry[] }>(`/api/files/list?${qs.toString()}`);
   },
   driveUpload: (payload: { rootId: string; relPath: string; dataBase64: string }) =>
-    req<{ ok: boolean; entry: DriveFileEntry }>("/api/files/upload", { method: "POST", body: JSON.stringify(payload) }),
+    req<{ ok: boolean; entry: DriveFileEntry; meta?: { summary: string } }>("/api/files/upload", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  driveSearchContent: (q: string, opts: { root?: string; limit?: number } = {}) => {
+    const qs = new URLSearchParams({ q });
+    if (opts.root) qs.set("root", opts.root);
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    return req<{
+      ok: boolean;
+      query: string;
+      results: {
+        rootId: string;
+        relPath: string;
+        name: string;
+        ext: string;
+        snippet: string;
+        sizeBytes: number;
+        mtimeMs: number;
+      }[];
+    }>(`/api/files/search-content?${qs.toString()}`);
+  },
   driveMkdir: (payload: { rootId: string; relPath: string }) =>
     req<{ ok: boolean; entry: DriveFileEntry }>("/api/files/mkdir", { method: "POST", body: JSON.stringify(payload) }),
   driveDelete: (rootId: string, relPath: string) =>

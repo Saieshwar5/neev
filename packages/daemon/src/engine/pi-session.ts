@@ -9,8 +9,21 @@
  *   - Exact token + prompt-cache + USD cost tracking with dailyApiSpendCapUsd guardrail
  */
 import type { EventOrigin, NeevConfig, RunnerId, SessionTransport } from "@neev/core";
-import { getModel, getModels, stream, type Api, type AssistantMessage, type Context, type Message, type Model, type Tool } from "@earendil-works/pi-ai/compat";
+import {
+  getModel,
+  getModels,
+  stream,
+  type Api,
+  type AssistantMessage,
+  type Context,
+  type ImageContent,
+  type Message,
+  type Model,
+  type TextContent,
+  type Tool,
+} from "@earendil-works/pi-ai/compat";
 import type { CredentialStore } from "../credentials.ts";
+import type { NeevDrive } from "../files/drive.ts";
 import type { NeevStore } from "../store.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { looksRateLimited } from "../runners/types.ts";
@@ -115,10 +128,57 @@ export interface PiSessionDeps {
   creds: CredentialStore;
   tools: ToolRegistry;
   store: NeevStore;
+  drive?: NeevDrive;
   getConfig: () => NeevConfig;
   origin: EventOrigin;
   model: string;
   noTools?: boolean;
+}
+
+const ATTACHED_FILES_RE = /\[Attached Files:\s*([^\]]+)\]/gi;
+const VISION_IMAGE_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Inspect a user message for `[Attached Files: workspace/inbox/photo.png, ...]` references.
+ * Any raster images found inside Neev Drive (passing secret-file guard & size cap) are attached
+ * natively as `ImageContent` blocks so Gemini/Claude/GPT in API Mode can truly SEE dropped screenshots!
+ */
+export function buildMultimodalUserContent(
+  text: string,
+  drive?: NeevDrive,
+): string | (TextContent | ImageContent)[] {
+  if (!drive) return text;
+  const images: ImageContent[] = [];
+  const seen = new Set<string>();
+
+  for (const m of text.matchAll(ATTACHED_FILES_RE)) {
+    const list = (m[1] ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const ref of list) {
+      if (images.length >= 4 || seen.has(ref)) continue;
+      seen.add(ref);
+      try {
+        const resolved = drive.resolveAnyPath(ref, undefined, false);
+        const { buffer, mime } = drive.readFileBuffer(resolved.rootId, resolved.rel);
+        if (!VISION_IMAGE_MIME.has(mime) || buffer.byteLength === 0 || buffer.byteLength > MAX_INLINE_IMAGE_BYTES) {
+          continue;
+        }
+        images.push({
+          type: "image",
+          data: buffer.toString("base64"),
+          mimeType: mime,
+        });
+      } catch {
+        // Non-image or missing/blocked file — keep text reference only
+      }
+    }
+  }
+
+  if (images.length === 0) return text;
+  return [{ type: "text", text }, ...images];
 }
 
 const MAX_TOOL_STEPS = 16;
@@ -219,7 +279,11 @@ export class PiAgentSession implements AgentSession {
         const isLast = idx === assembled.messages.length - 1;
         const content = isLast && m.role === "user" && dyn ? `${dyn}\n\n${m.content}` : m.content;
         return m.role === "user"
-          ? { role: "user", content, timestamp: Date.now() }
+          ? {
+              role: "user",
+              content: isLast ? buildMultimodalUserContent(content, this.deps.drive) : content,
+              timestamp: Date.now(),
+            }
           : ({
               role: "assistant",
               content: [{ type: "text", text: content }],
@@ -232,7 +296,11 @@ export class PiAgentSession implements AgentSession {
             } as AssistantMessage);
       });
     } else {
-      this.history.push({ role: "user", content: input.text, timestamp: Date.now() });
+      this.history.push({
+        role: "user",
+        content: buildMultimodalUserContent(input.text, this.deps.drive),
+        timestamp: Date.now(),
+      });
     }
 
     const rollbackPendingUserTurn = () => {
@@ -343,14 +411,26 @@ export class PiAgentSession implements AgentSession {
               origin: this.deps.origin === "interactive" ? "interactive" : "autonomous",
               waitForApproval: true,
             });
+            const rawData = res.data as Record<string, unknown> | undefined;
+            const embeddedImg =
+              rawData && typeof rawData === "object" && rawData._neevImage && typeof rawData._neevImage === "object"
+                ? (rawData._neevImage as { data?: string; mimeType?: string })
+                : null;
+            const cleanData = embeddedImg && rawData
+              ? Object.fromEntries(Object.entries(rawData).filter(([k]) => k !== "_neevImage"))
+              : res.data;
             const resultText = res.summary
-              ? `${res.summary}\n${res.data !== undefined ? JSON.stringify(res.data).slice(0, 6000) : ""}`
-              : JSON.stringify(res.data ?? { ok: res.ok }).slice(0, 6000);
+              ? `${res.summary}\n${cleanData !== undefined ? JSON.stringify(cleanData).slice(0, 6000) : ""}`
+              : JSON.stringify(cleanData ?? { ok: res.ok }).slice(0, 6000);
+            const toolContent: (TextContent | ImageContent)[] = [{ type: "text", text: resultText }];
+            if (embeddedImg?.data && embeddedImg?.mimeType) {
+              toolContent.push({ type: "image", data: embeddedImg.data, mimeType: embeddedImg.mimeType });
+            }
             this.history.push({
               role: "toolResult",
               toolCallId: call.id,
               toolName,
-              content: [{ type: "text", text: resultText }],
+              content: toolContent,
               isError: !res.ok,
               timestamp: Date.now(),
             });

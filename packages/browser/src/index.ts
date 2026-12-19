@@ -231,11 +231,13 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   constructor(opts: {
     profileDir: string;
     filesRootDir?: string;
+    downloadDir?: string;
     onStateChange?: () => void;
     onAgentAction?: (ev: BrowserCommandActionEvent) => void;
   }) {
     this.profileDir = opts.profileDir;
     this.filesRootDir = opts.filesRootDir ?? join(opts.profileDir, "..", "files");
+    this.downloadDir = opts.downloadDir ?? null;
     this.onStateChange = opts.onStateChange;
     this.onAgentAction = opts.onAgentAction;
   }

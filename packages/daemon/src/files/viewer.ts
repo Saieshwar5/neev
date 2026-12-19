@@ -1,3 +1,5 @@
+import type { OfficeReadResult } from "./office.ts";
+
 export interface FileViewerOptions {
   rootId: string;
   relPath: string;
@@ -7,6 +9,7 @@ export interface FileViewerOptions {
   rawUrl: string;
   saveApiUrl: string;
   textContent?: string;
+  officeData?: OfficeReadResult;
   theme?: string;
 }
 
@@ -2095,10 +2098,153 @@ function render3dMeshViewer(opts: FileViewerOptions, theme: "limestone" | "basal
 </html>`;
 }
 
+function sanitizeOfficeHtml(html: string): string {
+  return html
+    .replace(/<\s*script[^>]*>[\s\S]*?<\s*\/\s*script\s*>/gi, "")
+    .replace(/<\s*(iframe|object|embed|style|link|meta)[^>]*>[\s\S]*?(<\s*\/\s*\1\s*>)?/gi, "")
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/javascript\s*:/gi, "");
+}
+
+function renderOfficeViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const data = opts.officeData!;
+  const downloadUrl = `${opts.rawUrl}${opts.rawUrl.includes("?") ? "&" : "?"}download=1`;
+  const kindLabel =
+    data.kind === "spreadsheet"
+      ? `Excel · ${data.sheetNames.length} sheet${data.sheetNames.length === 1 ? "" : "s"}`
+      : data.kind === "word"
+        ? `Word · ${data.wordCount.toLocaleString()} words`
+        : `Slides · ${data.slideCount} slide${data.slideCount === 1 ? "" : "s"}`;
+
+  let bodyHtml = "";
+  let extraScript = "";
+
+  if (data.kind === "spreadsheet") {
+    const tabsHtml = data.sheets
+      .map(
+        (sh, idx) =>
+          `<button type="button" class="sheet-tab ${idx === 0 ? "is-active" : ""}" data-sheet-idx="${idx}">${escapeHtml(sh.name)} <span class="tab-dim">(${sh.rowCount})</span></button>`,
+      )
+      .join("");
+    const panelsHtml = data.sheets
+      .map((sh, idx) => {
+        const header = sh.rows[0] ?? [];
+        const rows = sh.rows.slice(1);
+        const thead = header.length
+          ? `<thead><tr><th class="row-num">#</th>${header.map((c) => `<th>${escapeHtml(c || "—")}</th>`).join("")}</tr></thead>`
+          : "";
+        const tbody = rows
+          .map(
+            (r, ri) =>
+              `<tr><td class="row-num">${ri + 2}</td>${Array.from({ length: Math.max(header.length, r.length) }, (_, ci) => `<td>${escapeHtml(r[ci] ?? "")}</td>`).join("")}</tr>`,
+          )
+          .join("");
+        return `<div class="sheet-panel ${idx === 0 ? "is-active" : ""}" data-sheet-panel="${idx}"><div class="table-wrap"><table class="office-table">${thead}<tbody>${tbody || `<tr><td colspan="12" style="color:var(--muted);padding:18px;">Empty sheet</td></tr>`}</tbody></table></div></div>`;
+      })
+      .join("");
+    bodyHtml = `
+      <div class="office-toolbar">
+        <div class="sheet-tabs" role="tablist">${tabsHtml}</div>
+        <input id="office-filter" class="office-search" type="search" placeholder="Filter rows…" />
+      </div>
+      <div class="office-body">${panelsHtml}</div>`;
+    extraScript = `
+      const tabs = document.querySelectorAll(".sheet-tab");
+      const panels = document.querySelectorAll(".sheet-panel");
+      tabs.forEach((btn) => btn.addEventListener("click", () => {
+        const idx = btn.getAttribute("data-sheet-idx");
+        tabs.forEach((t) => t.classList.toggle("is-active", t === btn));
+        panels.forEach((p) => p.classList.toggle("is-active", p.getAttribute("data-sheet-panel") === idx));
+      }));
+      const filterInput = document.getElementById("office-filter");
+      if (filterInput) {
+        filterInput.addEventListener("input", () => {
+          const q = filterInput.value.trim().toLowerCase();
+          document.querySelectorAll(".sheet-panel.is-active tbody tr").forEach((tr) => {
+            tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? "" : "none";
+          });
+        });
+      }`;
+  } else if (data.kind === "word") {
+    const safeHtml = sanitizeOfficeHtml(data.html || `<pre>${escapeHtml(data.text)}</pre>`);
+    bodyHtml = `<article class="office-doc">${safeHtml}</article>`;
+  } else {
+    const slidesHtml = data.slides
+      .map(
+        (s) => `
+      <section class="slide-card">
+        <div class="slide-head mono">SLIDE ${s.slide}</div>
+        <div class="slide-body">${escapeHtml(s.text || "(empty slide)").replace(/\n/g, "<br/>")}</div>
+        ${s.notes ? `<div class="slide-notes"><strong>Notes:</strong> ${escapeHtml(s.notes)}</div>` : ""}
+      </section>`,
+      )
+      .join("");
+    bodyHtml = `<div class="slides-deck">${slidesHtml || '<p style="color:var(--muted);">No slides found.</p>'}</div>`;
+  }
+
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+    .topbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
+    .path { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .btn { padding: 6px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--elevated); color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .office-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 16px; background: var(--rail); border-bottom: 1px solid var(--border); flex-shrink: 0; flex-wrap: wrap; }
+    .sheet-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .sheet-tab { padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--secondary); font-size: 12px; font-weight: 600; cursor: pointer; }
+    .sheet-tab.is-active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .tab-dim { opacity: 0.72; font-size: 11px; }
+    .office-search { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); font-size: 12px; width: 200px; }
+    .office-body { flex: 1; overflow: auto; }
+    .sheet-panel { display: none; height: 100%; }
+    .sheet-panel.is-active { display: block; }
+    .table-wrap { width: 100%; overflow: auto; }
+    .office-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .office-table th, .office-table td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+    .office-table thead th { position: sticky; top: 0; background: var(--rail); font-weight: 700; z-index: 2; }
+    .office-table .row-num { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; text-align: right; width: 40px; background: var(--rail); }
+    .office-doc { flex: 1; overflow: auto; max-width: 780px; width: 100%; margin: 20px auto; padding: 28px 34px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; line-height: 1.65; font-size: 14.5px; }
+    .office-doc h1, .office-doc h2, .office-doc h3 { margin-top: 1.2em; }
+    .office-doc table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+    .office-doc td, .office-doc th { border: 1px solid var(--border); padding: 6px 8px; }
+    .slides-deck { flex: 1; overflow: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; max-width: 820px; width: 100%; margin: 0 auto; }
+    .slide-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px 24px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }
+    .slide-head { font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: var(--accent); margin-bottom: 10px; }
+    .slide-body { font-size: 14.5px; line-height: 1.6; }
+    .slide-notes { margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--border); font-size: 12.5px; color: var(--secondary); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="badge">${escapeHtml(kindLabel)}</span>
+      <span class="path" title="${escapeHtml(`${opts.rootId}/${opts.relPath}`)}">${escapeHtml(opts.name)}</span>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <a class="btn" href="${escapeHtml(downloadUrl)}">Download</a>
+    </div>
+  </header>
+  ${bodyHtml}
+  <script>(function(){${extraScript}})();</script>
+</body>
+</html>`;
+}
+
 export function renderFileViewerHtml(opts: FileViewerOptions): string {
   const ext = opts.ext.toLowerCase();
   const theme = resolveTheme(opts.theme);
 
+  if (opts.officeData) {
+    return renderOfficeViewer(opts, theme);
+  }
   if (ext === ".pdf") {
     return renderPdfViewer(opts, theme);
   }

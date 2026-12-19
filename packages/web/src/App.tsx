@@ -557,7 +557,15 @@ export function App() {
     setFilesRefreshSeq((n) => n + 1);
     setAttachedFiles((prev) => {
       if (prev.some((f) => f.rootId === "workspace" && f.relPath === res.entry.relPath)) return prev;
-      return [...prev, { rootId: "workspace", relPath: res.entry.relPath, name: res.entry.name }];
+      return [
+        ...prev,
+        {
+          rootId: "workspace",
+          relPath: res.entry.relPath,
+          name: res.entry.name,
+          quickSummary: res.meta?.summary,
+        },
+      ];
     });
   }, []);
 
@@ -825,6 +833,7 @@ export function App() {
               setSearchOpen(false);
               setOpenArticleId(id);
             }}
+            onOpenFile={handleOpenFileInBrowser}
             onOpenBrain={() => openAgentOs("tony")}
             chatEvents={data.chatEvents}
             activeTurn={data.activeTurn}
@@ -971,6 +980,7 @@ export function App() {
                   jobs={data.jobs}
                   agentTasks={data.agentTasks ?? []}
                   voiceStatus={data.voice}
+                  onOpenFile={handleOpenFileInBrowser}
                   onOpenBrain={() => openAgentOs("tony")}
                   chatEvents={data.chatEvents}
                   activeTurn={data.activeTurn}
@@ -1057,6 +1067,7 @@ export function App() {
           void reload(topicId);
         }}
         onOpenArticle={(id) => setOpenArticleId(id)}
+        onOpenFile={handleOpenFileInBrowser}
         onNewChat={() => {
           setSelectedTopicId(null);
           setFocusComposerSignal((n) => n + 1);

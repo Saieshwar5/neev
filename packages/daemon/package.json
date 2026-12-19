@@ -16,9 +16,12 @@
     "@neev/browser": "workspace:*",
     "@neev/core": "workspace:*",
     "esbuild": "^0.25.12",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.1",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
     "sherpa-onnx-node": "^2.0.4",
+    "xlsx": "^0.18.5",
     "zod": "^3.24.2"
   }
 }

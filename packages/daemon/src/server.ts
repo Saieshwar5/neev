@@ -45,6 +45,7 @@ import { LiveConnectorEngine } from "./connectors/live-engine.ts";
 import { CredentialStore } from "./credentials.ts";
 import { EventBroker } from "./events-bus.ts";
 import { NeevDrive } from "./files/drive.ts";
+import { NeevFileIndexer } from "./files/indexer.ts";
 import { handleDriveRoutes } from "./files/routes.ts";
 import { ActionGate } from "./gate.ts";
 import { JobManager } from "./jobs.ts";
@@ -190,6 +191,7 @@ export class NeevDaemon {
   readonly browser: BrowserDevice;
   readonly apps: CustomAppPlatform;
   readonly drive: NeevDrive;
+  readonly fileIndex: NeevFileIndexer;
   readonly vault: NeevPasswordVault;
   readonly tvashter: TvashterManager;
   readonly beforeAfter = new BeforeAfterStore();
@@ -204,6 +206,7 @@ export class NeevDaemon {
   private server: Server | null = null;
   private socketServer: Server | null = null;
   private socketPath: string | null = null;
+  private stopDriveWatcher: (() => void) | null = null;
   private compactingInFlight = false;
   private stopping = false;
   private rightWingContext: RightWingContext = {
@@ -241,6 +244,7 @@ export class NeevDaemon {
         : new RealChromiumBrowserDevice({
           profileDir: join(this.paths.home, "browser-profile"),
           filesRootDir: this.paths.filesDir,
+          downloadDir: this.paths.downloadsDir,
           onStateChange: () => this.broker.publish({ type: "browser_changed" }),
           onAgentAction: (ev) =>
             this.broker.publish({
@@ -254,6 +258,7 @@ export class NeevDaemon {
         });
     this.apps = new CustomAppPlatform(this.paths, this.store);
     this.drive = new NeevDrive(this.paths);
+    this.fileIndex = new NeevFileIndexer(this.drive, this.store);
     this.vault = new NeevPasswordVault(this.paths.vaultPath);
     this.tvashter = new TvashterManager({
       paths: this.paths,
@@ -270,6 +275,7 @@ export class NeevDaemon {
       browser: this.browser,
       apps: this.apps,
       drive: this.drive,
+      searchDriveContent: (q, opts) => this.fileIndex.search(q, opts),
       vault: this.vault,
       tvashter: this.tvashter,
       blindFill: (opts) => blindFillActiveTab(this.buildBlindFillDeps(), opts),
@@ -363,6 +369,7 @@ export class NeevDaemon {
           creds: this.creds,
           tools: this.tools,
           store: this.store,
+          drive: this.drive,
           getConfig: () => this.config,
           origin: opts.origin,
           model: opts.model,
@@ -2869,9 +2876,13 @@ export class NeevDaemon {
           drive: this.drive,
           apps: this.apps,
           theme: this.config.theme,
+          searchContent: (q, opts) => this.fileIndex.search(q, opts),
           readJson: readJsonBody,
           sendJson,
-          notifyChanged: (rootId) => this.broker.publish({ type: "files_changed", ...(rootId ? { rootId } : {}) }),
+          notifyChanged: (rootId) => {
+            this.broker.publish({ type: "files_changed", ...(rootId ? { rootId } : {}) });
+            void this.fileIndex.syncAll().catch(() => {});
+          },
         })
       ) {
         return;
@@ -3558,6 +3569,14 @@ export class NeevDaemon {
       this.liveEngine.start(45_000);
       this.autonomy.start();
       void this.upstreamMcp.syncAllEnabled();
+      void this.fileIndex.syncAll().catch(() => {});
+      this.stopDriveWatcher = this.drive.startWatcher((rootId, relPath) => {
+        if (this.stopping) return;
+        this.broker.publish({ type: "files_changed", rootId });
+        if (relPath) {
+          void this.fileIndex.indexSingleFile(rootId, relPath).catch(() => {});
+        }
+      });
     }
 
     const addr = this.server.address();
@@ -3573,6 +3592,10 @@ export class NeevDaemon {
     this.upstreamMcp.close();
     this.connectors.close();
     this.mcp.close();
+    if (this.stopDriveWatcher) {
+      this.stopDriveWatcher();
+      this.stopDriveWatcher = null;
+    }
     this.frontDesk.stop();
     this.tasks.stop();
     this.sessions.stop();

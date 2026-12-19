@@ -30,6 +30,7 @@ import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
 import { computeNextRunAt, validateCronExpr } from "../autonomy/cron.ts";
 import { naturalLanguageToCron } from "../engine/nl-cron.ts";
 import type { NeevDrive } from "../files/drive.ts";
+import { extractFileQuickMeta, readOfficeDocument, writeXlsxWorkbook } from "../files/office.ts";
 import type { TvashterManager } from "../tvashter/manager.ts";
 import type { BlindFillOptions, BlindFillResult } from "../vault/blind-fill.ts";
 import type { NeevPasswordVault } from "../vault/vault.ts";
@@ -46,6 +47,15 @@ export interface ToolContext {
   browser?: BrowserDevice;
   apps?: CustomAppPlatform;
   drive?: NeevDrive;
+  searchDriveContent?: (query: string, opts?: { rootId?: string; limit?: number }) => Promise<{
+    rootId: string;
+    relPath: string;
+    name: string;
+    ext: string;
+    snippet: string;
+    sizeBytes: number;
+    mtimeMs: number;
+  }[]>;
   vault?: NeevPasswordVault;
   tvashter?: TvashterManager;
   blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
@@ -68,6 +78,15 @@ export interface ToolInvokeResult {
   error?: string;
 }
 
+export interface ToolFileRef {
+  rootId: string;
+  relPath: string;
+  name: string;
+  ext: string;
+  sizeBytes: number;
+  quickSummary?: string;
+}
+
 interface ToolDef<T extends z.ZodTypeAny = z.ZodTypeAny> {
   name: string;
   description: string;
@@ -76,7 +95,10 @@ interface ToolDef<T extends z.ZodTypeAny = z.ZodTypeAny> {
   schema: T;
   jsonSchema: Record<string, unknown>;
   summarize: (args: z.infer<T>) => string;
-  execute: (args: z.infer<T>, ctx: ToolContext) => Promise<{ data: unknown; summary: string; undoId?: string }>;
+  execute: (
+    args: z.infer<T>,
+    ctx: ToolContext,
+  ) => Promise<{ data: unknown; summary: string; undoId?: string; fileRef?: ToolFileRef }>;
 }
 
 /** Resolve a workspace-relative path safely inside `~/neev/files/` (prevents path traversal). */
@@ -125,6 +147,7 @@ export class ToolRegistry {
     browser?: BrowserDevice;
     apps?: CustomAppPlatform;
     drive?: NeevDrive;
+    searchDriveContent?: ToolContext["searchDriveContent"];
     vault?: NeevPasswordVault;
     tvashter?: TvashterManager;
     blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
@@ -141,6 +164,7 @@ export class ToolRegistry {
     browser?: BrowserDevice;
     apps?: CustomAppPlatform;
     drive?: NeevDrive;
+    searchDriveContent?: ToolContext["searchDriveContent"];
     vault?: NeevPasswordVault;
     tvashter?: TvashterManager;
     blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
@@ -1002,13 +1026,24 @@ export class ToolRegistry {
       },
     });
 
-    // Pass 4A: PDF Workbench Tools (`pdf_read_pages`, `pdf_annotate_or_fill`, `pdf_merge_split`, `pdf_create`)
+    // Pass 4A: Unified PDF Workbench Tools (`pdf_read_pages`, `pdf_annotate_or_fill`, `pdf_merge_split`, `pdf_create`)
+    // Works across ALL Neev Drive roots (`workspace`, `files`, and mounted folders) — including dropped files in `workspace/inbox/`!
+    const resolvePdfTarget = (ctx: ToolContext, pathStr: string, rootId?: string, requireWrite = false) => {
+      if (ctx.drive) {
+        return ctx.drive.resolveAnyPath(pathStr, rootId, requireWrite);
+      }
+      const legacy = resolveSafeFile(ctx.paths, pathStr);
+      return { abs: legacy.abs, rel: legacy.rel, rootId: "files", rootLabel: "Files", access: "rw" as const };
+    };
+
     this.register({
       name: "pdf_read_pages",
-      description: "Extract structured text page-by-page from a PDF inside ~/neev/files/ (wrapped in untrusted_data).",
+      description:
+        "Extract structured text page-by-page from a PDF anywhere in Neev Drive (`workspace/inbox/`, `workspace/docs/`, `files/`, or mounted folders).",
       actionKind: "read",
       schema: z.object({
         path: z.string().min(1),
+        rootId: z.string().optional(),
         startPage: z.number().int().min(1).optional(),
         endPage: z.number().int().min(1).optional(),
       }),
@@ -1016,26 +1051,34 @@ export class ToolRegistry {
         type: "object",
         required: ["path"],
         properties: {
-          path: { type: "string" },
+          path: { type: "string", description: "Relative path (e.g. 'inbox/contract.pdf' or 'workspace/inbox/contract.pdf')" },
+          rootId: { type: "string", description: "Optional Drive root ID ('workspace', 'files', or mount ID)." },
           startPage: { type: "number" },
           endPage: { type: "number" },
         },
       },
-      summarize: (a) => `Read PDF pages from ~/neev/files/${a.path}`,
+      summarize: (a) => `Read PDF pages from ${a.rootId ? `${a.rootId}/` : ""}${a.path}`,
       execute: async (args, ctx) => {
-        const { abs, rel } = resolveSafeFile(ctx.paths, args.path);
-        if (!existsSync(abs)) throw new Error(`PDF not found: ${rel}`);
-        const res = await readPdfPages(abs, { startPage: args.startPage, endPage: args.endPage });
+        const resolved = resolvePdfTarget(ctx, args.path, args.rootId, false);
+        if (!existsSync(resolved.abs)) throw new Error(`PDF not found: ${resolved.rootId}/${resolved.rel}`);
+        const res = await readPdfPages(resolved.abs, { startPage: args.startPage, endPage: args.endPage });
+        const totalChars = res.pages.reduce((s, pg) => s + pg.text.trim().length, 0);
+        const likelyScanned = res.pages.length > 0 && totalChars < 24;
         return {
           data: {
-            path: rel,
+            rootId: resolved.rootId,
+            path: resolved.rel,
             pageCount: res.pageCount,
+            likelyScanned,
+            ...(likelyScanned
+              ? { note: "Very little embedded text was found — this PDF may be scanned images. Open it in the browser viewer or inspect visually." }
+              : {}),
             pages: res.pages.map((pg) => ({
               page: pg.page,
-              text: wrapUntrustedData(`pdf:${rel}#p${pg.page}`, pg.text),
+              text: wrapUntrustedData(`pdf:${resolved.rootId}/${resolved.rel}#p${pg.page}`, pg.text),
             })),
           },
-          summary: `Read ${res.pages.length} of ${res.pageCount} PDF page(s) from ${rel}`,
+          summary: `Read ${res.pages.length} of ${res.pageCount} PDF page(s) from ${resolved.rootId}/${resolved.rel}${likelyScanned ? " (appears image-only/scanned)" : ""}`,
         };
       },
     });
@@ -1043,10 +1086,11 @@ export class ToolRegistry {
     this.register({
       name: "pdf_annotate_or_fill",
       description:
-        "Add text stamps, highlight boxes, or fill AcroForm fields on a PDF inside ~/neev/files/ (supports normalized 0..1 top-left coordinates from STUDIO pins).",
+        "Add text stamps, highlight boxes, or fill AcroForm fields on a PDF in Neev Drive (supports normalized 0..1 top-left coordinates).",
       actionKind: "write",
       schema: z.object({
         path: z.string().min(1),
+        rootId: z.string().optional(),
         outputPath: z.string().optional(),
         operations: z
           .array(
@@ -1071,40 +1115,52 @@ export class ToolRegistry {
         required: ["path", "operations"],
         properties: {
           path: { type: "string" },
+          rootId: { type: "string" },
           outputPath: { type: "string" },
           operations: { type: "array", items: { type: "object" } },
         },
       },
-      summarize: (a) => `Annotate PDF ~/neev/files/${a.path} (${a.operations.length} op(s))`,
+      summarize: (a) => `Annotate PDF ${a.path} (${a.operations.length} op(s))`,
       execute: async (args, ctx) => {
-        const src = resolveSafeFile(ctx.paths, args.path);
-        if (!existsSync(src.abs)) throw new Error(`PDF not found: ${src.rel}`);
-        const dst = resolveSafeFile(ctx.paths, args.outputPath || args.path);
+        const src = resolvePdfTarget(ctx, args.path, args.rootId, false);
+        if (!existsSync(src.abs)) throw new Error(`PDF not found: ${src.rootId}/${src.rel}`);
+        const dst = resolvePdfTarget(ctx, args.outputPath || args.path, args.rootId ?? src.rootId, true);
         const out = await annotateOrFillPdf(src.abs, dst.abs, args.operations);
         const sizeBytes = readFileSync(dst.abs).byteLength;
+        const name = dst.rel.split("/").pop() ?? dst.rel;
         ctx.store.recordDeliverable({
-          name: dst.rel.split("/").pop() ?? dst.rel,
-          path: dst.rel,
+          name,
+          path: `${dst.rootId}/${dst.rel}`,
           kind: "pdf",
           sizeBytes,
           summary: `Annotated PDF (${out.applied} edit(s), ${out.pageCount}p)`,
           sourceTurnId: ctx.turnId ?? null,
         });
         ctx.broker.publish({ type: "deliverables_changed" });
+        ctx.broker.publish({ type: "files_changed", rootId: dst.rootId });
         return {
-          data: { path: dst.rel, ...out, sizeBytes },
-          summary: `Applied ${out.applied} PDF annotation(s) to ~/neev/files/${dst.rel}`,
+          data: { rootId: dst.rootId, path: dst.rel, ...out, sizeBytes },
+          summary: `Applied ${out.applied} PDF annotation(s) to ${dst.rootId}/${dst.rel}`,
+          fileRef: {
+            rootId: dst.rootId,
+            relPath: dst.rel,
+            name,
+            ext: ".pdf",
+            sizeBytes,
+            quickSummary: `${out.pageCount} page${out.pageCount === 1 ? "" : "s"}`,
+          },
         };
       },
     });
 
     this.register({
       name: "pdf_merge_split",
-      description: "Merge multiple PDFs or extract specific 1-based page numbers from a PDF into a new file inside ~/neev/files/.",
+      description: "Merge multiple PDFs or extract specific 1-based page numbers from a PDF into Neev Drive.",
       actionKind: "write",
       schema: z.object({
         inputs: z.array(z.string().min(1)).min(1),
         outputPath: z.string().min(1),
+        rootId: z.string().optional(),
         pages: z.array(z.number().int().min(1)).optional(),
       }),
       jsonSchema: {
@@ -1113,38 +1169,53 @@ export class ToolRegistry {
         properties: {
           inputs: { type: "array", items: { type: "string" } },
           outputPath: { type: "string" },
+          rootId: { type: "string" },
           pages: { type: "array", items: { type: "number" } },
         },
       },
-      summarize: (a) => `Write merged/split PDF ~/neev/files/${a.outputPath}`,
+      summarize: (a) => `Write merged/split PDF ${a.outputPath}`,
       execute: async (args, ctx) => {
-        const inputPaths = args.inputs.map((inp) => {
-          const r = resolveSafeFile(ctx.paths, inp);
-          if (!existsSync(r.abs)) throw new Error(`PDF not found: ${r.rel}`);
-          return r.abs;
+        const resolvedInputs = args.inputs.map((inp) => {
+          const r = resolvePdfTarget(ctx, inp, args.rootId, false);
+          if (!existsSync(r.abs)) throw new Error(`PDF not found: ${r.rootId}/${r.rel}`);
+          return r;
         });
-        const dst = resolveSafeFile(ctx.paths, args.outputPath);
-        const out = await mergeOrSplitPdf(inputPaths, dst.abs, args.pages);
+        const dst = resolvePdfTarget(ctx, args.outputPath, args.rootId ?? resolvedInputs[0]?.rootId ?? "workspace", true);
+        const out = await mergeOrSplitPdf(resolvedInputs.map((r) => r.abs), dst.abs, args.pages);
         const sizeBytes = readFileSync(dst.abs).byteLength;
+        const name = dst.rel.split("/").pop() ?? dst.rel;
         ctx.store.recordDeliverable({
-          name: dst.rel.split("/").pop() ?? dst.rel,
-          path: dst.rel,
+          name,
+          path: `${dst.rootId}/${dst.rel}`,
           kind: "pdf",
           sizeBytes,
           summary: `PDF (${out.pageCount} pages)`,
           sourceTurnId: ctx.turnId ?? null,
         });
         ctx.broker.publish({ type: "deliverables_changed" });
-        return { data: { path: dst.rel, ...out, sizeBytes }, summary: `Saved ~/neev/files/${dst.rel} (${out.pageCount} page(s))` };
+        ctx.broker.publish({ type: "files_changed", rootId: dst.rootId });
+        return {
+          data: { rootId: dst.rootId, path: dst.rel, ...out, sizeBytes },
+          summary: `Saved ${dst.rootId}/${dst.rel} (${out.pageCount} page(s))`,
+          fileRef: {
+            rootId: dst.rootId,
+            relPath: dst.rel,
+            name,
+            ext: ".pdf",
+            sizeBytes,
+            quickSummary: `${out.pageCount} page${out.pageCount === 1 ? "" : "s"}`,
+          },
+        };
       },
     });
 
     this.register({
       name: "pdf_create",
-      description: "Create a clean multi-page PDF document inside ~/neev/files/ from structured title and page text.",
+      description: "Create a clean multi-page PDF document inside Neev Drive (defaults to ~/neev/workspace/docs/) from structured title and page text.",
       actionKind: "write",
       schema: z.object({
         path: z.string().min(1),
+        rootId: z.string().optional(),
         title: z.string().min(1),
         pages: z.array(z.string()).min(1),
       }),
@@ -1153,25 +1224,40 @@ export class ToolRegistry {
         required: ["path", "title", "pages"],
         properties: {
           path: { type: "string" },
+          rootId: { type: "string" },
           title: { type: "string" },
           pages: { type: "array", items: { type: "string" } },
         },
       },
-      summarize: (a) => `Create PDF ~/neev/files/${a.path}`,
+      summarize: (a) => `Create PDF ${a.path}`,
       execute: async (args, ctx) => {
-        const dst = resolveSafeFile(ctx.paths, args.path.endsWith(".pdf") ? args.path : `${args.path}.pdf`);
+        const targetPath = args.path.endsWith(".pdf") ? args.path : `${args.path}.pdf`;
+        const dst = resolvePdfTarget(ctx, targetPath, args.rootId, true);
         const out = await createPdfFromText(dst.abs, args.title, args.pages);
         const sizeBytes = readFileSync(dst.abs).byteLength;
+        const name = dst.rel.split("/").pop() ?? dst.rel;
         ctx.store.recordDeliverable({
-          name: dst.rel.split("/").pop() ?? dst.rel,
-          path: dst.rel,
+          name,
+          path: `${dst.rootId}/${dst.rel}`,
           kind: "pdf",
           sizeBytes,
           summary: `Created PDF: ${args.title} (${out.pageCount}p)`,
           sourceTurnId: ctx.turnId ?? null,
         });
         ctx.broker.publish({ type: "deliverables_changed" });
-        return { data: { path: dst.rel, ...out, sizeBytes }, summary: `Created PDF ~/neev/files/${dst.rel} (${out.pageCount} page(s))` };
+        ctx.broker.publish({ type: "files_changed", rootId: dst.rootId });
+        return {
+          data: { rootId: dst.rootId, path: dst.rel, ...out, sizeBytes },
+          summary: `Created PDF ${dst.rootId}/${dst.rel} (${out.pageCount} page(s))`,
+          fileRef: {
+            rootId: dst.rootId,
+            relPath: dst.rel,
+            name,
+            ext: ".pdf",
+            sizeBytes,
+            quickSummary: `${out.pageCount} page${out.pageCount === 1 ? "" : "s"}`,
+          },
+        };
       },
     });
 
@@ -1664,8 +1750,187 @@ export class ToolRegistry {
 
     this.register({
       name: "drive_read",
-      description: "Read a text file from Neev Drive or a mounted local folder (respects RO/RW mounts).",
+      description:
+        "Read a text/CSV/code file from Neev Drive or a mounted local folder (supports startLine/endLine pagination and enforces secret-file guard).",
       actionKind: "read",
+      schema: z.object({
+        rootId: z.string().optional(),
+        relPath: z.string().min(1),
+        startLine: z.number().int().min(1).optional(),
+        endLine: z.number().int().min(1).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["relPath"],
+        properties: {
+          rootId: { type: "string", description: "Optional Drive root ID ('workspace', 'files', or mount ID)." },
+          relPath: { type: "string" },
+          startLine: { type: "number", description: "Optional 1-based start line for large files." },
+          endLine: { type: "number", description: "Optional 1-based end line (inclusive)." },
+        },
+      },
+      summarize: (a) => `Read ${a.rootId ? `${a.rootId}/` : ""}${a.relPath}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const resolved = ctx.drive.resolveAnyPath(args.relPath, args.rootId, false);
+        if (args.startLine !== undefined || args.endLine !== undefined) {
+          const paged = ctx.drive.readFileLines(resolved.rootId, resolved.rel, {
+            startLine: args.startLine,
+            endLine: args.endLine,
+          });
+          return {
+            data: {
+              ...paged,
+              content: wrapUntrustedData(`drive:${paged.rootId}/${paged.relPath}`, paged.content),
+            },
+            summary: `Read lines ${paged.startLine}–${paged.endLine} of ${paged.totalLines} in ${paged.rootId}/${paged.relPath}`,
+          };
+        }
+        const file = ctx.drive.readFileText(resolved.rootId, resolved.rel, 64_000);
+        return {
+          data: {
+            ...file,
+            content: wrapUntrustedData(`drive:${file.rootId}/${file.relPath}`, file.content),
+          },
+          summary: `Read ${file.rootId}/${file.relPath} (${file.sizeBytes} bytes)`,
+        };
+      },
+    });
+
+    this.register({
+      name: "drive_write",
+      description:
+        "Create or replace a file inside Neev Drive or a Read-Write mounted folder (auto-saves 1-click Undo snapshot & registers Deliverable).",
+      actionKind: "write",
+      schema: z.object({
+        rootId: z.string().default("workspace"),
+        relPath: z.string().min(1),
+        content: z.string(),
+        summary: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["relPath", "content"],
+        properties: {
+          rootId: { type: "string" },
+          relPath: { type: "string" },
+          content: { type: "string" },
+          summary: { type: "string" },
+        },
+      },
+      summarize: (a) => `Write ${a.rootId}/${a.relPath}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const resolved = ctx.drive.resolveAnyPath(args.relPath, args.rootId, true);
+        const existed = existsSync(resolved.abs) && statSync(resolved.abs).isFile();
+        const before = existed ? readFileSync(resolved.abs, "utf8") : null;
+        const entry = ctx.drive.writeFileText(resolved.rootId, resolved.rel, args.content);
+
+        const undo = ctx.store.createUndoSnapshot({
+          label: existed ? `Restore ${entry.rootId}/${entry.relPath}` : `Remove newly created ${entry.rootId}/${entry.relPath}`,
+          kind: "drive_write",
+          target: `${entry.rootId}/${entry.relPath}`,
+          beforeJson: JSON.stringify({ rootId: entry.rootId, relPath: entry.relPath, existed, content: before }),
+        });
+
+        const deliv = ctx.store.recordDeliverable({
+          name: entry.name,
+          path: `${entry.rootId}/${entry.relPath}`,
+          kind: entry.ext.replace(".", "") || "file",
+          sizeBytes: entry.sizeBytes,
+          summary: args.summary ?? `${existed ? "Updated" : "Created"} ${entry.rootId}/${entry.relPath}`,
+          sourceTurnId: ctx.turnId ?? null,
+        });
+        const quickMeta = await extractFileQuickMeta(entry.path).catch(() => null);
+        ctx.broker.publish({ type: "files_changed", rootId: entry.rootId });
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return {
+          data: { entry, deliverableId: deliv.id },
+          summary: `${existed ? "Updated" : "Created"} ${entry.rootId}/${entry.relPath} (${entry.sizeBytes} bytes)`,
+          undoId: undo.id,
+          fileRef: {
+            rootId: entry.rootId,
+            relPath: entry.relPath,
+            name: entry.name,
+            ext: entry.ext,
+            sizeBytes: entry.sizeBytes,
+            quickSummary: quickMeta?.summary,
+          },
+        };
+      },
+    });
+
+    this.register({
+      name: "drive_edit",
+      description:
+        "Surgically patch an existing text/CSV/Markdown/code file inside Neev Drive via exact search-and-replace (faster & safer than full rewrite, with 1-click Undo).",
+      actionKind: "write",
+      schema: z.object({
+        rootId: z.string().default("workspace"),
+        relPath: z.string().min(1),
+        oldText: z.string().min(1),
+        newText: z.string(),
+        replaceAll: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["relPath", "oldText", "newText"],
+        properties: {
+          rootId: { type: "string" },
+          relPath: { type: "string" },
+          oldText: { type: "string", description: "Exact existing text snippet to replace." },
+          newText: { type: "string", description: "Replacement text." },
+          replaceAll: { type: "boolean", description: "Replace all occurrences (default false — requires unique match)." },
+        },
+      },
+      summarize: (a) => `Patch ${a.rootId}/${a.relPath}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const resolved = ctx.drive.resolveAnyPath(args.relPath, args.rootId, true);
+        const { entry, replacements, beforeContent } = ctx.drive.editFileText(
+          resolved.rootId,
+          resolved.rel,
+          args.oldText,
+          args.newText,
+          Boolean(args.replaceAll),
+        );
+        const undo = ctx.store.createUndoSnapshot({
+          label: `Restore ${entry.rootId}/${entry.relPath}`,
+          kind: "drive_write",
+          target: `${entry.rootId}/${entry.relPath}`,
+          beforeJson: JSON.stringify({ rootId: entry.rootId, relPath: entry.relPath, existed: true, content: beforeContent }),
+        });
+        ctx.store.recordDeliverable({
+          name: entry.name,
+          path: `${entry.rootId}/${entry.relPath}`,
+          kind: entry.ext.replace(".", "") || "file",
+          sizeBytes: entry.sizeBytes,
+          summary: `Patched ${entry.relPath} (${replacements} edit${replacements === 1 ? "" : "s"})`,
+          sourceTurnId: ctx.turnId ?? null,
+        });
+        const quickMeta = await extractFileQuickMeta(entry.path).catch(() => null);
+        ctx.broker.publish({ type: "files_changed", rootId: entry.rootId });
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return {
+          data: { entry, replacements },
+          summary: `Patched ${entry.rootId}/${entry.relPath} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
+          undoId: undo.id,
+          fileRef: {
+            rootId: entry.rootId,
+            relPath: entry.relPath,
+            name: entry.name,
+            ext: entry.ext,
+            sizeBytes: entry.sizeBytes,
+            quickSummary: quickMeta?.summary,
+          },
+        };
+      },
+    });
+
+    this.register({
+      name: "drive_mkdir",
+      description: "Create a folder inside Neev Drive or a Read-Write mounted folder.",
+      actionKind: "write",
       schema: z.object({
         rootId: z.string().default("workspace"),
         relPath: z.string().min(1),
@@ -1675,43 +1940,265 @@ export class ToolRegistry {
         required: ["relPath"],
         properties: { rootId: { type: "string" }, relPath: { type: "string" } },
       },
-      summarize: (a) => `Read ${a.rootId}/${a.relPath}`,
+      summarize: (a) => `Create folder ${a.rootId}/${a.relPath}`,
       execute: async (args, ctx) => {
         if (!ctx.drive) throw new Error("Neev Drive not initialized.");
-        const file = ctx.drive.readFileText(args.rootId, args.relPath);
-        return { data: file, summary: `Read ${file.rootId}/${file.relPath} (${file.sizeBytes} bytes)` };
+        const entry = ctx.drive.createFolder(args.rootId, args.relPath);
+        ctx.broker.publish({ type: "files_changed", rootId: entry.rootId });
+        return { data: { entry }, summary: `Created folder ${entry.rootId}/${entry.relPath}` };
       },
     });
 
     this.register({
-      name: "drive_write",
-      description: "Create or update a file inside Neev Drive or a Read-Write mounted folder.",
+      name: "drive_move",
+      description: "Move or rename a file or folder inside Neev Drive (e.g. filing an inbox/ attachment into docs/).",
       actionKind: "write",
       schema: z.object({
         rootId: z.string().default("workspace"),
-        relPath: z.string().min(1),
-        content: z.string(),
+        fromRel: z.string().min(1),
+        toRel: z.string().min(1),
       }),
       jsonSchema: {
         type: "object",
-        required: ["relPath", "content"],
-        properties: { rootId: { type: "string" }, relPath: { type: "string" }, content: { type: "string" } },
+        required: ["fromRel", "toRel"],
+        properties: { rootId: { type: "string" }, fromRel: { type: "string" }, toRel: { type: "string" } },
       },
-      summarize: (a) => `Write ${a.rootId}/${a.relPath}`,
+      summarize: (a) => `Move ${a.rootId}/${a.fromRel} → ${a.toRel}`,
       execute: async (args, ctx) => {
         if (!ctx.drive) throw new Error("Neev Drive not initialized.");
-        const entry = ctx.drive.writeFileText(args.rootId, args.relPath, args.content);
+        const entry = ctx.drive.moveEntry(args.rootId, args.fromRel, args.toRel);
+        ctx.broker.publish({ type: "files_changed", rootId: entry.rootId });
+        return {
+          data: { entry },
+          summary: `Moved ${args.rootId}/${args.fromRel} → ${entry.rootId}/${entry.relPath}`,
+        };
+      },
+    });
+
+    this.register({
+      name: "drive_delete",
+      description: "Delete a file or folder inside Neev Drive (GATED: requires founder ActionGate approval).",
+      actionKind: "delete",
+      schema: z.object({
+        rootId: z.string().default("workspace"),
+        relPath: z.string().min(1),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["relPath"],
+        properties: { rootId: { type: "string" }, relPath: { type: "string" } },
+      },
+      summarize: (a) => `Delete ${a.rootId}/${a.relPath}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        ctx.drive.deleteEntry(args.rootId, args.relPath);
+        ctx.store.deleteDeliverableByPath(`${args.rootId}/${args.relPath}`);
         ctx.broker.publish({ type: "files_changed", rootId: args.rootId });
-        return { data: { entry }, summary: `Saved ${entry.rootId}/${entry.relPath} (${entry.sizeBytes} bytes)` };
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return { data: { deleted: `${args.rootId}/${args.relPath}` }, summary: `Deleted ${args.rootId}/${args.relPath}` };
+      },
+    });
+
+    this.register({
+      name: "doc_read",
+      description:
+        "Read structured content from Office documents (.xlsx, .xls, .ods spreadsheets; .docx Word documents; .pptx PowerPoint slides & speaker notes) anywhere in Neev Drive.",
+      actionKind: "read",
+      schema: z.object({
+        path: z.string().min(1),
+        rootId: z.string().optional(),
+        sheetName: z.string().optional(),
+        maxRows: z.number().int().min(10).max(2000).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string", description: "Relative path to .xlsx, .docx, or .pptx file (e.g. 'inbox/quotes.xlsx')." },
+          rootId: { type: "string" },
+          sheetName: { type: "string", description: "Optional sheet name filter for Excel workbooks." },
+          maxRows: { type: "number" },
+        },
+      },
+      summarize: (a) => `Read Office doc ${a.path}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const resolved = ctx.drive.resolveAnyPath(args.path, args.rootId, false);
+        if (!existsSync(resolved.abs)) throw new Error(`Document not found: ${resolved.rootId}/${resolved.rel}`);
+        const parsed = await readOfficeDocument(resolved.abs, { sheetName: args.sheetName, maxRows: args.maxRows });
+        const summary =
+          parsed.kind === "spreadsheet"
+            ? `Read Excel workbook ${resolved.rootId}/${resolved.rel} (${parsed.sheetNames.length} sheet(s): ${parsed.sheetNames.join(", ")})`
+            : parsed.kind === "word"
+              ? `Read Word doc ${resolved.rootId}/${resolved.rel} (${parsed.wordCount} words)`
+              : `Read PowerPoint ${resolved.rootId}/${resolved.rel} (${parsed.slideCount} slides)`;
+        return {
+          data: {
+            rootId: resolved.rootId,
+            path: resolved.rel,
+            kind: parsed.kind,
+            ...(parsed.kind === "spreadsheet" ? { sheetNames: parsed.sheetNames } : {}),
+            ...(parsed.kind === "presentation" ? { slideCount: parsed.slideCount } : {}),
+            content: wrapUntrustedData(`office:${resolved.rootId}/${resolved.rel}`, parsed.text),
+          },
+          summary,
+        };
+      },
+    });
+
+    this.register({
+      name: "doc_write_xlsx",
+      description: "Create or update a multi-sheet Excel (.xlsx) workbook inside Neev Drive (e.g. docs/pricing.xlsx).",
+      actionKind: "write",
+      schema: z.object({
+        path: z.string().min(1),
+        rootId: z.string().default("workspace"),
+        sheets: z
+          .array(
+            z.object({
+              name: z.string().min(1),
+              rows: z.array(z.array(z.union([z.string(), z.number(), z.boolean(), z.null()]))),
+            }),
+          )
+          .min(1),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["path", "sheets"],
+        properties: {
+          path: { type: "string" },
+          rootId: { type: "string" },
+          sheets: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["name", "rows"],
+              properties: {
+                name: { type: "string" },
+                rows: { type: "array", items: { type: "array" } },
+              },
+            },
+          },
+        },
+      },
+      summarize: (a) => `Write Excel workbook ${a.path}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const target = args.path.toLowerCase().endsWith(".xlsx") ? args.path : `${args.path}.xlsx`;
+        const resolved = ctx.drive.resolveAnyPath(target, args.rootId, true);
+        const out = writeXlsxWorkbook(resolved.abs, args.sheets);
+        const name = resolved.rel.split("/").pop() ?? resolved.rel;
+        ctx.store.recordDeliverable({
+          name,
+          path: `${resolved.rootId}/${resolved.rel}`,
+          kind: "xlsx",
+          sizeBytes: out.sizeBytes,
+          summary: `Excel workbook (${out.sheetCount} sheet(s), ${out.totalRows} rows)`,
+          sourceTurnId: ctx.turnId ?? null,
+        });
+        ctx.broker.publish({ type: "files_changed", rootId: resolved.rootId });
+        ctx.broker.publish({ type: "deliverables_changed" });
+        return {
+          data: { rootId: resolved.rootId, path: resolved.rel, ...out },
+          summary: `Saved Excel workbook ${resolved.rootId}/${resolved.rel} (${out.sheetCount} sheet(s), ${out.totalRows} rows)`,
+          fileRef: {
+            rootId: resolved.rootId,
+            relPath: resolved.rel,
+            name,
+            ext: ".xlsx",
+            sizeBytes: out.sizeBytes,
+            quickSummary: `${out.sheetCount} sheet${out.sheetCount === 1 ? "" : "s"} · ${out.totalRows} rows`,
+          },
+        };
+      },
+    });
+
+    this.register({
+      name: "drive_search_content",
+      description:
+        "Full-text search INSIDE the contents of Markdown, PDF, CSV, Excel, Word, PowerPoint, and code files across Neev Drive (SQLite FTS5).",
+      actionKind: "read",
+      schema: z.object({
+        query: z.string().min(1),
+        rootId: z.string().optional(),
+        limit: z.number().int().min(1).max(30).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["query"],
+        properties: {
+          query: { type: "string", description: "Keywords or phrase to find inside file contents." },
+          rootId: { type: "string" },
+          limit: { type: "number" },
+        },
+      },
+      summarize: (a) => `Search file contents for "${a.query}"`,
+      execute: async (args, ctx) => {
+        if (!ctx.searchDriveContent) throw new Error("Drive content index is not initialized.");
+        const hits = await ctx.searchDriveContent(args.query, { rootId: args.rootId, limit: args.limit ?? 12 });
+        return {
+          data: {
+            query: args.query,
+            hits: hits.map((h) => ({
+              ...h,
+              snippet: wrapUntrustedData(`drive:${h.rootId}/${h.relPath}`, h.snippet),
+            })),
+          },
+          summary: `Found ${hits.length} file content match(es) for "${args.query}"`,
+        };
+      },
+    });
+
+    this.register({
+      name: "drive_inspect_image",
+      description:
+        "Visually inspect an image file (.png, .jpg, .webp, .gif) inside Neev Drive (screenshots, CAD renders, receipts, diagrams) — returns image data to multimodal models.",
+      actionKind: "read",
+      schema: z.object({
+        path: z.string().min(1),
+        rootId: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string", description: "Relative path to image (e.g. 'inbox/screenshot.png' or 'products/vessel-750/render.jpg')." },
+          rootId: { type: "string" },
+        },
+      },
+      summarize: (a) => `Inspect image ${a.path}`,
+      execute: async (args, ctx) => {
+        if (!ctx.drive) throw new Error("Neev Drive not initialized.");
+        const resolved = ctx.drive.resolveAnyPath(args.path, args.rootId, false);
+        const { buffer, mime, name, ext } = ctx.drive.readFileBuffer(resolved.rootId, resolved.rel);
+        if (!mime.startsWith("image/") || ext === ".svg") {
+          throw new Error(`Not a raster image (${mime}): ${resolved.rootId}/${resolved.rel}`);
+        }
+        if (buffer.byteLength > 6 * 1024 * 1024) {
+          throw new Error(`Image too large for direct inspection (${(buffer.byteLength / (1024 * 1024)).toFixed(1)} MB; limit 6 MB).`);
+        }
+        const quickMeta = await extractFileQuickMeta(resolved.abs).catch(() => null);
+        return {
+          data: {
+            rootId: resolved.rootId,
+            relPath: resolved.rel,
+            name,
+            mimeType: mime,
+            sizeBytes: buffer.byteLength,
+            ...(quickMeta?.width ? { width: quickMeta.width, height: quickMeta.height } : {}),
+            _neevImage: { data: buffer.toString("base64"), mimeType: mime },
+          },
+          summary: `Loaded image ${resolved.rootId}/${resolved.rel} (${quickMeta?.summary ?? `${buffer.byteLength} bytes`})`,
+        };
       },
     });
 
     this.register({
       name: "drive_open_in_browser",
-      description: "Open any file from Neev Drive (PDF, CSV, Markdown, Code, Image) as an interactive tab in the founder's Right Browser.",
+      description: "Open any file from Neev Drive (PDF, Excel, Word, PowerPoint, CSV, Markdown, Code, Image, 3D STL) as an interactive tab in the founder's Right Browser.",
       actionKind: "read",
       schema: z.object({
-        rootId: z.string().default("workspace"),
+        rootId: z.string().optional(),
         relPath: z.string().min(1),
         reason: z.string().optional(),
       }),
@@ -1720,10 +2207,10 @@ export class ToolRegistry {
         required: ["relPath"],
         properties: { rootId: { type: "string" }, relPath: { type: "string" }, reason: { type: "string" } },
       },
-      summarize: (a) => `Open ${a.rootId}/${a.relPath} in Right Browser`,
+      summarize: (a) => `Open ${a.rootId ? `${a.rootId}/` : ""}${a.relPath} in Right Browser`,
       execute: async (args, ctx) => {
         if (!ctx.drive) throw new Error("Neev Drive not initialized.");
-        const resolved = ctx.drive.resolvePath(args.rootId, args.relPath, false);
+        const resolved = ctx.drive.resolveAnyPath(args.relPath, args.rootId, false);
         const base = (ctx.getListenUrl?.() ?? "http://127.0.0.1:4747").replace(/\/+$/, "");
         const encoded = resolved.rel.split("/").map((s) => encodeURIComponent(s)).join("/");
         const viewUrl = `${base}/view/${encodeURIComponent(resolved.rootId)}/${encoded}`;
@@ -1877,7 +2364,7 @@ export class ToolRegistry {
       "NEEV CLI-FIRST TOOLKIT (all live on PATH — run `<cli> --help` on demand; zero MCP schema bloat):",
       "",
       "1) RIGHT-SIDE VIEW & FILES (`neev-view`) — Slide open the founder's Right Browser stage to show ANY visual artifact:",
-      "   neev-view open <path-or-url> [--reason \"...\"]   # Opens Neev Drive file (.pdf, .csv, .md, .jpg, .svg, .stl, .obj), app:<id>, or URL",
+      "   neev-view open <path-or-url> [--reason \"...\"]   # Opens Neev Drive file (.pdf, .xlsx, .docx, .pptx, .csv, .md, .jpg, .svg, .stl, .obj), app:<id>, or URL",
       "   neev-view app <appId>                           # Opens a Kiran-built interactive custom app tab",
       "   neev-view handoff \"<reason>\"                    # Hands control to founder (You Driving + Needs Me)",
       "",
@@ -1896,7 +2383,13 @@ export class ToolRegistry {
       "",
       "4) GENERAL LOCAL & CONNECTED TOOLS (`neev-tool <tool_name> '<json>'`):",
       ...this.listDefinitions()
-        .filter((t) => !t.name.startsWith("home_panel_"))
+        .filter(
+          (t) =>
+            !t.name.startsWith("home_panel_") &&
+            !["file_list", "file_read", "file_write", "file_delete", "task_list", "task_create", "task_update", "outbound_send", "browser_open_url", "browser_read_page", "browser_click", "browser_type"].includes(
+              t.name,
+            ),
+        )
         .map((t) => `   - ${t.name} (${t.actionKind}): ${t.description}`),
       "",
       "VISUAL-FIRST WORKSPACE RULES (IMPORTANT):",
@@ -2029,6 +2522,7 @@ export class ToolRegistry {
             toolName: name,
             actionKind: def.actionKind,
             ...(out.undoId ? { undoId: out.undoId } : {}),
+            ...(out.fileRef ? { fileRef: out.fileRef } : {}),
             ...(opts.bypassGateApprovalId ? { approvalId: opts.bypassGateApprovalId } : {}),
           },
         });
@@ -2088,6 +2582,22 @@ export class ToolRegistry {
         this.deps.store.deleteDeliverableByPath(rel);
       }
       this.deps.broker.publish({ type: "deliverables_changed" });
+    } else if (snap.kind === "drive_write" && this.deps.drive) {
+      const before = snap.beforeJson
+        ? (JSON.parse(snap.beforeJson) as { rootId: string; relPath: string; existed: boolean; content: string | null })
+        : null;
+      if (before) {
+        const resolved = this.deps.drive.resolvePath(before.rootId, before.relPath, true);
+        if (before.existed && before.content !== null) {
+          mkdirSync(dirname(resolved.abs), { recursive: true });
+          atomicWriteText(resolved.abs, before.content);
+        } else if (existsSync(resolved.abs)) {
+          unlinkSync(resolved.abs);
+          this.deps.store.deleteDeliverableByPath(`${before.rootId}/${before.relPath}`);
+        }
+        this.deps.broker.publish({ type: "files_changed", rootId: before.rootId });
+        this.deps.broker.publish({ type: "deliverables_changed" });
+      }
     } else if (snap.kind === "task_create") {
       this.deps.store.deleteTask(snap.target);
       this.deps.broker.publish({ type: "tasks_changed" });

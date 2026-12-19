@@ -359,6 +359,45 @@ export class NeevStore {
         PRIMARY KEY (item_type, item_id)
       );
 
+      CREATE TABLE IF NOT EXISTS file_index (
+        id TEXT PRIMARY KEY,
+        root_id TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        mtime_ms INTEGER NOT NULL DEFAULT 0,
+        content TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_file_index_root ON file_index(root_id, rel_path);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS file_index_fts USING fts5(
+        name,
+        rel_path,
+        content,
+        content='file_index',
+        content_rowid='rowid'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS file_index_ai AFTER INSERT ON file_index BEGIN
+        INSERT INTO file_index_fts(rowid, name, rel_path, content)
+        VALUES (new.rowid, new.name, new.rel_path, new.content);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS file_index_ad AFTER DELETE ON file_index BEGIN
+        INSERT INTO file_index_fts(file_index_fts, rowid, name, rel_path, content)
+        VALUES ('delete', old.rowid, old.name, old.rel_path, old.content);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS file_index_au AFTER UPDATE OF name, rel_path, content ON file_index BEGIN
+        INSERT INTO file_index_fts(file_index_fts, rowid, name, rel_path, content)
+        VALUES ('delete', old.rowid, old.name, old.rel_path, old.content);
+        INSERT INTO file_index_fts(rowid, name, rel_path, content)
+        VALUES (new.rowid, new.name, new.rel_path, new.content);
+      END;
+
       CREATE TABLE IF NOT EXISTS connector_events (
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL,
@@ -2943,5 +2982,129 @@ export class NeevStore {
   deleteArticle(id: string): boolean {
     const res = this.db.prepare("DELETE FROM articles WHERE id = ?").run(id);
     return Number(res.changes) > 0;
+  }
+
+  // ─── Full-Text Drive File Content Index (SQLite FTS5) ────────────────────
+  getFileIndexStamp(rootId: string, relPath: string): { sizeBytes: number; mtimeMs: number } | null {
+    const row = this.db
+      .prepare("SELECT size_bytes, mtime_ms FROM file_index WHERE id = ?")
+      .get(`${rootId}:${relPath}`) as { size_bytes: number; mtime_ms: number } | undefined;
+    return row ? { sizeBytes: Number(row.size_bytes), mtimeMs: Number(row.mtime_ms) } : null;
+  }
+
+  upsertFileIndex(input: {
+    rootId: string;
+    relPath: string;
+    name: string;
+    ext: string;
+    sizeBytes: number;
+    mtimeMs: number;
+    content: string;
+  }): void {
+    const id = `${input.rootId}:${input.relPath}`;
+    const safeContent = redactSecrets(input.content).slice(0, 64_000);
+    this.db
+      .prepare(
+        `INSERT INTO file_index (id, root_id, rel_path, name, ext, size_bytes, mtime_ms, content, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           ext = excluded.ext,
+           size_bytes = excluded.size_bytes,
+           mtime_ms = excluded.mtime_ms,
+           content = excluded.content,
+           updated_at = excluded.updated_at`,
+      )
+      .run(id, input.rootId, input.relPath, input.name, input.ext, input.sizeBytes, input.mtimeMs, safeContent, Date.now());
+  }
+
+  deleteFileIndex(rootId: string, relPath: string): void {
+    this.db.prepare("DELETE FROM file_index WHERE id = ?").run(`${rootId}:${relPath}`);
+  }
+
+  listIndexedFileRels(rootId: string): string[] {
+    const rows = this.db.prepare("SELECT rel_path FROM file_index WHERE root_id = ?").all(rootId) as { rel_path: string }[];
+    return rows.map((r) => String(r.rel_path));
+  }
+
+  searchFileContents(
+    query: string,
+    opts: { rootId?: string; limit?: number } = {},
+  ): { rootId: string; relPath: string; name: string; ext: string; snippet: string; sizeBytes: number; mtimeMs: number }[] {
+    const clean = query.trim().replace(/['"]/g, " ");
+    if (!clean) return [];
+    const limit = Math.min(Math.max(opts.limit ?? 15, 1), 60);
+    const terms = clean.split(/\s+/).filter((w) => w.length >= 2);
+    const ftsQuery = (terms.length ? terms : [clean]).map((w) => `"${w}"*`).join(" AND ");
+    const rootClause = opts.rootId ? "AND f.root_id = ?" : "";
+    const params: (string | number)[] = opts.rootId ? [ftsQuery, opts.rootId, limit] : [ftsQuery, limit];
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT f.root_id, f.rel_path, f.name, f.ext, f.size_bytes, f.mtime_ms,
+                  snippet(file_index_fts, 2, '', '', '…', 22) AS snip
+           FROM file_index_fts idx
+           JOIN file_index f ON f.rowid = idx.rowid
+           WHERE file_index_fts MATCH ? ${rootClause}
+           ORDER BY bm25(file_index_fts), f.mtime_ms DESC
+           LIMIT ?`,
+        )
+        .all(...params) as Record<string, unknown>[];
+      if (rows.length > 0 || terms.length <= 1) {
+        return rows.map((r) => ({
+          rootId: String(r.root_id),
+          relPath: String(r.rel_path),
+          name: String(r.name),
+          ext: String(r.ext),
+          snippet: String(r.snip ?? "").replace(/\s+/g, " ").trim(),
+          sizeBytes: Number(r.size_bytes ?? 0),
+          mtimeMs: Number(r.mtime_ms ?? 0),
+        }));
+      }
+      // Broaden to OR if strict AND returned 0 hits
+      const orQuery = terms.map((w) => `"${w}"*`).join(" OR ");
+      const orParams: (string | number)[] = opts.rootId ? [orQuery, opts.rootId, limit] : [orQuery, limit];
+      const orRows = this.db
+        .prepare(
+          `SELECT f.root_id, f.rel_path, f.name, f.ext, f.size_bytes, f.mtime_ms,
+                  snippet(file_index_fts, 2, '', '', '…', 22) AS snip
+           FROM file_index_fts idx
+           JOIN file_index f ON f.rowid = idx.rowid
+           WHERE file_index_fts MATCH ? ${rootClause}
+           ORDER BY bm25(file_index_fts), f.mtime_ms DESC
+           LIMIT ?`,
+        )
+        .all(...orParams) as Record<string, unknown>[];
+      return orRows.map((r) => ({
+        rootId: String(r.root_id),
+        relPath: String(r.rel_path),
+        name: String(r.name),
+        ext: String(r.ext),
+        snippet: String(r.snip ?? "").replace(/\s+/g, " ").trim(),
+        sizeBytes: Number(r.size_bytes ?? 0),
+        mtimeMs: Number(r.mtime_ms ?? 0),
+      }));
+    } catch {
+      const like = `%${clean}%`;
+      const likeParams: (string | number)[] = opts.rootId ? [like, like, opts.rootId, limit] : [like, like, limit];
+      const rows = this.db
+        .prepare(
+          `SELECT root_id, rel_path, name, ext, size_bytes, mtime_ms, substr(content, 1, 200) AS snip
+           FROM file_index
+           WHERE (content LIKE ? OR name LIKE ?) ${opts.rootId ? "AND root_id = ?" : ""}
+           ORDER BY mtime_ms DESC LIMIT ?`,
+        )
+        .all(...likeParams) as Record<string, unknown>[];
+      return rows.map((r) => ({
+        rootId: String(r.root_id),
+        relPath: String(r.rel_path),
+        name: String(r.name),
+        ext: String(r.ext),
+        snippet: String(r.snip ?? "").replace(/\s+/g, " ").trim(),
+        sizeBytes: Number(r.size_bytes ?? 0),
+        mtimeMs: Number(r.mtime_ms ?? 0),
+      }));
+    }
   }
 }

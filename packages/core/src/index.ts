@@ -48,7 +48,7 @@ export interface ApprovalCard {
 export interface UndoSnapshot {
   id: string;
   label: string;
-  kind: "file_write" | "task_create" | "task_update" | "memory_add" | "decision_add";
+  kind: "file_write" | "drive_write" | "task_create" | "task_update" | "memory_add" | "decision_add";
   target: string;
   beforeJson: string | null;
   undone: boolean;

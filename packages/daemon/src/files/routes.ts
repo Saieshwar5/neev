@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, extname } from "node:path";
 import type { CustomAppPlatform } from "../apps/runtime.ts";
 import { DriveError, type NeevDrive } from "./drive.ts";
+import { extractFileQuickMeta, isOfficeExt, readOfficeDocument } from "./office.ts";
 import {
   isTextViewerExt,
   renderCustomAppTabHtml,
@@ -14,6 +15,15 @@ export interface DriveRouteContext {
   drive: NeevDrive;
   apps?: CustomAppPlatform;
   theme?: string;
+  searchContent?: (query: string, opts?: { rootId?: string; limit?: number }) => Promise<{
+    rootId: string;
+    relPath: string;
+    name: string;
+    ext: string;
+    snippet: string;
+    sizeBytes: number;
+    mtimeMs: number;
+  }[]>;
   readJson: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, data: unknown) => void;
   notifyChanged: (rootId?: string) => void;
@@ -229,8 +239,22 @@ export async function handleDriveRoutes(
         return true;
       }
       const entry = ctx.drive.uploadBase64(rootId, relPath, body.dataBase64);
+      const quickMeta = await extractFileQuickMeta(entry.path).catch(() => null);
       ctx.notifyChanged(rootId);
-      ctx.sendJson(res, 201, { ok: true, entry });
+      ctx.sendJson(res, 201, { ok: true, entry, ...(quickMeta ? { meta: quickMeta } : {}) });
+    } catch (err) {
+      handleApiError(res, ctx, err);
+    }
+    return true;
+  }
+
+  if (p === "/api/files/search-content" && method === "GET") {
+    try {
+      const q = (url.searchParams.get("q") ?? "").trim();
+      const rootId = url.searchParams.get("root") || undefined;
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 20), 1), 60);
+      const hits = q && ctx.searchContent ? await ctx.searchContent(q, { rootId, limit }) : [];
+      ctx.sendJson(res, 200, { ok: true, query: q, results: hits });
     } catch (err) {
       handleApiError(res, ctx, err);
     }
@@ -351,6 +375,9 @@ export async function handleDriveRoutes(
       const textContent = isTextViewerExt(ext)
         ? ctx.drive.readFileText(resolved.rootId, resolved.rel).content
         : undefined;
+      const officeData = isOfficeExt(ext)
+        ? await readOfficeDocument(resolved.abs, { maxRows: 500, maxChars: 120_000 }).catch(() => undefined)
+        : undefined;
 
       const html = renderFileViewerHtml({
         rootId: resolved.rootId,
@@ -361,6 +388,7 @@ export async function handleDriveRoutes(
         rawUrl,
         saveApiUrl: "/api/files/content",
         textContent,
+        officeData,
         theme: effectiveTheme,
       });
       sendHtml(res, 200, html);

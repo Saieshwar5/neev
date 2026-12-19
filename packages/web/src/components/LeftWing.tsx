@@ -340,6 +340,7 @@ export interface AttachedChatFile {
   rootId: string;
   relPath: string;
   name: string;
+  quickSummary?: string;
 }
 
 interface Props {
@@ -353,6 +354,7 @@ interface Props {
   agentTasks?: AgentTask[];
   voiceStatus?: VoiceEngineStatus;
   onOpenArticle?: (articleId: string) => void;
+  onOpenFile?: (rootId: string, relPath: string) => void;
   onOpenBrain?: () => void;
   chatEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
@@ -1158,6 +1160,116 @@ export function LeftWing(props: Props) {
                 }
                 const undoId = typeof ev.meta?.undoId === "string" ? ev.meta.undoId : null;
                 const alreadyUndone = Boolean(undoId && undoneIds.has(undoId));
+                const fileRef =
+                  ev.meta?.fileRef && typeof ev.meta.fileRef === "object"
+                    ? (ev.meta.fileRef as {
+                        rootId: string;
+                        relPath: string;
+                        name: string;
+                        ext?: string;
+                        sizeBytes?: number;
+                        quickSummary?: string;
+                      })
+                    : null;
+
+                if (fileRef?.rootId && fileRef?.relPath) {
+                  const ext = (fileRef.ext ?? "").toLowerCase();
+                  const icon =
+                    ext === ".pdf"
+                      ? "📕"
+                      : ext === ".xlsx" || ext === ".xls" || ext === ".csv" || ext === ".tsv"
+                        ? "📊"
+                        : ext === ".docx"
+                          ? "📝"
+                          : ext === ".pptx"
+                            ? "📽️"
+                            : [".png", ".jpg", ".jpeg", ".webp", ".svg"].includes(ext)
+                              ? "🖼️"
+                              : [".stl", ".obj", ".step"].includes(ext)
+                                ? "🧊"
+                                : "📄";
+                  const dlUrl = `/api/files/raw?root=${encodeURIComponent(fileRef.rootId)}&path=${encodeURIComponent(fileRef.relPath)}&download=1`;
+                  return (
+                    <React.Fragment key={ev.id}>
+                      {chapterBanner}
+                      <div
+                        className="neev-card-quiet"
+                        style={{
+                          padding: "8px 12px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          fontSize: 12,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => props.onOpenFile?.(fileRef.rootId, fileRef.relPath)}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 9,
+                            background: "transparent",
+                            border: "none",
+                            padding: 0,
+                            cursor: "pointer",
+                            textAlign: "left",
+                            minWidth: 0,
+                            flex: 1,
+                            color: "inherit",
+                          }}
+                          title={`Open ${fileRef.rootId}/${fileRef.relPath} in Right Stage`}
+                        >
+                          <span style={{ fontSize: 18, lineHeight: 1, flexShrink: 0 }}>{icon}</span>
+                          <span style={{ minWidth: 0 }}>
+                            <span style={{ display: "block", fontWeight: 700, fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {fileRef.name}
+                            </span>
+                            <span className="tabular" style={{ display: "block", fontSize: 10.5, color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {fileRef.rootId}/{fileRef.relPath}
+                              {fileRef.quickSummary ? ` · ${fileRef.quickSummary}` : ""}
+                            </span>
+                          </span>
+                        </button>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="micro-action-btn"
+                            style={{ border: "1px solid var(--border-subtle)", color: "var(--agent-accent)", fontWeight: 600 }}
+                            onClick={() => props.onOpenFile?.(fileRef.rootId, fileRef.relPath)}
+                          >
+                            Open
+                          </button>
+                          <a
+                            href={dlUrl}
+                            className="micro-action-btn"
+                            style={{ border: "1px solid var(--border-subtle)", textDecoration: "none" }}
+                            download
+                          >
+                            ↓
+                          </a>
+                          {undoId && (
+                            <button
+                              type="button"
+                              className="micro-action-btn"
+                              style={{ border: "1px solid var(--border-subtle)" }}
+                              disabled={alreadyUndone}
+                              onClick={async () => {
+                                await api.undo(undoId);
+                                setUndoneIds((prev) => new Set(prev).add(undoId));
+                                props.onRefresh();
+                              }}
+                            >
+                              {alreadyUndone ? "Undone" : "↶ Undo"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+
                 return (
                   <React.Fragment key={ev.id}>
                     {chapterBanner}
@@ -1581,7 +1693,12 @@ export function LeftWing(props: Props) {
                       className="composer-float-chip"
                       title={`${file.rootId}/${file.relPath}`}
                     >
-                      <span>📎 {file.name}</span>
+                      <span>
+                        📎 {file.name}
+                        {file.quickSummary ? (
+                          <span style={{ opacity: 0.68, marginLeft: 5, fontSize: 10.5 }}>· {file.quickSummary}</span>
+                        ) : null}
+                      </span>
                       <button
                         type="button"
                         onClick={() => props.onRemoveAttachedFile?.(file.relPath)}
