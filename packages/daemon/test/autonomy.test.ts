@@ -318,5 +318,50 @@ describe("Pass 6 24/7 Proactive Autonomy Engine (Schedules, Event Triggers & Hea
     assert.match(taskDetail.task.prompt, /Officeworks/);
     assert.match(taskDetail.task.prompt, /gmail_create_draft/);
     assert.match(taskDetail.task.prompt, /NO_ACTION/);
+
+    // 3. Quiet Hours holds signals persistently when away (NEVER drops them!) and wakes up immediately once allowed
+    const nowHour = new Date().getHours();
+    await fetch(`${baseUrl}/api/autonomy/heartbeat`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ quietStartHour: nowHour, quietEndHour: (nowHour + 2) % 24 }),
+    });
+    const heldEv = mkEv(
+      "nail_1",
+      "New email: Nail cutter design.",
+      "From Saieshwar <gandrathsaieshwar209@gmail.com> — Hey Sai what is going on nail cutter design",
+    );
+    daemon.autonomy.handleConnectorEvent(heldEv);
+    assert.equal(daemon.autonomy.proactiveTriage.pendingCount, 1);
+
+    // Non-forced flush during quiet hours when away (0 SSE clients) MUST hold the signal, not drop it!
+    const heldFlush = (await (
+      await fetch(`${baseUrl}/api/autonomy/proactive/flush`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false }),
+      })
+    ).json()) as { woken: boolean; held?: boolean; count: number };
+    assert.equal(heldFlush.woken, false);
+    assert.equal(heldFlush.held, true);
+    assert.equal(daemon.autonomy.proactiveTriage.pendingCount, 1, "Quiet hours must hold signals instead of dropping them");
+
+    // Disable quiet hours (0 == 0) -> non-forced flush immediately wakes up with the held signal!
+    await fetch(`${baseUrl}/api/autonomy/heartbeat`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ quietStartHour: 0, quietEndHour: 0 }),
+    });
+    const wakeFlush = (await (
+      await fetch(`${baseUrl}/api/autonomy/proactive/flush`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false }),
+      })
+    ).json()) as { woken: boolean; count: number; taskId?: string };
+    assert.equal(wakeFlush.woken, true);
+    assert.equal(wakeFlush.count, 1);
+    assert.ok(wakeFlush.taskId);
+    assert.equal(daemon.autonomy.proactiveTriage.pendingCount, 0);
   });
 });

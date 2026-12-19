@@ -337,6 +337,7 @@ export class NeevDaemon {
       jobs: this.jobs,
       getConfig: () => this.config,
       getAgentName: () => this.identity.name,
+      isUserAway: () => this.broker.clientCount === 0 || Date.now() - this.lastInteractiveAt > 20 * 60_000,
       decisionClient: this.decisionModel,
       safeMode: this.safeMode,
       onRunSleep: async () => {
@@ -1184,6 +1185,7 @@ export class NeevDaemon {
       }
 
       if (p === "/api/stream" && method === "GET") {
+        this.lastInteractiveAt = Date.now();
         this.broker.subscribe(res, {
           type: "hello",
           safeMode: this.safeMode,
@@ -3587,6 +3589,22 @@ export class NeevDaemon {
         const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
         const out = await this.autonomy.proactiveTriage.flushNow({ force: body.force === true });
         sendJson(res, 200, { ok: true, ...out, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      if (p === "/api/autonomy/proactive/check-now" && method === "POST") {
+        this.lastInteractiveAt = Date.now();
+        const pollOut = await this.liveEngine.pollOnce().catch(() => ({ checked: [] as string[], emitted: [] }));
+        if (this.autonomy.proactiveTriage.pendingCount === 0) {
+          this.autonomy.proactiveTriage.enqueueRecentActionable(60 * 60_000);
+        }
+        const out = await this.autonomy.proactiveTriage.flushNow({ force: true });
+        sendJson(res, 200, {
+          ok: true,
+          polled: pollOut.checked,
+          ...out,
+          autonomy: this.autonomy.getSnapshot(),
+        });
         return;
       }
 

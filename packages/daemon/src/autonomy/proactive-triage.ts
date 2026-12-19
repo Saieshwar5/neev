@@ -98,11 +98,14 @@ export interface ProactiveWakeupRequest {
 export interface ProactiveTriageDeps {
   store: NeevStore;
   canRunAutonomous: (respectQuietHours: boolean) => { allowed: boolean; reason?: string };
+  isUserAway?: () => boolean;
   getAgentName: () => string;
   onWakeUp: (req: ProactiveWakeupRequest) => { id: string; number: number } | null;
   onStateChanged: () => void;
   decisionClient?: GeminiDecisionClient;
 }
+
+const HELD_SIGNALS_KV_KEY = "proactive_held_signals";
 
 export class ProactiveSignalTriage {
   private deps: ProactiveTriageDeps;
@@ -115,6 +118,40 @@ export class ProactiveSignalTriage {
 
   constructor(deps: ProactiveTriageDeps) {
     this.deps = deps;
+    this.restoreHeldSignals();
+  }
+
+  private restoreHeldSignals(): void {
+    try {
+      const raw = this.deps.store.getKv(HELD_SIGNALS_KV_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      const cutoff = Date.now() - 24 * 60 * 60_000;
+      for (const item of parsed) {
+        if (item && typeof item === "object" && typeof (item as LiveConnectorEvent).id === "string") {
+          const ev = item as LiveConnectorEvent;
+          if ((ev.createdAt ?? 0) >= cutoff) {
+            this.pending.push(ev);
+            this.seenKeys.set(this.dedupeKey(ev), ev.createdAt ?? Date.now());
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted held queue
+    }
+  }
+
+  private persistHeldSignals(): void {
+    try {
+      if (this.pending.length === 0) {
+        this.deps.store.setKv(HELD_SIGNALS_KV_KEY, "[]");
+      } else {
+        this.deps.store.setKv(HELD_SIGNALS_KV_KEY, JSON.stringify(this.pending.slice(0, 20)));
+      }
+    } catch {
+      // ignore
+    }
   }
 
   stop(): void {
@@ -122,6 +159,7 @@ export class ProactiveSignalTriage {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.persistHeldSignals();
     this.pending = [];
   }
 
@@ -177,6 +215,7 @@ export class ProactiveSignalTriage {
     }
 
     this.pending.push(ev);
+    this.persistHeldSignals();
     const coalesceMs = Math.max(0, Math.min(600, hb.proactiveCoalesceSeconds ?? 90)) * 1000;
     if (!this.timer) {
       this.timer = setTimeout(() => {
@@ -188,9 +227,38 @@ export class ProactiveSignalTriage {
     return { queued: true, reason: `Queued for coalesced proactive triage (${this.pending.length} pending)` };
   }
 
-  /** Flush any coalesced pending signals now, respecting Quiet Hours, Red Button, Spend Cap, and Daily Cap. */
+  /**
+   * Re-enqueue recent actionable connector events (e.g. from the last 60 min that arrived
+   * during quiet hours or before a restart) when the founder clicks "Check now".
+   */
+  enqueueRecentActionable(windowMs = 60 * 60_000): number {
+    const hb = this.deps.store.getHeartbeatConfig();
+    const allowedSources: TriggerSource[] =
+      Array.isArray(hb.proactiveSources) && hb.proactiveSources.length > 0
+        ? hb.proactiveSources
+        : ["gmail", "calendar", "github"];
+    const cutoff = Date.now() - windowMs;
+    const recent = this.deps.store
+      .listConnectorEvents(20)
+      .filter((ev) => ev.createdAt >= cutoff && (allowedSources.includes("any") || allowedSources.includes(ev.source as TriggerSource)));
+    let added = 0;
+    for (const ev of recent) {
+      const alreadyPending = this.pending.some((p) => p.id === ev.id);
+      if (alreadyPending) continue;
+      if (classifySignalNoise(ev).action === "candidate") {
+        this.pending.push(ev);
+        this.seenKeys.set(this.dedupeKey(ev), Date.now());
+        added += 1;
+      }
+    }
+    if (added > 0) this.persistHeldSignals();
+    return added;
+  }
+
+  /** Flush any coalesced pending signals now, respecting Quiet Hours (when away), Red Button, Spend Cap, and Daily Cap. */
   async flushNow(opts?: { force?: boolean }): Promise<{
     woken: boolean;
+    held?: boolean;
     taskId?: string;
     count: number;
     note: string;
@@ -204,19 +272,25 @@ export class ProactiveSignalTriage {
     }
 
     this.flushing = true;
-    const batch = this.pending.splice(0, 12);
     try {
       const hb = this.deps.store.getHeartbeatConfig();
       if (!opts?.force) {
         if (hb.proactiveTriageEnabled === false) {
-          return { woken: false, count: batch.length, note: "Proactive triage disabled." };
+          return { woken: false, held: true, count: this.pending.length, note: "Proactive triage disabled." };
         }
-        const gate = this.deps.canRunAutonomous(true);
+        // Smart online-awareness: if the founder is actively online in Neev right now, stay awake with them!
+        // Only enforce Quiet Hours when the founder is genuinely away/asleep.
+        const userIsAway = this.deps.isUserAway ? this.deps.isUserAway() : true;
+        const gate = this.deps.canRunAutonomous(userIsAway);
         if (!gate.allowed) {
-          const reason = gate.reason ?? "Blocked by autonomy guardrail.";
-          this.deps.store.saveHeartbeatConfig({ proactiveLastSummary: reason });
+          const isQuietHold = /quiet hours/i.test(gate.reason ?? "");
+          const note = isQuietHold
+            ? `Holding ${this.pending.length} actionable signal(s) during quiet hours — will wake up when you're online or quiet hours end.`
+            : gate.reason ?? "Blocked by autonomy guardrail.";
+          this.persistHeldSignals();
+          this.deps.store.saveHeartbeatConfig({ proactiveLastSummary: note });
           this.deps.onStateChanged();
-          return { woken: false, count: batch.length, note: reason };
+          return { woken: false, held: true, count: this.pending.length, note };
         }
       }
 
@@ -228,10 +302,14 @@ export class ProactiveSignalTriage {
       const maxPerDay = Math.max(1, Math.min(50, hb.proactiveMaxWakeupsPerDay ?? 12));
       if (!opts?.force && this.wakeupsToday >= maxPerDay) {
         const note = `Daily proactive wake-up limit reached (${this.wakeupsToday}/${maxPerDay}).`;
+        this.persistHeldSignals();
         this.deps.store.saveHeartbeatConfig({ proactiveLastSummary: note });
         this.deps.onStateChanged();
-        return { woken: false, count: batch.length, note };
+        return { woken: false, held: true, count: this.pending.length, note };
       }
+
+      const batch = this.pending.splice(0, 12);
+      this.persistHeldSignals();
 
       // Optional $0-output Gemini Decision Model pre-gate when API key is configured
       if (!opts?.force && this.deps.decisionClient?.isReady()) {

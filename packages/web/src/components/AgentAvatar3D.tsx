@@ -209,7 +209,9 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
 
   // Orbit drag refs for interactive Avatar Studio
   const orbitRef = useRef({ yaw: 0, pitch: 0, dragging: false, lastX: 0, lastY: 0 });
-  const pointerRef = useRef({ nx: 0, ny: 0 });
+  const pointerRef = useRef({ nx: 0, ny: 0, lastMoveAt: 0 });
+  const hiddenRef = useRef(typeof document !== "undefined" ? document.hidden : false);
+  const focusedRef = useRef(typeof document !== "undefined" ? document.hasFocus() : true);
 
   useEffect(() => {
     stateRef.current = state;
@@ -232,7 +234,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     };
   }, [live3d]);
 
-  // Global gentle pointer look-at tracking for live 3D avatars
+  // Global gentle pointer look-at tracking + window focus/visibility power saving for live 3D avatars
   useEffect(() => {
     if (!live3d || paused) return;
     const onMove = (e: PointerEvent) => {
@@ -240,9 +242,33 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
       const h = window.innerHeight || 800;
       pointerRef.current.nx = clamp((e.clientX / w) * 2 - 1, -1, 1);
       pointerRef.current.ny = clamp((e.clientY / h) * 2 - 1, -1, 1);
+      pointerRef.current.lastMoveAt = performance.now();
+    };
+    const onVis = () => {
+      hiddenRef.current = document.hidden;
+      if (!document.hidden && !pausedRef.current) {
+        resumeLoopRef.current?.();
+      }
+    };
+    const onFocus = () => {
+      focusedRef.current = true;
+      if (!pausedRef.current && !hiddenRef.current) {
+        resumeLoopRef.current?.();
+      }
+    };
+    const onBlur = () => {
+      focusedRef.current = false;
     };
     window.addEventListener("pointermove", onMove, { passive: true });
-    return () => window.removeEventListener("pointermove", onMove);
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
   }, [live3d, paused]);
 
   // Real-time 60 FPS Three.js + @pixiv/three-vrm Renderer
@@ -385,19 +411,36 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     ro.observe(container);
 
     let loopRunning = false;
+    let lastRenderAt = 0;
 
-    function animate() {
+    function animate(now = performance.now()) {
       if (disposed || !renderer) {
         loopRunning = false;
         return;
       }
-      if (pausedRef.current) {
+      if (pausedRef.current || hiddenRef.current) {
         loopRunning = false;
         return;
       }
       rafId = requestAnimationFrame(animate);
 
-      const dt = Math.min(clock.getDelta(), 0.05);
+      // Power-aware frame pacing:
+      // - 60 FPS when working, listening, dragging orbit, or actively moving cursor (<1.2s)
+      // - ~18 FPS (55ms) when calm & idle in foreground (cuts GPU/CPU by ~70% with smooth breathing!)
+      // - ~6 FPS (170ms) when Electron/browser window is unfocused in background
+      const st = stateRef.current;
+      const highMotion =
+        st === "working" ||
+        st === "listening" ||
+        orbitRef.current.dragging ||
+        now - pointerRef.current.lastMoveAt < 1200;
+      const minFrameMs = !focusedRef.current ? 170 : highMotion ? 0 : 55;
+      if (minFrameMs > 0 && lastRenderAt > 0 && now - lastRenderAt < minFrameMs) {
+        return;
+      }
+      lastRenderAt = now;
+
+      const dt = Math.min(clock.getDelta(), 0.08);
       elapsed += dt;
 
       if (currentVrm) {
@@ -490,8 +533,9 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     }
 
     function startLoop() {
-      if (disposed || !renderer || loopRunning || pausedRef.current) return;
+      if (disposed || !renderer || loopRunning || pausedRef.current || hiddenRef.current) return;
       loopRunning = true;
+      lastRenderAt = 0;
       clock.getDelta();
       rafId = requestAnimationFrame(animate);
     }

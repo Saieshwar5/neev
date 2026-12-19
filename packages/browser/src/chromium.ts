@@ -239,6 +239,7 @@ export function launchChromium(profileDir: string, opts: { headless?: boolean } 
     ...(headless
       ? [
           "--headless=new",
+          "--mute-audio",
           "--window-size=1280,800",
           "--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2",
         ]

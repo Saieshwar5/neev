@@ -1375,16 +1375,49 @@ export function AgentOsModal(props: AgentOsModalProps) {
                               );
                             })}
                           </div>
-                          <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                            Quiet hours {String(hb.quietStartHour).padStart(2, "0")}:00–{String(hb.quietEndHour).padStart(2, "0")}:00
-                          </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                            <label className="tabular" style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--ink-muted)" }}>
+                              <span>Quiet (away):</span>
+                              <select
+                                className="neev-input"
+                                style={{ padding: "2px 6px", fontSize: 11.5, width: "auto" }}
+                                value={hb.quietStartHour === hb.quietEndHour ? "off" : `${hb.quietStartHour}-${hb.quietEndHour}`}
+                                onChange={async (e) => {
+                                  const v = e.target.value;
+                                  const [start, end] = v === "off" ? [0, 0] : v.split("-").map(Number);
+                                  await scheduleApi("/heartbeat", "PATCH", { quietStartHour: start, quietEndHour: end });
+                                  props.onRefresh();
+                                }}
+                              >
+                                <option value="22-7">22:00–07:00</option>
+                                <option value="23-7">23:00–07:00</option>
+                                <option value="0-7">00:00–07:00</option>
+                                <option value="1-8">01:00–08:00</option>
+                                <option value="off">Off (24/7)</option>
+                              </select>
+                            </label>
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              disabled={!triageOn}
+                              onClick={async () => {
+                                const res = (await scheduleApi("/proactive/check-now", "POST", {})) as {
+                                  woken?: boolean;
+                                  note?: string;
+                                };
+                                props.onRefresh();
+                                await flash(res.woken ? `${props.identity.name} woke up on new signals!` : res.note || "All clear right now.");
+                              }}
+                            >
+                              Check now
+                            </button>
+                          </div>
                         </div>
 
-                        {hb.proactiveLastSummary && (
-                          <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                            {hb.proactiveLastSummary}
-                          </div>
-                        )}
+                        <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          Stays awake while you&apos;re using Neev · holds overnight signals until morning{hb.proactiveLastSummary ? ` · ${hb.proactiveLastSummary}` : ""}
+                        </div>
                       </div>
                     );
                   })()}

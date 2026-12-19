@@ -225,6 +225,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   private signInSession: SignInSessionInfo | null = null;
   private signInRestoreUrls: string[] = [];
   private resumingSignIn = false;
+  private lastActivityAt = 0;
+  private idleTimeoutMs: number;
+  private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private sleepingIdle = false;
   private onStateChange?: () => void;
   private onAgentAction?: (ev: BrowserCommandActionEvent) => void;
 
@@ -232,14 +236,53 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     profileDir: string;
     filesRootDir?: string;
     downloadDir?: string;
+    /** Auto-sleep headless Chromium after this many ms of zero agent/user activity (default 3 min). */
+    idleTimeoutMs?: number;
     onStateChange?: () => void;
     onAgentAction?: (ev: BrowserCommandActionEvent) => void;
   }) {
     this.profileDir = opts.profileDir;
     this.filesRootDir = opts.filesRootDir ?? join(opts.profileDir, "..", "files");
     this.downloadDir = opts.downloadDir ?? null;
+    this.idleTimeoutMs = opts.idleTimeoutMs ?? 3 * 60_000;
     this.onStateChange = opts.onStateChange;
     this.onAgentAction = opts.onAgentAction;
+  }
+
+  private touchActivity(): void {
+    this.lastActivityAt = Date.now();
+  }
+
+  private startIdleWatcher(): void {
+    if (this.idleTimer || this.idleTimeoutMs <= 0) return;
+    this.idleTimer = setInterval(() => {
+      if (
+        this.sleepingIdle ||
+        !this.launched ||
+        this.launched.cdp.closed ||
+        this.signInSession?.active ||
+        this.frameListeners.size > 0
+      ) {
+        return;
+      }
+      if (Date.now() - this.lastActivityAt >= this.idleTimeoutMs) {
+        this.sleepingIdle = true;
+        void this.closeAutomatedOnly()
+          .then(() => this.emitChange())
+          .catch(() => {})
+          .finally(() => {
+            this.sleepingIdle = false;
+          });
+      }
+    }, 30_000);
+    this.idleTimer.unref?.();
+  }
+
+  private stopIdleWatcher(): void {
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = null;
+    }
   }
 
   status(): BrowserStatus {
@@ -273,6 +316,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   }
 
   async ensureStarted(opts: { skipDefaultTab?: boolean } = {}): Promise<BrowserStatus> {
+    this.touchActivity();
     if (this.signInSession?.active) {
       throw new Error(
         "Genuine Chrome sign-in window is currently open on Neev's shared profile. Finish signing in and close Chrome (or click Resume in Neev).",
@@ -300,6 +344,8 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
 
     const launched = launchChromium(this.profileDir, { headless: true });
     this.launched = launched;
+    this.touchActivity();
+    this.startIdleWatcher();
     this.downloads = new DownloadTracker(launched.cdp, this.downloadDir ?? join(this.filesRootDir, "downloads"));
     await this.downloads.enable().catch(() => {});
 
@@ -497,6 +543,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   }
 
   private async syncScreencasts(): Promise<void> {
+    this.touchActivity();
     if (!this.launched || this.launched.cdp.closed) return;
     const wantStream = this.frameListeners.size > 0;
     for (const tab of this.tabs.values()) {
@@ -526,6 +573,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   }
 
   private getTabOrThrow(tabId?: string): TabRecord {
+    this.touchActivity();
     const id = tabId || this.activeTabId || this.tabs.keys().next().value;
     if (!id) throw new Error("No open browser tab.");
     const tab = this.tabs.get(id);
@@ -1112,6 +1160,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   }
 
   private async closeAutomatedOnly(): Promise<void> {
+    this.stopIdleWatcher();
     const cur = this.launched;
     this.launched = null;
     for (const tab of this.tabs.values()) {

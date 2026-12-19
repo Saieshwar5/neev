@@ -32,6 +32,7 @@ export interface AutonomyEngineDeps {
   jobs: JobManager;
   getConfig: () => NeevConfig;
   getAgentName?: () => string;
+  isUserAway?: () => boolean;
   decisionClient?: GeminiDecisionClient;
   safeMode: boolean;
   /** Optional smart sleep runner (LLM consolidation + daily topic organizer + embeddings). */
@@ -108,6 +109,7 @@ export class AutonomyEngine {
     this.proactiveTriage = new ProactiveSignalTriage({
       store: deps.store,
       canRunAutonomous: (respectQuietHours) => this.canRunAutonomous(respectQuietHours),
+      isUserAway: deps.isUserAway,
       getAgentName: () => deps.getAgentName?.() || "Kiran",
       onWakeUp: (req) => (this.proactiveSink ? this.proactiveSink(req) : null),
       onStateChanged: () => this.deps.broker.publish({ type: "autonomy_changed" }),
@@ -254,6 +256,14 @@ export class AutonomyEngine {
         const due = hb.lastCheckedAt === null || now - hb.lastCheckedAt >= intervalMs;
         if (due) {
           this.runHeartbeatNow();
+        }
+      }
+
+      // Auto-release any actionable signals held during quiet hours once morning arrives or founder comes online!
+      if (this.proactiveTriage.pendingCount > 0 && hb.proactiveTriageEnabled !== false) {
+        const userIsAway = this.deps.isUserAway ? this.deps.isUserAway() : true;
+        if (this.canRunAutonomous(userIsAway).allowed) {
+          await this.proactiveTriage.flushNow();
         }
       }
     } finally {
