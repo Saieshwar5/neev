@@ -1,7 +1,7 @@
-# 08 — Neev v4: Live Architecture, Context & Memory System, and Design Evolution
+# 08 — Neev v4–v7: Live Architecture, Context & Memory System, and Design Evolution
 
-> **Status:** Live Implemented Architecture (v4 — `packages/core`, `packages/daemon`, `packages/browser`, `packages/web`, `packages/desktop`, `packages/ui-kit`)  
-> **Scope:** Documents how Neev evolved from the original v3.5 specification ([01 — Master Specification](01-master-specification.md)) through real daily usage into a **general-purpose, 24/7 Personal AI Operating System** with swappable Role Packs, warm native provider transports, an Agent-First Adaptive Viewport, and a provider-agnostic 5-layer Context & Memory engine.
+> **Status:** Live Implemented Architecture (`v4 → v7` — `packages/core`, `packages/daemon`, `packages/browser`, `packages/web`, `packages/desktop`, `packages/ui-kit`)  
+> **Scope:** Documents how Neev evolved from the original v3.5 specification ([01 — Master Specification](01-master-specification.md)) through real daily usage into a **general-purpose, 24/7 Personal AI Operating System** with swappable Role Packs, warm native provider transports, an Agent-First Adaptive Viewport, a 5-layer v5 Context & Memory engine, v6 Living Autonomous Missions ([09 — Living Autonomous Missions](09-living-autonomous-missions-and-self-scheduling.md)), and v7 Universal Event Triggers + 8-Type Interactive `Needs Me` ([10 — Universal Triggers & Needs Me](10-universal-triggers-webhooks-and-needs-me.md)).
 
 ---
 
@@ -18,6 +18,7 @@ Real day-to-day testing exposed friction points that looked clean on paper in v3
 | **Provider Transports** | Spawn-per-turn CLI subprocesses (`claude`, `agy`, `codex`) + `pi` OpenRouter | **Warm Persistent Native Transports + Full-Parity API Mode:** Persistent `codex app-server` (JSON-RPC 2.0, ~1s warm follow-ups), persistent bidirectional `claude stream-json`, Antigravity ACP, native Neev MCP tool injection into workers, full-parity `@earendil-works/pi-ai` agentic tool loop, and optional **`gemini-decision-2` (\$0 output)** decision model | Spawning a fresh CLI process on every turn added multi-second cold-start latency. Persistent native wire protocols keep sessions warm, hit KV prompt caches, and let subscription CLIs and direct API keys run at full parity. |
 | **Daemon, Onboarding & Auth** | Manual `pnpm dev` process + basic config file | **True 24/7 `systemd --user` Service (`neevd.service`) + CLI-First Setup & Auth Health:** `neev start`, `neev setup`, `neev doctor`, `neev auth status\|login\|switch`, `neev restart`, real native CLI auth probes (`agy login --status`, `codex login status`, `claude auth status`), mid-flight `authExpired` auto-failover + deduplicated Needs Me reconnect card, inline AI Brain sign-in/install UI, wake recovery, and idle Chromium auto-sleep (0% CPU at rest) | A real personal AI agent must stay alive 24/7 without a terminal window open, handle expired CLI logins gracefully without losing work, and consume near-zero idle CPU/battery on a laptop. |
 | **Context & Memory** | Flat `MEMORY.md` + fixed truncation + basic FTS5 + manual vector opt-in | **Neev v4 5-Layer Context & Memory Engine:** Hermes-style **Frozen Prefix Snapshot**, model-aware **Dynamic Working Context** (`35%` of window, capped at `96k`), **OpenClaw Pre-Compaction Memory Flush** + **Immutable Episode Sealing**, **Ebbinghaus Half-Life Decay** (`10d/45d/180d/∞`) + recall reinforcement + **Cold Archive** (1-click Restore & `∞` Pin), **Invisible 4-Axis Archive** (`Topic`, `Entity`, `Date`, `Hybrid FTS5 + Vector`) with **Two-Speed Filing** + **Semantic Topic-Shift Splitting** + **Auto Local ONNX MiniLM Embeddings** + sub-30ms **Past-Reference Pre-Recall** | Eliminates summary drift, protects LLM KV prompt caches, prevents memory bloat with a configurable `6k–10k` curated cap (default `8k`), keeps tool traces out of Working Context, and makes months of single-stream chat instantly searchable. |
+| **Autonomy, Triggers & `Needs Me`** | Basic forever-crons + 4 hardcoded trigger sources on legacy `jobs` + flat 2-button dead-end `Needs Me` cards | **v6 Living Autonomous Missions + v7 Universal Triggers & 8-Type `Needs Me`:** 4 mission archetypes (`recurring`, `until_resolved`, `strategic_monitor`, `once`) with `state_json`, `schedule_runs`, `diff_only` `NO_ACTION` silence, auto loop-closure & Visual Builder; plus Universal Inbound Webhooks (`/api/webhooks/in/:hookId`), `$0` MCP Delta Watchers, `<untrusted_data>` hardened triggers on `TaskEngine`, and **8 interactive `Needs Me` types** with live `resume_task` / `spawn_followup` / `invoke_tool` callbacks | Running a real company requires bounded follow-ups, adaptive diff-only monitors, event triggers from future MCPs/custom systems, and human-in-the-loop cards that actually execute approved drafts, feed answers back to paused workers, and learn from rejections. |
 | **Files, Voice & Safety** | Basic file folder + planned Whisper voice | **Neev Drive v2** (workspace + read-only/read-write mounts, native `.xlsx`/`.docx`/`.pptx`/`.pdf` parsing, FTS5 content search, smart in-chat file/document link opening directly in Adaptive Viewport), **Self-Contained Local Voice Engine** (`Parakeet TDT v3` / Whisper ONNX + cached Silero VAD — voice sent natively and transcribed in backend), **AES-256-GCM Password Vault + 3-Tier Blind Autofill**, and hardened localhost origin/path security | Documents and voice are first-class inputs in daily work. Native backend voice avoids brittle OS dictation tools, and smart viewport document opening fixes broken external-browser clicks for CSV/PDF/Markdown/HTML files. |
 
 ---
@@ -156,6 +157,8 @@ flowchart TD
 
 ## 4. Neev v6: Living Autonomous Missions & Self-Scheduling Architecture
 
+> Full specification, diagrams, tool schemas, and REST reference: **[09 — Living Autonomous Missions & Self-Scheduling](09-living-autonomous-missions-and-self-scheduling.md)**
+
 Upgrades basic forever-cron schedules into **Living Autonomous Missions** with lifespans, persistent cross-run memory (`state_json`), dynamic self-rescheduling, automatic loop-closure, and a Visual Mission Builder UI:
 
 - **4 Mission Archetypes (`ScheduleKind`):**
@@ -177,6 +180,8 @@ Upgrades basic forever-cron schedules into **Living Autonomous Missions** with l
 ---
 
 ## 5. Neev v7: Universal Event Triggers, Inbound Webhooks, \$0 MCP Watchers & 8-Type Interactive `Needs Me`
+
+> Full specification, webhook HMAC/curl examples, and 8-type `Needs Me` callback reference: **[10 — Universal Triggers, Webhooks & Needs Me](10-universal-triggers-webhooks-and-needs-me.md)**
 
 Turns Neev into an event-driven company operating center where **any external app, connected MCP server, or custom user system** can safely wake your agent, and every human-in-the-loop ask is an interactive card with live resume/execution callbacks:
 

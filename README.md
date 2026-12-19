@@ -55,13 +55,13 @@ Default local endpoint: `http://127.0.0.1:4747` (strict localhost binding + Orig
 ```text
 neev/
 ├── packages/
-│   ├── core/      # Shared Zod schemas & TypeScript contracts (roles, memory v4, tasks, events, autonomy)
-│   ├── daemon/    # Always-on neevd HTTP/SSE server, CLI (`bin/neev`), warm native runners, Front Desk & Task Engine, v4 Context & Memory, 4-Axis Archive, Neev Drive, MCP Hub, Vault, Voice, Proactive Engine
+│   ├── core/      # Shared Zod schemas & TypeScript contracts (roles, memory v5, tasks, events, Living Missions v6, Universal Triggers & 8-Type Needs Me v7)
+│   ├── daemon/    # Always-on neevd HTTP/SSE server, CLI (`bin/neev`), warm native runners, Front Desk & Task Engine, v5 Context & Memory, 4-Axis Archive, Living Missions v6, Universal Triggers/Webhooks/$0 MCP Watchers & NeedsMeEngine v7, Neev Drive, MCP Hub, Vault, Voice
 │   ├── browser/   # Raw-CDP real Chromium engine, auto-diff AXTree snapshots, cubic-Bézier hands, Co-Design, idle auto-sleep
-│   ├── web/       # React 19 + Vite Agent-First Adaptive Viewport, Soft Liquid Glass Studio, IntegrationsStudio, 3D Companion Avatars
+│   ├── web/       # React 19 + Vite Agent-First Adaptive Viewport, Soft Liquid Glass Studio, Interactive 8-Type NeedsMeCard, Visual Mission Builder, TriggersHubPanel, IntegrationsStudio, 3D Companion Avatars
 │   ├── desktop/   # Linux Electron desktop shell wired to neevd + CDP/notifications
 │   └── ui-kit/    # Shared Modernist Indian component & token kit for sandboxed custom apps
-├── docs/          # Full architecture evolution, specifications & reference research
+├── docs/          # Full architecture evolution, specifications, v5–v7 system references & research
 ├── designs/       # Visual renders & UI references
 └── prototypes/    # Early interactive HTML spatial UI prototypes
 ```
@@ -70,8 +70,10 @@ neev/
 
 ## Documentation Map (`docs/`)
 
-### Current Live Architecture & Evolution
-* **[08 — Neev v4: Live Architecture, Context & Memory System & Design Evolution](docs/08-context-memory-and-architecture-evolution.md)** *(Start Here)* — Complete breakdown of how Neev evolved from v3.5 spec to the live v4 personal AI OS, including the 5-layer Context & Memory architecture, Role Packs, Ebbinghaus decay, 4-axis archive, warm transports, CLI/systemd daemon, and API/CLI reference.
+### Current Live Architecture & Evolution (v4 → v7)
+* **[08 — Live Architecture, Context & Memory System (v4/v5) & Design Evolution](docs/08-context-memory-and-architecture-evolution.md)** *(Start Here)* — Complete breakdown of how Neev evolved from v3.5 spec to the live personal AI OS, including the 5-layer Context & Memory architecture, Role Packs, Ebbinghaus decay, Prospective Memory, 2-Hop Entity Graph, Write-Time Contradiction Gate, Temporal RRF, Git Brain Time-Travel, warm transports, CLI/systemd daemon, and API/CLI reference.
+* **[09 — Living Autonomous Missions & Self-Scheduling Architecture (v6)](docs/09-living-autonomous-missions-and-self-scheduling.md)** — Deep-dive into the 4 autonomous mission archetypes (`recurring`, `until_resolved`, `strategic_monitor`, `once`), structured `ScheduleIntervalSpec` engine, `$0` NL lifespan parser, persistent `state_json` & `schedule_runs` ledger, `diff_only` silent `NO_ACTION` monitoring, `mission_manage` tool, automatic chat/connector loop-closure, and Visual Mission Builder UI.
+* **[10 — Universal Event Triggers, Inbound Webhooks, \$0 MCP Watchers & 8-Type Interactive `Needs Me` (v7)](docs/10-universal-triggers-webhooks-and-needs-me.md)** — Deep-dive into the 3 universal ingestion pathways (native connectors, authenticated `POST /api/webhooks/in/:hookId` for Shopify/Stripe/custom systems, and `$0` MCP Delta Watchers), `<untrusted_data>` hardened triggers on `TaskEngine`, `trigger_manage`, and the 8-type interactive `Needs Me` command center with live resume/tool/followup callbacks and Decline-to-Memory learning.
 
 ### Foundational Specifications & Design History
 * **[01 — Master Specification (Original v3.5 Foundation)](docs/01-master-specification.md)** — Original product thesis, Brain + Local Node (`neev-node`) vision, Modernist Indian palette, and early milestone plan.
