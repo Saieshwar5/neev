@@ -17,6 +17,7 @@
     "esbuild": "^0.25.12",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
+    "sherpa-onnx-node": "^2.0.4",
     "zod": "^3.24.2"
   }
 }

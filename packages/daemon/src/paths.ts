@@ -24,6 +24,9 @@ export interface NeevPaths {
   knowhowDir: string;
   appsDir: string;
   articlesDir: string;
+  voiceDir: string;
+  voiceModelsDir: string;
+  voiceClipsDir: string;
   routinesDir: string;
   browserProfileDir: string;
 }
@@ -132,6 +135,9 @@ export function resolvePaths(overrideHome?: string): NeevPaths {
     knowhowDir: join(home, "knowhow"),
     appsDir: join(home, "apps"),
     articlesDir: join(home, "articles"),
+    voiceDir: join(home, "voice"),
+    voiceModelsDir: join(home, "voice", "models"),
+    voiceClipsDir: join(home, "voice", "clips"),
     routinesDir: join(home, "routines"),
     browserProfileDir: join(home, "browser-profile"),
   };
@@ -163,6 +169,9 @@ export function bootstrapNeevHome(paths: NeevPaths): void {
     paths.home,
     paths.filesDir,
     paths.articlesDir,
+    paths.voiceDir,
+    paths.voiceModelsDir,
+    paths.voiceClipsDir,
     paths.workspaceDir,
     join(paths.workspaceDir, "inbox"),
     join(paths.workspaceDir, "docs"),

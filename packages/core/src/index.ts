@@ -192,6 +192,56 @@ export interface NeevConfig {
   taskTimeoutMs?: number;
   /** Use persistent warm sessions (ACP / stream-json) instead of spawn-per-turn (default true). */
   warmSessions?: boolean;
+  /** Active local Neev Voice dictation model (default "parakeet-tdt-0.6b-v3"). */
+  voiceModel?: VoiceModelId;
+}
+
+// ─── Native Local Voice Engine (Neev Voice / sherpa-onnx) ──────────────────
+
+export type VoiceModelId = "parakeet-tdt-0.6b-v3" | "whisper-large-v3-turbo";
+
+export interface VoiceModelInfo {
+  id: VoiceModelId;
+  name: string;
+  tagline: string;
+  sizeLabel: string;
+  languages: string;
+  installed: boolean;
+  active: boolean;
+  recommended?: boolean;
+}
+
+export interface VoiceDownloadProgress {
+  modelId: VoiceModelId;
+  stage: "downloading" | "extracting" | "vad";
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
+export interface VoiceEngineStatus {
+  engine: "neev-voice-onnx";
+  activeModelId: VoiceModelId;
+  ready: boolean;
+  loaded: boolean;
+  vadInstalled: boolean;
+  ffmpegAvailable: boolean;
+  downloading: VoiceDownloadProgress | null;
+  models: VoiceModelInfo[];
+  lastError: string | null;
+}
+
+export interface VoiceClipMeta {
+  id: string;
+  audioUrl: string;
+  mimeType: string;
+  durationMs: number;
+  peaks: number[];
+  status: "transcribing" | "ready" | "needs_setup" | "error";
+  transcript: string | null;
+  modelId: VoiceModelId;
+  transcribeMs?: number;
+  error?: string;
 }
 
 // ─── Async Agent Engine: Tasks, Front Desk routing ─────────────────────────

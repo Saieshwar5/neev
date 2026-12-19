@@ -798,6 +798,7 @@ export function App() {
             approvals={data.approvals}
             jobs={data.jobs}
             agentTasks={data.agentTasks ?? []}
+            voiceStatus={data.voice}
             onOpenArticle={(id) => {
               setAgentOsOpen(false);
               setSearchOpen(false);
@@ -948,6 +949,7 @@ export function App() {
                   approvals={data.approvals}
                   jobs={data.jobs}
                   agentTasks={data.agentTasks ?? []}
+                  voiceStatus={data.voice}
                   onOpenBrain={() => openAgentOs("tony")}
                   chatEvents={data.chatEvents}
                   activeTurn={data.activeTurn}
@@ -1006,6 +1008,7 @@ export function App() {
         filesRefreshSeq={filesRefreshSeq}
         vaultStatus={data.vaultStatus}
         vaultRefreshSeq={vaultRefreshSeq}
+        voiceStatus={data.voice}
         onOpenFileInBrowser={handleOpenFileInBrowser}
         onAttachFileToChat={handleAttachFileToChat}
         onOpenRightTarget={handleOpenRightTarget}

@@ -12,51 +12,59 @@ import type {
   TimelineEvent,
   TopicChapter,
   UiFeedbackChip,
+  VoiceClipMeta,
+  VoiceEngineStatus,
 } from "@neev/core";
 import { api } from "../api.ts";
 import type { AgentAvatarId } from "../avatars/catalog.ts";
 import { AgentAvatar3D } from "./AgentAvatar3D.tsx";
 import { InlineAgentWidgetView, parseMessageWithWidgets } from "./InlineAgentWidgets.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { VoiceMessageBubble } from "./VoiceMessageBubble.tsx";
 
-interface BrowserSpeechRecognitionAlternative {
-  transcript: string;
+function pickRecorderMimeType(): string {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return "audio/webm";
+  }
+  for (const cand of ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"]) {
+    if (MediaRecorder.isTypeSupported(cand)) return cand;
+  }
+  return "";
 }
 
-interface BrowserSpeechRecognitionResult {
-  isFinal: boolean;
-  length: number;
-  [index: number]: BrowserSpeechRecognitionAlternative | undefined;
+function formatRecordTimer(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
 
-interface BrowserSpeechRecognitionEvent {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: BrowserSpeechRecognitionResult | undefined;
-  };
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Failed to read recorded audio."));
+    reader.readAsDataURL(blob);
+  });
 }
 
-interface BrowserSpeechRecognition {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
-  onerror: ((ev: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
-
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
-  if (typeof window === "undefined") return null;
-  const win = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+function downsamplePeaks(peaks: number[], targetCount = 28): number[] {
+  if (peaks.length === 0) return Array.from({ length: targetCount }, () => 0.18);
+  const out: number[] = [];
+  for (let i = 0; i < targetCount; i++) {
+    const start = Math.floor((i / targetCount) * peaks.length);
+    const end = Math.max(start + 1, Math.floor(((i + 1) / targetCount) * peaks.length));
+    let maxVal = 0.12;
+    for (let j = start; j < end && j < peaks.length; j++) {
+      if (peaks[j]! > maxVal) maxVal = peaks[j]!;
+    }
+    out.push(Number(Math.min(1, maxVal).toFixed(2)));
+  }
+  return out;
 }
 
 function formatChipKindLabel(chip: UiFeedbackChip): string {
@@ -337,6 +345,7 @@ interface Props {
   approvals: ApprovalCard[];
   jobs: AsyncJob[];
   agentTasks?: AgentTask[];
+  voiceStatus?: VoiceEngineStatus;
   onOpenArticle?: (articleId: string) => void;
   onOpenBrain?: () => void;
   chatEvents: TimelineEvent[];
@@ -414,15 +423,32 @@ export function LeftWing(props: Props) {
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [uploadingDrop, setUploadingDrop] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [sendingVoice, setSendingVoice] = useState(false);
+  const [recordElapsedMs, setRecordElapsedMs] = useState(0);
+  const [liveWaveBars, setLiveWaveBars] = useState<number[]>(() => Array.from({ length: 24 }, () => 0.14));
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folioSheetRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordedPeaksRef = useRef<number[]>([]);
+  const recordStartAtRef = useRef(0);
+  const waveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const discardRecordingRef = useRef(false);
 
-  const speechCtor = useMemo(() => getSpeechRecognitionCtor(), []);
+  const canRecordAudio = useMemo(
+    () =>
+      typeof window !== "undefined" &&
+      typeof navigator !== "undefined" &&
+      Boolean(navigator.mediaDevices?.getUserMedia) &&
+      typeof MediaRecorder !== "undefined",
+    [],
+  );
   const feedbackChips = props.feedbackChips ?? [];
   const attachedFiles = props.attachedFiles ?? [];
   const hasAttachments = feedbackChips.length > 0 || attachedFiles.length > 0;
@@ -498,15 +524,23 @@ export function LeftWing(props: Props) {
     textareaRef.current?.focus();
   }, [props.focusSignal]);
 
-  // Clean up speech recognition on unmount
+  // Clean up native audio recorder on unmount
   useEffect(() => {
     return () => {
+      discardRecordingRef.current = true;
+      if (waveTimerRef.current) {
+        clearInterval(waveTimerRef.current);
+        waveTimerRef.current = null;
+      }
       try {
-        recognitionRef.current?.stop();
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+          mediaRecorderRef.current.stop();
+        }
       } catch {
         // ignore
       }
-      recognitionRef.current = null;
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      void audioCtxRef.current?.close();
     };
   }, []);
 
@@ -584,56 +618,176 @@ export function LeftWing(props: Props) {
     }
   }
 
-  function toggleVoiceMic() {
-    if (!speechCtor) return;
-    if (isListening && recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // ignore
-      }
-      setIsListening(false);
-      return;
+  function cleanupRecorderHardware() {
+    if (waveTimerRef.current) {
+      clearInterval(waveTimerRef.current);
+      waveTimerRef.current = null;
     }
+    mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    mediaStreamRef.current = null;
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    setIsListening(false);
+    setRecordElapsedMs(0);
+    setLiveWaveBars(Array.from({ length: 24 }, () => 0.14));
+  }
+
+  async function startVoiceRecording() {
+    if (!canRecordAudio || isListening || sendingVoice) return;
     setErrorMsg(null);
+    setComposerPop(null);
+    discardRecordingRef.current = false;
+    audioChunksRef.current = [];
+    recordedPeaksRef.current = [];
+
     try {
-      const rec = new speechCtor();
-      rec.continuous = false;
-      rec.interimResults = false;
-      rec.lang = navigator.language || "en-US";
-      rec.onresult = (ev) => {
-        let spoken = "";
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          const res = ev.results[i];
-          if (res?.isFinal) {
-            const alt = res[0];
-            if (alt?.transcript) {
-              spoken += (spoken ? " " : "") + alt.transcript.trim();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      mediaStreamRef.current = stream;
+
+      const mimeType = pickRecorderMimeType();
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      // Live audio analyser for real-time waveform bars inside the Pure Pill
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          audioCtxRef.current = ctx;
+
+          const data = new Uint8Array(analyser.frequencyBinCount);
+          waveTimerRef.current = setInterval(() => {
+            analyser.getByteTimeDomainData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) {
+              const v = (data[i]! - 128) / 128;
+              sum += v * v;
             }
-          }
+            const rms = Math.sqrt(sum / data.length);
+            const level = Math.min(1, Math.max(0.12, rms * 4.2));
+            recordedPeaksRef.current.push(level);
+            setLiveWaveBars((prev) => [...prev.slice(1), level]);
+            setRecordElapsedMs(Date.now() - recordStartAtRef.current);
+          }, 70);
         }
-        if (spoken) {
-          setInput((prev) => (prev.trim() ? `${prev.trimEnd()} ${spoken}` : spoken));
-          textareaRef.current?.focus();
+      } catch {
+        waveTimerRef.current = setInterval(() => {
+          setRecordElapsedMs(Date.now() - recordStartAtRef.current);
+        }, 200);
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
         }
       };
-      rec.onerror = (ev) => {
-        if (ev.error && ev.error !== "aborted" && ev.error !== "no-speech") {
-          setErrorMsg(`Voice dictation error: ${ev.error}`);
+
+      recorder.onstop = async () => {
+        const durationMs = Math.max(0, Date.now() - recordStartAtRef.current);
+        const chunks = [...audioChunksRef.current];
+        const peaks = downsamplePeaks(recordedPeaksRef.current, 28);
+        const shouldDiscard = discardRecordingRef.current;
+        const resolvedMime = recorder.mimeType || mimeType || "audio/webm";
+        cleanupRecorderHardware();
+
+        if (shouldDiscard) return;
+        if (durationMs < 350 || chunks.length === 0) {
+          setErrorMsg("Speak a little longer to send a voice note.");
+          return;
         }
-        setIsListening(false);
+
+        const blob = new Blob(chunks, { type: resolvedMime });
+        if (blob.size < 120) {
+          setErrorMsg("Recording was empty — please check your microphone.");
+          return;
+        }
+
+        const prevTarget = targetTask;
+        const chipsToSend = feedbackChips.length > 0 ? [...feedbackChips] : undefined;
+        const attachedPrefix =
+          attachedFiles.length > 0
+            ? `[Attached Files: ${attachedFiles.map((f) => `${f.rootId}/${f.relPath}`).join(", ")}]\n\n`
+            : "";
+
+        setSendingVoice(true);
+        setTargetTask(null);
+        setUserScrolledUp(false);
+        try {
+          const audioBase64 = await blobToBase64(blob);
+          await api.sendVoiceChat({
+            audioBase64,
+            mimeType: resolvedMime,
+            durationMs,
+            peaks,
+            offRecord,
+            targetTaskId: prevTarget?.id ?? null,
+            runnerId: props.config.activeRunner,
+            model: props.config.activeModel,
+            ...(chipsToSend ? { feedbackChips: chipsToSend } : {}),
+            ...(attachedPrefix ? { attachedPrefix } : {}),
+          });
+          clearAllAttachments();
+          props.onRefresh();
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : "Could not send voice note.");
+          setTargetTask(prevTarget);
+        } finally {
+          setSendingVoice(false);
+        }
       };
-      rec.onend = () => {
-        setIsListening(false);
-        recognitionRef.current = null;
-      };
-      recognitionRef.current = rec;
+
+      recordStartAtRef.current = Date.now();
       setIsListening(true);
-      rec.start();
+      recorder.start(150);
     } catch (err) {
-      setIsListening(false);
-      setErrorMsg(err instanceof Error ? err.message : "Could not start voice dictation.");
+      cleanupRecorderHardware();
+      setErrorMsg(
+        err instanceof Error
+          ? `Microphone error: ${err.message}`
+          : "Could not access microphone. Check browser permissions.",
+      );
     }
+  }
+
+  function cancelVoiceRecording() {
+    discardRecordingRef.current = true;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+        return;
+      } catch {
+        // fall through
+      }
+    }
+    cleanupRecorderHardware();
+  }
+
+  function sendVoiceRecording() {
+    discardRecordingRef.current = false;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+        return;
+      } catch {
+        // fall through
+      }
+    }
+    cleanupRecorderHardware();
   }
 
   async function handleDroppedFiles(files: File[]) {
@@ -1261,10 +1415,23 @@ export function LeftWing(props: Props) {
                     ? "sent"
                     : "delivered";
 
+              const voiceMeta = ev.meta?.voice as VoiceClipMeta | undefined;
+
               return (
                 <React.Fragment key={ev.id}>
                   {chapterBanner}
-                  <UserMessageCard ev={ev} grouped={grouped} tick={tick} onExpandFolio={() => setFocusedEventId(ev.id)} />
+                  {voiceMeta?.id ? (
+                    <VoiceMessageBubble
+                      ev={ev}
+                      voice={voiceMeta}
+                      grouped={grouped}
+                      tick={tick}
+                      voiceStatus={props.voiceStatus}
+                      onRefresh={props.onRefresh}
+                    />
+                  ) : (
+                    <UserMessageCard ev={ev} grouped={grouped} tick={tick} onExpandFolio={() => setFocusedEventId(ev.id)} />
+                  )}
                   {routedTaskId && (
                     <div className="route-chip-row">
                       <span className="route-chip">
@@ -1670,30 +1837,42 @@ export function LeftWing(props: Props) {
                 }}
               />
 
-              <div className={`composer-pill ${offRecord ? "is-off-record" : ""} ${dragOverComposer ? "is-drag-over" : ""}`}>
-                <button
-                  type="button"
-                  className={`composer-plus-btn ${composerPop === "plus" ? "is-open" : ""}`}
-                  title="Attach, article, schedule, or brain"
-                  aria-label="More composer actions"
-                  aria-expanded={composerPop === "plus"}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setComposerPop((p) => (p === "plus" ? null : "plus"));
-                  }}
-                >
-                  +
-                </button>
+              <div className={`composer-pill ${offRecord ? "is-off-record" : ""} ${dragOverComposer ? "is-drag-over" : ""} ${isListening ? "is-recording" : ""}`}>
+                {isListening ? (
+                  <button
+                    type="button"
+                    className="composer-plus-btn is-cancel-rec"
+                    title="Discard voice note"
+                    aria-label="Discard voice note"
+                    onClick={cancelVoiceRecording}
+                  >
+                    ✕
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className={`composer-plus-btn ${composerPop === "plus" ? "is-open" : ""}`}
+                    title="Attach, article, schedule, or brain"
+                    aria-label="More composer actions"
+                    aria-expanded={composerPop === "plus"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setComposerPop((p) => (p === "plus" ? null : "plus"));
+                    }}
+                  >
+                    +
+                  </button>
+                )}
 
                 {isListening ? (
                   <div className="composer-listening-row">
-                    <span className="composer-eq" aria-hidden="true">
-                      <i />
-                      <i />
-                      <i />
-                      <i />
-                    </span>
-                    <span>Listening… tap stop when done</span>
+                    <span className="composer-rec-dot" aria-hidden="true" />
+                    <span className="composer-rec-timer tabular">{formatRecordTimer(recordElapsedMs)}</span>
+                    <div className="composer-live-wave" aria-hidden="true">
+                      {liveWaveBars.map((amp, i) => (
+                        <span key={i} style={{ height: `${Math.round(amp * 22)}px` }} />
+                      ))}
+                    </div>
                   </div>
                 ) : (
                   <textarea
@@ -1701,11 +1880,13 @@ export function LeftWing(props: Props) {
                     className="composer-pill-input"
                     rows={1}
                     placeholder={
-                      offRecord
-                        ? "◌ Off-record message (not saved)…"
-                        : targetTask
-                          ? `Note for Task #${targetTask.number}…`
-                          : `Message ${props.identity.name}…`
+                      sendingVoice
+                        ? "Sending voice note…"
+                        : offRecord
+                          ? "◌ Off-record message (not saved)…"
+                          : targetTask
+                            ? `Note for Task #${targetTask.number}…`
+                            : `Message ${props.identity.name}…`
                     }
                     value={input}
                     onChange={(e) => handleComposerInputChange(e.target.value)}
@@ -1721,12 +1902,12 @@ export function LeftWing(props: Props) {
                 {isListening ? (
                   <button
                     type="button"
-                    className="composer-action-btn is-rec"
-                    onClick={toggleVoiceMic}
-                    title="Stop voice dictation"
-                    aria-label="Stop voice dictation"
+                    className="composer-action-btn is-send"
+                    onClick={sendVoiceRecording}
+                    title="Send voice note"
+                    aria-label="Send voice note"
                   >
-                    ■
+                    ↑
                   </button>
                 ) : hasDraft ? (
                   <button
@@ -1741,12 +1922,12 @@ export function LeftWing(props: Props) {
                   <button
                     type="button"
                     className="composer-action-btn is-mic"
-                    disabled={!speechCtor}
-                    onClick={toggleVoiceMic}
+                    disabled={!canRecordAudio || sendingVoice}
+                    onClick={() => void startVoiceRecording()}
                     title={
-                      speechCtor ? "Voice message" : "Voice dictation unavailable in this browser"
+                      canRecordAudio ? "Record voice note" : "Audio recording unavailable in this browser"
                     }
-                    aria-label="Voice dictation"
+                    aria-label="Record voice note"
                   >
                     🎙
                   </button>

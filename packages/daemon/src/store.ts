@@ -674,6 +674,26 @@ export class NeevStore {
     };
   }
 
+  updateEvent(
+    id: string,
+    patch: { content?: string; meta?: Record<string, unknown> | null; durationMs?: number },
+  ): TimelineEvent | null {
+    const existing = this.getEvent(id);
+    if (!existing) return null;
+    const nextContent = patch.content !== undefined ? redactSecrets(patch.content) : existing.content;
+    const nextMeta = patch.meta !== undefined ? patch.meta : existing.meta;
+    const nextDuration = patch.durationMs !== undefined ? patch.durationMs : existing.durationMs;
+    this.db
+      .prepare("UPDATE events SET content = ?, meta = ?, duration_ms = ? WHERE id = ?")
+      .run(nextContent, nextMeta ? JSON.stringify(nextMeta) : null, nextDuration, id);
+    return {
+      ...existing,
+      content: nextContent,
+      meta: nextMeta,
+      durationMs: nextDuration,
+    };
+  }
+
   private hydrateEvent(row: Record<string, unknown>): TimelineEvent {
     return {
       id: String(row.id),

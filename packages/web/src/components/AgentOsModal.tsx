@@ -17,6 +17,7 @@ import type {
   RunnerId,
   ScheduleRule,
   VaultStatus,
+  VoiceEngineStatus,
 } from "@neev/core";
 import { api, type CredentialStatus, type DriveRootPayload, type EngineStatus } from "../api.ts";
 import { AGENT_AVATARS, type AgentAvatarId } from "../avatars/catalog.ts";
@@ -56,6 +57,7 @@ export interface AgentOsModalProps {
   filesRefreshSeq: number;
   vaultStatus?: VaultStatus;
   vaultRefreshSeq: number;
+  voiceStatus?: VoiceEngineStatus;
   onOpenFileInBrowser: (rootId: string, relPath: string) => void;
   onAttachFileToChat: (entry: DriveFileEntry) => void;
   onOpenRightTarget: (target: NonNullable<NeedsMeItem["rightTarget"]>) => void;
@@ -1134,6 +1136,121 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     </button>
                   </div>
                 </section>
+
+                {/* Built-in Neev Voice (Self-Contained Local Dictation Engine) */}
+                {props.voiceStatus && (
+                  <section className="os-section">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <h3 className="os-section-title" style={{ margin: 0 }}>
+                        Neev Voice — local dictation engine
+                      </h3>
+                      <span
+                        className="tabular"
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 700,
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          background: props.voiceStatus.ready ? "var(--emerald-soft)" : "var(--glass-well)",
+                          color: props.voiceStatus.ready ? "var(--pigment-emerald)" : "var(--ink-muted)",
+                        }}
+                      >
+                        {props.voiceStatus.downloading
+                          ? `${props.voiceStatus.downloading.stage === "extracting" ? "Extracting" : "Downloading"} ${props.voiceStatus.downloading.percent}%`
+                          : props.voiceStatus.loaded
+                            ? "Ready · Warm"
+                            : props.voiceStatus.ready
+                              ? "Installed"
+                              : "Not downloaded"}
+                      </span>
+                    </div>
+
+                    <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.5 }}>
+                        Self-contained ONNX speech engine inside Neev (zero external apps, 100% private &amp; offline).
+                        {props.voiceStatus.vadInstalled ? " Silero VAD silence filter active." : ""}
+                      </div>
+
+                      {props.voiceStatus.downloading && (
+                        <div className="voice-dl-progress tabular">
+                          <span>
+                            {props.voiceStatus.downloading.stage === "extracting"
+                              ? "Extracting model archive…"
+                              : props.voiceStatus.downloading.stage === "vad"
+                                ? "Installing Silero VAD…"
+                                : `Downloading ${props.voiceStatus.downloading.modelId}… ${props.voiceStatus.downloading.percent}%`}
+                          </span>
+                          <div className="voice-dl-bar">
+                            <div
+                              className="voice-dl-fill"
+                              style={{ width: `${Math.max(4, props.voiceStatus.downloading.percent)}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {props.voiceStatus.lastError && (
+                        <div style={{ fontSize: 12, color: "var(--pigment-vermilion)", fontWeight: 600 }}>
+                          {props.voiceStatus.lastError}
+                        </div>
+                      )}
+
+                      <div className="os-voice-list">
+                        {props.voiceStatus.models.map((m) => (
+                          <div key={m.id} className={`os-voice-row ${m.active ? "is-active" : ""}`}>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <strong style={{ fontSize: 13 }}>{m.name}</strong>
+                                {m.recommended && (
+                                  <span className="os-voice-badge">Best</span>
+                                )}
+                                <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                  {m.sizeLabel} · {m.languages}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                                {m.tagline}
+                              </div>
+                            </div>
+
+                            <div style={{ flexShrink: 0 }}>
+                              {m.installed ? (
+                                m.active ? (
+                                  <span className="os-voice-active-pill">Active</span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="neev-btn"
+                                    style={{ padding: "5px 11px", fontSize: 11.5 }}
+                                    onClick={async () => {
+                                      await api.setVoiceModel(m.id);
+                                      props.onRefresh();
+                                    }}
+                                  >
+                                    Use
+                                  </button>
+                                )
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="neev-btn neev-btn-accent"
+                                  style={{ padding: "5px 11px", fontSize: 11.5 }}
+                                  disabled={Boolean(props.voiceStatus?.downloading)}
+                                  onClick={async () => {
+                                    await api.setupVoice(m.id);
+                                    props.onRefresh();
+                                  }}
+                                >
+                                  {props.voiceStatus?.downloading?.modelId === m.id ? "Downloading…" : "Download"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </section>
+                )}
 
                 <div style={{ textAlign: "center" }}>
                   <button

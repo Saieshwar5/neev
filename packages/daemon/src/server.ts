@@ -25,7 +25,10 @@ import {
   type RightWingContext,
   type RunnerId,
   type UiFeedbackChip,
+  type VoiceClipMeta,
+  type VoiceModelId,
 } from "@neev/core";
+import { NeevVoiceEngine } from "./voice.ts";
 import {
   BeforeAfterStore,
   buildMoveGhostDescriptor,
@@ -114,13 +117,16 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += b.length;
-    if (size > 2 * 1024 * 1024) throw new Error("Request body too large");
+    if (size > maxBytes) throw new Error("Request body too large");
     chunks.push(b);
   }
   if (chunks.length === 0) return {};
@@ -175,6 +181,7 @@ export class NeevDaemon {
   readonly sessions: SessionManager;
   readonly tasks: TaskEngine;
   readonly frontDesk: FrontDeskRuntime;
+  readonly voice: NeevVoiceEngine;
 
   constructor(opts: NeevDaemonOptions = {}) {
     this.paths = resolvePaths(opts.neevHome);
@@ -261,6 +268,13 @@ export class NeevDaemon {
     });
     this.config = loadConfig(this.paths);
     this.identity = loadIdentity(this.paths);
+    this.voice = new NeevVoiceEngine({
+      modelsDir: this.paths.voiceModelsDir,
+      activeModelId: this.config.voiceModel ?? "parakeet-tdt-0.6b-v3",
+      onStatusChange: () => {
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+      },
+    });
     this.autonomy = new AutonomyEngine({
       paths: this.paths,
       store: this.store,
@@ -392,6 +406,206 @@ export class NeevDaemon {
       this.broker.publish({ type: "doctor_updated", runners: doctor });
     } catch {
       // ignore if daemon is shutting down
+    }
+  }
+
+  private voiceExtForMime(mimeType: string): string {
+    const lower = mimeType.toLowerCase();
+    if (lower.includes("wav")) return "wav";
+    if (lower.includes("ogg")) return "ogg";
+    if (lower.includes("mp4") || lower.includes("m4a")) return "m4a";
+    return "webm";
+  }
+
+  private voiceMimeForExt(ext: string): string {
+    const lower = ext.toLowerCase();
+    if (lower === ".wav") return "audio/wav";
+    if (lower === ".ogg") return "audio/ogg";
+    if (lower === ".m4a" || lower === ".mp4") return "audio/mp4";
+    return "audio/webm";
+  }
+
+  private findVoiceClipPath(voiceId: string): string | null {
+    if (!/^vc_[a-f0-9]+$/.test(voiceId)) return null;
+    for (const ext of ["webm", "wav", "ogg", "m4a"]) {
+      const p = join(this.paths.voiceClipsDir, `${voiceId}.${ext}`);
+      if (existsSync(p)) return p;
+    }
+    return null;
+  }
+
+  private async handleVoiceChatTurn(body: Record<string, unknown>, res: ServerResponse): Promise<void> {
+    const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64.trim() : "";
+    if (!audioBase64) {
+      sendJson(res, 400, { error: "audioBase64 is required." });
+      return;
+    }
+    const mimeType = typeof body.mimeType === "string" && body.mimeType.trim() ? body.mimeType.trim() : "audio/webm";
+    const durationMs = typeof body.durationMs === "number" && Number.isFinite(body.durationMs) ? Math.max(0, Math.round(body.durationMs)) : 0;
+    const peaks = Array.isArray(body.peaks)
+      ? body.peaks.slice(0, 48).map((n) => (typeof n === "number" && Number.isFinite(n) ? Math.min(1, Math.max(0.05, Number(n.toFixed(2)))) : 0.15))
+      : [];
+    const offRecord = body.offRecord === true;
+    const targetTaskId = typeof body.targetTaskId === "string" && body.targetTaskId.trim() ? body.targetTaskId.trim() : null;
+    const parsedRunner = RunnerIdSchema.safeParse(body.runnerId ?? this.config.activeRunner);
+    const runnerId: RunnerId = parsedRunner.success ? parsedRunner.data : this.config.activeRunner;
+    const model = typeof body.model === "string" ? body.model.trim() : "";
+    const feedbackChips = Array.isArray(body.feedbackChips) ? (body.feedbackChips as UiFeedbackChip[]) : [];
+    const attachedPrefix = typeof body.attachedPrefix === "string" ? body.attachedPrefix : "";
+
+    const rawBytes = Buffer.from(audioBase64, "base64");
+    if (rawBytes.length < 100) {
+      sendJson(res, 400, { error: "Voice recording is too short or empty." });
+      return;
+    }
+
+    const voiceId = `vc_${randomBytes(6).toString("hex")}`;
+    const ext = this.voiceExtForMime(mimeType);
+    const clipPath = join(this.paths.voiceClipsDir, `${voiceId}.${ext}`);
+    mkdirSync(this.paths.voiceClipsDir, { recursive: true });
+    writeFileSync(clipPath, rawBytes);
+
+    this.lastInteractiveAt = Date.now();
+    const modelReady = this.voice.isModelInstalled();
+    const voiceMeta: VoiceClipMeta = {
+      id: voiceId,
+      audioUrl: `/api/voice/clips/${voiceId}`,
+      mimeType,
+      durationMs,
+      peaks,
+      status: modelReady ? "transcribing" : "needs_setup",
+      transcript: null,
+      modelId: this.voice.getActiveModelId(),
+    };
+
+    const userEvent = this.store.appendEvent({
+      origin: "interactive",
+      role: "user",
+      content: "Voice message",
+      runnerId,
+      model: model || this.config.activeModel,
+      offRecord,
+      meta: {
+        voice: voiceMeta,
+        ...(targetTaskId ? { targetTaskId } : {}),
+        ...(attachedPrefix ? { attachedPrefix } : {}),
+      },
+    });
+    this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+
+    sendJson(res, 202, {
+      ok: true,
+      userEvent,
+      voiceId,
+      status: voiceMeta.status,
+    });
+
+    if (modelReady) {
+      void this.transcribeAndRouteVoiceEvent(userEvent.id, clipPath, {
+        offRecord,
+        runnerId,
+        model,
+        feedbackChips,
+        targetTaskId,
+        attachedPrefix,
+      });
+    }
+  }
+
+  private async transcribeAndRouteVoiceEvent(
+    eventId: string,
+    clipPath: string,
+    opts: {
+      offRecord: boolean;
+      runnerId: RunnerId;
+      model: string;
+      feedbackChips: UiFeedbackChip[];
+      targetTaskId: string | null;
+      attachedPrefix: string;
+    },
+  ): Promise<void> {
+    const existing = this.store.getEvent(eventId);
+    if (!existing) return;
+    const prevMeta = (existing.meta ?? {}) as Record<string, unknown>;
+    const prevVoice = (prevMeta.voice ?? {}) as VoiceClipMeta;
+
+    try {
+      const result = await this.voice.transcribeFile(clipPath);
+      if (!result.speechDetected || !result.text) {
+        this.store.updateEvent(eventId, {
+          meta: {
+            ...prevMeta,
+            voice: {
+              ...prevVoice,
+              status: "error",
+              error: "No speech detected — check your microphone or tap Retry.",
+              modelId: result.modelId,
+              transcribeMs: result.transcribeMs,
+            },
+          },
+        });
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        return;
+      }
+
+      const transcript = result.text;
+      const updated = this.store.updateEvent(eventId, {
+        content: transcript,
+        meta: {
+          ...prevMeta,
+          voice: {
+            ...prevVoice,
+            status: "ready",
+            transcript,
+            modelId: result.modelId,
+            transcribeMs: result.transcribeMs,
+            error: undefined,
+          },
+        },
+      });
+      this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+
+      if (opts.offRecord && existsSync(clipPath)) {
+        try {
+          unlinkSync(clipPath);
+        } catch {
+          // ignore
+        }
+      }
+
+      const outgoingText = opts.attachedPrefix ? `${opts.attachedPrefix}${transcript}` : transcript;
+      if (opts.targetTaskId && opts.feedbackChips.length === 0 && !opts.offRecord) {
+        const task = this.tasks.deliverNote(opts.targetTaskId, outgoingText, eventId);
+        if (task) {
+          this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+          return;
+        }
+      }
+
+      if (updated) {
+        this.frontDesk.submit({
+          userEvent: updated,
+          text: outgoingText,
+          origin: "interactive",
+          offRecord: opts.offRecord,
+          runnerId: opts.runnerId,
+          model: opts.model,
+          feedbackChips: opts.feedbackChips,
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.store.updateEvent(eventId, {
+        meta: {
+          ...prevMeta,
+          voice: {
+            ...prevVoice,
+            status: this.voice.isModelInstalled() ? "error" : "needs_setup",
+            error: message,
+          },
+        },
+      });
+      this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
     }
   }
 
@@ -835,6 +1049,7 @@ export class NeevDaemon {
           tasks: this.store.listTasks(),
           agentTasks: this.tasks.list(60),
           articles: this.store.listArticles(50),
+          voice: this.voice.status(),
           engine: this.engineStatus(),
           approvals: this.store.listApprovals({ limit: 40 }),
           deliverables: this.store.listDeliverables(undefined, 40),
@@ -898,6 +1113,99 @@ export class NeevDaemon {
       if (p === "/api/chat" && method === "POST") {
         const body = await readJsonBody(req);
         await this.handleChatTurn(body, res);
+        return;
+      }
+
+      if (p === "/api/chat/voice" && method === "POST") {
+        const body = await readJsonBody(req, 16 * 1024 * 1024);
+        await this.handleVoiceChatTurn(body, res);
+        return;
+      }
+
+      if (p.startsWith("/api/chat/voice/") && p.endsWith("/retry") && method === "POST") {
+        const eventId = decodeURIComponent(p.slice("/api/chat/voice/".length, -"/retry".length));
+        const ev = this.store.getEvent(eventId);
+        const voiceMeta = (ev?.meta?.voice ?? null) as VoiceClipMeta | null;
+        if (!ev || !voiceMeta?.id) {
+          sendJson(res, 404, { error: "Voice message not found." });
+          return;
+        }
+        const clipPath = this.findVoiceClipPath(voiceMeta.id);
+        if (!clipPath) {
+          sendJson(res, 404, { error: "Original audio clip is no longer available." });
+          return;
+        }
+        if (!this.voice.isModelInstalled()) {
+          sendJson(res, 409, { error: "Voice model is not installed yet.", voice: this.voice.status() });
+          return;
+        }
+        this.store.updateEvent(eventId, {
+          meta: {
+            ...(ev.meta ?? {}),
+            voice: { ...voiceMeta, status: "transcribing", error: undefined },
+          },
+        });
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        sendJson(res, 202, { ok: true, eventId });
+        void this.transcribeAndRouteVoiceEvent(eventId, clipPath, {
+          offRecord: ev.offRecord,
+          runnerId: ev.runnerId ?? this.config.activeRunner,
+          model: ev.model ?? this.config.activeModel,
+          feedbackChips: [],
+          targetTaskId: typeof ev.meta?.targetTaskId === "string" ? ev.meta.targetTaskId : null,
+          attachedPrefix: typeof ev.meta?.attachedPrefix === "string" ? ev.meta.attachedPrefix : "",
+        });
+        return;
+      }
+
+      if (p === "/api/voice/status" && method === "GET") {
+        sendJson(res, 200, this.voice.status());
+        return;
+      }
+
+      if (p === "/api/voice/setup" && method === "POST") {
+        const body = await readJsonBody(req);
+        const rawModel = typeof body.modelId === "string" ? body.modelId : this.voice.getActiveModelId();
+        const modelId: VoiceModelId =
+          rawModel === "whisper-large-v3-turbo" ? "whisper-large-v3-turbo" : "parakeet-tdt-0.6b-v3";
+        this.voice.setActiveModel(modelId);
+        this.config = { ...this.config, voiceModel: modelId };
+        saveConfig(this.paths, this.config);
+        void this.voice.ensureModel(modelId).catch(() => {
+          // error recorded in voice.status().lastError
+        });
+        sendJson(res, 202, { ok: true, voice: this.voice.status() });
+        return;
+      }
+
+      if (p === "/api/voice/model" && method === "POST") {
+        const body = await readJsonBody(req);
+        const rawModel = typeof body.modelId === "string" ? body.modelId : "";
+        if (rawModel !== "parakeet-tdt-0.6b-v3" && rawModel !== "whisper-large-v3-turbo") {
+          sendJson(res, 400, { error: "Unsupported voice model." });
+          return;
+        }
+        const status = this.voice.setActiveModel(rawModel);
+        this.config = { ...this.config, voiceModel: rawModel };
+        saveConfig(this.paths, this.config);
+        sendJson(res, 200, { ok: true, voice: status });
+        return;
+      }
+
+      if (p.startsWith("/api/voice/clips/") && method === "GET") {
+        const voiceId = decodeURIComponent(p.slice("/api/voice/clips/".length));
+        const clipPath = this.findVoiceClipPath(voiceId);
+        if (!clipPath) {
+          sendJson(res, 404, { error: "Voice clip not found." });
+          return;
+        }
+        const data = readFileSync(clipPath);
+        res.writeHead(200, {
+          "Content-Type": this.voiceMimeForExt(extname(clipPath)),
+          "Content-Length": String(data.length),
+          "Cache-Control": "private, max-age=86400",
+        });
+        res.end(data);
         return;
       }
 
@@ -2955,6 +3263,7 @@ export class NeevDaemon {
     this.frontDesk.stop();
     this.tasks.stop();
     this.sessions.stop();
+    this.voice.dispose();
     this.jobs.killAll();
     this.nodeTransport.reapAll();
     await this.tvashter.stop();

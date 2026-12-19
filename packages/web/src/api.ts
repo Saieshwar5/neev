@@ -57,6 +57,8 @@ import type {
   VaultStatus,
   VaultTrustTier,
   VisualPin,
+  VoiceEngineStatus,
+  VoiceModelId,
 } from "@neev/core";
 
 export interface CredentialStatus {
@@ -192,6 +194,8 @@ export interface BootstrapPayload {
   agentTasks?: AgentTask[];
   /** Rich visual articles authored by the agent (newest first). */
   articles?: AgentArticle[];
+  /** Self-contained Neev Voice local dictation engine status. */
+  voice?: VoiceEngineStatus;
   engine?: EngineStatus;
   approvals: ApprovalCard[];
   deliverables: DeliverableItem[];
@@ -265,6 +269,35 @@ export const api = {
   search: (q: string) => req<{ results: TimelineEvent[] }>(`/api/search?q=${encodeURIComponent(q)}`),
   sendChat: (payload: { text: string; runnerId: RunnerId; model: string; offRecord: boolean; origin?: "interactive" | "autonomous"; feedbackChips?: UiFeedbackChip[] }) =>
     req<{ ok: boolean; turnId: string | null; userEvent?: TimelineEvent; queued?: boolean; position?: number }>("/api/chat", { method: "POST", body: JSON.stringify(payload) }),
+  sendVoiceChat: (payload: {
+    audioBase64: string;
+    mimeType: string;
+    durationMs: number;
+    peaks: number[];
+    offRecord: boolean;
+    targetTaskId?: string | null;
+    runnerId: RunnerId;
+    model: string;
+    feedbackChips?: UiFeedbackChip[];
+    attachedPrefix?: string;
+  }) =>
+    req<{ ok: boolean; userEvent: TimelineEvent; voiceId: string; status: string }>("/api/chat/voice", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  retryVoiceChat: (eventId: string) =>
+    req<{ ok: boolean; eventId: string }>(`/api/chat/voice/${encodeURIComponent(eventId)}/retry`, { method: "POST" }),
+  voiceStatus: () => req<VoiceEngineStatus>("/api/voice/status"),
+  setupVoice: (modelId?: VoiceModelId) =>
+    req<{ ok: boolean; voice: VoiceEngineStatus }>("/api/voice/setup", {
+      method: "POST",
+      body: JSON.stringify(modelId ? { modelId } : {}),
+    }),
+  setVoiceModel: (modelId: VoiceModelId) =>
+    req<{ ok: boolean; voice: VoiceEngineStatus }>("/api/voice/model", {
+      method: "POST",
+      body: JSON.stringify({ modelId }),
+    }),
 
   // Async Agent Engine — tasks, routing undo, provider override, schedules in plain English
   listAgentTasks: (limit = 60) => req<{ tasks: AgentTask[]; engine: EngineStatus }>(`/api/agent-tasks?limit=${limit}`),
