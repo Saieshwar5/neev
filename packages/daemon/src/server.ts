@@ -50,7 +50,7 @@ import { JobManager } from "./jobs.ts";
 import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
 import { OFFICIAL_MCP_PRESETS, UpstreamMcpProxy } from "./mcp/upstream-proxy.ts";
 import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
-import { runSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
+import { runSleepConsolidation, runSmartSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
 import {
   atomicWriteText,
   bootstrapNeevHome,
@@ -1054,7 +1054,8 @@ export class NeevDaemon {
           approvals: this.store.listApprovals({ limit: 40 }),
           deliverables: this.store.listDeliverables(undefined, 40),
           jobs: this.store.listJobs({ limit: 30 }),
-          memories: this.store.listMemories({ limit: 60 }),
+          memories: this.store.listMemories({ limit: 80 }),
+          episodes: this.store.listEpisodes(40),
           knowhow: listKnowHow(this.paths),
           sleepRuns: this.store.listSleepRuns(6),
           tools: this.tools.listDefinitions(),
@@ -1521,6 +1522,7 @@ export class NeevDaemon {
         const q = url.searchParams.get("q") ?? "";
         sendJson(res, 200, {
           memories: q ? this.store.searchMemories(q, 30) : this.store.listMemories({ limit: 80 }),
+          episodes: q ? this.store.searchEpisodes(q, 15) : this.store.listEpisodes(40),
           knowhow: listKnowHow(this.paths),
           sleepRuns: this.store.listSleepRuns(8),
         });
@@ -1564,7 +1566,34 @@ export class NeevDaemon {
         return;
       }
 
+      const epMatch = /^\/api\/memory\/episodes\/([^/]+)$/.exec(p);
+      if (epMatch && method === "DELETE") {
+        const ok = this.store.deleteEpisode(epMatch[1]!);
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok });
+        return;
+      }
+
       const memMatch = /^\/api\/memory\/([^/]+)$/.exec(p);
+      if (memMatch && method === "PATCH") {
+        const body = await readJsonBody(req);
+        const updated = this.store.updateMemory(memMatch[1]!, {
+          ...(typeof body.content === "string" && body.content.trim() ? { content: body.content } : {}),
+          ...(typeof body.category === "string" ? { category: body.category } : {}),
+          ...(body.permanence === "immutable" || body.permanence === "long" || body.permanence === "medium" || body.permanence === "short"
+            ? { permanence: body.permanence }
+            : {}),
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: "Memory not found" });
+          return;
+        }
+        syncMemoryMarkdown(this.paths, this.store);
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, memory: updated });
+        return;
+      }
+
       if (memMatch && method === "DELETE") {
         const ok = this.store.deleteMemory(memMatch[1]!);
         syncMemoryMarkdown(this.paths, this.store);
@@ -1586,7 +1615,41 @@ export class NeevDaemon {
       }
 
       if (p === "/api/sleep/run" && method === "POST") {
-        const run = runSleepConsolidation(this.paths, this.store);
+        const useLlm = !this.replayMode && this.config.activeRunner !== "replay";
+        const run = await runSmartSleepConsolidation(this.paths, this.store, {
+          ...(useLlm
+            ? {
+                runLlm: async (prompt: string) => {
+                  const runnerId = this.config.tiers?.fast?.runner ?? this.config.activeRunner;
+                  const model = this.config.tiers?.fast?.model ?? this.config.activeModel;
+                  const sess = await this.sessions.acquire(runnerId, {
+                    origin: "autonomous",
+                    model,
+                    noTools: true,
+                  });
+                  try {
+                    const out = await sess.send(
+                      {
+                        text: prompt,
+                        buildFullPrompt: () => ({
+                          systemPrefix: "You are a JSON-only memory consolidation engine.",
+                          cliPrompt: prompt,
+                          messages: [{ role: "user", content: prompt }],
+                          slices: [],
+                        }),
+                        model,
+                        signal: AbortSignal.timeout(45_000),
+                      },
+                      { onDelta: () => {} },
+                    );
+                    return (out.text ?? "").trim();
+                  } finally {
+                    sess.close();
+                  }
+                },
+              }
+            : {}),
+        });
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 200, { ok: true, run });
         return;

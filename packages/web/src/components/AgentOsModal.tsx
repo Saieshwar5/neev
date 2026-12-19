@@ -9,6 +9,7 @@ import type {
   FolderMount,
   LiveConnectorEvent,
   McpStatusSnapshot,
+  MemoryEpisode,
   MemoryFact,
   NeedsMeItem,
   NeevConfig,
@@ -46,6 +47,7 @@ export interface AgentOsModalProps {
   credentials: CredentialStatus[];
   node: NodeDescriptor;
   memories: MemoryFact[];
+  episodes?: MemoryEpisode[];
   mcp: McpStatusSnapshot;
   autonomy: AutonomySnapshot;
   liveEvents: LiveConnectorEvent[];
@@ -164,6 +166,10 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [personaDraft, setPersonaDraft] = useState(props.identity.personaMarkdown);
   const [savingId, setSavingId] = useState(false);
   const [memInput, setMemInput] = useState("");
+  const [memCategory, setMemCategory] = useState<"preference" | "constraint" | "project" | "fact">("preference");
+  const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes">("all");
+  const [memSearch, setMemSearch] = useState("");
+  const [consolidating, setConsolidating] = useState(false);
   const [showAdvancedBrain, setShowAdvancedBrain] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [keyName, setKeyName] = useState("OPENROUTER_API_KEY");
@@ -1042,53 +1048,178 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
                 {/* MEMORY */}
                 <section className="os-section">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <h3 className="os-section-title">Memory</h3>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <h3 className="os-section-title" style={{ margin: 0 }}>
+                      Memory · {props.memories.length} facts · {(props.episodes ?? []).length} episodes
+                    </h3>
                     <button
                       type="button"
                       className="micro-action-btn"
                       style={{ fontSize: 11.5, color: "var(--agent-accent)", fontWeight: 600 }}
+                      disabled={consolidating}
                       onClick={async () => {
-                        const res = await api.runSleep();
-                        await flash(res.run.notes);
+                        setConsolidating(true);
+                        try {
+                          const res = await api.runSleep();
+                          await flash(res.run.notes);
+                        } finally {
+                          setConsolidating(false);
+                        }
                       }}
                     >
-                      Consolidate now
+                      {consolidating ? "Consolidating…" : "Consolidate now"}
                     </button>
                   </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {props.memories.slice(0, 10).map((m) => (
-                      <div key={m.id} className="neev-card-quiet" style={{ padding: "8px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12.5 }}>
-                        <span>{m.content}</span>
+
+                  <div className="os-mem-toolbar">
+                    <div className="os-mem-pills">
+                      {(
+                        [
+                          { id: "all", label: "All" },
+                          { id: "rules", label: "Preferences & Rules" },
+                          { id: "projects", label: "Projects & Facts" },
+                          { id: "episodes", label: `Episodes (${(props.episodes ?? []).length})` },
+                        ] as const
+                      ).map((p) => (
                         <button
+                          key={p.id}
                           type="button"
-                          className="micro-action-btn"
-                          onClick={async () => {
-                            await api.deleteMemory(m.id);
-                            props.onRefresh();
-                          }}
+                          className={`os-mem-pill ${memFilter === p.id ? "is-active" : ""}`}
+                          onClick={() => setMemFilter(p.id)}
                         >
-                          ✕
+                          {p.label}
                         </button>
-                      </div>
-                    ))}
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        if (!memInput.trim()) return;
-                        await api.addMemory(memInput.trim(), "immutable");
-                        setMemInput("");
-                        await flash("Saved to memory.");
-                      }}
-                    >
-                      <input
-                        className="neev-input"
-                        placeholder={`Teach ${props.identity.name} something to always remember… (Enter to save)`}
-                        value={memInput}
-                        onChange={(e) => setMemInput(e.target.value)}
-                      />
-                    </form>
+                      ))}
+                    </div>
+                    <input
+                      className="neev-input os-mem-search"
+                      placeholder="Filter memory…"
+                      value={memSearch}
+                      onChange={(e) => setMemSearch(e.target.value)}
+                    />
                   </div>
+
+                  {memFilter === "episodes" ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {(props.episodes ?? [])
+                        .filter((ep) => {
+                          const q = memSearch.trim().toLowerCase();
+                          return !q || ep.title.toLowerCase().includes(q) || ep.summary.toLowerCase().includes(q);
+                        })
+                        .slice(0, 14)
+                        .map((ep) => (
+                          <div key={ep.id} className="neev-card-quiet os-mem-row">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 2 }}>
+                                <span className="os-mem-cat">{ep.kind}</span>
+                                <strong style={{ fontSize: 12.5 }}>{ep.title}</strong>
+                                <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                                  {new Date(ep.createdAt).toLocaleDateString()}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                                {ep.summary}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="micro-action-btn"
+                              title="Delete episode"
+                              onClick={async () => {
+                                await api.deleteEpisode(ep.id);
+                                props.onRefresh();
+                              }}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ))}
+                      {(props.episodes ?? []).length === 0 && (
+                        <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: "8px 4px" }}>
+                          Completed work and key conversations will appear here automatically and be recalled when relevant.
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {props.memories
+                        .filter((m) => {
+                          if (memFilter === "rules" && !["preference", "constraint", "boundary", "correction"].includes(m.category)) {
+                            return false;
+                          }
+                          if (memFilter === "projects" && !["project", "person", "fact", "founder_fact"].includes(m.category)) {
+                            return false;
+                          }
+                          const q = memSearch.trim().toLowerCase();
+                          return !q || m.content.toLowerCase().includes(q) || m.category.toLowerCase().includes(q);
+                        })
+                        .slice(0, 16)
+                        .map((m) => {
+                          const pinned = m.permanence === "immutable";
+                          return (
+                            <div key={m.id} className="neev-card-quiet os-mem-row">
+                              <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "flex-start", gap: 8 }}>
+                                <span className={`os-mem-cat is-${m.category}`}>{m.category}</span>
+                                <span style={{ fontSize: 12.5, lineHeight: 1.45 }}>{m.content}</span>
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className={`micro-action-btn os-mem-pin ${pinned ? "is-pinned" : ""}`}
+                                  title={pinned ? "Pinned forever (click to unpin)" : "Pin forever (immutable)"}
+                                  onClick={async () => {
+                                    await api.updateMemory(m.id, { permanence: pinned ? "long" : "immutable" });
+                                    props.onRefresh();
+                                  }}
+                                >
+                                  ∞
+                                </button>
+                                <button
+                                  type="button"
+                                  className="micro-action-btn"
+                                  title="Forget memory"
+                                  onClick={async () => {
+                                    await api.deleteMemory(m.id);
+                                    props.onRefresh();
+                                  }}
+                                >
+                                  ✕
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      <form
+                        className="os-mem-add-form"
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!memInput.trim()) return;
+                          await api.addMemory(memInput.trim(), "immutable", memCategory);
+                          setMemInput("");
+                          await flash("Saved to memory.");
+                        }}
+                      >
+                        <select
+                          className="neev-input os-mem-cat-select"
+                          value={memCategory}
+                          onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
+                          aria-label="Memory category"
+                        >
+                          <option value="preference">Preference</option>
+                          <option value="constraint">Rule</option>
+                          <option value="project">Project</option>
+                          <option value="fact">Fact</option>
+                        </select>
+                        <input
+                          className="neev-input"
+                          style={{ flex: 1 }}
+                          placeholder={`Teach ${props.identity.name} something to always remember… (Enter to save)`}
+                          value={memInput}
+                          onChange={(e) => setMemInput(e.target.value)}
+                        />
+                      </form>
+                    </div>
+                  )}
                 </section>
 
                 {/* SAFETY */}

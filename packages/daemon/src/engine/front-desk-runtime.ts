@@ -21,6 +21,7 @@ import {
   type UiFeedbackChip,
 } from "@neev/core";
 import { assembleContext } from "../context.ts";
+import { recallForMessage } from "../memory/recall.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
@@ -344,7 +345,21 @@ export class FrontDeskRuntime {
       }
     };
 
-    const incremental = `${tasksBlock}\n\nFounder: ${userText}${steerText}\n\n(Start with the ROUTE header.)`;
+    const recalled = recallForMessage(this.deps.store, this.deps.paths, userText, {
+      maxFacts: 5,
+      maxEpisodes: 3,
+      maxKnowhow: 2,
+    });
+    const recallHintLines: string[] = [];
+    if (recalled.facts.length > 0) {
+      recallHintLines.push(...recalled.facts.map((f) => `- [fact] ${f.content}`));
+    }
+    if (recalled.episodes.length > 0) {
+      recallHintLines.push(...recalled.episodes.map((ep) => `- [past] ${ep.title}: ${ep.summary.slice(0, 160)}`));
+    }
+    const recallHint = recallHintLines.length > 0 ? `\n\nRECALLED MEMORY:\n${recallHintLines.join("\n")}` : "";
+
+    const incremental = `${tasksBlock}${recallHint}\n\nFounder: ${userText}${steerText}\n\n(Start with the ROUTE header.)`;
     const result = await session.send(
       {
         text: forceAnswer ? `${incremental}\n(Answer directly: ROUTE: answer.)` : incremental,
@@ -361,6 +376,7 @@ export class FrontDeskRuntime {
             steers,
             toolsGuide: "",
             memories: this.deps.getMemories(),
+            recalled,
             turnNote: `${protocol}\n\n${tasksBlock}`,
             rightWingContext: this.deps.getRightWingContext(),
             lockedUiElements: this.deps.getLockedUi(),

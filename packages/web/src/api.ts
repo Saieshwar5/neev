@@ -29,6 +29,7 @@ import type {
   MailFolder,
   McpRegistryEntry,
   McpStatusSnapshot,
+  MemoryEpisode,
   MemoryFact,
   MemoryPermanence,
   NeedsMeCategory,
@@ -201,6 +202,7 @@ export interface BootstrapPayload {
   deliverables: DeliverableItem[];
   jobs: AsyncJob[];
   memories: MemoryFact[];
+  episodes?: MemoryEpisode[];
   knowhow: { file: string; entries: KnowHowEntry[] }[];
   sleepRuns: SleepRunSummary[];
   tools: { name: string; description: string; actionKind: ActionKind }[];
@@ -379,9 +381,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, originalRunner }),
     }),
-  addMemory: (content: string, permanence: MemoryPermanence = "long") =>
-    req<{ ok: boolean; memory: MemoryFact }>("/api/memory", { method: "POST", body: JSON.stringify({ content, permanence }) }),
+  addMemory: (content: string, permanence: MemoryPermanence = "long", category = "fact") =>
+    req<{ ok: boolean; memory: MemoryFact }>("/api/memory", { method: "POST", body: JSON.stringify({ content, permanence, category }) }),
+  updateMemory: (id: string, patch: { content?: string; category?: string; permanence?: MemoryPermanence }) =>
+    req<{ ok: boolean; memory: MemoryFact }>(`/api/memory/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
   deleteMemory: (id: string) => req<{ ok: boolean }>(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteEpisode: (id: string) =>
+    req<{ ok: boolean }>(`/api/memory/episodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
   purgeMemory: (keyword: string) =>
     req<{ ok: boolean; memoriesDeleted: number; eventsDeleted: number }>("/api/memory/purge", {
       method: "POST",

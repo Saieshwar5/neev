@@ -244,6 +244,26 @@ export interface VoiceClipMeta {
   error?: string;
 }
 
+// ─── Neev Memory v2: Episodic Memory & Dynamic Recall ──────────────────────
+
+export type MemoryEpisodeKind = "task" | "article" | "conversation";
+
+export interface MemoryEpisode {
+  id: string;
+  title: string;
+  summary: string;
+  kind: MemoryEpisodeKind;
+  entities: string[];
+  sourceId: string | null;
+  createdAt: number;
+}
+
+export interface MemoryRecallResult {
+  facts: MemoryFact[];
+  episodes: MemoryEpisode[];
+  knowhow: string[];
+}
+
 // ─── Async Agent Engine: Tasks, Front Desk routing ─────────────────────────
 
 export const AgentTaskStatusSchema = z.enum(["queued", "running", "waiting_on_you", "done", "failed", "cancelled"]);

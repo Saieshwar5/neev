@@ -5,7 +5,7 @@
  * so LLM prompt caches hit cleanly across turns, and appends dynamic timeline history
  * + active steering notes AFTER the cache breakpoint.
  */
-import type { AgentIdentity, ContextSlice, LockedUiElement, MemoryFact, RightWingContext, TimelineEvent, UiFeedbackChip } from "@neev/core";
+import type { AgentIdentity, ContextSlice, LockedUiElement, MemoryFact, MemoryRecallResult, RightWingContext, TimelineEvent, UiFeedbackChip } from "@neev/core";
 import { formatFeedbackChipsForPrompt } from "@neev/browser";
 import { renderKnowHowForPrompt } from "./memory/knowhow.ts";
 import { readOptionalText, renderIdentityMarkdown, type NeevPaths } from "./paths.ts";
@@ -32,6 +32,7 @@ export function assembleContext(opts: {
   steers?: string[];
   toolsGuide?: string;
   memories?: MemoryFact[];
+  recalled?: MemoryRecallResult | null;
   turnNote?: string;
   rightWingContext?: RightWingContext | null;
   lockedUiElements?: LockedUiElement[];
@@ -42,10 +43,35 @@ export function assembleContext(opts: {
   const companyBlock = readOptionalText(opts.paths.companyMdPath, 4_000).trim();
   const memoryBlock = readOptionalText(opts.paths.memoryMdPath, 3_000).trim();
   const knowhowBlock = renderKnowHowForPrompt(opts.paths, 2_000).trim();
-  const liveMemories = (opts.memories ?? [])
-    .slice(0, 12)
-    .map((m) => `- [${m.permanence}] ${m.content}`)
+  const liveMemoryList = (opts.memories ?? []).slice(0, 12);
+  const liveMemoryIds = new Set(liveMemoryList.map((m) => m.id));
+  const liveMemories = liveMemoryList
+    .map((m) => `- [${m.category}/${m.permanence}] ${m.content}`)
     .join("\n");
+
+  const recalledParts: string[] = [];
+  if (opts.recalled) {
+    const extraFacts = opts.recalled.facts.filter((f) => !liveMemoryIds.has(f.id));
+    if (extraFacts.length > 0) {
+      recalledParts.push(
+        "Relevant facts:\n" + extraFacts.map((f) => `- [${f.category}] ${f.content}`).join("\n"),
+      );
+    }
+    if (opts.recalled.episodes.length > 0) {
+      recalledParts.push(
+        "Relevant past work:\n" +
+          opts.recalled.episodes
+            .map((ep) => `- ${ep.title} (${new Date(ep.createdAt).toISOString().slice(0, 10)}): ${ep.summary}`)
+            .join("\n"),
+      );
+    }
+    if (opts.recalled.knowhow.length > 0) {
+      recalledParts.push(
+        "Relevant lessons:\n" + opts.recalled.knowhow.map((k) => `- ${k}`).join("\n"),
+      );
+    }
+  }
+  const recalledBlock = recalledParts.join("\n\n");
 
   const securityRule = [
     "SECURITY INVARIANT:",
@@ -62,6 +88,7 @@ export function assembleContext(opts: {
     knowhowBlock ? `--- PROCEDURAL KNOW-HOW ---\n${knowhowBlock}` : "",
     memoryBlock ? `--- LONG-TERM MEMORY ---\n${memoryBlock}` : "",
     liveMemories ? `--- RECENT DURABLE FACTS ---\n${liveMemories}` : "",
+    recalledBlock ? `--- RECALLED FOR THIS MESSAGE ---\n${recalledBlock}` : "",
     opts.turnNote ? `--- PINNED TURN NOTE ---\n${opts.turnNote}` : "",
   ].filter(Boolean);
 

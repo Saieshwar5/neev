@@ -5232,3 +5232,109 @@ html[data-theme="basalt"] .composer-popover {
   padding: 2px 8px;
   margin-bottom: 6px;
 }
+
+/* ============================================================
+   NEEV MEMORY V2 STUDIO (Agent OS → tony tab)
+   ============================================================ */
+
+.os-mem-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.os-mem-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.os-mem-pill {
+  border: 1px solid var(--glass-border-outer);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.os-mem-pill:hover {
+  background: var(--glass-well);
+  color: var(--ink-primary);
+}
+
+.os-mem-pill.is-active {
+  background: var(--agent-accent-soft);
+  border-color: color-mix(in srgb, var(--agent-accent) 40%, var(--glass-border-outer));
+  color: var(--agent-accent);
+}
+
+.os-mem-search {
+  width: 150px;
+  padding: 4px 10px !important;
+  font-size: 11.5px !important;
+  border-radius: 999px !important;
+}
+
+.os-mem-row {
+  padding: 8px 11px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.os-mem-cat {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--glass-well);
+  color: var(--ink-muted);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.os-mem-cat.is-preference,
+.os-mem-cat.is-constraint {
+  background: var(--agent-accent-soft);
+  color: var(--agent-accent);
+}
+
+.os-mem-cat.is-project {
+  background: var(--emerald-soft);
+  color: var(--pigment-emerald);
+}
+
+.os-mem-pin {
+  font-size: 13px;
+  color: var(--ink-muted);
+  opacity: 0.55;
+}
+
+.os-mem-pin.is-pinned {
+  color: var(--agent-accent);
+  opacity: 1;
+  font-weight: 800;
+}
+
+.os-mem-add-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.os-mem-cat-select {
+  width: 112px;
+  flex-shrink: 0;
+  font-size: 12px !important;
+  padding: 7px 8px !important;
+}

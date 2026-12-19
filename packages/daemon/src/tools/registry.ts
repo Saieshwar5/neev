@@ -23,6 +23,7 @@ import type { ConnectorHub } from "../connectors/hub.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { ActionGate } from "../gate.ts";
 import { addKnowHowEntry } from "../memory/knowhow.ts";
+import { syncMemoryMarkdown } from "../memory/sleep.ts";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
@@ -450,7 +451,7 @@ export class ToolRegistry {
     // 10. memory_search
     this.register({
       name: "memory_search",
-      description: "Search Neev's unified memory (durable memories + FTS5 timeline history) across all runners.",
+      description: "Search Neev's unified memory (durable facts + past work episodes + FTS5 timeline history) across all runners.",
       actionKind: "read",
       schema: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(30).optional() }),
       jsonSchema: {
@@ -461,46 +462,55 @@ export class ToolRegistry {
       summarize: (a) => `Search memory for "${a.query}"`,
       execute: async (args, ctx) => {
         const memories = ctx.store.searchMemories(args.query, args.limit ?? 10);
+        if (memories.length > 0) ctx.store.touchMemories(memories.map((m) => m.id));
+        const episodes = ctx.store.searchEpisodes(args.query, Math.min(args.limit ?? 6, 8));
         const events = ctx.store.searchEvents(args.query, args.limit ?? 8);
         return {
           data: {
             memories,
+            episodes,
             timelineMatches: events.map((e) => ({ id: e.id, role: e.role, content: e.content.slice(0, 260), at: e.createdAt })),
           },
-          summary: `Found ${memories.length} memory fact(s) and ${events.length} timeline hit(s) for "${args.query}"`,
+          summary: `Found ${memories.length} fact(s), ${episodes.length} episode(s), and ${events.length} timeline hit(s) for "${args.query}"`,
         };
       },
     });
 
-    // 11. memory_remember (with Undo)
+    // 11. memory_remember (with optional supersedeId + Undo)
     this.register({
       name: "memory_remember",
-      description: "Store a durable fact in Neev's unified harness-agnostic memory.",
+      description: "Store a clean, atomic durable fact in Neev's unified memory. Pass supersedeId to replace an outdated fact.",
       actionKind: "write",
       schema: z.object({
         content: z.string().min(4).max(600),
-        category: z.string().optional(),
+        category: z.enum(["preference", "constraint", "project", "person", "fact"]).optional(),
         permanence: z.enum(["immutable", "long", "medium", "short"]).optional(),
         entities: z.array(z.string()).optional(),
+        supersedeId: z.string().optional(),
       }),
       jsonSchema: {
         type: "object",
         required: ["content"],
         properties: {
           content: { type: "string" },
-          category: { type: "string" },
+          category: { type: "string", enum: ["preference", "constraint", "project", "person", "fact"] },
           permanence: { type: "string", enum: ["immutable", "long", "medium", "short"] },
           entities: { type: "array", items: { type: "string" } },
+          supersedeId: { type: "string" },
         },
       },
       summarize: (a) => `Remember: "${a.content.slice(0, 70)}"`,
       execute: async (args, ctx) => {
+        if (args.supersedeId) {
+          ctx.store.supersedeMemory(args.supersedeId);
+        }
         const mem = ctx.store.addMemory({
           content: args.content,
           category: args.category ?? "fact",
           permanence: args.permanence ?? "long",
           entities: args.entities ?? [],
         });
+        syncMemoryMarkdown(ctx.paths, ctx.store);
         const undo = ctx.store.createUndoSnapshot({
           label: `Forget "${mem.content.slice(0, 48)}"`,
           kind: "memory_add",
@@ -509,6 +519,43 @@ export class ToolRegistry {
         });
         ctx.broker.publish({ type: "memory_changed" });
         return { data: { memory: mem }, summary: `Saved [${mem.permanence}] memory: "${mem.content.slice(0, 80)}"`, undoId: undo.id };
+      },
+    });
+
+    // 11b. memory_forget (supersede/delete outdated memories)
+    this.register({
+      name: "memory_forget",
+      description: "Forget or supersede an outdated memory by ID or keyword query.",
+      actionKind: "write",
+      schema: z.object({
+        id: z.string().optional(),
+        query: z.string().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          query: { type: "string" },
+        },
+      },
+      summarize: (a) => `Forget memory: ${a.id ?? a.query ?? "unspecified"}`,
+      execute: async (args, ctx) => {
+        let count = 0;
+        if (args.id) {
+          if (ctx.store.getMemory(args.id)) {
+            ctx.store.supersedeMemory(args.id);
+            count = 1;
+          }
+        } else if (args.query?.trim()) {
+          const matches = ctx.store.searchMemories(args.query.trim(), 5);
+          for (const m of matches) {
+            ctx.store.supersedeMemory(m.id);
+            count += 1;
+          }
+        }
+        syncMemoryMarkdown(ctx.paths, ctx.store);
+        ctx.broker.publish({ type: "memory_changed" });
+        return { data: { forgotten: count }, summary: count > 0 ? `Forgot ${count} outdated memory fact(s).` : "No matching memory found." };
       },
     });
 

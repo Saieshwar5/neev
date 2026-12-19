@@ -19,6 +19,8 @@ import type {
 } from "@neev/core";
 import { LoopWatch } from "@neev/core";
 import { assembleContext, type AssembledPrompt } from "../context.ts";
+import { recallForMessage } from "../memory/recall.ts";
+import { extractEntities } from "../memory/sleep.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
@@ -358,6 +360,11 @@ export class TaskEngine {
       );
     // The first user message is the task prompt itself; when it's the latest text, don't duplicate it.
     const recent = history.length > 0 && history[0]!.content === task.prompt && latestText.includes(task.prompt) ? history.slice(1) : history;
+    const recalled = recallForMessage(this.deps.store, this.deps.paths, `${task.title} ${task.prompt}`, {
+      maxFacts: 6,
+      maxEpisodes: 4,
+      maxKnowhow: 3,
+    });
     return assembleContext({
       paths: this.deps.paths,
       identity: this.deps.getIdentity(),
@@ -366,7 +373,8 @@ export class TaskEngine {
       offRecord: false,
       toolsGuide: this.deps.getToolGuide(),
       memories: this.deps.getMemories(),
-      turnNote: `${TASK_WORKER_PROTOCOL}\nTask: #${task.number} "${task.title}" (id ${task.id}).`,
+      recalled,
+      turnNote: `${TASK_WORKER_PROTOCOL}\nWork item: "${task.title}" (internal id ${task.id}).`,
     });
   }
 
@@ -672,6 +680,19 @@ export class TaskEngine {
       },
       "interactive",
     );
+
+    // Automatically record a crisp episodic memory whenever meaningful work completes.
+    if (status === "done" && cleanText.length >= 24) {
+      const compactSummary = cleanText.replace(/\s+/g, " ").trim().slice(0, 320);
+      this.deps.store.addEpisode({
+        title: task.title,
+        summary: compactSummary,
+        kind: "task",
+        entities: extractEntities(`${task.title} ${compactSummary}`),
+        sourceId: task.id,
+      });
+      this.deps.broker.publish({ type: "memory_changed" });
+    }
 
     if (status === "waiting_on_you" && this.deps.isUserAway()) {
       this.deps.raiseNeedsMe({

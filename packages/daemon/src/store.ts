@@ -21,6 +21,8 @@ import {
   type HomePanelAccent,
   type HomePanelKind,
   type LiveConnectorEvent,
+  type MemoryEpisode,
+  type MemoryEpisodeKind,
   type MemoryFact,
   type MemoryPermanence,
   type NeedsMeCategory,
@@ -261,6 +263,41 @@ export class NeevStore {
       CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
         INSERT INTO memories_fts(memories_fts, rowid, content, category, entities_json)
         VALUES ('delete', old.rowid, old.content, old.category, old.entities_json);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, category, entities_json ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, category, entities_json)
+        VALUES ('delete', old.rowid, old.content, old.category, old.entities_json);
+        INSERT INTO memories_fts(rowid, content, category, entities_json)
+        VALUES (new.rowid, new.content, new.category, new.entities_json);
+      END;
+
+      CREATE TABLE IF NOT EXISTS episodes (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'task',
+        entities_json TEXT NOT NULL DEFAULT '[]',
+        source_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+        title,
+        summary,
+        entities_json,
+        content='episodes',
+        content_rowid='rowid'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON episodes BEGIN
+        INSERT INTO episodes_fts(rowid, title, summary, entities_json)
+        VALUES (new.rowid, new.title, new.summary, new.entities_json);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
+        INSERT INTO episodes_fts(episodes_fts, rowid, title, summary, entities_json)
+        VALUES ('delete', old.rowid, old.title, old.summary, old.entities_json);
       END;
 
       CREATE TABLE IF NOT EXISTS sleep_runs (
@@ -1329,6 +1366,119 @@ export class NeevStore {
 
   supersedeMemory(id: string): void {
     this.db.prepare("UPDATE memories SET valid_until = ? WHERE id = ?").run(Date.now(), id);
+  }
+
+  updateMemory(
+    id: string,
+    patch: { content?: string; category?: string; permanence?: MemoryPermanence; entities?: string[] },
+  ): MemoryFact | null {
+    const existing = this.getMemory(id);
+    if (!existing) return null;
+    const nextContent =
+      patch.content !== undefined ? redactSecrets(patch.content.trim().slice(0, 600)) : existing.content;
+    const nextCategory = patch.category !== undefined ? patch.category.trim() || existing.category : existing.category;
+    const nextPerm = patch.permanence !== undefined ? patch.permanence : existing.permanence;
+    const nextEntities = patch.entities !== undefined ? patch.entities : existing.entities;
+    this.db
+      .prepare(
+        "UPDATE memories SET content = ?, category = ?, permanence = ?, entities_json = ?, last_used_at = ? WHERE id = ?",
+      )
+      .run(nextContent, nextCategory, nextPerm, JSON.stringify(nextEntities), Date.now(), id);
+    return this.getMemory(id);
+  }
+
+  touchMemories(ids: string[]): void {
+    if (ids.length === 0) return;
+    const now = Date.now();
+    const stmt = this.db.prepare("UPDATE memories SET last_used_at = ? WHERE id = ?");
+    for (const id of ids) {
+      stmt.run(now, id);
+    }
+  }
+
+  // ─── Episodic Memory (Completed Tasks, Articles & Conversations) ─────────
+  private hydrateEpisode(r: Record<string, unknown>): MemoryEpisode {
+    let entities: string[] = [];
+    try {
+      entities = JSON.parse(String(r.entities_json ?? "[]")) as string[];
+    } catch {
+      entities = [];
+    }
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      summary: String(r.summary),
+      kind: (r.kind === "article" || r.kind === "conversation" ? r.kind : "task") as MemoryEpisodeKind,
+      entities,
+      sourceId: r.source_id ? String(r.source_id) : null,
+      createdAt: Number(r.created_at),
+    };
+  }
+
+  addEpisode(input: {
+    title: string;
+    summary: string;
+    kind?: MemoryEpisodeKind;
+    entities?: string[];
+    sourceId?: string | null;
+  }): MemoryEpisode {
+    const id = `ep_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    const title = redactSecrets(input.title.trim().slice(0, 140));
+    const summary = redactSecrets(input.summary.trim().slice(0, 420));
+    const kind: MemoryEpisodeKind = input.kind ?? "task";
+    const entities = input.entities ?? [];
+    // Deduplicate by sourceId if already recorded
+    if (input.sourceId) {
+      const existing = this.db
+        .prepare("SELECT * FROM episodes WHERE source_id = ? LIMIT 1")
+        .get(input.sourceId) as Record<string, unknown> | undefined;
+      if (existing) return this.hydrateEpisode(existing);
+    }
+    this.db
+      .prepare(
+        "INSERT INTO episodes (id, title, summary, kind, entities_json, source_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(id, title, summary, kind, JSON.stringify(entities), input.sourceId ?? null, now);
+    return this.hydrateEpisode(
+      this.db.prepare("SELECT * FROM episodes WHERE id = ?").get(id) as Record<string, unknown>,
+    );
+  }
+
+  listEpisodes(limit = 40): MemoryEpisode[] {
+    const rows = this.db
+      .prepare("SELECT * FROM episodes ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateEpisode(r));
+  }
+
+  searchEpisodes(query: string, limit = 8): MemoryEpisode[] {
+    const clean = query.trim().replace(/['"]/g, " ");
+    if (!clean) return this.listEpisodes(limit);
+    const terms = clean.split(/\s+/).filter((w) => w.length >= 2);
+    if (terms.length === 0) return [];
+    const ftsQuery = terms.map((w) => `"${w}"*`).join(" OR ");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT e.* FROM episodes_fts f JOIN episodes e ON e.rowid = f.rowid
+           WHERE episodes_fts MATCH ?
+           ORDER BY bm25(episodes_fts), e.created_at DESC LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEpisode(r));
+    } catch {
+      const like = `%${clean}%`;
+      const rows = this.db
+        .prepare("SELECT * FROM episodes WHERE title LIKE ? OR summary LIKE ? ORDER BY created_at DESC LIMIT ?")
+        .all(like, like, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEpisode(r));
+    }
+  }
+
+  deleteEpisode(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM episodes WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
   }
 
   archiveMemory(id: string): void {
