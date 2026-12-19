@@ -224,15 +224,18 @@ export class FrontDeskRuntime {
       });
       const d: TaskRouteDecision = { ...decision, taskId: task.id, title: task.title };
       this.recordRoute(msg, d);
-      const position = task.status === "queued" && this.deps.tasks.runningCount >= this.deps.tasks.maxParallel ? " (queued — 3 tasks already running)" : "";
-      return { decision: d, ack: `On it — started **Task #${task.number}**: ${task.title}${position}. I'll report back here.` };
+      const isQueued = task.status === "queued" && this.deps.tasks.runningCount >= this.deps.tasks.maxParallel;
+      const ack = isQueued
+        ? "Got it — I've got a few things in flight right now, I'll jump on this right after."
+        : "On it — I'll handle that and get back to you here shortly.";
+      return { decision: d, ack };
     }
     if (decision.kind === "route_to_task" && decision.taskId) {
       const task = this.deps.tasks.deliverNote(decision.taskId, body, msg.userEvent.id);
       if (task) {
         const d: TaskRouteDecision = { ...decision, title: task.title };
         this.recordRoute(msg, d);
-        return { decision: d, ack: `↳ Added to **Task #${task.number}**: ${task.title}.` };
+        return { decision: d, ack: `Got it — folding that into "${task.title}".` };
       }
     }
     return { decision: { kind: "answer", reason: decision.reason, via: "fallback" }, ack: "" };

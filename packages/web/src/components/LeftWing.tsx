@@ -210,6 +210,7 @@ interface AssistantCardProps {
   ev: TimelineEvent;
   grouped?: boolean;
   progressNote?: boolean;
+  replyContext?: string | null;
   menuOpen: boolean;
   onToggleMenu: () => void;
   onCloseMenu: () => void;
@@ -221,7 +222,7 @@ interface AssistantCardProps {
 }
 
 function AssistantMessageCard(props: AssistantCardProps) {
-  const { ev, grouped, progressNote, menuOpen } = props;
+  const { ev, grouped, progressNote, replyContext, menuOpen } = props;
   const [copied, setCopied] = useState(false);
 
   const segments = useMemo(() => parseMessageWithWidgets(ev.content), [ev.content]);
@@ -249,6 +250,11 @@ function AssistantMessageCard(props: AssistantCardProps) {
     <div
       className={`msg-bubble role-assistant msg-human ${grouped ? "is-grouped" : ""} ${progressNote ? "is-progress-note" : ""} ${ev.offRecord ? "off-record" : ""}`}
     >
+      {replyContext && (
+        <div className="msg-reply-context" title={replyContext}>
+          Re: {replyContext}
+        </div>
+      )}
       <div>
         {segments.map((seg, idx) =>
           seg.type === "widget" && seg.widget ? (
@@ -1106,6 +1112,21 @@ export function LeftWing(props: Props) {
                     );
                   }
                   const isProgressNote = ev.meta?.taskEvent === "progress";
+                  const bgTaskId = typeof ev.meta?.taskId === "string" ? ev.meta.taskId : null;
+                  const bgTaskTitle =
+                    typeof ev.meta?.taskTitle === "string"
+                      ? ev.meta.taskTitle
+                      : bgTaskId
+                        ? agentTaskMap.get(bgTaskId)?.title ?? null
+                        : null;
+                  const prevEv = (evIdx > 0 ? props.chatEvents[evIdx - 1] : null) ?? null;
+                  const sourceEventId = typeof ev.meta?.sourceEventId === "string" ? ev.meta.sourceEventId : null;
+                  const arrivedOutOfTurn =
+                    Boolean(bgTaskTitle) &&
+                    (ev.meta?.taskEvent === "finished" || ev.meta?.taskEvent === "question") &&
+                    prevEv !== null &&
+                    prevEv.id !== sourceEventId &&
+                    prevEv.meta?.taskId !== bgTaskId;
                   return (
                     <React.Fragment key={ev.id}>
                       {chapterBanner}
@@ -1113,6 +1134,7 @@ export function LeftWing(props: Props) {
                         ev={ev}
                         grouped={grouped}
                         progressNote={isProgressNote}
+                        replyContext={arrivedOutOfTurn ? bgTaskTitle : null}
                         menuOpen={openMenuEventId === ev.id}
                         onToggleMenu={() => setOpenMenuEventId((cur) => (cur === ev.id ? null : ev.id))}
                         onCloseMenu={() => setOpenMenuEventId(null)}
@@ -1237,80 +1259,9 @@ export function LeftWing(props: Props) {
                 );
               }
 
-              // Inline Non-Blocking AgentTask Card (from Async Agent Engine)
+              // Backend AgentTask status rows stay out of the human chat stream (visible in Agent OS → Now).
               if (ev.role === "job" && typeof ev.meta?.taskId === "string") {
-                const taskId = ev.meta.taskId;
-                const task = agentTaskMap.get(taskId);
-                const taskEvent = typeof ev.meta?.taskEvent === "string" ? ev.meta.taskEvent : "created";
-                const taskNo = task?.number ?? (typeof ev.meta?.taskNumber === "number" ? ev.meta.taskNumber : "");
-                if (taskEvent === "finished") {
-                  return (
-                    <React.Fragment key={ev.id}>
-                      {chapterBanner}
-                      <div className="msg-bubble role-assistant" style={{ borderLeft: "3px solid var(--pigment-emerald)" }}>
-                        <div className="msg-head-quiet">
-                          <span style={{ fontWeight: 700, fontSize: 12, color: "var(--pigment-emerald)" }}>
-                            ✓ Task #{taskNo} finished
-                          </span>
-                          <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                            {task?.providerId ?? ""}
-                          </span>
-                        </div>
-                        <MarkdownView content={ev.content} />
-                      </div>
-                    </React.Fragment>
-                  );
-                }
-                const status = task?.status ?? (typeof ev.meta?.status === "string" ? ev.meta.status : "running");
-                const isLive = status === "running";
-                const isQueued = status === "queued";
-                const pct = typeof task?.progressPct === "number" ? Math.max(8, Math.min(98, Math.round(task.progressPct))) : isLive ? 38 : isQueued ? 0 : 100;
-                const statusColor = isLive ? "var(--agent-accent)" : isQueued ? "var(--pigment-turmeric)" : status === "done" ? "var(--pigment-emerald)" : "var(--ink-muted)";
-                return (
-                  <React.Fragment key={ev.id}>
-                    {chapterBanner}
-                    <div className="inline-task-card">
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <span style={{ fontWeight: 700, fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          #{taskNo} · {task?.title ?? ev.content}
-                        </span>
-                        <span className="tabular" style={{ fontSize: 11, fontWeight: 700, color: statusColor, flexShrink: 0, textTransform: "capitalize" }}>
-                          {isLive ? "● Running" : status.replace("_", " ")}
-                        </span>
-                      </div>
-                      {status !== "cancelled" && (
-                        <div className={`async-bar ${isLive ? "is-live" : ""}`}>
-                          <i style={{ width: `${pct}%`, background: statusColor }} />
-                        </div>
-                      )}
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11, color: "var(--ink-muted)" }}>
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {isQueued
-                            ? "Waiting for a free slot"
-                            : status === "done"
-                              ? "Finished"
-                              : task?.lastProgress || "Working…"}
-                        </span>
-                        <span style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                          {task?.providerId && <span className="neev-badge tabular">{task.providerId}</span>}
-                          {(isLive || isQueued) && task && (
-                            <button
-                              type="button"
-                              className="micro-action-btn"
-                              style={{ border: "1px solid var(--border-subtle)", padding: "2px 8px" }}
-                              onClick={async () => {
-                                await api.cancelAgentTask(task.id);
-                                props.onRefresh();
-                              }}
-                            >
-                              Stop
-                            </button>
-                          )}
-                        </span>
-                      </div>
-                    </div>
-                  </React.Fragment>
-                );
+                return null;
               }
 
               // Inline Non-Blocking Async Job Card
@@ -1435,7 +1386,7 @@ export function LeftWing(props: Props) {
                   {routedTaskId && (
                     <div className="route-chip-row">
                       <span className="route-chip">
-                        ↳ added to Task #{routedTask?.number ?? ""}{routedTask?.title ? `: ${routedTask.title}` : ""}
+                        ↳ for &ldquo;{routedTask?.title || "ongoing work"}&rdquo;
                       </span>
                       <button
                         type="button"
@@ -1452,7 +1403,7 @@ export function LeftWing(props: Props) {
                           }
                         }}
                       >
-                        {reroutingEventId === ev.id ? "Moving…" : "Make it a new task"}
+                        {reroutingEventId === ev.id ? "Splitting…" : "Separate request"}
                       </button>
                     </div>
                   )}
@@ -1574,16 +1525,16 @@ export function LeftWing(props: Props) {
                     <span
                       role="listitem"
                       className="composer-float-chip is-accent"
-                      title={`Send directly to Task #${targetTask.number}: ${targetTask.title}`}
+                      title={`Reply about "${targetTask.title}"`}
                     >
                       <span>
-                        ↳ #{targetTask.number}{" "}
-                        {targetTask.title.length > 28 ? `${targetTask.title.slice(0, 27)}…` : targetTask.title}
+                        ↳{" "}
+                        {targetTask.title.length > 32 ? `${targetTask.title.slice(0, 31)}…` : targetTask.title}
                       </span>
                       <button
                         type="button"
                         onClick={() => setTargetTask(null)}
-                        aria-label="Clear target task"
+                        aria-label="Clear target context"
                       >
                         ×
                       </button>
@@ -1791,7 +1742,7 @@ export function LeftWing(props: Props) {
                   aria-label="Send to active task"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <div className="composer-pop-label">Send to open task</div>
+                  <div className="composer-pop-label">Follow up on ongoing work</div>
                   {filteredTasks.length > 0 ? (
                     filteredTasks.map((task) => (
                       <button
@@ -1808,19 +1759,19 @@ export function LeftWing(props: Props) {
                         }}
                       >
                         <span className="composer-pop-task-title">
-                          #{task.number} · {task.title}
+                          {task.title}
                         </span>
                         <span className="composer-pop-accent">
                           {task.status === "waiting_on_you"
                             ? "Needs you"
                             : task.status === "queued"
-                              ? "Queued"
-                              : "Running"}
+                              ? "Up next"
+                              : "In progress"}
                         </span>
                       </button>
                     ))
                   ) : (
-                    <div className="composer-pop-empty">No active tasks right now</div>
+                    <div className="composer-pop-empty">Nothing running in the background</div>
                   )}
                 </div>
               )}
@@ -1885,7 +1836,7 @@ export function LeftWing(props: Props) {
                         : offRecord
                           ? "◌ Off-record message (not saved)…"
                           : targetTask
-                            ? `Note for Task #${targetTask.number}…`
+                            ? `Follow up on "${targetTask.title.length > 26 ? `${targetTask.title.slice(0, 25)}…` : targetTask.title}"…`
                             : `Message ${props.identity.name}…`
                     }
                     value={input}

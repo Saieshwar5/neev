@@ -5215,3 +5215,20 @@ html[data-theme="basalt"] .composer-popover {
   padding: 4px 10px;
   border-radius: 999px;
 }
+
+/* Subtle WhatsApp-style reply context pill when a background result arrives after other messages */
+.msg-reply-context {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: color-mix(in srgb, var(--glass-well) 70%, transparent);
+  border-left: 2px solid var(--agent-accent);
+  border-radius: 6px;
+  padding: 2px 8px;
+  margin-bottom: 6px;
+}

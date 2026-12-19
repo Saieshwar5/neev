@@ -25,7 +25,8 @@ export const FRONT_DESK_PROTOCOL = [
   "  ROUTE: task <number> | <reason>   — the message adds info/corrections/answers to one of the OPEN TASKS listed.",
   "                                      Then write ONE short line confirming you passed it on.",
   "For greetings like 'hi' or 'hello', reply immediately in 1 short warm sentence (zero tool calls).",
-  "Never invent task numbers; only use numbers from OPEN TASKS.",
+  "NEVER mention internal task numbers, task IDs, or 'Task #N' in your visible reply. Talk casually like a human teammate.",
+  "Never invent task numbers in the ROUTE header; only use numbers from OPEN TASKS.",
 ].join("\n");
 
 export function renderOpenTasks(tasks: AgentTask[]): string {

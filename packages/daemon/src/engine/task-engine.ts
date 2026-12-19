@@ -74,7 +74,8 @@ export const TASK_WORKER_PROTOCOL = [
   "- Optionally report coarse progress on its own line like: [progress 40%]",
   "- If you are genuinely blocked on a decision only the founder can make, end your reply with ONE final line:",
   "  NEEDS_INPUT: <your concise question>",
-  "- Otherwise finish with a crisp result summary (what you did, key findings, file paths).",
+  "- Otherwise finish with a crisp, natural result summary (what you did, key findings, file paths).",
+  "- NEVER mention internal task numbers, task IDs, or 'Task #N'. Reply casually and directly like a real human teammate in chat.",
 ].join("\n");
 
 function truncate(s: string, n: number): string {
@@ -370,12 +371,12 @@ export class TaskEngine {
   }
 
   private composeTurnText(task: AgentTask, isFirstTurn: boolean, notes: string[]): string {
-    const noteBlock = notes.length ? `\n\n[Founder notes for this task:\n${notes.map((n) => `- ${n}`).join("\n")}\n]` : "";
+    const noteBlock = notes.length ? `\n\n[Additional notes from founder:\n${notes.map((n) => `- ${n}`).join("\n")}\n]` : "";
     if (isFirstTurn) {
       const resumed = task.attempts > 0 || task.startedAt !== null;
-      return `${resumed ? "[RESUMING TASK — continue from where you left off]\n" : ""}[TASK #${task.number}] ${task.prompt}${noteBlock}`;
+      return `${resumed ? "[Resuming previous work — continue from where you left off]\n" : ""}${task.prompt}${noteBlock}`;
     }
-    return `[Founder follow-up for TASK #${task.number}]${noteBlock || "\nContinue."}`;
+    return `[Follow-up from founder]${noteBlock || "\nContinue."}`;
   }
 
   private originFor(task: AgentTask): EventOrigin {
@@ -651,32 +652,32 @@ export class TaskEngine {
         status === "done" ? "Done" : status === "failed" ? `Failed: ${truncate(out.error ?? "error", 100)}` : `Waiting on you: ${truncate(out.question ?? "", 100)}`,
     })!;
 
-    // Results land in the founder's chat (schedule/autonomous results too, linked by taskId).
-    const header =
-      status === "done"
-        ? `**Task #${task.number} done** — ${task.title}`
-        : status === "failed"
-          ? `**Task #${task.number} failed** — ${task.title}`
-          : `**Task #${task.number} needs your input** — ${task.title}`;
+    // Results land naturally in the founder's chat — zero robotic "Task #N done" headers.
     const body =
       status === "waiting_on_you"
-        ? `${cleanText ? `${cleanText}\n\n` : ""}**Question:** ${out.question}`
+        ? `${cleanText ? `${cleanText}\n\n` : ""}${out.question ?? "Quick question before I finish this — how would you like to proceed?"}`
         : status === "failed"
-          ? `${cleanText ? `${cleanText}\n\n` : ""}[Error: ${out.error ?? "unknown"}]`
-          : cleanText || (cur.lastProgress?.startsWith("Blocked") ? cur.lastProgress : "Completed.");
+          ? `Hit a snag with "${task.title}" — ${out.error ?? "something went wrong"}.${cleanText ? `\n\n${cleanText}` : ""} Want me to try again?`
+          : cleanText || (cur.lastProgress?.startsWith("Blocked") ? cur.lastProgress : "All done.");
     const ev = this.postEvent(
       task,
       "assistant",
-      `${header}\n\n${body}`,
-      { taskEvent: status === "waiting_on_you" ? "question" : "finished", status, ...(out.error ? { error: out.error } : {}) },
+      body,
+      {
+        taskEvent: status === "waiting_on_you" ? "question" : "finished",
+        taskTitle: task.title,
+        sourceEventId: task.sourceEventId ?? null,
+        status,
+        ...(out.error ? { error: out.error } : {}),
+      },
       "interactive",
     );
 
     if (status === "waiting_on_you" && this.deps.isUserAway()) {
       this.deps.raiseNeedsMe({
-        title: `Task #${task.number}: ${truncate(out.question ?? "needs your input", 90)}`,
-        impact: `Background task "${task.title}" is paused until you answer.`,
-        recommendation: "Reply in chat (it will be routed to this task) to resume it.",
+        title: truncate(out.question ?? `${task.title} — needs your input`, 90),
+        impact: `Paused on "${task.title}" until you weigh in.`,
+        recommendation: "Reply in chat to continue.",
         taskId: task.id,
       });
     }
