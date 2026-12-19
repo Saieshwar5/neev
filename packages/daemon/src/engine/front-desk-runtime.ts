@@ -428,6 +428,13 @@ export class FrontDeskRuntime {
     if (triggeredProspective.length > 0 && !msg.offRecord) {
       this.deps.broker.publish({ type: "memory_changed" });
     }
+    // Surface matched active Living Missions so founder decisions/answers in normal chat auto-close or update loops!
+    const matchedMissions = this.deps.store.matchMissionsByText(userText, 2);
+    for (const m of matchedMissions) {
+      recallHintLines.push(
+        `- [ACTIVE MISSION MATCHED · id="${m.id}" · "${m.name}" (${m.kind ?? "recurring"})]${m.stopCondition ? ` Stop condition: ${m.stopCondition}.` : ""}${m.stateJson ? ` State: ${JSON.stringify(m.stateJson).slice(0, 140)}.` : ""} (If the user's message decides, resolves, updates, or snoozes this mission, route to ROUTE: new_task so the worker can call mission_manage!)`,
+      );
+    }
     if (recalled.facts.length > 0) {
       recallHintLines.push(...recalled.facts.map((f) => `- [fact] ${f.content}`));
     }

@@ -1,7 +1,9 @@
 /**
- * Pure TypeScript 5-field Cron parser, matcher, next-run calculator, and quiet-hours utility.
- * Zero external dependencies. Uses local system time to match founder-facing schedules.
+ * Pure TypeScript 5-field Cron parser, matcher, next-run calculator, Living Mission
+ * IntervalSpec engine, and quiet-hours utility.
+ * Zero external dependencies. Uses local system time to match user-facing schedules.
  */
+import type { ScheduleIntervalSpec } from "@neev/core";
 
 export interface CronValidationResult {
   valid: boolean;
@@ -320,4 +322,162 @@ export function describeCron(expr: string): string {
   }
 
   return trimmed;
+}
+
+const DOW_SHORT: Record<number, string> = {
+  0: "Sun",
+  1: "Mon",
+  2: "Tue",
+  3: "Wed",
+  4: "Thu",
+  5: "Fri",
+  6: "Sat",
+};
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+/**
+ * Converts a structured `ScheduleIntervalSpec` into a valid 5-field cron expression.
+ * For `once` or multi-day `every_hours` (>23h), returns a clean fallback cron string
+ * while `computeNextRunFromSpec()` computes the exact epoch timestamp.
+ */
+export function intervalSpecToCron(spec: ScheduleIntervalSpec): string {
+  const h = clampInt(spec.hour, 9, 0, 23);
+  const m = clampInt(spec.minute, 0, 0, 59);
+
+  switch (spec.mode) {
+    case "every_minutes": {
+      const n = clampInt(spec.everyN, 15, 1, 59);
+      return `*/${n} * * * *`;
+    }
+    case "every_hours": {
+      const n = clampInt(spec.everyN, 4, 1, 23);
+      return `${m} */${n} * * *`;
+    }
+    case "daily":
+      return `${m} ${h} * * *`;
+    case "weekdays":
+      return `${m} ${h} * * 1-5`;
+    case "weekly": {
+      const rawDays = Array.isArray(spec.weekdays) ? spec.weekdays : [1];
+      const norm = [...new Set(rawDays.map((d) => clampInt(d, 1, 0, 6)))].sort((a, b) => a - b);
+      const list = norm.length > 0 ? norm.join(",") : "1";
+      return `${m} ${h} * * ${list}`;
+    }
+    case "monthly": {
+      const dom = clampInt(spec.dayOfMonth, 1, 1, 28);
+      return `${m} ${h} ${dom} * *`;
+    }
+    case "once": {
+      if (typeof spec.runAt === "number" && Number.isFinite(spec.runAt)) {
+        const d = new Date(spec.runAt);
+        return `${d.getMinutes()} ${d.getHours()} ${d.getDate()} ${d.getMonth() + 1} *`;
+      }
+      return `${m} ${h} * * *`;
+    }
+    case "agent_adaptive": {
+      const candidate = spec.cronExpr?.trim();
+      if (candidate && validateCronExpr(candidate).valid) return candidate;
+      return `${m} ${h} * * 1`;
+    }
+    case "cron": {
+      const candidate = spec.cronExpr?.trim();
+      if (candidate && validateCronExpr(candidate).valid) return candidate;
+      return `${m} ${h} * * *`;
+    }
+    default:
+      return `${m} ${h} * * *`;
+  }
+}
+
+/**
+ * Human-friendly label for any `ScheduleIntervalSpec` (falls back to `describeCron`).
+ */
+export function describeIntervalSpec(spec: ScheduleIntervalSpec | null | undefined, fallbackCron: string): string {
+  if (!spec) return describeCron(fallbackCron);
+  const h = clampInt(spec.hour, 9, 0, 23);
+  const m = clampInt(spec.minute, 0, 0, 59);
+  const time = fmtTime(h, m);
+
+  switch (spec.mode) {
+    case "every_minutes": {
+      const n = Math.max(1, Math.floor(spec.everyN ?? 15));
+      return n === 1 ? "Every minute" : `Every ${n}m`;
+    }
+    case "every_hours": {
+      const n = Math.max(1, Math.floor(spec.everyN ?? 4));
+      if (n % 24 === 0 && n >= 24) {
+        const days = n / 24;
+        return days === 1 ? `Daily at ${time}` : `Every ${days} days`;
+      }
+      return n === 1 ? "Hourly" : `Every ${n}h`;
+    }
+    case "daily":
+      return `Daily at ${time}`;
+    case "weekdays":
+      return `Weekdays at ${time}`;
+    case "weekly": {
+      const rawDays = Array.isArray(spec.weekdays) && spec.weekdays.length > 0 ? spec.weekdays : [1];
+      const norm = [...new Set(rawDays.map((d) => clampInt(d, 1, 0, 6)))].sort((a, b) => a - b);
+      if (norm.length === 1) return `${DOW_PLURAL[norm[0]!] ?? "Weekly"} at ${time}`;
+      if (norm.join(",") === "1,2,3,4,5") return `Weekdays at ${time}`;
+      if (norm.join(",") === "0,6") return `Weekends at ${time}`;
+      return `${norm.map((d) => DOW_SHORT[d] ?? String(d)).join(", ")} at ${time}`;
+    }
+    case "monthly": {
+      const dom = clampInt(spec.dayOfMonth, 1, 1, 28);
+      return `Monthly on day ${dom} at ${time}`;
+    }
+    case "once": {
+      if (typeof spec.runAt === "number" && Number.isFinite(spec.runAt)) {
+        const d = new Date(spec.runAt);
+        const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        return `Once on ${months[d.getMonth()]} ${d.getDate()} at ${fmtTime(d.getHours(), d.getMinutes())}`;
+      }
+      return "One-time wake-up";
+    }
+    case "agent_adaptive": {
+      const base = spec.cronExpr && validateCronExpr(spec.cronExpr).valid ? describeCron(spec.cronExpr) : `Mondays at ${time}`;
+      return `Agent-adaptive (${base})`;
+    }
+    case "cron":
+      return describeCron(spec.cronExpr?.trim() || fallbackCron);
+    default:
+      return describeCron(fallbackCron);
+  }
+}
+
+/**
+ * Computes the next wake-up epoch (ms) from a `ScheduleIntervalSpec` or fallback cron string.
+ * Supports exact one-shot timestamps (`once`) and multi-day intervals (`every_hours` >= 24h)
+ * that standard 5-field cron cannot represent natively.
+ */
+export function computeNextRunFromSpec(
+  spec: ScheduleIntervalSpec | null | undefined,
+  fallbackCron: string,
+  fromMs?: number,
+): number | null {
+  const base = fromMs !== undefined ? fromMs : Date.now();
+  if (!Number.isFinite(base)) return null;
+
+  if (spec) {
+    if (spec.mode === "once") {
+      if (typeof spec.runAt === "number" && Number.isFinite(spec.runAt)) {
+        return spec.runAt > base ? spec.runAt : null;
+      }
+      return null;
+    }
+    if (spec.mode === "every_minutes" && typeof spec.everyN === "number" && spec.everyN > 59) {
+      return base + Math.floor(spec.everyN) * 60_000;
+    }
+    if (spec.mode === "every_hours" && typeof spec.everyN === "number" && spec.everyN >= 24) {
+      return base + Math.floor(spec.everyN) * 3_600_000;
+    }
+    return computeNextRunAt(intervalSpecToCron(spec), base);
+  }
+
+  return computeNextRunAt(fallbackCron, base);
 }

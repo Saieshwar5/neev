@@ -29,6 +29,11 @@ import {
   type NodeCapability,
   type RightWingContext,
   type RunnerId,
+  type ScheduleDeliveryMode,
+  type ScheduleEscalationPolicy,
+  type ScheduleIntervalSpec,
+  type ScheduleKind,
+  type ScheduleRule,
   type TriggerSource,
   type UiFeedbackChip,
   type VoiceClipMeta,
@@ -43,7 +48,13 @@ import {
   type BrowserDevice,
 } from "@neev/browser";
 import { CustomAppPlatform } from "./apps/runtime.ts";
-import { computeNextRunAt, validateCronExpr } from "./autonomy/cron.ts";
+import {
+  computeNextRunAt,
+  computeNextRunFromSpec,
+  describeIntervalSpec,
+  intervalSpecToCron,
+  validateCronExpr,
+} from "./autonomy/cron.ts";
 import { AutonomyEngine } from "./autonomy/engine.ts";
 import { ConnectorHub } from "./connectors/hub.ts";
 import { LiveConnectorEngine } from "./connectors/live-engine.ts";
@@ -103,7 +114,7 @@ import {
 } from "./paths.ts";
 import { RunnerRegistry } from "./runners/registry.ts";
 import { FrontDeskRuntime } from "./engine/front-desk-runtime.ts";
-import { naturalLanguageToCron } from "./engine/nl-cron.ts";
+import { naturalLanguageToCron, parseNaturalMission } from "./engine/nl-cron.ts";
 import { PiAgentSession, pickFastPiModelId } from "./engine/pi-session.ts";
 import { SessionManager } from "./engine/sessions.ts";
 import { TaskEngine } from "./engine/task-engine.ts";
@@ -395,6 +406,7 @@ export class NeevDaemon {
       getAgentName: () => this.identity.name,
       isUserAway: () => this.broker.clientCount === 0 || Date.now() - this.lastInteractiveAt > 20 * 60_000,
       decisionClient: this.decisionModel,
+      embeddings: this.embeddings,
       safeMode: this.safeMode,
       onRunSleep: async () => {
         const run = await runSmartSleepConsolidation(this.paths, this.store, {
@@ -407,6 +419,7 @@ export class NeevDaemon {
         return run;
       },
     });
+    this.tools.setAutonomy(this.autonomy);
 
     // Sync persisted kill-switch state if safeMode is active
     if (this.safeMode) {
@@ -486,6 +499,7 @@ export class NeevDaemon {
       isAutonomousPaused: () => this.config.autonomousPaused,
       embeddings: this.embeddings,
       onCheckCompaction: () => void this.maybeAutoCompact(),
+      onScheduleTaskFinished: (scheduleId, info) => this.autonomy.recordMissionTaskOutcome(scheduleId, info),
     });
     this.frontDesk = new FrontDeskRuntime({
       store: this.store,
@@ -512,8 +526,9 @@ export class NeevDaemon {
       onCheckCompaction: () => void this.maybeAutoCompact(),
     });
     this.autonomy.setTaskSink((schedule) => {
+      const prompt = this.buildMissionWakeUpPrompt(schedule);
       const task = this.tasks.create({
-        prompt: schedule.prompt,
+        prompt,
         title: `[Schedule] ${schedule.name}`,
         origin: "schedule",
         ...(schedule.runnerId ? { providerId: schedule.runnerId } : {}),
@@ -529,6 +544,51 @@ export class NeevDaemon {
         announce: false,
       });
     });
+  }
+
+  /** Builds a stateful Living Mission Wake-Up Brief injected into scheduled worker runs. */
+  private buildMissionWakeUpPrompt(schedule: ScheduleRule): string {
+    const runs = this.store.listScheduleRuns(schedule.id, 3);
+    const kind = schedule.kind ?? "recurring";
+    const deliveryMode = schedule.deliveryMode ?? "always_chat";
+    const lines: string[] = [
+      "[LIVING AUTONOMOUS MISSION WAKE-UP]",
+      `MISSION ID: ${schedule.id}`,
+      `TITLE: ${schedule.name}`,
+      `KIND: ${kind} · CADENCE: ${describeIntervalSpec(schedule.intervalSpec, schedule.cronExpr)} · RUN #${schedule.runCount + 1}${schedule.maxRuns ? ` of ${schedule.maxRuns}` : ""}`,
+    ];
+    if (schedule.expiresAt) {
+      lines.push(`DEADLINE: ${new Date(schedule.expiresAt).toISOString().slice(0, 16).replace("T", " ")} UTC`);
+    }
+    if (schedule.stopCondition) {
+      lines.push(`STOP CONDITION: ${schedule.stopCondition}`);
+    }
+    lines.push(`DELIVERY MODE: ${deliveryMode}`);
+    if (deliveryMode === "diff_only") {
+      lines.push(
+        `SILENCE RULE (diff_only): Compare your fresh findings against PREVIOUS STATE below. If NOTHING materially changed, call mission_manage(action="update_state", id="${schedule.id}", statePatch={...}, summary="No change", diffDetected=false) (and optionally action="reschedule" to tune wakeInHours) and reply with EXACTLY: NO_ACTION`,
+      );
+    } else if (deliveryMode === "draft_and_ask") {
+      lines.push(
+        "DRAFT & ASK RULE: Prepare clear drafts or proposals and ask the user for approval before sending anything externally.",
+      );
+    }
+    if (schedule.stateJson && Object.keys(schedule.stateJson).length > 0) {
+      lines.push(`PREVIOUS STATE (stateJson): ${JSON.stringify(schedule.stateJson).slice(0, 2200)}`);
+    }
+    if (runs.length > 0) {
+      const recentText = runs
+        .map((r) => `- ${new Date(r.ranAt).toISOString().slice(0, 16).replace("T", " ")} [${r.outcome}] ${r.summary.slice(0, 140)}`)
+        .join("\n");
+      lines.push(`RECENT RUN HISTORY:\n${recentText}`);
+    }
+    lines.push(
+      `MISSION CONTROLS: Use mission_manage with id="${schedule.id}" to update_state (save new baseline/progress), reschedule (adapt wakeInHours), resolve (if the stop condition is now satisfied!), or escalate (if blocked and needs user decision).`,
+      "",
+      "--- MISSION INSTRUCTIONS ---",
+      schedule.prompt,
+    );
+    return lines.join("\n");
   }
 
   private runnerEnv(origin: EventOrigin, turnId: string | null, jobId: string | null): Record<string, string> {
@@ -4022,21 +4082,43 @@ export class NeevDaemon {
 
       if (p === "/api/autonomy/schedules/parse" && method === "POST") {
         const body = await readJsonBody(req);
-        const parsed = naturalLanguageToCron(String(body.when ?? body.text ?? ""));
+        const rawText = String(body.when ?? body.text ?? "");
+        const parsed = parseNaturalMission(rawText, Date.now());
         if (!parsed) {
-          sendJson(res, 400, { ok: false, error: "Could not parse schedule" });
+          const fallback = naturalLanguageToCron(rawText);
+          if (!fallback) {
+            sendJson(res, 400, { ok: false, error: "Could not parse schedule" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, ...fallback, nextRunAt: computeNextRunAt(fallback.cronExpr, Date.now()) });
           return;
         }
-        sendJson(res, 200, { ok: true, ...parsed, nextRunAt: computeNextRunAt(parsed.cronExpr, Date.now()) });
+        sendJson(res, 200, { ok: true, ...parsed });
         return;
       }
 
       if (p === "/api/autonomy/schedules" && method === "POST") {
         const body = await readJsonBody(req);
+        const now = Date.now();
         const name = String(body.name ?? "").trim();
-        let cronExpr = String(body.cronExpr ?? "").trim();
         const prompt = String(body.prompt ?? "").trim();
-        if (!cronExpr && typeof body.when === "string") {
+        const nlParsed = typeof body.when === "string" && body.when.trim() ? parseNaturalMission(body.when, now) : null;
+
+        let intervalSpec: ScheduleIntervalSpec | null =
+          body.intervalSpec && typeof body.intervalSpec === "object"
+            ? (body.intervalSpec as ScheduleIntervalSpec)
+            : nlParsed?.intervalSpec ?? null;
+
+        if (typeof body.runAt === "number" && Number.isFinite(body.runAt)) {
+          intervalSpec = { mode: "once", runAt: body.runAt };
+        } else if (typeof body.runAt === "string" && Number.isFinite(Date.parse(body.runAt))) {
+          intervalSpec = { mode: "once", runAt: Date.parse(body.runAt) };
+        }
+
+        let cronExpr = String(body.cronExpr ?? "").trim();
+        if (!cronExpr && intervalSpec) cronExpr = intervalSpecToCron(intervalSpec);
+        if (!cronExpr && nlParsed) cronExpr = nlParsed.cronExpr;
+        if (!cronExpr && typeof body.when === "string" && body.when.trim()) {
           cronExpr = naturalLanguageToCron(body.when)?.cronExpr ?? "";
           if (!cronExpr) {
             sendJson(res, 400, { error: `Could not understand schedule "${body.when}" — try e.g. "weekdays at 9am" or a cron expression.` });
@@ -4044,7 +4126,7 @@ export class NeevDaemon {
           }
         }
         if (!name || !cronExpr || !prompt) {
-          sendJson(res, 400, { error: "name, cronExpr, and prompt are required" });
+          sendJson(res, 400, { error: "name, cronExpr (or intervalSpec/when), and prompt are required" });
           return;
         }
         const check = validateCronExpr(cronExpr);
@@ -4052,16 +4134,80 @@ export class NeevDaemon {
           sendJson(res, 400, { error: `Invalid cron expression: ${check.error}` });
           return;
         }
+
+        const kind: ScheduleKind =
+          body.kind === "recurring" || body.kind === "until_resolved" || body.kind === "strategic_monitor" || body.kind === "once"
+            ? body.kind
+            : intervalSpec?.mode === "once"
+              ? "once"
+              : nlParsed?.kind ?? "recurring";
+
+        const parseOptionalTs = (v: unknown): number | null => {
+          if (typeof v === "number" && Number.isFinite(v)) return v;
+          if (typeof v === "string" && v.trim() && Number.isFinite(Date.parse(v))) return Date.parse(v);
+          return null;
+        };
+        const expiresAt =
+          parseOptionalTs(body.expiresAt) ??
+          (typeof body.expiresInDays === "number" && Number.isFinite(body.expiresInDays) && body.expiresInDays > 0
+            ? now + Math.round(body.expiresInDays * 24 * 3_600_000)
+            : nlParsed?.expiresAt ?? null);
+        const maxRuns =
+          typeof body.maxRuns === "number" && Number.isFinite(body.maxRuns) && body.maxRuns > 0
+            ? Math.floor(body.maxRuns)
+            : nlParsed?.maxRuns ?? null;
+        const stopCondition =
+          typeof body.stopCondition === "string" && body.stopCondition.trim()
+            ? body.stopCondition.trim()
+            : nlParsed?.stopCondition ?? null;
+        const deliveryMode: ScheduleDeliveryMode =
+          body.deliveryMode === "always_chat" ||
+          body.deliveryMode === "diff_only" ||
+          body.deliveryMode === "draft_and_ask" ||
+          body.deliveryMode === "silent_log"
+            ? body.deliveryMode
+            : nlParsed?.deliveryMode ?? (kind === "strategic_monitor" ? "diff_only" : "always_chat");
+        const escalationPolicy: ScheduleEscalationPolicy =
+          body.escalationPolicy === "auto_expire_silent" ||
+          body.escalationPolicy === "escalate_needs_me" ||
+          body.escalationPolicy === "summary_in_chat"
+            ? body.escalationPolicy
+            : nlParsed?.escalationPolicy ?? (kind === "until_resolved" && maxRuns !== null ? "escalate_needs_me" : "auto_expire_silent");
+
+        const autoMatchKeywords = Array.isArray(body.autoMatchKeywords)
+          ? body.autoMatchKeywords.map((x: unknown) => String(x).trim()).filter(Boolean)
+          : undefined;
+        const stateJson =
+          body.stateJson && typeof body.stateJson === "object" && !Array.isArray(body.stateJson)
+            ? (body.stateJson as Record<string, unknown>)
+            : undefined;
+        const nextRunAt =
+          parseOptionalTs(body.nextRunAt) ?? computeNextRunFromSpec(intervalSpec, cronExpr, now);
+        const description =
+          typeof body.description === "string" && body.description.trim()
+            ? body.description.trim()
+            : nlParsed?.description ?? describeIntervalSpec(intervalSpec, cronExpr);
+
         const schedule = this.store.upsertSchedule({
           id: typeof body.id === "string" ? body.id : undefined,
           name,
-          description: typeof body.description === "string" ? body.description : "",
+          description,
           cronExpr,
           prompt,
           enabled: body.enabled !== false,
+          status: body.enabled === false ? "paused" : "active",
           respectQuietHours: body.respectQuietHours !== false,
-          nextRunAt: computeNextRunAt(cronExpr, Date.now()),
+          nextRunAt,
           createdBy: body.createdBy === "agent" ? "agent" : "user",
+          kind,
+          intervalSpec,
+          expiresAt,
+          maxRuns,
+          stopCondition,
+          deliveryMode,
+          escalationPolicy,
+          stateJson,
+          autoMatchKeywords,
         });
         this.broker.publish({ type: "autonomy_changed" });
         sendJson(res, 201, { ok: true, schedule, autonomy: this.autonomy.getSnapshot() });
@@ -4077,6 +4223,46 @@ export class NeevDaemon {
         return;
       }
 
+      const schedResolveMatch = /^\/api\/autonomy\/schedules\/([^/]+)\/resolve$/.exec(p);
+      if (schedResolveMatch && method === "POST") {
+        const id = decodeURIComponent(schedResolveMatch[1]!);
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
+        const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : "Marked resolved by user.";
+        const schedule = await this.autonomy.resolveMission(id, note, { saveToMemory: body.saveToMemory !== false });
+        if (!schedule) {
+          sendJson(res, 404, { ok: false, error: "Mission not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, schedule, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const schedSnoozeMatch = /^\/api\/autonomy\/schedules\/([^/]+)\/snooze$/.exec(p);
+      if (schedSnoozeMatch && method === "POST") {
+        const id = decodeURIComponent(schedSnoozeMatch[1]!);
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
+        const hours = typeof body.hours === "number" && Number.isFinite(body.hours) && body.hours > 0 ? body.hours : 24;
+        const untilMs =
+          typeof body.untilMs === "number" && Number.isFinite(body.untilMs)
+            ? body.untilMs
+            : Date.now() + Math.round(hours * 3_600_000);
+        const schedule = this.autonomy.snoozeMission(id, untilMs, typeof body.reason === "string" ? body.reason : undefined);
+        if (!schedule) {
+          sendJson(res, 404, { ok: false, error: "Mission not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, schedule, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const schedRunsMatch = /^\/api\/autonomy\/schedules\/([^/]+)\/runs$/.exec(p);
+      if (schedRunsMatch && method === "GET") {
+        const id = decodeURIComponent(schedRunsMatch[1]!);
+        const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") ?? 20) || 20));
+        sendJson(res, 200, { ok: true, runs: this.store.listScheduleRuns(id, limit) });
+        return;
+      }
+
       const schedMatch = /^\/api\/autonomy\/schedules\/([^/]+)$/.exec(p);
       if (schedMatch) {
         const id = decodeURIComponent(schedMatch[1]!);
@@ -4087,7 +4273,16 @@ export class NeevDaemon {
             sendJson(res, 404, { error: "Schedule not found" });
             return;
           }
-          const nextCron = typeof body.cronExpr === "string" ? body.cronExpr.trim() : existing.cronExpr;
+          const nextSpec =
+            body.intervalSpec !== undefined
+              ? (body.intervalSpec as ScheduleIntervalSpec | null)
+              : existing.intervalSpec ?? null;
+          const nextCron =
+            typeof body.cronExpr === "string" && body.cronExpr.trim()
+              ? body.cronExpr.trim()
+              : body.intervalSpec && nextSpec
+                ? intervalSpecToCron(nextSpec)
+                : existing.cronExpr;
           const check = validateCronExpr(nextCron);
           if (!check.valid) {
             sendJson(res, 400, { error: `Invalid cron expression: ${check.error}` });
@@ -4098,10 +4293,48 @@ export class NeevDaemon {
             ...(typeof body.name === "string" ? { name: body.name } : {}),
             ...(typeof body.description === "string" ? { description: body.description } : {}),
             cronExpr: nextCron,
+            ...(body.intervalSpec !== undefined ? { intervalSpec: nextSpec } : {}),
             ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
             enabled: nextEnabled,
+            ...(body.status === "active" ||
+            body.status === "paused" ||
+            body.status === "snoozed" ||
+            body.status === "resolved" ||
+            body.status === "expired"
+              ? { status: body.status }
+              : {}),
+            ...(body.kind === "recurring" ||
+            body.kind === "until_resolved" ||
+            body.kind === "strategic_monitor" ||
+            body.kind === "once"
+              ? { kind: body.kind }
+              : {}),
+            ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt === null ? null : Number(body.expiresAt) } : {}),
+            ...(body.maxRuns !== undefined ? { maxRuns: body.maxRuns === null ? null : Number(body.maxRuns) } : {}),
+            ...(body.stopCondition !== undefined ? { stopCondition: body.stopCondition ? String(body.stopCondition) : null } : {}),
+            ...(body.deliveryMode === "always_chat" ||
+            body.deliveryMode === "diff_only" ||
+            body.deliveryMode === "draft_and_ask" ||
+            body.deliveryMode === "silent_log"
+              ? { deliveryMode: body.deliveryMode }
+              : {}),
+            ...(body.escalationPolicy === "auto_expire_silent" ||
+            body.escalationPolicy === "escalate_needs_me" ||
+            body.escalationPolicy === "summary_in_chat"
+              ? { escalationPolicy: body.escalationPolicy }
+              : {}),
+            ...(body.stateJson !== undefined ? { stateJson: body.stateJson as Record<string, unknown> | null } : {}),
+            ...(Array.isArray(body.autoMatchKeywords)
+              ? { autoMatchKeywords: body.autoMatchKeywords.map((x: unknown) => String(x).trim()).filter(Boolean) }
+              : {}),
             ...(typeof body.respectQuietHours === "boolean" ? { respectQuietHours: body.respectQuietHours } : {}),
-            nextRunAt: nextEnabled ? computeNextRunAt(nextCron, Date.now()) : existing.nextRunAt,
+            ...(nextEnabled ? { snoozedUntil: null } : {}),
+            nextRunAt:
+              typeof body.nextRunAt === "number"
+                ? body.nextRunAt
+                : nextEnabled
+                  ? computeNextRunFromSpec(nextSpec, nextCron, Date.now())
+                  : existing.nextRunAt,
           });
           this.broker.publish({ type: "autonomy_changed" });
           sendJson(res, 200, { ok: true, schedule, autonomy: this.autonomy.getSnapshot() });

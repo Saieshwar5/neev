@@ -12,17 +12,22 @@ import type {
   EventTriggerRule,
   LiveConnectorEvent,
   NeevConfig,
+  ScheduleIntervalSpec,
   ScheduleRule,
+  ScheduleRunRecord,
   SleepRunSummary,
   TriggerSource,
 } from "@neev/core";
+import { invalidateFrozenSnapshots } from "../context.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { JobManager } from "../jobs.ts";
+import { upsertMemorySmart } from "../memory/contradiction.ts";
 import type { GeminiDecisionClient } from "../memory/decision-model.ts";
-import { runSleepConsolidation } from "../memory/sleep.ts";
+import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
+import { runSleepConsolidation, syncMemoryMarkdown } from "../memory/sleep.ts";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
-import { computeNextRunAt, isWithinQuietHours } from "./cron.ts";
+import { computeNextRunFromSpec, intervalSpecToCron, isWithinQuietHours } from "./cron.ts";
 import { ProactiveSignalTriage, type ProactiveWakeupRequest } from "./proactive-triage.ts";
 
 export interface AutonomyEngineDeps {
@@ -34,6 +39,7 @@ export interface AutonomyEngineDeps {
   getAgentName?: () => string;
   isUserAway?: () => boolean;
   decisionClient?: GeminiDecisionClient;
+  embeddings?: NeevEmbeddingEngine;
   safeMode: boolean;
   /** Optional smart sleep runner (LLM consolidation + daily topic organizer + embeddings). */
   onRunSleep?: () => Promise<SleepRunSummary>;
@@ -162,8 +168,10 @@ export class AutonomyEngine {
   private refreshMissingNextRuns(now: number): void {
     const schedules = this.deps.store.listSchedules();
     for (const s of schedules) {
+      const status = s.status ?? (s.enabled ? "active" : "paused");
+      if (!s.enabled || status !== "active") continue;
       if (s.nextRunAt === null) {
-        const nextRunAt = computeNextRunAt(s.cronExpr, now);
+        const nextRunAt = computeNextRunFromSpec(s.intervalSpec, s.cronExpr, now);
         if (nextRunAt !== null) {
           this.deps.store.updateSchedule(s.id, { nextRunAt });
         }
@@ -176,9 +184,10 @@ export class AutonomyEngine {
     const heartbeat = this.deps.store.getHeartbeatConfig();
     const inQuietHours = isWithinQuietHours(new Date(now), heartbeat.quietStartHour, heartbeat.quietEndHour);
 
-    const schedules = this.deps.store.listSchedules().map((s) => {
-      if (s.enabled && (s.nextRunAt === null || !Number.isFinite(s.nextRunAt))) {
-        const nextRunAt = computeNextRunAt(s.cronExpr, now);
+    const schedules = this.deps.store.listSchedules({ includeRuns: true }).map((s) => {
+      const status = s.status ?? (s.enabled ? "active" : "paused");
+      if (s.enabled && status === "active" && (s.nextRunAt === null || !Number.isFinite(s.nextRunAt))) {
+        const nextRunAt = computeNextRunFromSpec(s.intervalSpec, s.cronExpr, now);
         if (nextRunAt !== null) {
           return this.deps.store.updateSchedule(s.id, { nextRunAt }) ?? { ...s, nextRunAt };
         }
@@ -230,6 +239,77 @@ export class AutonomyEngine {
     return { allowed: true };
   }
 
+  /** Public trigger for tests & diagnostics to execute one autonomy tick immediately. */
+  async tickNow(): Promise<void> {
+    return this.tick();
+  }
+
+  private getExpiryReason(s: ScheduleRule, now: number): string | null {
+    if (s.expiresAt != null && Number.isFinite(s.expiresAt) && s.expiresAt <= now) {
+      return `Mission deadline reached (${new Date(s.expiresAt).toISOString().slice(0, 10)}).`;
+    }
+    if (s.maxRuns != null && s.maxRuns > 0 && s.runCount >= s.maxRuns) {
+      return `Reached maximum run limit (${s.runCount}/${s.maxRuns} runs) without resolution.`;
+    }
+    return null;
+  }
+
+  private raiseMissionEscalationCard(schedule: ScheduleRule, reason: string, recommendation?: string): void {
+    const now = Date.now();
+    const title = `Mission needs decision: ${schedule.name}`;
+    const existingTitles = this.deps.store.listRecentNeedsMeTitles(now - HEARTBEAT_DEDUP_WINDOW_MS);
+    if (existingTitles.has(title.toLowerCase())) return;
+    this.deps.store.createNeedsMeItem({
+      category: "ops_exception",
+      severity: "high",
+      title,
+      impact: `${reason}${schedule.stopCondition ? ` Stop condition: ${schedule.stopCondition}.` : ""}`,
+      recommendation:
+        recommendation ??
+        `Autonomous follow-up stopped after ${schedule.runCount} run(s). Review the latest status, resolve this mission, or decide the next step.`,
+      primaryLabel: "Open Automations",
+      secondaryLabel: "Dismiss",
+      rightTarget: { app: "home", label: schedule.name },
+    });
+    this.deps.broker.publish({ type: "needs_me_changed" });
+  }
+
+  private expireMission(schedule: ScheduleRule, reason: string, now: number): ScheduleRule {
+    const policy = schedule.escalationPolicy ?? "auto_expire_silent";
+    const updated =
+      this.deps.store.updateSchedule(schedule.id, {
+        enabled: false,
+        status: "expired",
+        nextRunAt: null,
+        snoozedUntil: null,
+        lastStatus: "ok",
+        lastNote: reason,
+      }) ?? schedule;
+
+    const outcome: ScheduleRunRecord["outcome"] = policy === "escalate_needs_me" ? "escalated" : "expired";
+    this.deps.store.recordScheduleRun({
+      scheduleId: schedule.id,
+      outcome,
+      summary: reason,
+      ranAt: now,
+    });
+
+    if (policy === "escalate_needs_me") {
+      this.raiseMissionEscalationCard(updated, reason);
+    } else if (policy === "summary_in_chat") {
+      this.deps.store.appendEvent({
+        origin: "interactive",
+        role: "assistant",
+        content: `Closed recurring follow-up **${schedule.name}** — ${reason}`,
+        meta: { scheduleId: schedule.id, missionExpired: true },
+      });
+      this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+    }
+
+    this.deps.broker.publish({ type: "autonomy_changed" });
+    return updated;
+  }
+
   private async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
@@ -237,16 +317,42 @@ export class AutonomyEngine {
       const now = Date.now();
       const schedules = this.deps.store.listSchedules();
       for (const s of schedules) {
-        if (!s.enabled) continue;
-        if (s.nextRunAt === null) {
-          const nextRunAt = computeNextRunAt(s.cronExpr, now);
+        let cur = s;
+        const status = cur.status ?? (cur.enabled ? "active" : "paused");
+
+        // 1. Auto-resume snoozed missions whose snooze deadline has passed
+        if (status === "snoozed" && cur.snoozedUntil != null && cur.snoozedUntil <= now) {
+          const resumedNext = computeNextRunFromSpec(cur.intervalSpec, cur.cronExpr, now);
+          cur =
+            this.deps.store.updateSchedule(cur.id, {
+              enabled: true,
+              status: "active",
+              snoozedUntil: null,
+              nextRunAt: resumedNext ?? now,
+              lastNote: "Snooze ended — mission resumed.",
+            }) ?? cur;
+          this.deps.broker.publish({ type: "autonomy_changed" });
+        }
+
+        const effectiveStatus = cur.status ?? (cur.enabled ? "active" : "paused");
+        if (!cur.enabled || effectiveStatus !== "active") continue;
+
+        // 2. Enforce bounded mission lifespan (expiresAt / maxRuns) before firing
+        const expiryReason = this.getExpiryReason(cur, now);
+        if (expiryReason) {
+          this.expireMission(cur, expiryReason, now);
+          continue;
+        }
+
+        if (cur.nextRunAt === null) {
+          const nextRunAt = computeNextRunFromSpec(cur.intervalSpec, cur.cronExpr, now);
           if (nextRunAt !== null) {
-            this.deps.store.updateSchedule(s.id, { nextRunAt });
+            this.deps.store.updateSchedule(cur.id, { nextRunAt });
           }
           continue;
         }
-        if (s.nextRunAt <= now) {
-          await this.runScheduleNow(s.id);
+        if (cur.nextRunAt <= now) {
+          await this.runScheduleNow(cur.id);
         }
       }
 
@@ -278,7 +384,16 @@ export class AutonomyEngine {
     }
 
     const now = Date.now();
-    const nextRunAt = computeNextRunAt(schedule.cronExpr, now);
+    if (!opts?.force) {
+      const expiryReason = this.getExpiryReason(schedule, now);
+      if (expiryReason) {
+        const expired = this.expireMission(schedule, expiryReason, now);
+        return { ok: false, note: expiryReason, schedule: expired };
+      }
+    }
+
+    const isOnce = schedule.kind === "once" || schedule.intervalSpec?.mode === "once";
+    const nextRunAt = isOnce ? null : computeNextRunFromSpec(schedule.intervalSpec, schedule.cronExpr, now);
 
     if (!opts?.force) {
       const gate = this.canRunAutonomous(schedule.respectQuietHours);
@@ -287,7 +402,7 @@ export class AutonomyEngine {
         const updated = this.deps.store.updateSchedule(schedule.id, {
           lastStatus: "skipped",
           lastNote: reason,
-          nextRunAt,
+          nextRunAt: isOnce ? schedule.nextRunAt : nextRunAt,
         });
         this.deps.broker.publish({ type: "autonomy_changed" });
         return { ok: false, note: reason, schedule: updated ?? schedule };
@@ -310,6 +425,12 @@ export class AutonomyEngine {
             factsDecayed: summary.factsDecayed,
           },
         });
+        this.deps.store.recordScheduleRun({
+          scheduleId: schedule.id,
+          outcome: "ok",
+          summary: summary.notes,
+          ranAt: now,
+        });
         const updated = this.deps.store.updateSchedule(schedule.id, {
           runCount: schedule.runCount + 1,
           lastRunAt: now,
@@ -324,6 +445,12 @@ export class AutonomyEngine {
         return { ok: true, note: summary.notes, schedule: updated ?? schedule };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        this.deps.store.recordScheduleRun({
+          scheduleId: schedule.id,
+          outcome: "error",
+          summary: `Sleep consolidation failed: ${errMsg}`,
+          ranAt: now,
+        });
         const updated = this.deps.store.updateSchedule(schedule.id, {
           lastRunAt: now,
           lastStatus: "error",
@@ -337,6 +464,16 @@ export class AutonomyEngine {
 
     const config = this.deps.getConfig();
     const runnerId = schedule.runnerId ?? config.activeRunner;
+    const onceCompletionPatch = isOnce
+      ? {
+          enabled: false,
+          status: "resolved" as const,
+          nextRunAt: null,
+          resolvedAt: now,
+          resolvedNote: "One-time wake-up executed.",
+        }
+      : { nextRunAt };
+
     if (this.taskSink) {
       const task = this.taskSink(schedule);
       const note = `Started Task #${task.number} (${runnerId}).`;
@@ -347,7 +484,7 @@ export class AutonomyEngine {
         lastJobId: null,
         lastTaskId: task.id,
         lastNote: note,
-        nextRunAt,
+        ...onceCompletionPatch,
       });
       this.deps.broker.publish({ type: "autonomy_changed" });
       return { ok: true, taskId: task.id, note, schedule: updated ?? schedule };
@@ -363,16 +500,228 @@ export class AutonomyEngine {
     });
 
     const note = `Queued bounded autonomous job ${job.id} (${runnerId} / ${config.activeModel}).`;
+    this.deps.store.recordScheduleRun({
+      scheduleId: schedule.id,
+      outcome: "ok",
+      summary: note,
+      ranAt: now,
+    });
     const updated = this.deps.store.updateSchedule(schedule.id, {
       runCount: schedule.runCount + 1,
       lastRunAt: now,
       lastStatus: "ok",
       lastJobId: job.id,
       lastNote: note,
-      nextRunAt,
+      ...onceCompletionPatch,
     });
     this.deps.broker.publish({ type: "autonomy_changed" });
     return { ok: true, jobId: job.id, note, schedule: updated ?? schedule };
+  }
+
+  // ─── Living Autonomous Mission Lifecycle (v6) ────────────────────────────────────
+
+  /** Records the outcome of a finished scheduled AgentTask in `schedule_runs`. */
+  recordMissionTaskOutcome(
+    scheduleId: string,
+    input: { outcome: ScheduleRunRecord["outcome"]; summary: string; diffDetected?: boolean },
+  ): void {
+    const cur = this.deps.store.getSchedule(scheduleId);
+    if (!cur) return;
+    this.deps.store.recordScheduleRun({
+      scheduleId,
+      outcome: input.outcome,
+      summary: input.summary,
+      diffDetected: input.diffDetected ?? input.outcome === "ok",
+    });
+    const note =
+      input.outcome === "no_change"
+        ? `No material change detected — stayed silent.`
+        : input.summary.slice(0, 240);
+    this.deps.store.updateSchedule(scheduleId, {
+      lastStatus: input.outcome === "error" ? "error" : "ok",
+      lastNote: note,
+    });
+    this.deps.broker.publish({ type: "autonomy_changed" });
+  }
+
+  /** Resolves a Living Mission, stops future wake-ups, and persists the outcome into v5 Memory + Episodes. */
+  async resolveMission(
+    id: string,
+    note: string,
+    opts?: { saveToMemory?: boolean },
+  ): Promise<ScheduleRule | null> {
+    const cur = this.deps.store.getSchedule(id);
+    if (!cur) return null;
+    const now = Date.now();
+    const cleanNote = note.trim() || "Resolved cleanly.";
+
+    const updated = this.deps.store.updateSchedule(id, {
+      enabled: false,
+      status: "resolved",
+      nextRunAt: null,
+      snoozedUntil: null,
+      resolvedAt: now,
+      resolvedNote: cleanNote,
+      lastStatus: "ok",
+      lastNote: `Resolved: ${cleanNote}`,
+    });
+    this.deps.store.recordScheduleRun({
+      scheduleId: id,
+      outcome: "resolved",
+      summary: cleanNote,
+      ranAt: now,
+    });
+
+    if (opts?.saveToMemory !== false && cleanNote.length >= 4) {
+      try {
+        await upsertMemorySmart(
+          this.deps.store,
+          this.deps.paths,
+          {
+            content: `Mission "${cur.name}" resolved: ${cleanNote}`,
+            category: "decision",
+            permanence: "medium",
+            entities: cur.autoMatchKeywords ?? [],
+            sourceQuote: cleanNote.slice(0, 220),
+          },
+          {
+            embeddings: this.deps.embeddings,
+            decisionClient: this.deps.decisionClient,
+          },
+        );
+        this.deps.store.addEpisode({
+          title: `Mission resolved: ${cur.name}`,
+          summary: `Resolved mission "${cur.name}": ${cleanNote}`,
+          kind: "task",
+          entities: cur.autoMatchKeywords ?? [],
+          sourceId: cur.id,
+        });
+        syncMemoryMarkdown(this.deps.paths, this.deps.store);
+        invalidateFrozenSnapshots();
+        this.deps.broker.publish({ type: "memory_changed" });
+      } catch {
+        // Non-fatal: mission is still cleanly resolved in SQLite.
+      }
+    }
+
+    this.deps.broker.publish({ type: "autonomy_changed" });
+    return updated;
+  }
+
+  /** Snoozes a mission until a future epoch timestamp (`untilMs`), auto-resuming on `tick()`. */
+  snoozeMission(id: string, untilMs: number, reason?: string): ScheduleRule | null {
+    const cur = this.deps.store.getSchedule(id);
+    if (!cur) return null;
+    const target = Math.max(Date.now() + 60_000, untilMs);
+    const label = new Date(target).toISOString().slice(0, 16).replace("T", " ");
+    const updated = this.deps.store.updateSchedule(id, {
+      enabled: false,
+      status: "snoozed",
+      snoozedUntil: target,
+      nextRunAt: target,
+      lastNote: reason ? `Snoozed until ${label}: ${reason}` : `Snoozed until ${label}.`,
+    });
+    this.deps.broker.publish({ type: "autonomy_changed" });
+    return updated;
+  }
+
+  /** Dynamically reschedules a mission's next wake-up (used by Strategic Monitors & adaptive agents). */
+  rescheduleMission(
+    id: string,
+    opts: {
+      nextRunAt?: number;
+      wakeInHours?: number;
+      intervalSpec?: ScheduleIntervalSpec;
+      cronExpr?: string;
+      reason?: string;
+    },
+  ): ScheduleRule | null {
+    const cur = this.deps.store.getSchedule(id);
+    if (!cur) return null;
+    const now = Date.now();
+    const nextSpec = opts.intervalSpec ?? cur.intervalSpec ?? null;
+    const nextCron = opts.cronExpr ?? (nextSpec ? intervalSpecToCron(nextSpec) : cur.cronExpr);
+
+    let nextRunAt: number | null;
+    if (typeof opts.wakeInHours === "number" && Number.isFinite(opts.wakeInHours) && opts.wakeInHours > 0) {
+      nextRunAt = now + Math.round(opts.wakeInHours * 3_600_000);
+    } else if (typeof opts.nextRunAt === "number" && Number.isFinite(opts.nextRunAt)) {
+      nextRunAt = opts.nextRunAt;
+    } else {
+      nextRunAt = computeNextRunFromSpec(nextSpec, nextCron, now);
+    }
+
+    const reason = opts.reason?.trim() || "Adaptive cadence updated.";
+    const updated = this.deps.store.updateSchedule(id, {
+      enabled: true,
+      status: "active",
+      snoozedUntil: null,
+      intervalSpec: nextSpec,
+      cronExpr: nextCron,
+      nextRunAt,
+      lastNote: reason,
+    });
+    this.deps.store.recordScheduleRun({
+      scheduleId: id,
+      outcome: "ok",
+      summary: `Rescheduled next wake-up: ${reason}`,
+      nextWakeReason: reason,
+      ranAt: now,
+    });
+    this.deps.broker.publish({ type: "autonomy_changed" });
+    return updated;
+  }
+
+  /** Merges persistent key/value state into `stateJson` (e.g. competitor baselines, nudge counters). */
+  updateMissionState(
+    id: string,
+    patch: Record<string, unknown>,
+    opts?: { summary?: string; diffDetected?: boolean; nextWakeReason?: string | null; outcome?: ScheduleRunRecord["outcome"] },
+  ): ScheduleRule | null {
+    const cur = this.deps.store.getSchedule(id);
+    if (!cur) return null;
+    const merged: Record<string, unknown> = { ...(cur.stateJson ?? {}), ...patch };
+    const updated = this.deps.store.updateSchedule(id, {
+      stateJson: merged,
+      ...(opts?.summary ? { lastNote: opts.summary } : {}),
+    });
+    if (opts?.summary) {
+      this.deps.store.recordScheduleRun({
+        scheduleId: id,
+        outcome: opts.outcome ?? (opts.diffDetected ? "ok" : "no_change"),
+        summary: opts.summary,
+        diffDetected: Boolean(opts.diffDetected),
+        nextWakeReason: opts.nextWakeReason ?? null,
+      });
+    }
+    this.deps.broker.publish({ type: "autonomy_changed" });
+    return updated;
+  }
+
+  /** Stops an unresolved mission and raises ONE deduplicated `Needs Me` escalation card. */
+  escalateMission(id: string, reason: string, recommendation?: string): ScheduleRule | null {
+    const cur = this.deps.store.getSchedule(id);
+    if (!cur) return null;
+    const now = Date.now();
+    const cleanReason = reason.trim() || "Mission requires founder escalation.";
+    const updated =
+      this.deps.store.updateSchedule(id, {
+        enabled: false,
+        status: "expired",
+        nextRunAt: null,
+        snoozedUntil: null,
+        lastStatus: "ok",
+        lastNote: `Escalated: ${cleanReason}`,
+      }) ?? cur;
+    this.deps.store.recordScheduleRun({
+      scheduleId: id,
+      outcome: "escalated",
+      summary: cleanReason,
+      ranAt: now,
+    });
+    this.raiseMissionEscalationCard(updated, cleanReason, recommendation);
+    this.deps.broker.publish({ type: "autonomy_changed" });
+    return updated;
   }
 
   private matchesTriggerSource(triggerSource: TriggerSource, eventSource: string, kind?: string, resourceUri?: string): boolean {
@@ -465,9 +814,32 @@ export class AutonomyEngine {
       fired.push({ triggerId: trigger.id, jobId: job.id });
     }
 
-    // If no explicit custom trigger already handled this signal, feed it into Smart Proactive Wake-Up Triage
-    // ($0 noise shield -> coalesced batch -> draft-only agent wake-up & ask!).
-    if (fired.length === 0) {
+    // Live Connector Auto Loop-Closure (v6): if an incoming email/calendar/GitHub event matches an active
+    // `until_resolved` mission (e.g. "Payment received for Invoice #1042"), record the matched event on its
+    // state and wake the mission to verify & auto-resolve instead of nagging again later.
+    let matchedMissionWoke = false;
+    const matchedMissions = this.deps.store
+      .matchMissionsByText(`${ev.source} ${ev.title} ${ev.summary}`, 2)
+      .filter((m) => m.kind === "until_resolved");
+    for (const m of matchedMissions) {
+      this.updateMissionState(m.id, {
+        lastMatchedEvent: {
+          source: ev.source,
+          title: ev.title.slice(0, 140),
+          summary: ev.summary.slice(0, 240),
+          receivedAt: now,
+        },
+      });
+      const cooldownOk = !m.lastRunAt || now - m.lastRunAt > 10 * 60_000;
+      if (this.taskSink && cooldownOk && this.canRunAutonomous(false).allowed) {
+        matchedMissionWoke = true;
+        void this.runScheduleNow(m.id);
+      }
+    }
+
+    // If no explicit custom trigger or follow-up mission already handled this signal, feed it into
+    // Smart Proactive Wake-Up Triage ($0 noise shield -> coalesced batch -> draft-only agent wake-up & ask!).
+    if (fired.length === 0 && !matchedMissionWoke) {
       this.proactiveTriage.enqueue(ev);
     }
 

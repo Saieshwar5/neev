@@ -48,7 +48,12 @@ import type {
   RightWingContext,
   RunnerHealth,
   RunnerId,
+  ScheduleDeliveryMode,
+  ScheduleEscalationPolicy,
+  ScheduleIntervalSpec,
+  ScheduleKind,
   ScheduleRule,
+  ScheduleRunRecord,
   ServerNotice,
   SetupReadinessReport,
   TaskRouteDecision,
@@ -428,9 +433,54 @@ export const api = {
     req<{ ok: boolean; task: AgentTask }>(`/api/agent-tasks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
   engineStatus: () => req<EngineStatus>("/api/engine"),
   parseSchedule: (when: string) =>
-    req<{ ok: boolean; cronExpr: string; description: string; nextRunAt: number | null }>("/api/autonomy/schedules/parse", { method: "POST", body: JSON.stringify({ when }) }),
+    req<{
+      ok: boolean;
+      cronExpr: string;
+      description: string;
+      nextRunAt: number | null;
+      kind?: ScheduleKind;
+      intervalSpec?: ScheduleIntervalSpec;
+      expiresAt?: number | null;
+      maxRuns?: number | null;
+      stopCondition?: string | null;
+      deliveryMode?: ScheduleDeliveryMode;
+      escalationPolicy?: ScheduleEscalationPolicy;
+    }>("/api/autonomy/schedules/parse", { method: "POST", body: JSON.stringify({ when }) }),
   createScheduleNl: (payload: { name: string; prompt: string; when?: string; cronExpr?: string; enabled?: boolean }) =>
     req<{ ok: boolean; schedule: ScheduleRule }>("/api/autonomy/schedules", { method: "POST", body: JSON.stringify(payload) }),
+  createMission: (payload: {
+    name: string;
+    prompt: string;
+    description?: string;
+    kind?: ScheduleKind;
+    intervalSpec?: ScheduleIntervalSpec;
+    when?: string;
+    cronExpr?: string;
+    runAt?: number | string;
+    expiresAt?: number | string | null;
+    expiresInDays?: number;
+    maxRuns?: number | null;
+    stopCondition?: string | null;
+    deliveryMode?: ScheduleDeliveryMode;
+    escalationPolicy?: ScheduleEscalationPolicy;
+    respectQuietHours?: boolean;
+    autoMatchKeywords?: string[];
+    enabled?: boolean;
+  }) => req<{ ok: boolean; schedule: ScheduleRule; autonomy: AutonomySnapshot }>("/api/autonomy/schedules", { method: "POST", body: JSON.stringify(payload) }),
+  resolveSchedule: (id: string, note?: string, saveToMemory = true) =>
+    req<{ ok: boolean; schedule: ScheduleRule; autonomy: AutonomySnapshot }>(
+      `/api/autonomy/schedules/${encodeURIComponent(id)}/resolve`,
+      { method: "POST", body: JSON.stringify({ note, saveToMemory }) },
+    ),
+  snoozeSchedule: (id: string, hours = 24, reason?: string) =>
+    req<{ ok: boolean; schedule: ScheduleRule; autonomy: AutonomySnapshot }>(
+      `/api/autonomy/schedules/${encodeURIComponent(id)}/snooze`,
+      { method: "POST", body: JSON.stringify({ hours, reason }) },
+    ),
+  deleteSchedule: (id: string) =>
+    req<{ ok: boolean; autonomy: AutonomySnapshot }>(`/api/autonomy/schedules/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  scheduleRuns: (id: string, limit = 12) =>
+    req<{ ok: boolean; runs: ScheduleRunRecord[] }>(`/api/autonomy/schedules/${encodeURIComponent(id)}/runs?limit=${limit}`),
   // Rich visual articles
   listArticles: (limit = 50) => req<{ articles: AgentArticle[] }>(`/api/articles?limit=${limit}`),
   getArticle: (id: string) => req<{ article: AgentArticle; html: string }>(`/api/articles/${encodeURIComponent(id)}`),

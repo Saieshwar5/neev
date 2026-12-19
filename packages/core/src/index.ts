@@ -789,6 +789,48 @@ export interface NeedsMeItem {
   updatedAt: number;
 }
 
+export type ScheduleKind = "recurring" | "until_resolved" | "strategic_monitor" | "once";
+
+export type ScheduleStatus = "active" | "paused" | "snoozed" | "resolved" | "expired";
+
+export type ScheduleDeliveryMode = "always_chat" | "diff_only" | "draft_and_ask" | "silent_log";
+
+export type ScheduleEscalationPolicy = "auto_expire_silent" | "escalate_needs_me" | "summary_in_chat";
+
+export type ScheduleIntervalMode =
+  | "every_minutes"
+  | "every_hours"
+  | "daily"
+  | "weekdays"
+  | "weekly"
+  | "monthly"
+  | "once"
+  | "agent_adaptive"
+  | "cron";
+
+export interface ScheduleIntervalSpec {
+  mode: ScheduleIntervalMode;
+  everyN?: number;
+  hour?: number;
+  minute?: number;
+  /** 0 = Sunday .. 6 = Saturday */
+  weekdays?: number[];
+  dayOfMonth?: number;
+  /** Exact epoch ms for one-shot wake-ups */
+  runAt?: number;
+  cronExpr?: string;
+}
+
+export interface ScheduleRunRecord {
+  id: string;
+  scheduleId: string;
+  ranAt: number;
+  outcome: "ok" | "no_change" | "nudged" | "resolved" | "escalated" | "expired" | "error";
+  summary: string;
+  diffDetected: boolean;
+  nextWakeReason: string | null;
+}
+
 export interface ScheduleRule {
   id: string;
   name: string;
@@ -796,7 +838,7 @@ export interface ScheduleRule {
   /** Standard 5-field cron expression: min hour dom month dow */
   cronExpr: string;
   prompt: string;
-  /** Optional built-in zero-LLM action, e.g. "__sleep__" */
+  /** Optional built-in zero-LLM action, e.g. "sleep" */
   builtinAction?: "sleep" | null;
   runnerId?: RunnerId | null;
   enabled: boolean;
@@ -811,6 +853,21 @@ export interface ScheduleRule {
   createdBy?: "user" | "agent" | "system";
   /** Last AgentTask created by this schedule (when schedules run as tasks). */
   lastTaskId?: string | null;
+  /** Living Mission fields (v6 autonomous self-scheduling & bounded lifespans) */
+  kind?: ScheduleKind;
+  status?: ScheduleStatus;
+  intervalSpec?: ScheduleIntervalSpec | null;
+  expiresAt?: number | null;
+  maxRuns?: number | null;
+  stopCondition?: string | null;
+  deliveryMode?: ScheduleDeliveryMode;
+  escalationPolicy?: ScheduleEscalationPolicy;
+  stateJson?: Record<string, unknown> | null;
+  snoozedUntil?: number | null;
+  resolvedAt?: number | null;
+  resolvedNote?: string | null;
+  autoMatchKeywords?: string[];
+  recentRuns?: ScheduleRunRecord[];
   createdAt: number;
   updatedAt: number;
 }

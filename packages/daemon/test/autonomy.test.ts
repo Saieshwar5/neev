@@ -32,7 +32,7 @@ describe("Pass 6 24/7 Proactive Autonomy Engine (Schedules, Event Triggers & Hea
     assert.ok(boot.autonomy.triggers.length >= 1);
     assert.equal(boot.autonomy.heartbeat.enabled, true);
 
-    for (const toolName of ["schedule_list", "schedule_create", "schedule_toggle", "trigger_create", "trigger_toggle"]) {
+    for (const toolName of ["mission_manage", "trigger_create", "trigger_toggle"]) {
       assert.ok(boot.tools.some((t) => t.name === toolName), `Expected tool ${toolName}`);
     }
 

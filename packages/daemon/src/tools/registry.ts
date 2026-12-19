@@ -17,10 +17,12 @@ import {
   type ConnectorPackId,
   type EventOrigin,
   type NodeTransport,
+  type ScheduleIntervalSpec,
   type ViewportKind,
 } from "@neev/core";
 import type { BrowserDevice } from "@neev/browser";
 import type { CustomAppPlatform } from "../apps/runtime.ts";
+import type { AutonomyEngine } from "../autonomy/engine.ts";
 import type { ConnectorHub } from "../connectors/hub.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { ActionGate } from "../gate.ts";
@@ -33,8 +35,14 @@ import { parseTemporalQuery } from "../memory/temporal.ts";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
-import { computeNextRunAt, validateCronExpr } from "../autonomy/cron.ts";
-import { naturalLanguageToCron } from "../engine/nl-cron.ts";
+import {
+  computeNextRunAt,
+  computeNextRunFromSpec,
+  describeIntervalSpec,
+  intervalSpecToCron,
+  validateCronExpr,
+} from "../autonomy/cron.ts";
+import { naturalLanguageToCron, parseNaturalMission } from "../engine/nl-cron.ts";
 import type { NeevDrive } from "../files/drive.ts";
 import { extractFileQuickMeta, readOfficeDocument, writeXlsxWorkbook } from "../files/office.ts";
 import type { TvashterManager } from "../tvashter/manager.ts";
@@ -64,6 +72,7 @@ export interface ToolContext {
   }[]>;
   vault?: NeevPasswordVault;
   tvashter?: TvashterManager;
+  autonomy?: AutonomyEngine;
   blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
   getListenUrl?: () => string;
   origin: EventOrigin;
@@ -145,6 +154,7 @@ function listFilesRecursive(root: string, base = root, depth = 0): { path: strin
 export class ToolRegistry {
   private tools = new Map<string, ToolDef>();
   private upstreamProxy: UpstreamMcpProxy | null = null;
+  private autonomy?: AutonomyEngine;
   private lastChatProgressAt = new Map<string, number>();
   private deps: {
     paths: NeevPaths;
@@ -185,6 +195,10 @@ export class ToolRegistry {
 
   setUpstreamProxy(proxy: UpstreamMcpProxy): void {
     this.upstreamProxy = proxy;
+  }
+
+  setAutonomy(autonomy: AutonomyEngine): void {
+    this.autonomy = autonomy;
   }
 
   private register<T extends z.ZodTypeAny>(def: ToolDef<T>): void {
@@ -2011,16 +2025,302 @@ export class ToolRegistry {
       },
     });
 
-    // Pass 6: 24/7 Proactive Autonomy Tools (`schedule_*`, `trigger_*`)
+    // Pass 6 + v6: Living Autonomous Missions & Self-Scheduling (`mission_manage`)
+    this.register({
+      name: "mission_manage",
+      description:
+        "Create, inspect, adapt, snooze, resolve, or escalate autonomous Living Missions & schedules. Use this whenever the user asks you to follow up repeatedly until a decision/event resolves (`until_resolved`), monitor competitors/metrics on an adaptive cadence (`strategic_monitor`, `deliveryMode: 'diff_only'`), wake up once at a future time (`once`), or run a recurring habit (`recurring`). During an autonomous wake-up, use `update_state` to save baseline diffs, `reschedule` to adjust your next wake-up interval dynamically, `resolve` when the stop condition is met (automatically closes loop & records outcome in Memory), or `escalate` to raise a Needs Me card.",
+      actionKind: "write",
+      schema: z.object({
+        action: z.enum(["create", "list", "update_state", "reschedule", "resolve", "snooze", "escalate", "pause", "resume", "delete"]),
+        id: z.string().optional(),
+        name: z.string().min(2).max(100).optional(),
+        description: z.string().max(240).optional(),
+        prompt: z.string().min(5).max(3000).optional(),
+        kind: z.enum(["recurring", "until_resolved", "strategic_monitor", "once"]).optional(),
+        when: z.string().min(2).max(160).optional(),
+        cronExpr: z.string().min(5).max(60).optional(),
+        intervalSpec: z
+          .object({
+            mode: z.enum(["every_minutes", "every_hours", "daily", "weekdays", "weekly", "monthly", "once", "agent_adaptive", "cron"]),
+            everyN: z.number().int().min(1).max(720).optional(),
+            hour: z.number().int().min(0).max(23).optional(),
+            minute: z.number().int().min(0).max(59).optional(),
+            weekdays: z.array(z.number().int().min(0).max(6)).optional(),
+            dayOfMonth: z.number().int().min(1).max(28).optional(),
+            runAt: z.number().optional(),
+            cronExpr: z.string().optional(),
+          })
+          .optional(),
+        runAt: z.union([z.number(), z.string()]).optional(),
+        expiresAt: z.union([z.number(), z.string()]).optional(),
+        expiresInDays: z.number().positive().max(365).optional(),
+        maxRuns: z.number().int().min(1).max(200).optional(),
+        stopCondition: z.string().max(240).optional(),
+        deliveryMode: z.enum(["always_chat", "diff_only", "draft_and_ask", "silent_log"]).optional(),
+        escalationPolicy: z.enum(["auto_expire_silent", "escalate_needs_me", "summary_in_chat"]).optional(),
+        autoMatchKeywords: z.array(z.string().min(2).max(60)).max(12).optional(),
+        statePatch: z.record(z.unknown()).optional(),
+        summary: z.string().max(500).optional(),
+        diffDetected: z.boolean().optional(),
+        wakeInHours: z.number().positive().max(24 * 60).optional(),
+        nextRunAt: z.union([z.number(), z.string()]).optional(),
+        reason: z.string().max(300).optional(),
+        recommendation: z.string().max(400).optional(),
+        note: z.string().max(500).optional(),
+        snoozeHours: z.number().positive().max(24 * 30).optional(),
+        respectQuietHours: z.boolean().optional(),
+        includeClosed: z.boolean().optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["create", "list", "update_state", "reschedule", "resolve", "snooze", "escalate", "pause", "resume", "delete"],
+          },
+          id: { type: "string", description: "Mission/schedule ID (required for update_state, reschedule, resolve, snooze, escalate, pause, resume, delete)" },
+          name: { type: "string", description: "Short mission title (for create)" },
+          description: { type: "string" },
+          prompt: { type: "string", description: "Clear autonomous instructions executed on each wake-up" },
+          kind: { type: "string", enum: ["recurring", "until_resolved", "strategic_monitor", "once"] },
+          when: { type: "string", description: "Plain-English schedule & lifespan, e.g. 'every day at 10am until Friday', 'every 3 days max 4 times until paid', 'once tomorrow at 4pm'" },
+          cronExpr: { type: "string", description: "Optional 5-field cron expression" },
+          intervalSpec: { type: "object", description: "Optional structured ScheduleIntervalSpec" },
+          runAt: { type: ["number", "string"], description: "Exact future timestamp (epoch ms or ISO string) for one-shot wake-up" },
+          expiresAt: { type: ["number", "string"], description: "Hard deadline (epoch ms or ISO string) when bounded mission auto-closes" },
+          expiresInDays: { type: "number", description: "Convenience lifespan in days from now" },
+          maxRuns: { type: "number", description: "Maximum number of autonomous wake-ups before auto-closing or escalating" },
+          stopCondition: { type: "string", description: "Human-readable condition that resolves this mission (e.g. 'user picks event' or 'invoice paid')" },
+          deliveryMode: { type: "string", enum: ["always_chat", "diff_only", "draft_and_ask", "silent_log"] },
+          escalationPolicy: { type: "string", enum: ["auto_expire_silent", "escalate_needs_me", "summary_in_chat"] },
+          autoMatchKeywords: { type: "array", items: { type: "string" }, description: "Keywords so incoming chats or emails auto-match this mission" },
+          statePatch: { type: "object", description: "Key-value JSON merged into persistent mission state (e.g. baseline prices, nudge count)" },
+          summary: { type: "string", description: "Short run log summary for update_state" },
+          diffDetected: { type: "boolean", description: "Whether a material change was detected during this check" },
+          wakeInHours: { type: "number", description: "Dynamic self-reschedule: wake again in N hours (e.g. 24 or 168)" },
+          nextRunAt: { type: ["number", "string"], description: "Exact next wake-up timestamp (epoch ms or ISO string)" },
+          reason: { type: "string", description: "Why cadence changed or mission escalated" },
+          recommendation: { type: "string", description: "Recommended next step for Needs Me escalation card" },
+          note: { type: "string", description: "Resolution outcome written to Memory when action='resolve'" },
+          snoozeHours: { type: "number", description: "Hours to snooze the mission (default 24)" },
+          respectQuietHours: { type: "boolean" },
+          includeClosed: { type: "boolean", description: "For action='list', include resolved & expired missions" },
+        },
+      },
+      summarize: (a) => {
+        if (a.action === "create") return `Create mission "${a.name ?? "Untitled"}" (${a.kind ?? a.when ?? "auto"})`;
+        if (a.action === "list") return "List autonomous missions & schedules";
+        return `Mission ${a.action} ${a.id ?? a.name ?? ""}`.trim();
+      },
+      execute: async (args, ctx) => {
+        const parseTs = (v: number | string | undefined): number | null => {
+          if (v === undefined) return null;
+          if (typeof v === "number") return Number.isFinite(v) ? v : null;
+          const ms = Date.parse(v);
+          return Number.isFinite(ms) ? ms : null;
+        };
+        const now = Date.now();
+
+        if (args.action === "list") {
+          const all = ctx.store.listSchedules({ includeRuns: true });
+          const filtered = args.includeClosed
+            ? all
+            : all.filter((s) => (s.status ?? (s.enabled ? "active" : "paused")) !== "resolved" && (s.status ?? "active") !== "expired");
+          return {
+            data: { missions: filtered, total: all.length, triggers: ctx.store.listTriggers() },
+            summary: `Loaded ${filtered.length} mission(s) (${all.length} total)`,
+          };
+        }
+
+        if (args.action === "create") {
+          const name = args.name?.trim();
+          const prompt = args.prompt?.trim();
+          if (!name || !prompt) throw new Error("action='create' requires both 'name' and 'prompt'.");
+
+          const nlParsed = args.when ? parseNaturalMission(args.when, now) : null;
+          let intervalSpec: ScheduleIntervalSpec | null = (args.intervalSpec as ScheduleIntervalSpec | undefined) ?? nlParsed?.intervalSpec ?? null;
+          const explicitRunAt = parseTs(args.runAt);
+          if (explicitRunAt !== null) {
+            intervalSpec = { mode: "once", runAt: explicitRunAt };
+          }
+          let cronExpr = args.cronExpr?.trim() || (intervalSpec ? intervalSpecToCron(intervalSpec) : nlParsed?.cronExpr || "");
+          if (!cronExpr && (args.kind === "strategic_monitor" || !args.when)) {
+            intervalSpec = { mode: "agent_adaptive", hour: 9, minute: 0, cronExpr: "0 9 * * 1" };
+            cronExpr = "0 9 * * 1";
+          }
+          if (!cronExpr) {
+            throw new Error(`Could not determine schedule cadence from when="${args.when ?? ""}". Provide when, intervalSpec, runAt, or cronExpr.`);
+          }
+          const check = validateCronExpr(cronExpr);
+          if (!check.valid) throw new Error(`Invalid cron expression "${cronExpr}": ${check.error}`);
+
+          const kind =
+            args.kind ??
+            (intervalSpec?.mode === "once" ? "once" : nlParsed?.kind ?? (args.stopCondition || args.maxRuns || args.expiresAt || args.expiresInDays ? "until_resolved" : "recurring"));
+          const expiresAt =
+            parseTs(args.expiresAt) ??
+            (typeof args.expiresInDays === "number" ? now + Math.round(args.expiresInDays * 24 * 3_600_000) : nlParsed?.expiresAt ?? null);
+          const maxRuns = args.maxRuns ?? nlParsed?.maxRuns ?? null;
+          const stopCondition = args.stopCondition?.trim() || nlParsed?.stopCondition || null;
+          const deliveryMode =
+            args.deliveryMode ??
+            nlParsed?.deliveryMode ??
+            (kind === "strategic_monitor" ? "diff_only" : "always_chat");
+          const escalationPolicy =
+            args.escalationPolicy ??
+            nlParsed?.escalationPolicy ??
+            (kind === "until_resolved" && maxRuns !== null ? "escalate_needs_me" : "auto_expire_silent");
+
+          const explicitNext = parseTs(args.nextRunAt) ?? (args.wakeInHours ? now + Math.round(args.wakeInHours * 3_600_000) : null);
+          const nextRunAt = explicitNext ?? computeNextRunFromSpec(intervalSpec, cronExpr, now);
+          const desc = args.description?.trim() || nlParsed?.description || describeIntervalSpec(intervalSpec, cronExpr);
+
+          const mission = ctx.store.upsertSchedule({
+            id: args.id,
+            name,
+            description: desc,
+            cronExpr,
+            prompt,
+            enabled: true,
+            status: "active",
+            respectQuietHours: args.respectQuietHours ?? true,
+            nextRunAt,
+            createdBy: "agent",
+            kind,
+            intervalSpec,
+            expiresAt,
+            maxRuns,
+            stopCondition,
+            deliveryMode,
+            escalationPolicy,
+            stateJson: args.statePatch ?? null,
+            autoMatchKeywords: args.autoMatchKeywords,
+          });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return {
+            data: { mission },
+            summary: `Created ${kind} mission "${mission.name}" (${describeIntervalSpec(mission.intervalSpec, mission.cronExpr)})`,
+          };
+        }
+
+        const id = args.id?.trim();
+        if (!id) throw new Error(`action='${args.action}' requires 'id'.`);
+        const existing = ctx.store.getSchedule(id);
+        if (!existing) throw new Error(`Mission not found: ${id}`);
+
+        if (args.action === "update_state") {
+          const patch = args.statePatch ?? {};
+          const updated = ctx.autonomy
+            ? ctx.autonomy.updateMissionState(id, patch, {
+                summary: args.summary,
+                diffDetected: args.diffDetected,
+                nextWakeReason: args.reason ?? null,
+              })
+            : ctx.store.updateSchedule(id, {
+                stateJson: { ...(existing.stateJson ?? {}), ...patch },
+                ...(args.summary ? { lastNote: args.summary } : {}),
+              });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { mission: updated }, summary: `Updated state for mission "${existing.name}"` };
+        }
+
+        if (args.action === "reschedule") {
+          const nextRunAt = parseTs(args.nextRunAt) ?? undefined;
+          const nextSpec = args.intervalSpec as ScheduleIntervalSpec | undefined;
+          const updated = ctx.autonomy
+            ? ctx.autonomy.rescheduleMission(id, {
+                nextRunAt,
+                wakeInHours: args.wakeInHours,
+                intervalSpec: nextSpec,
+                cronExpr: args.cronExpr,
+                reason: args.reason,
+              })
+            : ctx.store.updateSchedule(id, {
+                enabled: true,
+                status: "active",
+                intervalSpec: nextSpec ?? existing.intervalSpec ?? null,
+                cronExpr: args.cronExpr ?? (nextSpec ? intervalSpecToCron(nextSpec) : existing.cronExpr),
+                nextRunAt:
+                  args.wakeInHours !== undefined
+                    ? now + Math.round(args.wakeInHours * 3_600_000)
+                    : nextRunAt ?? computeNextRunFromSpec(nextSpec ?? existing.intervalSpec, args.cronExpr ?? existing.cronExpr, now),
+                lastNote: args.reason ?? "Rescheduled.",
+              });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return {
+            data: { mission: updated },
+            summary: `Rescheduled "${existing.name}"${args.wakeInHours ? ` (next wake in ${args.wakeInHours}h)` : ""}`,
+          };
+        }
+
+        if (args.action === "resolve") {
+          const note = args.note?.trim() || args.summary?.trim() || args.reason?.trim() || "Resolved.";
+          const updated = ctx.autonomy
+            ? await ctx.autonomy.resolveMission(id, note)
+            : ctx.store.updateSchedule(id, {
+                enabled: false,
+                status: "resolved",
+                nextRunAt: null,
+                resolvedAt: now,
+                resolvedNote: note,
+                lastNote: `Resolved: ${note}`,
+              });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { mission: updated }, summary: `Resolved mission "${existing.name}": ${note}` };
+        }
+
+        if (args.action === "snooze") {
+          const hours = args.snoozeHours ?? 24;
+          const untilMs = now + Math.round(hours * 3_600_000);
+          const updated = ctx.autonomy
+            ? ctx.autonomy.snoozeMission(id, untilMs, args.reason)
+            : ctx.store.updateSchedule(id, { enabled: false, status: "snoozed", snoozedUntil: untilMs, nextRunAt: untilMs });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { mission: updated }, summary: `Snoozed mission "${existing.name}" for ${hours}h` };
+        }
+
+        if (args.action === "escalate") {
+          const reason = args.reason?.trim() || args.note?.trim() || "Mission requires founder decision.";
+          const updated = ctx.autonomy
+            ? ctx.autonomy.escalateMission(id, reason, args.recommendation)
+            : ctx.store.updateSchedule(id, { enabled: false, status: "expired", nextRunAt: null, lastNote: `Escalated: ${reason}` });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { mission: updated }, summary: `Escalated mission "${existing.name}" to Needs Me` };
+        }
+
+        if (args.action === "pause" || args.action === "resume") {
+          const enable = args.action === "resume";
+          const nextRunAt = enable ? computeNextRunFromSpec(existing.intervalSpec, existing.cronExpr, now) : existing.nextRunAt;
+          const updated = ctx.store.updateSchedule(id, {
+            enabled: enable,
+            status: enable ? "active" : "paused",
+            snoozedUntil: null,
+            nextRunAt,
+          });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { mission: updated }, summary: `${enable ? "Resumed" : "Paused"} mission "${existing.name}"` };
+        }
+
+        // delete
+        const deleted = ctx.store.deleteSchedule(id);
+        ctx.broker.publish({ type: "autonomy_changed" });
+        return { data: { deleted, id }, summary: `Deleted mission "${existing.name}"` };
+      },
+    });
+
+    // Legacy schedule aliases (hidden from LLM in favor of `mission_manage`, kept callable for compatibility)
     this.register({
       name: "schedule_list",
       description: "List all recurring cron schedules and real-time event triggers configured in Neev's 24/7 Autonomy Engine.",
       actionKind: "read",
+      hiddenFromLlm: true,
       schema: z.object({}),
       jsonSchema: { type: "object", properties: {} },
       summarize: () => "List Neev schedules & event triggers",
       execute: async (_args, ctx) => {
-        const schedules = ctx.store.listSchedules();
+        const schedules = ctx.store.listSchedules({ includeRuns: true });
         const triggers = ctx.store.listTriggers();
         return {
           data: { schedules, triggers, heartbeat: ctx.store.getHeartbeatConfig() },
@@ -2032,8 +2332,9 @@ export class ToolRegistry {
     this.register({
       name: "schedule_create",
       description:
-        "Create or update a recurring schedule that runs Kiran autonomously in the background as a Task. Give either a 5-field cronExpr (e.g. '30 8 * * 1-5') or plain-English `when` (e.g. 'weekdays at 8:30am', 'every 2 hours', 'every monday at 6pm'). You may create schedules proactively when the founder asks for recurring work; they are labelled as agent-created.",
+        "Create or update a recurring schedule that runs Kiran autonomously in the background as a Task.",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({
         id: z.string().optional(),
         name: z.string().min(2).max(80),
@@ -2083,13 +2384,14 @@ export class ToolRegistry {
       name: "schedule_toggle",
       description: "Enable or disable a recurring schedule by ID.",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
       jsonSchema: { type: "object", required: ["id", "enabled"], properties: { id: { type: "string" }, enabled: { type: "boolean" } } },
       summarize: (a) => `${a.enabled ? "Enable" : "Pause"} schedule ${a.id}`,
       execute: async (args, ctx) => {
         const existing = ctx.store.getSchedule(args.id);
         if (!existing) throw new Error(`Schedule not found: ${args.id}`);
-        const nextRunAt = args.enabled ? computeNextRunAt(existing.cronExpr, Date.now()) : existing.nextRunAt;
+        const nextRunAt = args.enabled ? computeNextRunFromSpec(existing.intervalSpec, existing.cronExpr, Date.now()) : existing.nextRunAt;
         const schedule = ctx.store.updateSchedule(args.id, { enabled: args.enabled, nextRunAt });
         ctx.broker.publish({ type: "autonomy_changed" });
         return { data: { schedule }, summary: `${args.enabled ? "Enabled" : "Paused"} schedule "${existing.name}"` };
@@ -2984,6 +3286,7 @@ export class ToolRegistry {
 
     const ctx: ToolContext = {
       ...this.deps,
+      autonomy: this.autonomy,
       origin: opts.origin,
       turnId: opts.turnId,
       jobId: opts.jobId,

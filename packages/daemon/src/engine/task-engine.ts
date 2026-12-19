@@ -50,6 +50,11 @@ export interface TaskEngineDeps {
   isAutonomousPaused?: () => boolean;
   embeddings?: NeevEmbeddingEngine;
   onCheckCompaction?: () => void;
+  /** Called when a scheduled Living Mission task finishes (`no_change` / `ok` / `error`) so `schedule_runs` stays accurate. */
+  onScheduleTaskFinished?: (
+    scheduleId: string,
+    info: { outcome: "ok" | "no_change" | "error"; summary: string; diffDetected?: boolean },
+  ) => void;
 }
 
 interface RunningTask {
@@ -448,7 +453,18 @@ export class TaskEngine {
     const noteBlock = notes.length ? `\n\n[Additional notes from founder:\n${notes.map((n) => `- ${n}`).join("\n")}\n]` : "";
     if (isFirstTurn) {
       const resumed = task.attempts > 0 || task.startedAt !== null;
-      return `${resumed ? "[Resuming previous work — continue from where you left off]\n" : ""}${task.prompt}${noteBlock}`;
+      let missionHint = "";
+      if (task.origin === "interactive" && !task.scheduleId) {
+        const matched = this.deps.store.matchMissionsByText(`${task.title} ${task.prompt}`, 2);
+        if (matched.length > 0) {
+          const lines = matched.map(
+            (m) =>
+              `- id="${m.id}" | "${m.name}" (${m.kind ?? "recurring"}${m.stopCondition ? ` · stop: ${m.stopCondition}` : ""}${m.stateJson ? ` · state: ${JSON.stringify(m.stateJson).slice(0, 160)}` : ""})`,
+          );
+          missionHint = `\n\n[ACTIVE MISSION MATCHED — if the user's message resolves, updates, or snoozes any mission below, call \`mission_manage\` with its id!]\n${lines.join("\n")}`;
+        }
+      }
+      return `${resumed ? "[Resuming previous work — continue from where you left off]\n" : ""}${task.prompt}${missionHint}${noteBlock}`;
     }
     return `[Follow-up from founder]${noteBlock || "\nContinue."}`;
   }
@@ -860,10 +876,20 @@ export class TaskEngine {
         progressPct: 100,
         lastProgress: "No action needed",
       })!;
+      if (cur.scheduleId) {
+        this.deps.onScheduleTaskFinished?.(cur.scheduleId, {
+          outcome: "no_change",
+          summary: "Checked — no material change, stayed silent.",
+          diffDetected: false,
+        });
+      }
       this.deps.broker.publish({ type: "task_updated", task: silentTask });
       this.deps.broker.publish({ type: "task_finished", task: silentTask });
       return;
     }
+
+    const linkedSchedule = cur.scheduleId ? this.deps.store.getSchedule(cur.scheduleId) : null;
+    const isSilentLogSchedule = status === "done" && linkedSchedule?.deliveryMode === "silent_log";
 
     const task = this.deps.store.updateAgentTask(taskId, {
       status,
@@ -912,7 +938,7 @@ export class TaskEngine {
         "interactive",
         run ? { costUsd: run.costUsd, inputTokens: run.inputTokens, outputTokens: run.outputTokens, durationMs: run.durationMs } : undefined,
       );
-    } else if (cleanText) {
+    } else if (cleanText && !isSilentLogSchedule) {
       ev = this.postEvent(
         task,
         "assistant",
@@ -926,6 +952,14 @@ export class TaskEngine {
         "interactive",
         run ? { costUsd: run.costUsd, inputTokens: run.inputTokens, outputTokens: run.outputTokens, durationMs: run.durationMs } : undefined,
       );
+    }
+
+    if (cur.scheduleId && (status === "done" || status === "failed")) {
+      this.deps.onScheduleTaskFinished?.(cur.scheduleId, {
+        outcome: status === "failed" ? "error" : "ok",
+        summary: status === "failed" ? (out.error ?? "Mission run failed.") : (cleanText.slice(0, 320) || "Completed mission run."),
+        diffDetected: status === "done",
+      });
     }
 
     // Automatically record a crisp episodic memory whenever meaningful work completes.

@@ -34,7 +34,13 @@ import {
   type ProspectiveMemory,
   type ProspectiveMemoryStatus,
   type RunnerId,
+  type ScheduleDeliveryMode,
+  type ScheduleEscalationPolicy,
+  type ScheduleIntervalSpec,
+  type ScheduleKind,
   type ScheduleRule,
+  type ScheduleRunRecord,
+  type ScheduleStatus,
   type SleepRunSummary,
   type TaskItem,
   type TimelineEvent,
@@ -617,6 +623,57 @@ export class NeevStore {
     if (!this.hasColumn("schedules", "last_task_id")) {
       this.db.exec("ALTER TABLE schedules ADD COLUMN last_task_id TEXT");
     }
+    if (!this.hasColumn("schedules", "kind")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN kind TEXT NOT NULL DEFAULT 'recurring'");
+    }
+    if (!this.hasColumn("schedules", "status")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+    }
+    if (!this.hasColumn("schedules", "interval_spec_json")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN interval_spec_json TEXT");
+    }
+    if (!this.hasColumn("schedules", "expires_at")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN expires_at INTEGER");
+    }
+    if (!this.hasColumn("schedules", "max_runs")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN max_runs INTEGER");
+    }
+    if (!this.hasColumn("schedules", "stop_condition")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN stop_condition TEXT");
+    }
+    if (!this.hasColumn("schedules", "delivery_mode")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'always_chat'");
+    }
+    if (!this.hasColumn("schedules", "escalation_policy")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN escalation_policy TEXT NOT NULL DEFAULT 'auto_expire_silent'");
+    }
+    if (!this.hasColumn("schedules", "state_json")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN state_json TEXT");
+    }
+    if (!this.hasColumn("schedules", "snoozed_until")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN snoozed_until INTEGER");
+    }
+    if (!this.hasColumn("schedules", "resolved_at")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN resolved_at INTEGER");
+    }
+    if (!this.hasColumn("schedules", "resolved_note")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN resolved_note TEXT");
+    }
+    if (!this.hasColumn("schedules", "auto_match_keywords_json")) {
+      this.db.exec("ALTER TABLE schedules ADD COLUMN auto_match_keywords_json TEXT");
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schedule_runs (
+        id TEXT PRIMARY KEY,
+        schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+        ran_at INTEGER NOT NULL,
+        outcome TEXT NOT NULL DEFAULT 'ok',
+        summary TEXT NOT NULL DEFAULT '',
+        diff_detected INTEGER NOT NULL DEFAULT 0,
+        next_wake_reason TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, ran_at DESC);
+    `);
     if (!this.hasColumn("topics", "kind")) {
       this.db.exec("ALTER TABLE topics ADD COLUMN kind TEXT NOT NULL DEFAULT 'topic'");
     }
@@ -3033,17 +3090,66 @@ export class NeevStore {
     return { ok: true, title: existing.title };
   }
 
-  // ─── Pass 6: 24/7 Proactive Autonomy (Schedules, Triggers, Heartbeat) ────
-  private mapScheduleRow(r: Record<string, unknown>): ScheduleRule {
+  // ─── Pass 6 / v6: Living Autonomous Missions & Self-Scheduling ───────────
+  private mapScheduleRow(r: Record<string, unknown>, includeRuns = false): ScheduleRule {
+    let intervalSpec: ScheduleIntervalSpec | null = null;
+    if (r.interval_spec_json) {
+      try {
+        intervalSpec = JSON.parse(String(r.interval_spec_json)) as ScheduleIntervalSpec;
+      } catch {
+        intervalSpec = null;
+      }
+    }
+    let stateJson: Record<string, unknown> | null = null;
+    if (r.state_json) {
+      try {
+        stateJson = JSON.parse(String(r.state_json)) as Record<string, unknown>;
+      } catch {
+        stateJson = null;
+      }
+    }
+    let autoMatchKeywords: string[] = [];
+    if (r.auto_match_keywords_json) {
+      try {
+        const arr = JSON.parse(String(r.auto_match_keywords_json));
+        if (Array.isArray(arr)) autoMatchKeywords = arr.map(String);
+      } catch {
+        autoMatchKeywords = [];
+      }
+    }
+    const kindRaw = String(r.kind ?? "recurring");
+    const kind: ScheduleKind =
+      kindRaw === "until_resolved" || kindRaw === "strategic_monitor" || kindRaw === "once" ? kindRaw : "recurring";
+    const enabled = Number(r.enabled) === 1;
+    const statusRaw = String(r.status ?? (enabled ? "active" : "paused"));
+    let status: ScheduleStatus =
+      statusRaw === "active" ||
+      statusRaw === "paused" ||
+      statusRaw === "snoozed" ||
+      statusRaw === "resolved" ||
+      statusRaw === "expired"
+        ? statusRaw
+        : enabled
+          ? "active"
+          : "paused";
+    if (!enabled && status === "active") status = "paused";
+    const delivRaw = String(r.delivery_mode ?? "always_chat");
+    const deliveryMode: ScheduleDeliveryMode =
+      delivRaw === "diff_only" || delivRaw === "draft_and_ask" || delivRaw === "silent_log" ? delivRaw : "always_chat";
+    const escRaw = String(r.escalation_policy ?? "auto_expire_silent");
+    const escalationPolicy: ScheduleEscalationPolicy =
+      escRaw === "escalate_needs_me" || escRaw === "summary_in_chat" ? escRaw : "auto_expire_silent";
+    const id = String(r.id);
+
     return {
-      id: String(r.id),
+      id,
       name: String(r.name),
       description: String(r.description ?? ""),
       cronExpr: String(r.cron_expr),
       prompt: String(r.prompt),
       builtinAction: r.builtin_action === "sleep" ? "sleep" : null,
       runnerId: r.runner_id ? (String(r.runner_id) as RunnerId) : null,
-      enabled: Number(r.enabled) === 1,
+      enabled,
       respectQuietHours: Number(r.respect_quiet_hours) === 1,
       nextRunAt: r.next_run_at ? Number(r.next_run_at) : null,
       lastRunAt: r.last_run_at ? Number(r.last_run_at) : null,
@@ -3053,19 +3159,33 @@ export class NeevStore {
       runCount: Number(r.run_count ?? 0),
       createdBy: r.created_by === "agent" ? "agent" : r.created_by === "system" ? "system" : "user",
       lastTaskId: r.last_task_id ? String(r.last_task_id) : null,
+      kind,
+      status,
+      intervalSpec,
+      expiresAt: r.expires_at ? Number(r.expires_at) : null,
+      maxRuns: r.max_runs !== undefined && r.max_runs !== null ? Number(r.max_runs) : null,
+      stopCondition: r.stop_condition ? String(r.stop_condition) : null,
+      deliveryMode,
+      escalationPolicy,
+      stateJson,
+      snoozedUntil: r.snoozed_until ? Number(r.snoozed_until) : null,
+      resolvedAt: r.resolved_at ? Number(r.resolved_at) : null,
+      resolvedNote: r.resolved_note ? String(r.resolved_note) : null,
+      autoMatchKeywords,
+      ...(includeRuns ? { recentRuns: this.listScheduleRuns(id, 6) } : {}),
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
     };
   }
 
-  listSchedules(): ScheduleRule[] {
+  listSchedules(opts: { includeRuns?: boolean } = {}): ScheduleRule[] {
     const rows = this.db.prepare("SELECT * FROM schedules ORDER BY created_at ASC").all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapScheduleRow(r));
+    return rows.map((r) => this.mapScheduleRow(r, opts.includeRuns === true));
   }
 
-  getSchedule(id: string): ScheduleRule | null {
+  getSchedule(id: string, includeRuns = false): ScheduleRule | null {
     const r = this.db.prepare("SELECT * FROM schedules WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-    return r ? this.mapScheduleRow(r) : null;
+    return r ? this.mapScheduleRow(r, includeRuns) : null;
   }
 
   upsertSchedule(input: {
@@ -3080,6 +3200,17 @@ export class NeevStore {
     respectQuietHours?: boolean;
     nextRunAt?: number | null;
     createdBy?: "user" | "agent" | "system";
+    kind?: ScheduleKind;
+    status?: ScheduleStatus;
+    intervalSpec?: ScheduleIntervalSpec | null;
+    expiresAt?: number | null;
+    maxRuns?: number | null;
+    stopCondition?: string | null;
+    deliveryMode?: ScheduleDeliveryMode;
+    escalationPolicy?: ScheduleEscalationPolicy;
+    stateJson?: Record<string, unknown> | null;
+    snoozedUntil?: number | null;
+    autoMatchKeywords?: string[];
   }): ScheduleRule {
     const id =
       (input.id ?? "")
@@ -3088,10 +3219,42 @@ export class NeevStore {
         .replace(/[^a-z0-9-_]/g, "_") || `sched_${randomBytes(4).toString("hex")}`;
     const existing = this.getSchedule(id);
     const now = Date.now();
+    const enabled = input.enabled !== undefined ? input.enabled : existing ? existing.enabled : true;
+    const status: ScheduleStatus = input.status ?? (enabled ? "active" : "paused");
+    const kind: ScheduleKind = input.kind ?? existing?.kind ?? "recurring";
+    const intervalSpecJson =
+      input.intervalSpec !== undefined
+        ? input.intervalSpec
+          ? JSON.stringify(input.intervalSpec)
+          : null
+        : existing?.intervalSpec
+          ? JSON.stringify(existing.intervalSpec)
+          : null;
+    const stateJsonStr =
+      input.stateJson !== undefined
+        ? input.stateJson
+          ? JSON.stringify(input.stateJson)
+          : null
+        : existing?.stateJson
+          ? JSON.stringify(existing.stateJson)
+          : null;
+    const keywords =
+      input.autoMatchKeywords !== undefined
+        ? input.autoMatchKeywords
+        : existing?.autoMatchKeywords ??
+          (kind === "until_resolved" ? extractQuickEntities(`${input.name} ${input.prompt}`).slice(0, 6) : []);
+    const keywordsJson = keywords.length > 0 ? JSON.stringify(keywords) : null;
+
     if (existing) {
       this.db
         .prepare(
-          "UPDATE schedules SET name = ?, description = ?, cron_expr = ?, prompt = ?, builtin_action = ?, runner_id = ?, enabled = ?, respect_quiet_hours = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+          `UPDATE schedules SET
+             name = ?, description = ?, cron_expr = ?, prompt = ?, builtin_action = ?, runner_id = ?,
+             enabled = ?, respect_quiet_hours = ?, next_run_at = ?,
+             kind = ?, status = ?, interval_spec_json = ?, expires_at = ?, max_runs = ?,
+             stop_condition = ?, delivery_mode = ?, escalation_policy = ?, state_json = ?,
+             snoozed_until = ?, auto_match_keywords_json = ?, updated_at = ?
+           WHERE id = ?`,
         )
         .run(
           input.name,
@@ -3100,18 +3263,34 @@ export class NeevStore {
           input.prompt,
           input.builtinAction !== undefined ? input.builtinAction : existing.builtinAction ?? null,
           input.runnerId !== undefined ? input.runnerId : existing.runnerId ?? null,
-          input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+          enabled ? 1 : 0,
           input.respectQuietHours !== undefined ? (input.respectQuietHours ? 1 : 0) : existing.respectQuietHours ? 1 : 0,
           input.nextRunAt !== undefined ? input.nextRunAt : existing.nextRunAt,
+          kind,
+          status,
+          intervalSpecJson,
+          input.expiresAt !== undefined ? input.expiresAt : existing.expiresAt ?? null,
+          input.maxRuns !== undefined ? input.maxRuns : existing.maxRuns ?? null,
+          input.stopCondition !== undefined ? input.stopCondition : existing.stopCondition ?? null,
+          input.deliveryMode ?? existing.deliveryMode ?? "always_chat",
+          input.escalationPolicy ?? existing.escalationPolicy ?? "auto_expire_silent",
+          stateJsonStr,
+          input.snoozedUntil !== undefined ? input.snoozedUntil : existing.snoozedUntil ?? null,
+          keywordsJson,
           now,
           id,
         );
-      return this.getSchedule(id)!;
+      return this.getSchedule(id, true)!;
     }
 
     this.db
       .prepare(
-        "INSERT INTO schedules (id, name, description, cron_expr, prompt, builtin_action, runner_id, enabled, respect_quiet_hours, next_run_at, last_run_at, last_status, last_job_id, last_note, run_count, created_at, updated_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, '', 0, ?, ?, ?)",
+        `INSERT INTO schedules (
+           id, name, description, cron_expr, prompt, builtin_action, runner_id, enabled, respect_quiet_hours,
+           next_run_at, last_run_at, last_status, last_job_id, last_note, run_count, created_at, updated_at, created_by,
+           kind, status, interval_spec_json, expires_at, max_runs, stop_condition, delivery_mode, escalation_policy,
+           state_json, snoozed_until, auto_match_keywords_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'idle', NULL, '', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -3121,14 +3300,25 @@ export class NeevStore {
         input.prompt,
         input.builtinAction ?? null,
         input.runnerId ?? null,
-        input.enabled !== false ? 1 : 0,
+        enabled ? 1 : 0,
         input.respectQuietHours !== false ? 1 : 0,
         input.nextRunAt ?? null,
         now,
         now,
         input.createdBy ?? "user",
+        kind,
+        status,
+        intervalSpecJson,
+        input.expiresAt ?? null,
+        input.maxRuns ?? null,
+        input.stopCondition ?? null,
+        input.deliveryMode ?? (kind === "strategic_monitor" ? "diff_only" : "always_chat"),
+        input.escalationPolicy ?? (kind === "until_resolved" ? "escalate_needs_me" : "auto_expire_silent"),
+        stateJsonStr,
+        input.snoozedUntil ?? null,
+        keywordsJson,
       );
-    return this.getSchedule(id)!;
+    return this.getSchedule(id, true)!;
   }
 
   updateSchedule(
@@ -3147,24 +3337,71 @@ export class NeevStore {
       lastNote: string;
       runCount: number;
       lastTaskId: string | null;
+      kind: ScheduleKind;
+      status: ScheduleStatus;
+      intervalSpec: ScheduleIntervalSpec | null;
+      expiresAt: number | null;
+      maxRuns: number | null;
+      stopCondition: string | null;
+      deliveryMode: ScheduleDeliveryMode;
+      escalationPolicy: ScheduleEscalationPolicy;
+      stateJson: Record<string, unknown> | null;
+      snoozedUntil: number | null;
+      resolvedAt: number | null;
+      resolvedNote: string | null;
+      autoMatchKeywords: string[];
     }>,
   ): ScheduleRule | null {
     const existing = this.getSchedule(id);
     if (!existing) return null;
     const now = Date.now();
-    if (patch.lastTaskId !== undefined) {
-      this.db.prepare("UPDATE schedules SET last_task_id = ? WHERE id = ?").run(patch.lastTaskId, id);
+    const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    let nextStatus: ScheduleStatus = patch.status ?? existing.status ?? (nextEnabled ? "active" : "paused");
+    if (patch.enabled !== undefined && patch.status === undefined) {
+      if (patch.enabled && (nextStatus === "paused" || nextStatus === "snoozed")) nextStatus = "active";
+      if (!patch.enabled && nextStatus === "active") nextStatus = "paused";
     }
+    const nextIntervalSpec =
+      patch.intervalSpec !== undefined
+        ? patch.intervalSpec
+          ? JSON.stringify(patch.intervalSpec)
+          : null
+        : existing.intervalSpec
+          ? JSON.stringify(existing.intervalSpec)
+          : null;
+    const nextStateJson =
+      patch.stateJson !== undefined
+        ? patch.stateJson
+          ? JSON.stringify(patch.stateJson)
+          : null
+        : existing.stateJson
+          ? JSON.stringify(existing.stateJson)
+          : null;
+    const nextKeywordsJson =
+      patch.autoMatchKeywords !== undefined
+        ? patch.autoMatchKeywords.length > 0
+          ? JSON.stringify(patch.autoMatchKeywords)
+          : null
+        : existing.autoMatchKeywords?.length
+          ? JSON.stringify(existing.autoMatchKeywords)
+          : null;
+
     this.db
       .prepare(
-        "UPDATE schedules SET name = ?, description = ?, cron_expr = ?, prompt = ?, enabled = ?, respect_quiet_hours = ?, next_run_at = ?, last_run_at = ?, last_status = ?, last_job_id = ?, last_note = ?, run_count = ?, updated_at = ? WHERE id = ?",
+        `UPDATE schedules SET
+           name = ?, description = ?, cron_expr = ?, prompt = ?, enabled = ?, respect_quiet_hours = ?,
+           next_run_at = ?, last_run_at = ?, last_status = ?, last_job_id = ?, last_note = ?, run_count = ?,
+           last_task_id = ?, kind = ?, status = ?, interval_spec_json = ?, expires_at = ?, max_runs = ?,
+           stop_condition = ?, delivery_mode = ?, escalation_policy = ?, state_json = ?, snoozed_until = ?,
+           resolved_at = ?, resolved_note = ?, auto_match_keywords_json = ?, updated_at = ?
+         WHERE id = ?`,
       )
       .run(
         patch.name ?? existing.name,
         patch.description !== undefined ? patch.description : existing.description,
         patch.cronExpr ?? existing.cronExpr,
         patch.prompt ?? existing.prompt,
-        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        nextEnabled ? 1 : 0,
         patch.respectQuietHours !== undefined ? (patch.respectQuietHours ? 1 : 0) : existing.respectQuietHours ? 1 : 0,
         patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
         patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt,
@@ -3172,15 +3409,102 @@ export class NeevStore {
         patch.lastJobId !== undefined ? patch.lastJobId : existing.lastJobId,
         patch.lastNote !== undefined ? patch.lastNote : existing.lastNote,
         patch.runCount !== undefined ? patch.runCount : existing.runCount,
+        patch.lastTaskId !== undefined ? patch.lastTaskId : existing.lastTaskId ?? null,
+        patch.kind ?? existing.kind ?? "recurring",
+        nextStatus,
+        nextIntervalSpec,
+        patch.expiresAt !== undefined ? patch.expiresAt : existing.expiresAt ?? null,
+        patch.maxRuns !== undefined ? patch.maxRuns : existing.maxRuns ?? null,
+        patch.stopCondition !== undefined ? patch.stopCondition : existing.stopCondition ?? null,
+        patch.deliveryMode ?? existing.deliveryMode ?? "always_chat",
+        patch.escalationPolicy ?? existing.escalationPolicy ?? "auto_expire_silent",
+        nextStateJson,
+        patch.snoozedUntil !== undefined ? patch.snoozedUntil : existing.snoozedUntil ?? null,
+        patch.resolvedAt !== undefined ? patch.resolvedAt : existing.resolvedAt ?? null,
+        patch.resolvedNote !== undefined ? patch.resolvedNote : existing.resolvedNote ?? null,
+        nextKeywordsJson,
         now,
         id,
       );
-    return this.getSchedule(id);
+    return this.getSchedule(id, true);
   }
 
   deleteSchedule(id: string): boolean {
     const info = this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id);
     return Number(info.changes ?? 0) > 0;
+  }
+
+  recordScheduleRun(input: {
+    scheduleId: string;
+    outcome: ScheduleRunRecord["outcome"];
+    summary: string;
+    diffDetected?: boolean;
+    nextWakeReason?: string | null;
+    ranAt?: number;
+  }): ScheduleRunRecord {
+    const id = `srun_${randomBytes(5).toString("hex")}`;
+    const ranAt = input.ranAt ?? Date.now();
+    const summary = redactSecrets(input.summary.trim().slice(0, 500));
+    const nextWakeReason = input.nextWakeReason ? redactSecrets(input.nextWakeReason.trim().slice(0, 200)) : null;
+    this.db
+      .prepare(
+        `INSERT INTO schedule_runs (id, schedule_id, ran_at, outcome, summary, diff_detected, next_wake_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.scheduleId, ranAt, input.outcome, summary, input.diffDetected ? 1 : 0, nextWakeReason);
+    return {
+      id,
+      scheduleId: input.scheduleId,
+      ranAt,
+      outcome: input.outcome,
+      summary,
+      diffDetected: Boolean(input.diffDetected),
+      nextWakeReason,
+    };
+  }
+
+  listScheduleRuns(scheduleId: string, limit = 12): ScheduleRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY ran_at DESC LIMIT ?")
+      .all(scheduleId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      scheduleId: String(r.schedule_id),
+      ranAt: Number(r.ran_at),
+      outcome: String(r.outcome ?? "ok") as ScheduleRunRecord["outcome"],
+      summary: String(r.summary ?? ""),
+      diffDetected: Number(r.diff_detected) === 1,
+      nextWakeReason: r.next_wake_reason ? String(r.next_wake_reason) : null,
+    }));
+  }
+
+  /** Fast (<1ms) match of user chat or live connector text against active `until_resolved` missions for automatic loop-closure! */
+  matchMissionsByText(text: string, limit = 3): ScheduleRule[] {
+    const clean = text.toLowerCase().trim();
+    if (clean.length < 4) return [];
+    const active = this.listSchedules().filter(
+      (s) => s.enabled && s.status === "active" && (s.kind === "until_resolved" || s.kind === "strategic_monitor"),
+    );
+    if (active.length === 0) return [];
+    const scored: { s: ScheduleRule; score: number }[] = [];
+    for (const s of active) {
+      let score = 0;
+      const keywords = [
+        ...(s.autoMatchKeywords ?? []),
+        ...s.name.split(/\s+/).filter((w) => w.length >= 4),
+      ].map((k) => k.toLowerCase().trim());
+      const uniq = [...new Set(keywords)].filter((k) => k.length >= 3 && !STOP_WORDS.has(k));
+      for (const kw of uniq) {
+        if (clean.includes(kw)) {
+          score += kw.length >= 6 ? 2 : 1;
+        }
+      }
+      if (score >= 2) scored.push({ s, score });
+    }
+    return scored
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map((x) => x.s);
   }
 
   // ─── Async Agent Engine: durable AgentTasks ──────────────────────────────────────

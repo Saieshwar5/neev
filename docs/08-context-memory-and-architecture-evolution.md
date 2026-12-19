@@ -151,3 +151,25 @@ flowchart TD
 - `GET /api/memory/history` · `GET /api/memory/history/:sha/diff` · `POST /api/memory/history/:sha/restore`
 - `POST /api/memory/compact` · `POST /api/sleep/run` · `POST /api/topics/organize`
 - `POST /api/archive/search` · `PATCH /api/config` (`memoryBudgetTokens`)
+
+---
+
+## 4. Neev v6: Living Autonomous Missions & Self-Scheduling Architecture
+
+Upgrades basic forever-cron schedules into **Living Autonomous Missions** with lifespans, persistent cross-run memory (`state_json`), dynamic self-rescheduling, automatic loop-closure, and a Visual Mission Builder UI:
+
+- **4 Mission Archetypes (`ScheduleKind`):**
+  1. `recurring` — Ongoing life & company habits (morning briefs, weekly reviews, nightly Sleep) with persistent `state_json`.
+  2. `until_resolved` — Bounded-lifespan follow-ups (*"Ask me daily about next week's events until I pick one or Friday passes"*, *"Chase client about Invoice #1042 every 3 days, max 4 times, escalate to Needs Me if unpaid"*). Automatically enforces `expiresAt` and `maxRuns`, stopping cleanly via `auto_expire_silent`, `summary_in_chat`, or ONE deduplicated `escalate_needs_me` card.
+  3. `strategic_monitor` — Adaptive long-running intelligence (*"Track top competitors' pricing & strategy"*). Defaults to `intervalSpec.mode = "agent_adaptive"` + `deliveryMode = "diff_only"`: compares fresh checks against `state_json`, stays 100% silent in chat (`NO_ACTION` -> logged as `no_change` in `schedule_runs`) when nothing changed, and dynamically tunes its next wake-up (`mission_manage(action="reschedule", wakeInHours=...)`) when activity spikes.
+  4. `once` — Exact future timestamp deferred wake-up (`runAt`), auto-closing cleanly to `resolved` once executed.
+- **Structured Interval Engine (`packages/daemon/src/autonomy/cron.ts`) + NL Lifespan Parser (`packages/daemon/src/engine/nl-cron.ts`):**
+  - Supports `every_minutes`, `every_hours` (including multi-day intervals like `everyN: 72` = every 3 days beyond 5-field cron), `daily`, `weekdays`, `weekly` (any subset of `0..6`), `monthly`, `once`, `agent_adaptive`, and `cron`.
+  - `parseNaturalMission()` extracts intervals, durations (`for 7 days`), deadline dates (`until Friday`, `until Dec 26`), run caps (`max 4 times`), stop conditions (`until paid`), and `diff_only` intent deterministically at `$0`.
+- **Unified `mission_manage` Tool + Automatic Loop-Closure:**
+  - Single LLM-facing tool (`create | list | update_state | reschedule | resolve | snooze | escalate | pause | resume | delete`), hiding legacy `schedule_*` aliases while keeping them callable.
+  - Scheduled wake-ups receive a stateful **Mission Wake-Up Brief** injecting `MISSION ID`, run counter (`#N / maxRuns`), deadline, stop condition, delivery rules, `stateJson`, and the last 3 `schedule_runs`.
+  - Fast `< 1ms` `store.matchMissionsByText()` matches active follow-up missions across **both** regular chat messages (`front-desk-runtime.ts` + `task-engine.ts`) and live incoming Gmail/Calendar/GitHub events (`autonomy/engine.ts`), so decisions or incoming payments auto-close the loop and write the outcome directly into **v5 Memory + Episodes**!
+- **Visual Schedule & Mission Builder UI (`AgentOsModal.tsx` → Automations) & REST APIs:**
+  - Dual creator (`🎛 Visual Builder` | `✨ Quick English`), interactive interval & weekday pickers, lifespan/stop-condition/delivery controls, filter pills (`Active` · `Paused / Snoozed` · `Resolved / History`), 1-click `Run now` / `Snooze 24h` / `✓ Resolve` / `Pause` / `✕ Delete`, and expandable **State & Run Ledger**.
+  - Endpoints: `POST /api/autonomy/schedules/parse`, `POST /api/autonomy/schedules`, `PATCH /api/autonomy/schedules/:id`, `DELETE /api/autonomy/schedules/:id`, `POST /api/autonomy/schedules/:id/run`, `POST /api/autonomy/schedules/:id/snooze`, `POST /api/autonomy/schedules/:id/resolve`, `GET /api/autonomy/schedules/:id/runs`.

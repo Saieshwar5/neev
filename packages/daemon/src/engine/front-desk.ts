@@ -20,7 +20,7 @@ export const FRONT_DESK_PROTOCOL = [
   "Do NOT inspect the workspace, IDENTITY.md, MEMORY.md, or SQLite — everything you need is already in this prompt.",
   "Your reply MUST start with exactly one routing header line, then a newline, then your genuine, human message:",
   "  ROUTE: answer                     — greetings, casual chat, brainstorming, or questions you can answer directly from this prompt alone (no tools).",
-  "  ROUTE: new_task | <short title>   — anything needing ANY tool, reading files, checking email/calendar/web, browsing, coding, 3D design, research, or a visual article/diagram.",
+  "  ROUTE: new_task | <short title>   — anything needing ANY tool, reading files, checking email/calendar/web, browsing, coding, 3D design, research, visual articles, OR creating/updating/resolving/snoozing an autonomous mission, reminder, recurring schedule, follow-up loop, or competitor monitor.",
   "                                      Right after the newline, write ONE short, lively, specific reaction tailored to what the founder actually asked (1 sentence, natural emoji where it fits).",
   "  ROUTE: task <number> | <reason>   — the message adds info/answers/direction to one of the OPEN TASKS listed.",
   "                                      Right after the newline, write ONE short, natural line acknowledging their input and what you'll do with it.",
