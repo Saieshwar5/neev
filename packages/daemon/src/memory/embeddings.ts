@@ -10,7 +10,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import type { EmbeddingEngineStatus } from "@neev/core";
-import type { NeevStore } from "../store.ts";
+import type { EmbeddingItemType, NeevStore } from "../store.ts";
 
 const ONNX_MODEL_ID = "Xenova/all-MiniLM-L6-v2";
 const FALLBACK_MODEL_ID = "neev-lexical-v1";
@@ -146,10 +146,10 @@ export class NeevEmbeddingEngine {
     return { modelId: FALLBACK_MODEL_ID, vector: lexicalEmbed(text) };
   }
 
-  /** Incrementally index a single memory, episode, or topic into SQLite embeddings. */
+  /** Incrementally index a single memory, episode, topic, dialogue round, or prospective trigger. */
   async indexOne(
     store: NeevStore,
-    itemType: "memory" | "episode" | "topic",
+    itemType: EmbeddingItemType,
     itemId: string,
     text: string,
   ): Promise<void> {
@@ -162,7 +162,7 @@ export class NeevEmbeddingEngine {
     store.upsertEmbedding({ itemType, itemId, modelId, vector, textHash: hashText(clean) });
   }
 
-  /** Sync embeddings for all active memories, episodes & topics and prune stale orphans. */
+  /** Sync embeddings for memories, episodes, topics, dialogue rounds & prospective triggers, pruning orphans. */
   async syncIndex(store: NeevStore): Promise<number> {
     // Never overwrite existing ONNX vectors with lexical fallback while ONNX is cached on disk and warming up.
     if (!this.extractor && this.cachedOnDisk && store.countEmbeddings(ONNX_MODEL_ID) > 0) {
@@ -172,10 +172,14 @@ export class NeevEmbeddingEngine {
     const existingMem = new Map(store.getEmbeddingsByType("memory", modelId).map((e) => [e.itemId, e.textHash]));
     const existingEp = new Map(store.getEmbeddingsByType("episode", modelId).map((e) => [e.itemId, e.textHash]));
     const existingTop = new Map(store.getEmbeddingsByType("topic", modelId).map((e) => [e.itemId, e.textHash]));
+    const existingRnd = new Map(store.getEmbeddingsByType("round", modelId).map((e) => [e.itemId, e.textHash]));
+    const existingPm = new Map(store.getEmbeddingsByType("prospective", modelId).map((e) => [e.itemId, e.textHash]));
 
     const activeMemIds = new Set<string>();
     const activeEpIds = new Set<string>();
     const activeTopIds = new Set<string>();
+    const activeRndIds = new Set<string>();
+    const activePmIds = new Set<string>();
 
     let indexed = 0;
     for (const m of store.listMemories({ limit: 500 })) {
@@ -216,13 +220,40 @@ export class NeevEmbeddingEngine {
     for (const oldId of existingTop.keys()) {
       if (!activeTopIds.has(oldId)) store.deleteEmbedding("topic", oldId);
     }
+
+    // Dialogue-Round embeddings (enables semantic recall over raw past conversation turns!)
+    for (const rnd of store.listDialogueRounds(160)) {
+      activeRndIds.add(rnd.id);
+      const h = hashText(rnd.text);
+      if (existingRnd.get(rnd.id) === h) continue;
+      const { modelId: usedModel, vector } = await this.embed(rnd.text);
+      store.upsertEmbedding({ itemType: "round", itemId: rnd.id, modelId: usedModel, vector, textHash: h });
+      indexed += 1;
+    }
+    for (const oldId of existingRnd.keys()) {
+      if (!activeRndIds.has(oldId)) store.deleteEmbedding("round", oldId);
+    }
+
+    // Prospective Memory trigger embeddings
+    for (const pm of store.listProspectiveMemories({ status: "active", limit: 60 })) {
+      activePmIds.add(pm.id);
+      const text = `${pm.triggerText} ${pm.actionNote}`.trim();
+      const h = hashText(text);
+      if (existingPm.get(pm.id) === h) continue;
+      const { modelId: usedModel, vector } = await this.embed(text);
+      store.upsertEmbedding({ itemType: "prospective", itemId: pm.id, modelId: usedModel, vector, textHash: h });
+      indexed += 1;
+    }
+    for (const oldId of existingPm.keys()) {
+      if (!activePmIds.has(oldId)) store.deleteEmbedding("prospective", oldId);
+    }
     return indexed;
   }
 
   /** Fast cosine similarity lookup over SQLite-stored embeddings (sync when using lexical fallback). */
   searchVectorsSync(
     store: NeevStore,
-    itemType: "memory" | "episode" | "topic",
+    itemType: EmbeddingItemType,
     query: string,
     limit = 10,
   ): Map<string, number> {
@@ -242,7 +273,7 @@ export class NeevEmbeddingEngine {
 
   async searchVectorsAsync(
     store: NeevStore,
-    itemType: "memory" | "episode" | "topic",
+    itemType: EmbeddingItemType,
     query: string,
     limit = 10,
   ): Promise<Map<string, number>> {

@@ -102,7 +102,15 @@ flowchart TD
 - **4-Axis Search (`event_entities` + `searchEventsFiltered` + `POST /api/archive/search`):** Slice history simultaneously by **Topic**, **Entity** (people, projects, filenames), **Date Range**, and **Hybrid FTS5 + Vector** similarity.
 - **Auto Local ONNX Embeddings:** Quietly warms `Xenova/all-MiniLM-L6-v2` (`q8` quantized, ~23 MB) in the background on daemon startup (with lexical fallback while loading and disk-cache protection so existing ONNX vectors are never overwritten).
 - **Sub-30ms Past-Reference Pre-Recall:** When a message references past time/decisions (`last week`, `yesterday`, `remember when`, `we decided`, etc.), Front Desk injects the Top 2 verbatim SQLite archive hits in `< 30ms` before replying.
-- **Unified Agent Tools:** `archive_search`, `archive_read`, and `memory_manage` (`remember | update | forget | restore | pin | inspect`).
+- **Live v5 Upgrades (Prospective Memory, 2-Hop Local Entity Graph, Write-Time Contradiction Gate, Temporal Expansion, Dialogue-Round RRF & Git Brain Time-Travel):**
+  - **Prospective Memory (`prospective_memories` + `packages/daemon/src/memory/prospective.ts`):** Remembers conditional future intentions (*"Next time we talk about LinkedIn, remind me to update my portfolio URL"*). Auto-detected in chat, configurable via the **Memory → 🔔 Triggers** UI or `memory_manage(action="prospective_add")`, and matched in `< 5ms` via ONNX vectors + keyword coverage across **both** chat turns and incoming live Gmail/GitHub/Calendar events (raising proactive Needs Me reminders!).
+  - **Write-Time Contradiction Gate (`packages/daemon/src/memory/contradiction.ts`):** Every new memory checks active memories via vector + FTS5 + value-update heuristics (and `$0` `gemini-decision-2` on semantic overlaps) to immediately `noop` duplicates or `supersede` outdated values (`valid_until` + `superseded_by`) mid-day instead of waiting until night.
+  - **Bi-Temporal Facts (`valid_from`) + Natural Temporal Query Expansion (`packages/daemon/src/memory/temporal.ts`):** Translates `"yesterday"`, `"last Tuesday"`, `"last week"`, `"3 days ago"`, `"in October"` into exact Unix ms windows before searching SQLite and enforces bi-temporal guards.
+  - **Unified Reciprocal Rank Fusion (`RRF`, `k = 60`) + Dialogue-Round Embeddings + 2-Hop SQLite Entity Graph (`entity_edges`):** Replaces ad-hoc weights with true RRF across BM25 FTS5, ONNX vectors (memories, episodes, topics, dialogue rounds, prospective triggers), Ebbinghaus strength, and 1–2 hop `entity_edges` traversal — with strict abstention precision and single-touch reinforcement. Verified at **24/25 (96%)** on the built-in 25-scenario Mini-LongMemEval benchmark (`memory-v5-eval.test.ts`).
+  - **Non-Droppable `hardConstraints` in Compaction + Quiet-Day Decay + Sleep Trajectory Reflection:** Negative rules carry forward verbatim across compaction checkpoints; Ebbinghaus decay runs even on zero-message quiet days; nightly consolidation reflects over completed/failed tasks to distill procedural playbook lessons.
+  - **Unified 3-Tool LLM Surface:** Exposes only `archive_search`, `archive_read`, and `memory_manage` to LLMs while keeping legacy aliases invocable invisibly.
+  - **Git-Backed Brain Time-Travel (`packages/daemon/src/memory/brain-git.ts`) + Chat Memory Attribution:** Isolated local Git snapshots in `~/neev/.brain-history/` with 1-click Restore from **Memory health**, plus **"Memory used"** attribution inside every chat message's `•••` menu with 1-click Pin (`∞`) / Forget (`✕`).
+- **Unified Agent Tools:** `archive_search`, `archive_read`, and `memory_manage` (`remember | update | forget | restore | pin | inspect | lesson | prospective_add | prospective_list | prospective_dismiss | link_entities`).
 
 ---
 
@@ -123,7 +131,8 @@ flowchart TD
 ├── workspace/              # Neev Drive workspace (inbox/, docs/, products/, downloads/)
 ├── apps/                   # AI-built sandboxed custom Right Apps
 ├── browser-profile/        # Isolated Chromium profile (auto-sleeps at 0% CPU when idle)
-└── neev.db                 # SQLite WAL database (events + FTS5, topics, event_entities, memories, episodes, compactions, embeddings, agent_tasks, autonomy)
+├── .brain-history/         # Isolated local Git time-travel history for Markdown brain files
+└── index.sqlite            # SQLite WAL (`busy_timeout=5000`): events + FTS5, topics, event_entities, entity_edges, prospective_memories, memories, episodes, compactions, embeddings, agent_tasks, autonomy
 ```
 
 ### Core CLI Commands (`packages/daemon/bin/neev`)
@@ -133,9 +142,12 @@ flowchart TD
 - `neev auth status | login <provider> | switch <provider>` — Check real CLI auth state, re-authenticate expired sessions, or switch active brain
 - `neev service install | status | restart | stop | logs` — Manage the 24/7 `systemd --user` background service (`neevd.service`)
 
-### Key v4 Memory, Role & Archive Endpoints
+### Key v4/v5 Memory, Role, Prospective, Entity & Brain-Git Endpoints
 - `GET /api/roles` · `POST /api/roles/select`
-- `GET /api/memory/overview` (includes `budget`, `memoryBudget`, `archiveStats`, `embeddings`, `lastSleepRun`)
+- `GET /api/memory/overview` (includes `budget`, `memoryBudget`, `archiveStats`, `embeddings`, `classifierHealth`, `gitHistoryCount`, `lastSleepRun`)
 - `GET /api/memories/archived` · `POST /api/memories/:id/restore` · `POST /api/memories/:id/pin`
+- `GET /api/memories/prospective` · `POST /api/memories/prospective` · `POST /api/memories/prospective/:id/dismiss` · `DELETE /api/memories/prospective/:id`
+- `GET /api/memory/entities` · `GET /api/memory/entities/:entity` (Entity Dossier + 2-hop graph edges)
+- `GET /api/memory/history` · `GET /api/memory/history/:sha/diff` · `POST /api/memory/history/:sha/restore`
 - `POST /api/memory/compact` · `POST /api/sleep/run` · `POST /api/topics/organize`
 - `POST /api/archive/search` · `PATCH /api/config` (`memoryBudgetTokens`)

@@ -118,15 +118,33 @@ export function listKnowHow(paths: NeevPaths): { file: string; entries: KnowHowE
   return out;
 }
 
+/**
+ * Fairly allocate prompt budget across ALL non-empty know-how notebooks (newest entries first)
+ * so one busy file (`rules.md`) can never slice off later notebooks (`pitfalls.md`, `sites/*.md`).
+ */
 export function renderKnowHowForPrompt(paths: NeevPaths, maxChars = 2400): string {
-  const notebooks = listKnowHow(paths);
-  const lines: string[] = [];
+  const notebooks = listKnowHow(paths).filter((nb) => nb.entries.length > 0);
+  if (notebooks.length === 0) return "";
+  const perBookBudget = Math.max(260, Math.floor(maxChars / notebooks.length));
+  const sections: string[] = [];
+  let totalChars = 0;
+
   for (const nb of notebooks) {
-    if (nb.entries.length === 0) continue;
-    lines.push(`[${nb.file}]`);
-    for (const e of nb.entries.slice(-12)) {
-      lines.push(`- ${e.line}`);
+    const header = `[${nb.file}]`;
+    const picked: string[] = [];
+    let used = header.length + 1;
+    // Walk newest-to-oldest so latest lessons ALWAYS win over older stale ones
+    const recent = nb.entries.slice(-16).reverse();
+    for (const e of recent) {
+      const line = `- ${e.line}`;
+      if (used + line.length + 1 > perBookBudget && picked.length >= 2) break;
+      picked.unshift(line);
+      used += line.length + 1;
     }
+    const block = [header, ...picked].join("\n");
+    if (totalChars + block.length + 2 > maxChars && sections.length > 0) break;
+    sections.push(block);
+    totalChars += block.length + 2;
   }
-  return lines.join("\n").slice(0, maxChars);
+  return sections.join("\n").slice(0, maxChars);
 }

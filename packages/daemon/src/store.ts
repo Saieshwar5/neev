@@ -15,6 +15,8 @@ import {
   type ContextSlice,
   type DailySpendSummary,
   type DeliverableItem,
+  type EntityDossier,
+  type EntityEdge,
   type EventOrigin,
   type EventRole,
   type EventTriggerRule,
@@ -29,6 +31,8 @@ import {
   type MemoryPermanence,
   type NeedsMeCategory,
   type NeedsMeItem,
+  type ProspectiveMemory,
+  type ProspectiveMemoryStatus,
   type RunnerId,
   type ScheduleRule,
   type SleepRunSummary,
@@ -114,11 +118,45 @@ export function computeEffectiveMemoryStrength(
   return Math.round(Math.max(0, Math.min(1, eff)) * 1000) / 1000;
 }
 
+export type EmbeddingItemType = "memory" | "episode" | "event" | "topic" | "round" | "prospective";
+
+const QUICK_FILE_RE = /\b[\w.-]+\.(?:ts|tsx|js|json|md|stl|pdf|csv|xlsx|docx|pptx|html|py|sql|yaml|yml)\b/gi;
+const QUICK_PROPER_RE = /\b([A-Z][a-zA-Z0-9_-]{2,}(?:\s+[A-Z][a-zA-Z0-9_-]{2,}){0,2})\b/g;
+const QUICK_SKIP_ENTITIES = new Set([
+  "The", "This", "That", "These", "Those", "What", "When", "Where", "Why", "How", "Who",
+  "Please", "Thanks", "Thank", "Hello", "Hey", "Sure", "Yes", "Can", "Could", "Would",
+  "Should", "Will", "Let", "Make", "Show", "Give", "Tell", "Check", "Open", "Run",
+  "User", "Agent", "Assistant", "Founder", "Monday", "Tuesday", "Wednesday", "Thursday",
+  "Friday", "Saturday", "Sunday", "Today", "Tomorrow", "Yesterday", "Now", "Here",
+  "You", "Your", "Yours", "Task", "Tasks", "Got", "Done", "Great", "Good", "Note",
+  "Summary", "Next", "First", "Second", "Third", "Also", "Just", "Still", "Before", "After",
+]);
+
+/** Fast (<0.2ms) entity & filename extractor used directly on event write and backfill. */
+export function extractQuickEntities(text: string): string[] {
+  if (!text || text.length < 4) return [];
+  const found = new Map<string, string>();
+  for (const m of text.matchAll(QUICK_FILE_RE)) {
+    const val = m[0].trim();
+    if (val.length >= 4 && val.length <= 64) found.set(val.toLowerCase(), val);
+  }
+  for (const m of text.matchAll(QUICK_PROPER_RE)) {
+    const val = (m[1] ?? "").trim();
+    const firstWord = val.split(/\s+/)[0] ?? "";
+    if (val.length >= 3 && val.length <= 50 && !QUICK_SKIP_ENTITIES.has(val) && !QUICK_SKIP_ENTITIES.has(firstWord)) {
+      found.set(val.toLowerCase(), val);
+    }
+    if (found.size >= 10) break;
+  }
+  return [...found.values()].slice(0, 10);
+}
+
 export class NeevStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
@@ -597,6 +635,9 @@ export class NeevStore {
     if (!this.hasColumn("memories", "superseded_by")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN superseded_by TEXT");
     }
+    if (!this.hasColumn("memories", "valid_from")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN valid_from INTEGER");
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS event_entities (
         event_id TEXT NOT NULL,
@@ -606,6 +647,36 @@ export class NeevStore {
         PRIMARY KEY (event_id, entity_norm)
       );
       CREATE INDEX IF NOT EXISTS idx_event_entities_norm ON event_entities(entity_norm, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS prospective_memories (
+        id TEXT PRIMARY KEY,
+        trigger_text TEXT NOT NULL,
+        action_note TEXT NOT NULL,
+        source_event_id TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        triggered_at INTEGER,
+        last_matched_event_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_prospective_status ON prospective_memories(status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS entity_edges (
+        id TEXT PRIMARY KEY,
+        src_entity TEXT NOT NULL,
+        src_norm TEXT NOT NULL,
+        relation TEXT NOT NULL,
+        dst_entity TEXT NOT NULL,
+        dst_norm TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.85,
+        source_event_id TEXT,
+        valid_from INTEGER,
+        valid_until INTEGER,
+        created_at INTEGER NOT NULL,
+        UNIQUE(src_norm, relation, dst_norm)
+      );
+      CREATE INDEX IF NOT EXISTS idx_entity_edges_src ON entity_edges(src_norm);
+      CREATE INDEX IF NOT EXISTS idx_entity_edges_dst ON entity_edges(dst_norm);
     `);
     const ftsRebuilt = this.db.prepare("SELECT value FROM kv_state WHERE key = 'fts_au_rebuilt_v1'").get() as
       | { value: string }
@@ -846,6 +917,14 @@ export class NeevStore {
 
     if (topicId) {
       this.db.prepare("UPDATE topics SET last_event_at = ? WHERE id = ?").run(now, topicId);
+    }
+
+    // Instant (<0.2ms) entity indexing on write so the 4-Axis Archive is always live immediately!
+    if (!offRecord && (input.role === "user" || input.role === "assistant")) {
+      const ents = extractQuickEntities(safeContent);
+      if (ents.length > 0) {
+        this.indexEventEntities(id, ents, now);
+      }
     }
 
     return {
@@ -1706,6 +1785,7 @@ export class NeevStore {
     sourceEventId?: string | null;
     sourceQuote?: string | null;
     sleepRunId?: string | null;
+    validFrom?: number | null;
   }): MemoryFact {
     const id = `mem_${randomBytes(5).toString("hex")}`;
     const now = Date.now();
@@ -1714,12 +1794,13 @@ export class NeevStore {
     const permanence = input.permanence ?? "long";
     const entities = input.entities ?? [];
     const quote = input.sourceQuote ? redactSecrets(input.sourceQuote.slice(0, 220)) : null;
+    const validFrom = typeof input.validFrom === "number" && Number.isFinite(input.validFrom) ? input.validFrom : now;
     this.db
       .prepare(
-        `INSERT INTO memories (id, content, category, permanence, entities_json, source_event_id, source_quote, archived, sleep_run_id, created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+        `INSERT INTO memories (id, content, category, permanence, entities_json, source_event_id, source_quote, archived, sleep_run_id, valid_from, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
       )
-      .run(id, content, category, permanence, JSON.stringify(entities), input.sourceEventId ?? null, quote, input.sleepRunId ?? null, now, now);
+      .run(id, content, category, permanence, JSON.stringify(entities), input.sourceEventId ?? null, quote, input.sleepRunId ?? null, validFrom, now, now);
     return this.getMemory(id)!;
   }
 
@@ -1742,6 +1823,7 @@ export class NeevStore {
       entities,
       sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
       sourceQuote: r.source_quote ? String(r.source_quote) : null,
+      validFrom: r.valid_from ? Number(r.valid_from) : Number(r.created_at),
       validUntil: r.valid_until ? Number(r.valid_until) : null,
       archived: Number(r.archived) === 1,
       sleepRunId: r.sleep_run_id ? String(r.sleep_run_id) : null,
@@ -1935,25 +2017,50 @@ export class NeevStore {
     }
 
     const cleanQuery = (opts.query ?? "").trim().replace(/['"]/g, " ");
-    if (cleanQuery) {
-      const ftsQuery = cleanQuery
-        .split(/\s+/)
-        .filter((w) => w.length >= 2)
-        .map((w) => `"${w}"*`)
-        .join(" OR ");
-      if (ftsQuery) {
-        joinSql = "JOIN events_fts f ON e.rowid = f.rowid";
-        where.push("events_fts MATCH ?");
-        params.push(ftsQuery);
-      }
+    const queryTerms = cleanQuery
+      ? cleanQuery
+          .split(/\s+/)
+          .filter((w) => w.length >= 2)
+          .slice(0, 10)
+      : [];
+
+    if (queryTerms.length > 0) {
+      const ftsOrQuery = queryTerms.map((w) => `"${w}"*`).join(" OR ");
+      joinSql = "JOIN events_fts f ON e.rowid = f.rowid";
+      where.push("events_fts MATCH ?");
+      params.push(ftsOrQuery);
     }
 
-    const sql = `SELECT e.rowid AS seq, e.* FROM events e ${joinSql} WHERE ${where.join(" AND ")} ORDER BY e.created_at DESC LIMIT ?`;
-    params.push(limit);
+    const fetchLimit = queryTerms.length > 0 ? Math.max(limit * 4, 48) : limit;
+    const orderSql =
+      queryTerms.length > 0
+        ? "ORDER BY bm25(events_fts) ASC, e.created_at DESC"
+        : "ORDER BY e.created_at DESC";
+    const sql = `SELECT e.rowid AS seq, e.* FROM events e ${joinSql} WHERE ${where.join(" AND ")} ${orderSql} LIMIT ?`;
+    params.push(fetchLimit);
 
     try {
       const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
-      return rows.map((r) => this.hydrateEvent(r));
+      const events = rows.map((r) => this.hydrateEvent(r));
+      if (queryTerms.length === 0) return events.slice(0, limit);
+
+      // Reciprocal Rank Fusion (RRF): blend BM25 rank + multi-term match coverage + mild recency!
+      const termsLower = queryTerms.map((t) => t.toLowerCase());
+      const byRecency = [...events].sort((a, b) => b.createdAt - a.createdAt);
+      const recencyRank = new Map(byRecency.map((e, i) => [e.id, i + 1]));
+
+      return events
+        .map((ev, bm25Idx) => {
+          const low = ev.content.toLowerCase();
+          let matchedTerms = 0;
+          for (const t of termsLower) if (low.includes(t)) matchedTerms += 1;
+          const coverage = matchedTerms / termsLower.length;
+          const rrf = 1 / (60 + bm25Idx + 1) + 0.35 / (60 + (recencyRank.get(ev.id) ?? 60)) + coverage * 0.025;
+          return { ev, rrf };
+        })
+        .sort((a, b) => b.rrf - a.rrf)
+        .slice(0, limit)
+        .map((x) => x.ev);
     } catch {
       // Safe LIKE fallback if FTS syntax is unusual
       const likeWhere: string[] = ["e.off_record = 0", "e.role IN ('user', 'assistant')"];
@@ -2073,6 +2180,7 @@ export class NeevStore {
     let structured: CompactionStructuredData = {
       activeGoals: [],
       decisionsAndConstraints: [],
+      hardConstraints: [],
       filesAndIds: [],
       openQuestions: [],
       userPreferences: [],
@@ -2083,6 +2191,7 @@ export class NeevStore {
       structured = {
         activeGoals: Array.isArray(parsed.activeGoals) ? parsed.activeGoals.map(String) : [],
         decisionsAndConstraints: Array.isArray(parsed.decisionsAndConstraints) ? parsed.decisionsAndConstraints.map(String) : [],
+        hardConstraints: Array.isArray(parsed.hardConstraints) ? parsed.hardConstraints.map(String) : [],
         filesAndIds: Array.isArray(parsed.filesAndIds) ? parsed.filesAndIds.map(String) : [],
         openQuestions: Array.isArray(parsed.openQuestions) ? parsed.openQuestions.map(String) : [],
         userPreferences: Array.isArray(parsed.userPreferences) ? parsed.userPreferences.map(String) : [],
@@ -2157,7 +2266,7 @@ export class NeevStore {
 
   // ─── Local Vector Embeddings Store (SQLite BLOB) ─────────────────────────
   upsertEmbedding(input: {
-    itemType: "memory" | "episode" | "event" | "topic";
+    itemType: EmbeddingItemType;
     itemId: string;
     modelId: string;
     vector: Float32Array;
@@ -2179,7 +2288,7 @@ export class NeevStore {
   }
 
   getEmbeddingsByType(
-    itemType: "memory" | "episode" | "event" | "topic",
+    itemType: EmbeddingItemType,
     modelId: string,
   ): { itemId: string; vector: Float32Array; textHash: string }[] {
     const rows = this.db
@@ -2197,8 +2306,332 @@ export class NeevStore {
     });
   }
 
-  deleteEmbedding(itemType: "memory" | "episode" | "event" | "topic", itemId: string): void {
+  deleteEmbedding(itemType: EmbeddingItemType, itemId: string): void {
     this.db.prepare("DELETE FROM embeddings WHERE item_type = ? AND item_id = ?").run(itemType, itemId);
+  }
+
+  /** One-time / startup backfill ensuring all historical interactive events are indexed in `event_entities`. */
+  backfillEventEntities(limit = 2000): number {
+    const rows = this.db
+      .prepare(
+        `SELECT e.id, e.content, e.created_at FROM events e
+         WHERE e.off_record = 0 AND e.role IN ('user', 'assistant')
+           AND NOT EXISTS (SELECT 1 FROM event_entities ee WHERE ee.event_id = e.id)
+         ORDER BY e.created_at DESC LIMIT ?`,
+      )
+      .all(limit) as { id: string; content: string; created_at: number }[];
+    let indexed = 0;
+    for (const r of rows) {
+      const ents = extractQuickEntities(String(r.content ?? ""));
+      if (ents.length > 0) {
+        this.indexEventEntities(String(r.id), ents, Number(r.created_at));
+        indexed += 1;
+      }
+    }
+    return indexed;
+  }
+
+  /** Return compact dialogue rounds (User + following Assistant reply) for semantic turn-level embeddings. */
+  listDialogueRounds(limit = 160): { id: string; eventId: string; seq: number; text: string; createdAt: number }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT rowid AS seq, id, role, content, created_at FROM events
+         WHERE origin = 'interactive' AND off_record = 0 AND role IN ('user', 'assistant')
+         ORDER BY seq DESC LIMIT ?`,
+      )
+      .all(limit * 2) as { seq: number; id: string; role: string; content: string; created_at: number }[];
+    rows.reverse();
+    const rounds: { id: string; eventId: string; seq: number; text: string; createdAt: number }[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const cur = rows[i]!;
+      if (cur.role !== "user") continue;
+      const uText = String(cur.content ?? "").replace(/\s+/g, " ").trim();
+      if (uText.length < 14) continue;
+      const next = rows[i + 1];
+      const aText =
+        next && next.role === "assistant"
+          ? String(next.content ?? "").replace(/\s+/g, " ").trim().slice(0, 220)
+          : "";
+      const text = aText ? `User: ${uText.slice(0, 220)} | Agent: ${aText}` : `User: ${uText.slice(0, 320)}`;
+      rounds.push({
+        id: `rnd_${cur.id}`,
+        eventId: String(cur.id),
+        seq: Number(cur.seq),
+        text,
+        createdAt: Number(cur.created_at),
+      });
+    }
+    return rounds.slice(-limit);
+  }
+
+  // ─── Prospective Memory ("Remember-to-Trigger" Intent Gates) ─────────────
+
+  private hydrateProspective(r: Record<string, unknown>): ProspectiveMemory {
+    const statusRaw = String(r.status ?? "active");
+    const status: ProspectiveMemoryStatus =
+      statusRaw === "triggered" || statusRaw === "dismissed" || statusRaw === "expired" ? statusRaw : "active";
+    return {
+      id: String(r.id),
+      triggerText: String(r.trigger_text),
+      actionNote: String(r.action_note),
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      status,
+      expiresAt: r.expires_at ? Number(r.expires_at) : null,
+      createdAt: Number(r.created_at),
+      triggeredAt: r.triggered_at ? Number(r.triggered_at) : null,
+      lastMatchedEventId: r.last_matched_event_id ? String(r.last_matched_event_id) : null,
+    };
+  }
+
+  addProspectiveMemory(input: {
+    triggerText: string;
+    actionNote: string;
+    sourceEventId?: string | null;
+    expiresAt?: number | null;
+  }): ProspectiveMemory {
+    const triggerText = redactSecrets(input.triggerText.trim().slice(0, 220));
+    const actionNote = redactSecrets(input.actionNote.trim().slice(0, 420));
+    const now = Date.now();
+    const existing = this.listProspectiveMemories({ status: "active", limit: 60 }).find(
+      (p) =>
+        p.triggerText.toLowerCase() === triggerText.toLowerCase() &&
+        p.actionNote.toLowerCase().slice(0, 48) === actionNote.toLowerCase().slice(0, 48),
+    );
+    if (existing) return existing;
+
+    const id = `pm_${randomBytes(5).toString("hex")}`;
+    this.db
+      .prepare(
+        `INSERT INTO prospective_memories (id, trigger_text, action_note, source_event_id, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+      )
+      .run(id, triggerText, actionNote, input.sourceEventId ?? null, input.expiresAt ?? null, now);
+    return this.getProspectiveMemory(id)!;
+  }
+
+  getProspectiveMemory(id: string): ProspectiveMemory | null {
+    const row = this.db.prepare("SELECT * FROM prospective_memories WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.hydrateProspective(row) : null;
+  }
+
+  listProspectiveMemories(opts: { status?: ProspectiveMemoryStatus | "all"; limit?: number } = {}): ProspectiveMemory[] {
+    const now = Date.now();
+    this.db
+      .prepare("UPDATE prospective_memories SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < ?")
+      .run(now);
+    const limit = opts.limit ?? 50;
+    const rows =
+      !opts.status || opts.status === "all"
+        ? (this.db.prepare("SELECT * FROM prospective_memories ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'triggered' THEN 1 ELSE 2 END, created_at DESC LIMIT ?").all(limit) as Record<string, unknown>[])
+        : (this.db.prepare("SELECT * FROM prospective_memories WHERE status = ? ORDER BY created_at DESC LIMIT ?").all(opts.status, limit) as Record<string, unknown>[]);
+    return rows.map((r) => this.hydrateProspective(r));
+  }
+
+  markProspectiveTriggered(id: string, matchedEventId?: string | null): ProspectiveMemory | null {
+    this.db
+      .prepare("UPDATE prospective_memories SET status = 'triggered', triggered_at = ?, last_matched_event_id = ? WHERE id = ?")
+      .run(Date.now(), matchedEventId ?? null, id);
+    this.deleteEmbedding("prospective", id);
+    return this.getProspectiveMemory(id);
+  }
+
+  dismissProspectiveMemory(id: string): ProspectiveMemory | null {
+    this.db.prepare("UPDATE prospective_memories SET status = 'dismissed' WHERE id = ?").run(id);
+    this.deleteEmbedding("prospective", id);
+    return this.getProspectiveMemory(id);
+  }
+
+  deleteProspectiveMemory(id: string): boolean {
+    this.deleteEmbedding("prospective", id);
+    const info = this.db.prepare("DELETE FROM prospective_memories WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  countActiveProspectiveMemories(): number {
+    const now = Date.now();
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS c FROM prospective_memories WHERE status = 'active' AND (expires_at IS NULL OR expires_at >= ?)")
+      .get(now) as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  // ─── Lightweight Local Entity Knowledge Graph (`entity_edges`) ───────────
+
+  private hydrateEdge(r: Record<string, unknown>): EntityEdge {
+    return {
+      id: String(r.id),
+      srcEntity: String(r.src_entity),
+      srcNorm: String(r.src_norm),
+      relation: String(r.relation),
+      dstEntity: String(r.dst_entity),
+      dstNorm: String(r.dst_norm),
+      confidence: Number(r.confidence ?? 0.85),
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      validFrom: r.valid_from ? Number(r.valid_from) : null,
+      validUntil: r.valid_until ? Number(r.valid_until) : null,
+      createdAt: Number(r.created_at),
+    };
+  }
+
+  upsertEntityEdge(input: {
+    srcEntity: string;
+    relation: string;
+    dstEntity: string;
+    confidence?: number;
+    sourceEventId?: string | null;
+    validFrom?: number | null;
+  }): EntityEdge | null {
+    const srcEntity = input.srcEntity.trim().slice(0, 80);
+    const dstEntity = input.dstEntity.trim().slice(0, 80);
+    const relation = input.relation
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_ -]/g, "")
+      .replace(/[\s-]+/g, "_")
+      .slice(0, 48);
+    const srcNorm = srcEntity.toLowerCase();
+    const dstNorm = dstEntity.toLowerCase();
+    if (srcNorm.length < 2 || dstNorm.length < 2 || !relation || srcNorm === dstNorm) return null;
+    const now = Date.now();
+    const id = `edge_${randomBytes(5).toString("hex")}`;
+    const conf = Math.max(0.1, Math.min(1.0, input.confidence ?? 0.85));
+    this.db
+      .prepare(
+        `INSERT INTO entity_edges (id, src_entity, src_norm, relation, dst_entity, dst_norm, confidence, source_event_id, valid_from, valid_until, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(src_norm, relation, dst_norm) DO UPDATE SET
+           confidence = MAX(entity_edges.confidence, excluded.confidence),
+           valid_until = NULL,
+           source_event_id = COALESCE(excluded.source_event_id, entity_edges.source_event_id)`,
+      )
+      .run(id, srcEntity, srcNorm, relation, dstEntity, dstNorm, conf, input.sourceEventId ?? null, input.validFrom ?? now, now);
+    const row = this.db
+      .prepare("SELECT * FROM entity_edges WHERE src_norm = ? AND relation = ? AND dst_norm = ?")
+      .get(srcNorm, relation, dstNorm) as Record<string, unknown> | undefined;
+    return row ? this.hydrateEdge(row) : null;
+  }
+
+  listEntityEdges(entity?: string, limit = 50): EntityEdge[] {
+    if (!entity || !entity.trim()) {
+      const rows = this.db
+        .prepare("SELECT * FROM entity_edges WHERE valid_until IS NULL ORDER BY created_at DESC LIMIT ?")
+        .all(limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEdge(r));
+    }
+    const norm = entity.trim().toLowerCase();
+    const like = `%${norm}%`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM entity_edges WHERE valid_until IS NULL AND (src_norm = ? OR dst_norm = ? OR src_norm LIKE ? OR dst_norm LIKE ?)
+         ORDER BY confidence DESC, created_at DESC LIMIT ?`,
+      )
+      .all(norm, norm, like, like, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateEdge(r));
+  }
+
+  /** Fast 1–2 hop graph traversal in SQLite to surface connected entities not named directly in the query. */
+  getConnectedEntities(seedEntities: string[], maxHops = 2, maxResults = 12): { entities: string[]; edges: EntityEdge[] } {
+    const visited = new Set<string>(seedEntities.map((e) => e.trim().toLowerCase()).filter((e) => e.length >= 2));
+    if (visited.size === 0) return { entities: [], edges: [] };
+    let frontier = [...visited];
+    const discoveredNames = new Map<string, string>();
+    const edgeMap = new Map<string, EntityEdge>();
+
+    for (let hop = 0; hop < maxHops && frontier.length > 0; hop++) {
+      const nextFrontier: string[] = [];
+      for (const node of frontier.slice(0, 8)) {
+        const rows = this.db
+          .prepare(
+            "SELECT * FROM entity_edges WHERE valid_until IS NULL AND (src_norm = ? OR dst_norm = ?) ORDER BY confidence DESC LIMIT 8",
+          )
+          .all(node, node) as Record<string, unknown>[];
+        for (const r of rows) {
+          const edge = this.hydrateEdge(r);
+          edgeMap.set(edge.id, edge);
+          const neighborNorm = edge.srcNorm === node ? edge.dstNorm : edge.srcNorm;
+          const neighborName = edge.srcNorm === node ? edge.dstEntity : edge.srcEntity;
+          if (!visited.has(neighborNorm)) {
+            visited.add(neighborNorm);
+            discoveredNames.set(neighborNorm, neighborName);
+            nextFrontier.push(neighborNorm);
+            if (discoveredNames.size >= maxResults) break;
+          }
+        }
+        if (discoveredNames.size >= maxResults) break;
+      }
+      frontier = nextFrontier;
+    }
+
+    return { entities: [...discoveredNames.values()], edges: [...edgeMap.values()] };
+  }
+
+  countEntityEdges(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS c FROM entity_edges WHERE valid_until IS NULL")
+      .get() as { c?: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  listTopEntities(limit = 40): { entity: string; entityNorm: string; mentionCount: number; edgeCount: number; lastSeenAt: number }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT entity, entity_norm, COUNT(*) AS mention_count, MAX(created_at) AS last_seen_at
+         FROM event_entities GROUP BY entity_norm ORDER BY mention_count DESC, last_seen_at DESC LIMIT ?`,
+      )
+      .all(limit) as { entity: string; entity_norm: string; mention_count: number; last_seen_at: number }[];
+    const edgeCounts = new Map<string, number>();
+    const edgeRows = this.db
+      .prepare("SELECT src_norm, dst_norm FROM entity_edges WHERE valid_until IS NULL")
+      .all() as { src_norm: string; dst_norm: string }[];
+    for (const er of edgeRows) {
+      edgeCounts.set(er.src_norm, (edgeCounts.get(er.src_norm) ?? 0) + 1);
+      edgeCounts.set(er.dst_norm, (edgeCounts.get(er.dst_norm) ?? 0) + 1);
+    }
+    const map = new Map<string, { entity: string; entityNorm: string; mentionCount: number; edgeCount: number; lastSeenAt: number }>();
+    for (const r of rows) {
+      if (QUICK_SKIP_ENTITIES.has(r.entity) || QUICK_SKIP_ENTITIES.has(r.entity.charAt(0).toUpperCase() + r.entity.slice(1))) {
+        continue;
+      }
+      map.set(r.entity_norm, {
+        entity: r.entity,
+        entityNorm: r.entity_norm,
+        mentionCount: Number(r.mention_count),
+        edgeCount: edgeCounts.get(r.entity_norm) ?? 0,
+        lastSeenAt: Number(r.last_seen_at),
+      });
+    }
+    const graphOnly = this.db
+      .prepare("SELECT src_entity AS entity, src_norm AS entity_norm, MAX(created_at) AS last_seen_at FROM entity_edges WHERE valid_until IS NULL GROUP BY src_norm LIMIT ?")
+      .all(limit) as { entity: string; entity_norm: string; last_seen_at: number }[];
+    for (const g of graphOnly) {
+      if (!map.has(g.entity_norm)) {
+        map.set(g.entity_norm, {
+          entity: g.entity,
+          entityNorm: g.entity_norm,
+          mentionCount: 0,
+          edgeCount: edgeCounts.get(g.entity_norm) ?? 1,
+          lastSeenAt: Number(g.last_seen_at),
+        });
+      }
+    }
+    return [...map.values()]
+      .sort((a, b) => b.edgeCount * 3 + b.mentionCount - (a.edgeCount * 3 + a.mentionCount))
+      .slice(0, limit);
+  }
+
+  getEntityDossier(entity: string): EntityDossier {
+    const clean = entity.trim();
+    const norm = clean.toLowerCase();
+    const edges = this.listEntityEdges(clean, 30);
+    const memories = this.searchMemories(clean, 15);
+    const recentEvents = this.searchEventsFiltered({ entity: clean, limit: 15 });
+    return {
+      entity: clean,
+      entityNorm: norm,
+      edges,
+      memories,
+      recentEvents,
+    };
   }
 
   countEmbeddings(modelId?: string): number {

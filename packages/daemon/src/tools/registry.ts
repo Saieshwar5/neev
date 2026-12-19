@@ -24,8 +24,12 @@ import type { CustomAppPlatform } from "../apps/runtime.ts";
 import type { ConnectorHub } from "../connectors/hub.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { ActionGate } from "../gate.ts";
+import { invalidateFrozenSnapshots } from "../context.ts";
+import { commitBrainSnapshot } from "../memory/brain-git.ts";
+import { upsertMemorySmart } from "../memory/contradiction.ts";
 import { addKnowHowEntry } from "../memory/knowhow.ts";
 import { extractEntities, syncMemoryMarkdown } from "../memory/sleep.ts";
+import { parseTemporalQuery } from "../memory/temporal.ts";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import type { UpstreamMcpProxy } from "../mcp/upstream-proxy.ts";
@@ -94,6 +98,8 @@ interface ToolDef<T extends z.ZodTypeAny = z.ZodTypeAny> {
   description: string;
   actionKind: ActionKind;
   pack?: ConnectorPackId;
+  /** Keep legacy alias callable via `invoke()` without bloating LLM tool schemas. */
+  hiddenFromLlm?: boolean;
   schema: T;
   jsonSchema: Record<string, unknown>;
   summarize: (args: z.infer<T>) => string;
@@ -427,11 +433,12 @@ export class ToolRegistry {
       },
     });
 
-    // 9. decision_record (with Undo)
+    // 9. decision_record (hidden legacy alias; unified under memory_manage)
     this.register({
       name: "decision_record",
       description: "Log a major founder decision & reasoning into ~/neev/DECISIONS.md and long-term memory.",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({
         title: z.string().min(3).max(160),
         reasoning: z.string().min(3).max(1000),
@@ -475,11 +482,12 @@ export class ToolRegistry {
       },
     });
 
-    // 10. memory_search
+    // 10. memory_search (hidden legacy alias; unified under archive_search & memory_manage)
     this.register({
       name: "memory_search",
       description: "Search Neev's unified memory (durable facts + past work episodes + FTS5 timeline history) across all runners.",
       actionKind: "read",
+      hiddenFromLlm: true,
       schema: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(30).optional() }),
       jsonSchema: {
         type: "object",
@@ -503,11 +511,12 @@ export class ToolRegistry {
       },
     });
 
-    // 11. memory_remember (with optional supersedeId + Undo)
+    // 11. memory_remember (hidden legacy alias; unified under memory_manage)
     this.register({
       name: "memory_remember",
       description: "Store a clean, atomic durable fact in Neev's unified memory. Pass supersedeId to replace an outdated fact.",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({
         content: z.string().min(4).max(600),
         category: z.enum(["preference", "constraint", "project", "person", "fact"]).optional(),
@@ -549,11 +558,12 @@ export class ToolRegistry {
       },
     });
 
-    // 11b. memory_forget (supersede/delete outdated memories)
+    // 11b. memory_forget (hidden legacy alias; unified under memory_manage)
     this.register({
       name: "memory_forget",
       description: "Forget or supersede an outdated memory by ID or keyword query.",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({
         id: z.string().optional(),
         query: z.string().optional(),
@@ -586,12 +596,13 @@ export class ToolRegistry {
       },
     });
 
-    // 11c. history_search (search full verbatim raw chat history, even compacted turns!)
+    // 11c. history_search (hidden legacy alias; unified under archive_search)
     this.register({
       name: "history_search",
       description:
         "Search the complete verbatim raw chat history (including older turns compacted out of the active context window). Filter optionally by topicId or daysBack.",
       actionKind: "read",
+      hiddenFromLlm: true,
       schema: z.object({
         query: z.string().optional(),
         topicId: z.string().optional(),
@@ -631,12 +642,13 @@ export class ToolRegistry {
       },
     });
 
-    // 11e. topic_list (browse up to 500 backend-organized conversation topics/projects)
+    // 11e. topic_list (hidden legacy alias; unified under archive_search)
     this.register({
       name: "topic_list",
       description:
         "List or search backend-organized conversation topics and projects (up to 500) with summaries, message counts, and dates.",
       actionKind: "read",
+      hiddenFromLlm: true,
       schema: z.object({
         query: z.string().optional(),
         daysBack: z.number().int().min(1).max(365).optional(),
@@ -664,11 +676,12 @@ export class ToolRegistry {
       },
     });
 
-    // 11f. topic_read (read clean chronological turns of a specific topic/project)
+    // 11f. topic_read (hidden legacy alias; unified under archive_read)
     this.register({
       name: "topic_read",
       description: "Read the chronological conversation history for a specific topicId (from topic_list).",
       actionKind: "read",
+      hiddenFromLlm: true,
       schema: z.object({
         topicId: z.string().min(4),
         daysBack: z.number().int().min(1).max(365).optional(),
@@ -710,12 +723,13 @@ export class ToolRegistry {
       },
     });
 
-    // 11d. history_read_around (read ±window verbatim turns around a specific history event)
+    // 11d. history_read_around (hidden legacy alias; unified under archive_read)
     this.register({
       name: "history_read_around",
       description:
         "Read the exact raw conversation messages before and after a specific eventId returned by history_search (like scrolling to that moment in chat).",
       actionKind: "read",
+      hiddenFromLlm: true,
       schema: z.object({
         eventId: z.string().min(4),
         window: z.number().int().min(1).max(20).optional(),
@@ -746,11 +760,11 @@ export class ToolRegistry {
       },
     });
 
-    // 11g. archive_search — Unified 4-Axis Archive Search (Keywords + Topics + Entities + Dates + Episodes)
+    // 11g. archive_search — Unified 4-Axis Archive, Entity Dossier & Temporal Search
     this.register({
       name: "archive_search",
       description:
-        "Search the entire past conversation archive across 4 axes: keywords/meaning, topicId, entity/person/file name, and date range (YYYY-MM-DD). Returns matching verbatim messages, topics, and sealed episodes.",
+        "Search the entire past conversation archive across 4 axes: keywords/natural time ('last week', 'yesterday', 'in October'), topicId, entity/person/file name (including 2-hop entity dossier), and date range (YYYY-MM-DD). Returns BM25+RRF ranked verbatim messages, topics, episodes, and entity graph edges.",
       actionKind: "read",
       schema: z.object({
         query: z.string().optional(),
@@ -763,9 +777,9 @@ export class ToolRegistry {
       jsonSchema: {
         type: "object",
         properties: {
-          query: { type: "string", description: "Keywords or subject to search" },
+          query: { type: "string", description: "Keywords, subject, or natural time query (e.g. 'pricing last week')" },
           topicId: { type: "string", description: "Optional topic ID filter" },
-          entity: { type: "string", description: "Optional person, project, tool, or filename filter" },
+          entity: { type: "string", description: "Optional person, project, tool, or filename filter (also returns entity graph dossier)" },
           dateFrom: { type: "string", description: "Optional start date (ISO YYYY-MM-DD)" },
           dateTo: { type: "string", description: "Optional end date (ISO YYYY-MM-DD)" },
           limit: { type: "number" },
@@ -780,25 +794,31 @@ export class ToolRegistry {
           if (!Number.isFinite(ms)) return undefined;
           return endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(s.trim()) ? ms + 24 * 60 * 60_000 - 1 : ms;
         };
-        const dateFrom = parseDate(args.dateFrom, false);
-        const dateTo = parseDate(args.dateTo, true);
+        const temporal = args.query ? parseTemporalQuery(args.query) : { cleanedQuery: "" };
+        const effectiveQuery = temporal.cleanedQuery || args.query;
+        const dateFrom = parseDate(args.dateFrom, false) ?? temporal.dateFrom;
+        const dateTo = parseDate(args.dateTo, true) ?? temporal.dateTo;
         const limit = args.limit ?? 15;
         const hits = ctx.store.searchEventsFiltered({
-          query: args.query,
+          query: effectiveQuery,
           topicId: args.topicId,
           entity: args.entity,
           dateFrom,
           dateTo,
           limit,
         });
-        const topicMatches = args.query
-          ? ctx.store.listTopics(8, { query: args.query })
+        const topicMatches = effectiveQuery
+          ? ctx.store.listTopics(8, { query: effectiveQuery })
           : args.topicId
             ? [ctx.store.getTopic(args.topicId)].filter(Boolean)
-            : [];
-        const episodeMatches = args.query ? ctx.store.searchEpisodes(args.query, 6) : [];
+            : !args.entity
+              ? ctx.store.listTopics(12)
+              : [];
+        const episodeMatches = effectiveQuery ? ctx.store.searchEpisodes(effectiveQuery, 6) : [];
+        const dossier = args.entity ? ctx.store.getEntityDossier(args.entity) : null;
         return {
           data: {
+            ...(temporal.label ? { temporalWindow: temporal.label } : {}),
             messages: hits.map((e) => ({
               eventId: e.id,
               seq: e.seq,
@@ -809,8 +829,9 @@ export class ToolRegistry {
             })),
             topics: topicMatches,
             episodes: episodeMatches,
+            ...(dossier ? { entityDossier: { edges: dossier.edges, memories: dossier.memories } } : {}),
           },
-          summary: `Found ${hits.length} archived message(s), ${topicMatches.length} topic(s), and ${episodeMatches.length} episode(s).`,
+          summary: `Found ${hits.length} archived message(s), ${topicMatches.length} topic(s), and ${episodeMatches.length} episode(s)${dossier ? ` (+ ${dossier.edges.length} graph edges for ${args.entity})` : ""}.`,
         };
       },
     });
@@ -874,51 +895,158 @@ export class ToolRegistry {
       },
     });
 
-    // 11i. memory_manage — Unified Curated Memory Manager (remember / update / forget / restore / pin / inspect)
+    // 11i. memory_manage — Unified Curated Memory, Prospective Trigger, Playbook & Entity Graph Manager
     this.register({
       name: "memory_manage",
       description:
-        "Manage curated long-term memory: remember a new durable fact, update/pin an existing memory as immutable, archive/forget an outdated memory, restore from Cold Archive, or inspect active memories.",
+        "Manage long-term memory: `remember` (write-time contradiction-checked fact), `update`, `pin` (immutable ∞), `forget` (Cold Archive), `restore`, `inspect`, `lesson` (add procedural playbook rule), `prospective_add` / `prospective_list` / `prospective_dismiss` (future conditional reminders like 'next time we talk about X, remind me Y'), or `link_entities` (add knowledge graph triplet).",
       actionKind: "write",
       schema: z.object({
-        action: z.enum(["remember", "update", "forget", "restore", "pin", "inspect"]),
+        action: z.enum([
+          "remember",
+          "update",
+          "forget",
+          "restore",
+          "pin",
+          "inspect",
+          "lesson",
+          "prospective_add",
+          "prospective_list",
+          "prospective_dismiss",
+          "link_entities",
+        ]),
         id: z.string().optional(),
         content: z.string().max(600).optional(),
         category: z.string().optional(),
         permanence: z.enum(["immutable", "long", "medium", "short"]).optional(),
         query: z.string().optional(),
+        target: z.string().optional(),
+        triggerText: z.string().max(220).optional(),
+        actionNote: z.string().max(420).optional(),
+        expiresInDays: z.number().int().min(1).max(365).optional(),
+        srcEntity: z.string().max(80).optional(),
+        relation: z.string().max(48).optional(),
+        dstEntity: z.string().max(80).optional(),
       }),
       jsonSchema: {
         type: "object",
         required: ["action"],
         properties: {
-          action: { type: "string", enum: ["remember", "update", "forget", "restore", "pin", "inspect"] },
+          action: {
+            type: "string",
+            enum: [
+              "remember",
+              "update",
+              "forget",
+              "restore",
+              "pin",
+              "inspect",
+              "lesson",
+              "prospective_add",
+              "prospective_list",
+              "prospective_dismiss",
+              "link_entities",
+            ],
+          },
           id: { type: "string" },
           content: { type: "string" },
           category: { type: "string" },
           permanence: { type: "string", enum: ["immutable", "long", "medium", "short"] },
           query: { type: "string" },
+          target: { type: "string", description: "For action=lesson: rules | apis | pitfalls | playbook | site:<domain>" },
+          triggerText: { type: "string", description: "For action=prospective_add: topic/person/event trigger" },
+          actionNote: { type: "string", description: "For action=prospective_add: what to remind or do when triggered" },
+          expiresInDays: { type: "number" },
+          srcEntity: { type: "string", description: "For action=link_entities: source entity" },
+          relation: { type: "string", description: "For action=link_entities: relationship verb (e.g. supplier_of)" },
+          dstEntity: { type: "string", description: "For action=link_entities: destination entity" },
         },
       },
-      summarize: (a) => `Memory ${a.action}${a.content ? `: ${a.content.slice(0, 60)}` : a.id ? ` (${a.id})` : ""}`,
+      summarize: (a) =>
+        `Memory ${a.action}${a.content ? `: ${a.content.slice(0, 60)}` : a.triggerText ? `: "${a.triggerText.slice(0, 40)}"` : a.id ? ` (${a.id})` : ""}`,
       execute: async (args, ctx) => {
         if (args.action === "inspect") {
           const items = args.query
             ? ctx.store.searchMemories(args.query, 20)
             : ctx.store.listMemories({ limit: 30 });
-          return { data: { memories: items }, summary: `Listed ${items.length} curated memory item(s).` };
+          const prospective = ctx.store.listProspectiveMemories({ status: "active", limit: 15 });
+          return {
+            data: { memories: items, prospective },
+            summary: `Listed ${items.length} curated memory item(s) and ${prospective.length} active prospective trigger(s).`,
+          };
+        }
+        if (args.action === "prospective_list") {
+          const items = ctx.store.listProspectiveMemories({ status: "all", limit: 30 });
+          return { data: { prospective: items }, summary: `Listed ${items.length} prospective trigger(s).` };
+        }
+        if (args.action === "prospective_add") {
+          if (!args.triggerText?.trim() || !args.actionNote?.trim()) {
+            return { data: { ok: false }, summary: "triggerText and actionNote are required for prospective_add." };
+          }
+          const pm = ctx.store.addProspectiveMemory({
+            triggerText: args.triggerText,
+            actionNote: args.actionNote,
+            expiresAt: args.expiresInDays ? Date.now() + args.expiresInDays * 24 * 60 * 60_000 : null,
+          });
+          ctx.broker.publish({ type: "memory_changed" });
+          return {
+            data: { prospective: pm },
+            summary: `Set prospective reminder (${pm.id}): when "${pm.triggerText}" comes up → ${pm.actionNote}`,
+          };
+        }
+        if (args.action === "prospective_dismiss") {
+          if (!args.id) return { data: { ok: false }, summary: "id is required for prospective_dismiss." };
+          const pm = ctx.store.dismissProspectiveMemory(args.id);
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { prospective: pm }, summary: pm ? `Dismissed prospective trigger ${pm.id}.` : `Trigger ${args.id} not found.` };
+        }
+        if (args.action === "link_entities") {
+          if (!args.srcEntity?.trim() || !args.relation?.trim() || !args.dstEntity?.trim()) {
+            return { data: { ok: false }, summary: "srcEntity, relation, and dstEntity are required for link_entities." };
+          }
+          const edge = ctx.store.upsertEntityEdge({
+            srcEntity: args.srcEntity,
+            relation: args.relation,
+            dstEntity: args.dstEntity,
+          });
+          ctx.broker.publish({ type: "memory_changed" });
+          return {
+            data: { edge },
+            summary: edge
+              ? `Linked entity graph: ${edge.srcEntity} —[${edge.relation}]→ ${edge.dstEntity}`
+              : "Invalid entity link parameters.",
+          };
+        }
+        if (args.action === "lesson") {
+          if (!args.content?.trim()) return { data: { ok: false }, summary: "content is required for lesson." };
+          const res = addKnowHowEntry(ctx.paths, args.target ?? "playbook", args.content.trim(), ctx.origin);
+          if (!res.ok) return { data: { ok: false }, summary: res.error };
+          invalidateFrozenSnapshots();
+          commitBrainSnapshot(ctx.paths, `lesson: ${args.content.trim().slice(0, 60)}`);
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: res, summary: `Saved procedural lesson [${res.entry.file}]: ${res.entry.line}` };
         }
         if (args.action === "remember") {
           if (!args.content?.trim()) return { data: { ok: false }, summary: "content is required for remember." };
-          const mem = ctx.store.addMemory({
+          const res = await upsertMemorySmart(ctx.store, ctx.paths, {
             content: args.content.trim(),
             category: args.category ?? "fact",
             permanence: args.permanence ?? "long",
             entities: extractEntities(args.content),
           });
           syncMemoryMarkdown(ctx.paths, ctx.store);
+          invalidateFrozenSnapshots();
+          commitBrainSnapshot(ctx.paths, `memory ${res.action}: ${res.memory.content.slice(0, 60)}`);
           ctx.broker.publish({ type: "memory_changed" });
-          return { data: { memory: mem }, summary: `Saved memory (${mem.permanence}): ${mem.content}` };
+          return {
+            data: { memory: res.memory, action: res.action, supersededId: res.supersededId },
+            summary:
+              res.action === "noop"
+                ? `Already remembered & reinforced (${res.memory.id}): ${res.memory.content}`
+                : res.action === "supersede"
+                  ? `Updated memory (${res.memory.id}, superseded ${res.supersededId}): ${res.memory.content}`
+                  : `Saved memory (${res.memory.permanence}): ${res.memory.content}`,
+          };
         }
         if (!args.id) return { data: { ok: false }, summary: `id is required for action=${args.action}.` };
         if (args.action === "update") {
@@ -928,33 +1056,42 @@ export class ToolRegistry {
             ...(args.permanence ? { permanence: args.permanence } : {}),
           });
           syncMemoryMarkdown(ctx.paths, ctx.store);
+          invalidateFrozenSnapshots();
+          commitBrainSnapshot(ctx.paths, `memory update: ${args.id}`);
           ctx.broker.publish({ type: "memory_changed" });
           return { data: { memory: mem }, summary: mem ? `Updated memory ${mem.id}.` : `Memory ${args.id} not found.` };
         }
         if (args.action === "pin") {
           const mem = ctx.store.pinMemoryImmutable(args.id);
           syncMemoryMarkdown(ctx.paths, ctx.store);
+          invalidateFrozenSnapshots();
+          commitBrainSnapshot(ctx.paths, `memory pin: ${args.id}`);
           ctx.broker.publish({ type: "memory_changed" });
           return { data: { memory: mem }, summary: mem ? `Pinned memory ${mem.id} as immutable (∞).` : `Memory ${args.id} not found.` };
         }
         if (args.action === "restore") {
           const mem = ctx.store.restoreMemory(args.id);
           syncMemoryMarkdown(ctx.paths, ctx.store);
+          invalidateFrozenSnapshots();
+          commitBrainSnapshot(ctx.paths, `memory restore: ${args.id}`);
           ctx.broker.publish({ type: "memory_changed" });
           return { data: { memory: mem }, summary: mem ? `Restored memory ${mem.id} from Cold Archive.` : `Memory ${args.id} not found.` };
         }
         ctx.store.archiveMemory(args.id);
         syncMemoryMarkdown(ctx.paths, ctx.store);
+        invalidateFrozenSnapshots();
+        commitBrainSnapshot(ctx.paths, `memory archive: ${args.id}`);
         ctx.broker.publish({ type: "memory_changed" });
         return { data: { ok: true, id: args.id }, summary: `Moved memory ${args.id} to Cold Archive.` };
       },
     });
 
-    // 12. knowhow_add
+    // 12. knowhow_add (hidden legacy alias; unified under memory_manage action=lesson)
     this.register({
       name: "knowhow_add",
       description: "Save a concise 1-line operational lesson to ~/neev/knowhow/{rules,apis,pitfalls,playbook}.md or site:<domain>.",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({
         target: z.string().min(1),
         lesson: z.string().min(6).max(300),
@@ -2680,6 +2817,7 @@ export class ToolRegistry {
   ): { name: string; description: string; actionKind: ActionKind; pack?: ConnectorPackId; jsonSchema: Record<string, unknown> }[] {
     const local = [...this.tools.values()]
       .filter((t) => {
+        if (t.hiddenFromLlm && !includeDisabled) return false;
         if (includeDisabled || !t.pack || !this.deps.connectors) return true;
         return this.deps.connectors.isPackEnabled(t.pack);
       })

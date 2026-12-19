@@ -11,6 +11,7 @@ import {
   type AgentTask,
   type EventOrigin,
   type LockedUiElement,
+  type MemoryAttribution,
   type MemoryFact,
   type NeevConfig,
   type RightWingContext,
@@ -25,7 +26,9 @@ import { assembleContext, formatRightWingContext } from "../context.ts";
 import { getTargetRawBudget } from "../memory/compaction.ts";
 import type { GeminiDecisionClient } from "../memory/decision-model.ts";
 import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
+import { detectProspectiveIntent } from "../memory/prospective.ts";
 import { recallForMessage, recallForMessageHybrid } from "../memory/recall.ts";
+import { resolveActiveRoleId } from "../roles.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
@@ -161,7 +164,8 @@ export class FrontDeskRuntime {
   }
 
   private async getSession(runnerId: RunnerId, model: string): Promise<AgentSession> {
-    const key = `${runnerId}|${this.deps.getIdentity().name}`;
+    const id = this.deps.getIdentity();
+    const key = `${runnerId}|${id.name}|${resolveActiveRoleId(id)}`;
     const cached = this.sessionsByProvider.get(runnerId);
     if (
       cached &&
@@ -373,18 +377,57 @@ export class FrontDeskRuntime {
       }
     };
 
+    // Auto-capture explicit Prospective Memory intent ("next time we talk about X, remind me Y")
+    let newlySetProspectiveNote = "";
+    if (!msg.offRecord) {
+      const detectedPm = detectProspectiveIntent(userText);
+      if (detectedPm) {
+        const pm = this.deps.store.addProspectiveMemory({
+          triggerText: detectedPm.triggerText,
+          actionNote: detectedPm.actionNote,
+          sourceEventId: msg.userEvent.id,
+          expiresAt: detectedPm.expiresAt,
+        });
+        if (this.deps.embeddings) {
+          void this.deps.embeddings
+            .indexOne(this.deps.store, "prospective", pm.id, `${pm.triggerText} ${pm.actionNote}`)
+            .catch(() => {});
+        }
+        this.deps.broker.publish({ type: "memory_changed" });
+        newlySetProspectiveNote = `\n\n[PROSPECTIVE TRIGGER SAVED: When "${pm.triggerText}" comes up in the future, you will automatically remember to: ${pm.actionNote}. Confirm briefly and naturally.]`;
+      }
+    }
+
     const recalled = this.deps.embeddings
       ? await recallForMessageHybrid(this.deps.store, this.deps.paths, this.deps.embeddings, userText, {
           maxFacts: 5,
           maxEpisodes: 3,
           maxKnowhow: 2,
+          maxArchiveHits: 2,
+          excludeEventId: msg.userEvent.id,
         })
       : recallForMessage(this.deps.store, this.deps.paths, userText, {
           maxFacts: 5,
           maxEpisodes: 3,
           maxKnowhow: 2,
+          maxArchiveHits: 2,
+          excludeEventId: msg.userEvent.id,
         });
+
     const recallHintLines: string[] = [];
+    // Surface triggered Prospective Memories FIRST so the agent naturally reminds the user!
+    const triggeredProspective = recalled.prospective ?? [];
+    for (const pm of triggeredProspective) {
+      recallHintLines.push(
+        `- [PROSPECTIVE REMINDER TRIGGERED · topic "${pm.triggerText}"] ${pm.actionNote} (Weave this helpful reminder naturally into your reply!)`,
+      );
+      if (!msg.offRecord) {
+        this.deps.store.markProspectiveTriggered(pm.id, msg.userEvent.id);
+      }
+    }
+    if (triggeredProspective.length > 0 && !msg.offRecord) {
+      this.deps.broker.publish({ type: "memory_changed" });
+    }
     if (recalled.facts.length > 0) {
       recallHintLines.push(...recalled.facts.map((f) => `- [fact] ${f.content}`));
     }
@@ -394,23 +437,21 @@ export class FrontDeskRuntime {
     if (recalled.knowhow.length > 0) {
       recallHintLines.push(...recalled.knowhow.map((k) => `- [lesson] ${k}`));
     }
-    // Sub-30ms Past-Reference Pre-Recall: when the user references past conversations, dates,
-    // or earlier decisions, automatically surface the Top 2 verbatim archive hits before Front Desk replies!
-    const PAST_REF_RE =
-      /\b(last week|yesterday|earlier|remember when|what did we|previously|days? ago|weeks? ago|months? ago|last month|before we|earlier today|we decided|we discussed|we talked)\b/i;
-    if (PAST_REF_RE.test(userText)) {
-      const archiveHits = this.deps.store
-        .searchEvents(userText, 6)
-        .filter((ev) => ev.id !== msg.userEvent.id && !ev.offRecord && (ev.role === "user" || ev.role === "assistant"))
-        .slice(0, 2);
-      for (const hit of archiveHits) {
-        const dStr = new Date(hit.createdAt).toISOString().slice(0, 10);
-        recallHintLines.push(
-          `- [archive ${dStr} #${hit.seq} ${hit.role}] ${hit.content.replace(/\s+/g, " ").trim().slice(0, 200)}`,
-        );
-      }
+    for (const hit of recalled.archiveHits ?? []) {
+      const dStr = new Date(hit.createdAt).toISOString().slice(0, 10);
+      recallHintLines.push(
+        `- [archive ${dStr} #${hit.seq} ${hit.role}] ${hit.content.replace(/\s+/g, " ").trim().slice(0, 200)}`,
+      );
     }
-    const recallHint = recallHintLines.length > 0 ? `\n\nRECALLED MEMORY & ARCHIVE:\n${recallHintLines.join("\n")}` : "";
+    const recallHint =
+      (recallHintLines.length > 0 ? `\n\nRECALLED MEMORY & ARCHIVE${recalled.temporalLabel ? ` (window: ${recalled.temporalLabel})` : ""}:\n${recallHintLines.join("\n")}` : "") +
+      newlySetProspectiveNote;
+
+    const attr = recalled.attribution;
+    const memoryAttribution: MemoryAttribution | undefined =
+      attr && (attr.memories.length > 0 || attr.episodes.length > 0 || attr.prospective.length > 0 || attr.archiveSeqs.length > 0)
+        ? attr
+        : undefined;
 
     const rwBlock = formatRightWingContext(this.deps.getRightWingContext());
     const coDesignBlock = formatFeedbackChipsForPrompt(msg.feedbackChips ?? [], this.deps.getLockedUi());
@@ -548,6 +589,7 @@ export class FrontDeskRuntime {
         decision: r.decision,
         result,
         model,
+        memoryAttribution,
         skipEventIfEmpty: true,
       });
       return;
@@ -581,6 +623,7 @@ export class FrontDeskRuntime {
       result,
       model,
       role: eventRole,
+      memoryAttribution,
       skipEventIfEmpty: true,
       ...(result.error ? { error: result.error } : {}),
     });
@@ -612,6 +655,7 @@ export class FrontDeskRuntime {
       model?: string;
       error?: string;
       role?: "assistant" | "system";
+      memoryAttribution?: MemoryAttribution;
       skipEventIfEmpty?: boolean;
     },
   ): void {
@@ -638,11 +682,17 @@ export class FrontDeskRuntime {
           frontDesk: true,
           ...(extra.decision ? { route: extra.decision } : {}),
           ...(extra.decision?.taskId ? { taskId: extra.decision.taskId } : {}),
+          ...(extra.memoryAttribution ? { memoryAttribution: extra.memoryAttribution } : {}),
           ...(r?.rateLimited ? { rateLimited: true } : {}),
           ...(extra.error ? { error: extra.error } : {}),
         },
       });
       eventId = ev.id;
+      // Incrementally index this dialogue round into local vectors for semantic archive search!
+      if (!msg.offRecord && this.deps.embeddings && (extra.role ?? "assistant") === "assistant" && msg.text.trim().length >= 14) {
+        const roundText = `User: ${msg.text.replace(/\s+/g, " ").trim().slice(0, 220)} | Agent: ${trimmed.replace(/\s+/g, " ").slice(0, 220)}`;
+        void this.deps.embeddings.indexOne(this.deps.store, "round", `rnd_${msg.userEvent.id}`, roundText).catch(() => {});
+      }
     }
     state.status = status;
     if (this.active?.state.turnId === state.turnId) this.active = null;

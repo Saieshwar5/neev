@@ -80,10 +80,11 @@ export function assembleContext(opts: {
   // Allocate proportional character slices inside the configured Curated Memory budget (default 8,000 tokens ≈ 32,000 chars)
   const memBudgetTok = Math.max(4_000, Math.min(16_000, opts.memoryBudgetTokens ?? 8_000));
   const totalMemChars = memBudgetTok * 4;
-  const userBudgetChars = Math.floor(totalMemChars * 0.20);
-  const roleCtxBudgetChars = Math.floor(totalMemChars * 0.20);
-  const memoryBudgetChars = Math.floor(totalMemChars * 0.42);
-  const lessonsBudgetChars = Math.floor(totalMemChars * 0.18);
+  const userBudgetChars = Math.floor(totalMemChars * 0.18);
+  const roleCtxBudgetChars = Math.floor(totalMemChars * 0.17);
+  const decisionsBudgetChars = Math.floor(totalMemChars * 0.10);
+  const memoryBudgetChars = Math.floor(totalMemChars * 0.39);
+  const lessonsBudgetChars = Math.floor(totalMemChars * 0.16);
 
   const cacheKey = opts.frozenSessionKey
     ? `${opts.frozenSessionKey}|${roleId}|${opts.identity.name}|${opts.compaction?.id ?? "none"}|${opts.toolsGuide ? "tools" : "notools"}|${memBudgetTok}`
@@ -105,6 +106,10 @@ export function assembleContext(opts: {
     const roleBlock = renderRoleBlock(opts.identity);
     const userBlock = readUserProfileText(opts.paths, userBudgetChars).trim();
     const roleContextBlock = readOptionalText(opts.paths.companyMdPath, roleCtxBudgetChars).trim();
+    const decisionsRaw = readOptionalText(opts.paths.decisionsMdPath, decisionsBudgetChars).trim();
+    const decisionsBlock = decisionsRaw.split("\n").some((l) => l.trim().startsWith("- ") || l.trim().startsWith("### "))
+      ? decisionsRaw
+      : "";
     const memoryBlock = readOptionalText(opts.paths.memoryMdPath, memoryBudgetChars).trim();
     const knowhowBlock = renderKnowHowForPrompt(opts.paths, lessonsBudgetChars).trim();
     memoryBlockLower = memoryBlock.toLowerCase();
@@ -124,6 +129,7 @@ export function assembleContext(opts: {
       opts.toolsGuide ? `--- AVAILABLE TOOLS ---\n${opts.toolsGuide}` : "",
       userBlock ? `--- USER PROFILE (USER.md) ---\n${userBlock}` : "",
       roleContextBlock ? `--- ${rolePreset.contextLabel.toUpperCase()} ---\n${roleContextBlock}` : "",
+      decisionsBlock ? `--- KEY DECISIONS (DECISIONS.md) ---\n${decisionsBlock}` : "",
       knowhowBlock ? `--- LESSONS & OPERATING PLAYBOOK ---\n${knowhowBlock}` : "",
       memoryBlock ? `--- CURATED MEMORY (MEMORY.md) ---\n${memoryBlock}` : "",
       liveMemories ? `--- ACTIVE SHORT-TERM & RECENT NOTES ---\n${liveMemories}` : "",
@@ -135,7 +141,7 @@ export function assembleContext(opts: {
       { label: "SYSTEM KERNEL", chars: FIXED_SYSTEM_KERNEL.length, approxTokens: approxTokens(FIXED_SYSTEM_KERNEL.length), cachedPrefix: true },
       { label: `ROLE (${rolePreset.name})`, chars: roleBlock.length, approxTokens: approxTokens(roleBlock.length), cachedPrefix: true },
       { label: "USER.md", chars: userBlock.length, approxTokens: approxTokens(userBlock.length), cachedPrefix: true },
-      { label: rolePreset.contextLabel, chars: roleContextBlock.length, approxTokens: approxTokens(roleContextBlock.length), cachedPrefix: true },
+      { label: rolePreset.contextLabel, chars: roleContextBlock.length + decisionsBlock.length, approxTokens: approxTokens(roleContextBlock.length + decisionsBlock.length), cachedPrefix: true },
       { label: "MEMORY + LESSONS", chars: memoryBlock.length + knowhowBlock.length, approxTokens: approxTokens(memoryBlock.length + knowhowBlock.length), cachedPrefix: true },
     ];
     if (cacheKey) {

@@ -24,7 +24,10 @@ import {
   CompactionCheckpointSchema,
   type FastLlmRunner,
 } from "./classifier.ts";
+import { upsertMemorySmart } from "./contradiction.ts";
+import type { GeminiDecisionClient } from "./decision-model.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
+import { renderKnowHowForPrompt } from "./knowhow.ts";
 import { extractEntities, isNoisyPaste, syncMemoryMarkdown } from "./sleep.ts";
 
 export const COMPACT_THRESHOLD_PCT = 75;
@@ -76,8 +79,11 @@ export function formatCompactionForPrompt(c: ContextCompaction): string {
   const s = c.structured;
   const lines: string[] = [
     `[Earlier Conversation Checkpoint · events #${c.fromSeq}–#${c.toSeq} (${c.turnsCompacted} turns compacted)]`,
-    `If you need exact quotes or details from before event #${c.toSeq}, call history_search or history_read_around.`,
+    `If you need exact quotes or details from before event #${c.toSeq}, call archive_search or archive_read.`,
   ];
+  if (s.hardConstraints && s.hardConstraints.length > 0) {
+    lines.push(`HARD CONSTRAINTS (NEVER VIOLATE):\n${s.hardConstraints.map((h) => `- ${h}`).join("\n")}`);
+  }
   if (s.narrativeSummary) lines.push(`Summary: ${s.narrativeSummary}`);
   if (s.activeGoals.length) lines.push(`Active Goals:\n${s.activeGoals.map((g) => `- ${g}`).join("\n")}`);
   if (s.decisionsAndConstraints.length) {
@@ -93,19 +99,23 @@ export function computeContextBudget(
   store: NeevStore,
   paths: NeevPaths,
   model: string,
+  memoryBudgetTokens = 8_000,
 ): ContextBudgetSnapshot {
   const modelWindow = getModelContextWindow(model);
   const targetBudgetTokens = getTargetRawBudget(model);
   const latestCompaction = store.getLatestCompaction();
   const allCompactions = store.listCompactions(50);
 
+  const memChars = Math.max(4_000, Math.min(16_000, memoryBudgetTokens)) * 4;
   const prefixText = [
     readOptionalText(paths.roleMdPath, 4_000) || readOptionalText(paths.identityMdPath, 4_000),
-    readUserProfileText(paths, 6_400),
-    readOptionalText(paths.companyMdPath, 6_400),
-    readOptionalText(paths.memoryMdPath, 14_000),
+    readUserProfileText(paths, Math.floor(memChars * 0.18)),
+    readOptionalText(paths.companyMdPath, Math.floor(memChars * 0.17)),
+    readOptionalText(paths.decisionsMdPath, Math.floor(memChars * 0.10)),
+    readOptionalText(paths.memoryMdPath, Math.floor(memChars * 0.39)),
+    renderKnowHowForPrompt(paths, Math.floor(memChars * 0.16)),
   ].join("\n");
-  const prefixTokens = estimateTokens(prefixText) + 400; // base protocol overhead
+  const prefixTokens = estimateTokens(prefixText) + 450; // fixed system kernel overhead
   const checkpointTokens = latestCompaction ? estimateTokens(formatCompactionForPrompt(latestCompaction)) : 0;
 
   const afterSeq = latestCompaction?.toSeq ?? 0;
@@ -145,6 +155,7 @@ function deterministicCompactionFallback(
 ): CompactionStructuredData {
   const filesAndIds = new Set<string>(prior?.structured.filesAndIds ?? []);
   const decisions = new Set<string>(prior?.structured.decisionsAndConstraints ?? []);
+  const hardConstraints = new Set<string>(prior?.structured.hardConstraints ?? []);
   const prefs = new Set<string>(prior?.structured.userPreferences ?? []);
   const goals = new Set<string>(prior?.structured.activeGoals ?? []);
 
@@ -155,7 +166,9 @@ function deterministicCompactionFallback(
       if (filesAndIds.size < 14) filesAndIds.add(m[0]);
     }
     if (ev.role === "user") {
-      if (/\b(prefer|always|never|don't|should not)\b/i.test(text) && text.length < 220 && prefs.size < 8) {
+      if (/\b(never|don't|dont|do not|must not|without my|always ask before)\b/i.test(text) && text.length < 220 && hardConstraints.size < 10) {
+        hardConstraints.add(text.slice(0, 180));
+      } else if (/\b(prefer|always|should not)\b/i.test(text) && text.length < 220 && prefs.size < 8) {
         prefs.add(text.slice(0, 180));
       } else if (/\b(decide|lock|go with|build|implement)\b/i.test(text) && text.length < 220 && decisions.size < 10) {
         decisions.add(text.slice(0, 180));
@@ -174,6 +187,7 @@ function deterministicCompactionFallback(
   return {
     activeGoals: [...goals].slice(0, 6),
     decisionsAndConstraints: [...decisions].slice(0, 10),
+    hardConstraints: [...hardConstraints].slice(0, 10),
     filesAndIds: [...filesAndIds].slice(0, 14),
     openQuestions: [],
     userPreferences: [...prefs].slice(0, 8),
@@ -184,62 +198,91 @@ function deterministicCompactionFallback(
 }
 
 const FLUSH_DURABLE_RE =
-  /\b(remember|always|never|i prefer|prefer |don't |do not |my name is|call me|i am building|we are building|constraint|rule:|important:|from now on)\b/i;
+  /\b(remember|always|never|i prefer|prefer |don't |dont |do not |my name is|call me|i am building|we are building|constraint|rule:|important:|from now on)\b/i;
 
 /**
- * OpenClaw-style Pre-Compaction Memory Flush:
- * Before sealing older dialogue turns into a summary checkpoint, extract any unsaved durable
- * preferences, rules, or facts from high-trust user turns directly into Curated Memory so
- * compaction can never erase them.
+ * OpenClaw-style Pre-Compaction Memory Flush (v5):
+ * Uses LLM-cleaned `durableFactsToFlush` first (clean prose, zero typos!) plus high-trust
+ * user statements & structured preferences — routed through the Write-Time Contradiction Gate
+ * so compaction never creates duplicates or loses rules.
  */
-export function flushMemoriesBeforeCompaction(
+export async function flushMemoriesBeforeCompaction(
   store: NeevStore,
   paths: NeevPaths,
   slice: TimelineEvent[],
   structuredPrefs: string[],
-): number {
-  const existing = store.listMemories({ includeArchived: false, limit: 250 });
-  const existingLow = new Set(existing.map((m) => m.content.toLowerCase().trim().slice(0, 64)));
+  opts: {
+    llmFacts?: { content: string; category: string; permanence: "immutable" | "long" | "medium" | "short" }[];
+    embeddings?: NeevEmbeddingEngine;
+    decisionClient?: GeminiDecisionClient;
+  } = {},
+): Promise<number> {
   let added = 0;
+  const sourceEventId = slice[slice.length - 1]?.id ?? null;
 
-  // 1) Explicit high-trust user statements in the slice being compacted
-  for (const ev of slice) {
-    if (ev.role !== "user" || ev.offRecord) continue;
-    const text = ev.content.replace(/\s+/g, " ").trim();
-    if (text.length < 18 || isNoisyPaste(text) || !FLUSH_DURABLE_RE.test(text)) continue;
-    const candidate = text.slice(0, 240);
-    const sig = candidate.toLowerCase().slice(0, 64);
-    if (existingLow.has(sig)) continue;
-    existingLow.add(sig);
-    const isImmutable = /\b(my name is|call me|always|never|legal|bank|gstin)\b/i.test(text);
-    store.addMemory({
-      content: candidate,
-      category: /\b(prefer|always|never|don't|do not|call me)\b/i.test(text) ? "preference" : "fact",
-      permanence: isImmutable ? "immutable" : "medium",
-      entities: extractEntities(text),
-      sourceEventId: ev.id,
-      sourceQuote: text.slice(0, 180),
-    });
-    added += 1;
-    if (added >= 6) break;
+  // 1) LLM-distilled clean durable facts from the compaction pass
+  for (const f of (opts.llmFacts ?? []).slice(0, 6)) {
+    const clean = f.content.replace(/\s+/g, " ").trim();
+    if (clean.length < 10 || isNoisyPaste(clean)) continue;
+    const res = await upsertMemorySmart(
+      store,
+      paths,
+      {
+        content: clean,
+        category: f.category || "fact",
+        permanence: f.permanence || "medium",
+        entities: extractEntities(clean),
+        sourceEventId,
+        sourceQuote: clean.slice(0, 180),
+      },
+      { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
+    );
+    if (res.action !== "noop") added += 1;
   }
 
-  // 2) Structured user preferences surfaced by the LLM compaction pass
+  // 2) Fallback: explicit high-trust user statements if LLM flush returned nothing
+  if (added === 0) {
+    for (const ev of slice) {
+      if (ev.role !== "user" || ev.offRecord) continue;
+      const text = ev.content.replace(/\s+/g, " ").trim();
+      if (text.length < 18 || isNoisyPaste(text) || !FLUSH_DURABLE_RE.test(text)) continue;
+      const isImmutable = /\b(my name is|call me|always|never|legal|bank|gstin)\b/i.test(text);
+      const res = await upsertMemorySmart(
+        store,
+        paths,
+        {
+          content: text.slice(0, 240),
+          category: /\b(prefer|always|never|don't|dont|do not|call me)\b/i.test(text) ? "preference" : "fact",
+          permanence: isImmutable ? "immutable" : "medium",
+          entities: extractEntities(text),
+          sourceEventId: ev.id,
+          sourceQuote: text.slice(0, 180),
+        },
+        { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
+      );
+      if (res.action !== "noop") added += 1;
+      if (added >= 5) break;
+    }
+  }
+
+  // 3) Structured user preferences surfaced by compaction
   for (const pref of structuredPrefs.slice(0, 4)) {
     const clean = pref.replace(/\s+/g, " ").trim();
     if (clean.length < 12 || isNoisyPaste(clean)) continue;
-    const sig = clean.toLowerCase().slice(0, 64);
-    if (existingLow.has(sig)) continue;
-    existingLow.add(sig);
-    store.addMemory({
-      content: clean.slice(0, 240),
-      category: "preference",
-      permanence: "medium",
-      entities: extractEntities(clean),
-      sourceEventId: slice[slice.length - 1]?.id ?? null,
-      sourceQuote: clean.slice(0, 180),
-    });
-    added += 1;
+    const res = await upsertMemorySmart(
+      store,
+      paths,
+      {
+        content: clean.slice(0, 240),
+        category: "preference",
+        permanence: "medium",
+        entities: extractEntities(clean),
+        sourceEventId,
+        sourceQuote: clean.slice(0, 180),
+      },
+      { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
+    );
+    if (res.action !== "noop") added += 1;
   }
 
   if (added > 0) {
@@ -249,22 +292,29 @@ export function flushMemoriesBeforeCompaction(
 }
 
 /**
- * Run engineered 6-section compaction on the oldest ~75% of raw events since the last checkpoint,
- * flushing durable memories FIRST (OpenClaw pattern), sealing an immutable Episode (zero drift!),
+ * Run engineered 7-section compaction on the oldest ~75% of raw events since the last checkpoint,
+ * flushing durable memories FIRST (OpenClaw pattern + Write-Time Contradiction Gate),
+ * carrying forward non-droppable `hardConstraints` verbatim, sealing an immutable Episode,
  * and keeping the newest ~25% raw verbatim for seamless continuity.
  */
 export async function runContextCompaction(
   store: NeevStore,
   paths: NeevPaths,
   model: string,
-  opts: { force?: boolean; runLlm?: FastLlmRunner; embeddings?: NeevEmbeddingEngine } = {},
+  opts: {
+    force?: boolean;
+    runLlm?: FastLlmRunner;
+    embeddings?: NeevEmbeddingEngine;
+    decisionClient?: GeminiDecisionClient;
+    memoryBudgetTokens?: number;
+  } = {},
 ): Promise<{
   compacted: boolean;
   compaction: ContextCompaction | null;
   budget: ContextBudgetSnapshot;
   flushedMemories?: number;
 }> {
-  const before = computeContextBudget(store, paths, model);
+  const before = computeContextBudget(store, paths, model, opts.memoryBudgetTokens);
   if (!opts.force && !before.shouldCompact) {
     return { compacted: false, compaction: before.latestCompaction, budget: before };
   }
@@ -310,9 +360,10 @@ export async function runContextCompaction(
 
   const prompt = [
     "You are Neev's Engineered Context Compaction Engine. Compress the conversation slice below into a lossless structured JSON checkpoint.",
-    "Preserve exact decisions, constraints, file paths, IDs, user preferences, and open questions. Drop small talk and filler.",
+    "CRITICAL: Preserve ALL standing rules and negative constraints ('never do X', 'don't send Y', 'always quote in Z') verbatim inside `hardConstraints` so compaction NEVER drops guardrails.",
+    "Also distill any clean durable user preferences/facts/rules from user messages into `durableFactsToFlush` (clean prose, fixing user typos).",
     "Return ONLY valid JSON matching this schema:",
-    `{"activeGoals":["..."],"decisionsAndConstraints":["..."],"filesAndIds":["..."],"openQuestions":["..."],"userPreferences":["..."],"narrativeSummary":"..."}`,
+    `{"activeGoals":["..."],"decisionsAndConstraints":["..."],"hardConstraints":["..."],"filesAndIds":["..."],"openQuestions":["..."],"userPreferences":["..."],"durableFactsToFlush":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short"}],"narrativeSummary":"..."}`,
     "",
     priorBlock + "TURNS TO COMPACT:",
     transcript,
@@ -323,16 +374,41 @@ export async function runContextCompaction(
     schema: CompactionCheckpointSchema,
     prompt,
     runLlm: opts.runLlm,
-    fallback: () => deterministicCompactionFallback(before.latestCompaction, sliceToCompact),
+    fallback: () => {
+      const det = deterministicCompactionFallback(before.latestCompaction, sliceToCompact);
+      return { ...det, hardConstraints: det.hardConstraints ?? [], durableFactsToFlush: [] };
+    },
   });
 
-  const structured = classified.data;
-  // Step 1: Pre-Compaction Memory Flush — never lose durable preferences/facts during compression
-  const flushedMemories = flushMemoriesBeforeCompaction(
+  // Always carry forward prior hardConstraints so negative rules can NEVER evaporate across multi-cycle compactions!
+  const mergedHardConstraints = Array.from(
+    new Set([
+      ...(before.latestCompaction?.structured.hardConstraints ?? []),
+      ...(classified.data.hardConstraints ?? []),
+    ]),
+  ).slice(0, 12);
+
+  const structured: CompactionStructuredData = {
+    activeGoals: classified.data.activeGoals,
+    decisionsAndConstraints: classified.data.decisionsAndConstraints,
+    hardConstraints: mergedHardConstraints,
+    filesAndIds: classified.data.filesAndIds,
+    openQuestions: classified.data.openQuestions,
+    userPreferences: classified.data.userPreferences,
+    narrativeSummary: classified.data.narrativeSummary,
+  };
+
+  // Step 1: Pre-Compaction Memory Flush — clean LLM facts + contradiction gate so nothing durable is lost
+  const flushedMemories = await flushMemoriesBeforeCompaction(
     store,
     paths,
     sliceToCompact,
     structured.userPreferences ?? [],
+    {
+      llmFacts: classified.data.durableFactsToFlush ?? [],
+      embeddings: opts.embeddings,
+      decisionClient: opts.decisionClient,
+    },
   );
 
   const summary =
@@ -385,6 +461,6 @@ export async function runContextCompaction(
     // non-fatal
   }
 
-  const after = computeContextBudget(store, paths, model);
+  const after = computeContextBudget(store, paths, model, opts.memoryBudgetTokens);
   return { compacted: true, compaction, budget: after, flushedMemories };
 }

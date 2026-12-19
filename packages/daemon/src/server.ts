@@ -67,16 +67,27 @@ import { ActionGate } from "./gate.ts";
 import { JobManager } from "./jobs.ts";
 import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
 import { OFFICIAL_MCP_PRESETS, UpstreamMcpProxy } from "./mcp/upstream-proxy.ts";
+import {
+  commitBrainSnapshot,
+  getBrainCommitDiff,
+  listBrainHistory,
+  restoreBrainSnapshot,
+} from "./memory/brain-git.ts";
+import { getClassifierHealthSnapshot } from "./memory/classifier.ts";
 import { computeContextBudget, runContextCompaction } from "./memory/compaction.ts";
+import { upsertMemorySmart } from "./memory/contradiction.ts";
 import { GeminiDecisionClient } from "./memory/decision-model.ts";
 import { NeevEmbeddingEngine } from "./memory/embeddings.ts";
 import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
+import { matchProspectiveMemories } from "./memory/prospective.ts";
 import {
   computeCuratedMemoryBudget,
+  extractEntities,
   runSleepConsolidation,
   runSmartSleepConsolidation,
   syncMemoryMarkdown,
 } from "./memory/sleep.ts";
+import { parseTemporalQuery } from "./memory/temporal.ts";
 import { runDailyTopicOrganization } from "./memory/topics.ts";
 import { invalidateFrozenSnapshots } from "./context.ts";
 import { getRolePreset, resolveActiveRoleId, ROLE_PRESETS } from "./roles.ts";
@@ -273,6 +284,8 @@ export class NeevDaemon {
     this.binDir = resolve(dirname(fileURLToPath(import.meta.url)), "../bin");
     this.store = new NeevStore(this.paths.dbPath);
     this.store.reconcileOrphanedJobs();
+    this.store.backfillEventEntities(2000);
+    commitBrainSnapshot(this.paths, "brain init");
     this.creds = new CredentialStore(this.paths.secretsPath);
     this.broker = new EventBroker();
     this.connectors = new ConnectorHub(this.store, this.broker);
@@ -971,16 +984,21 @@ export class NeevDaemon {
     const sleepRuns = this.store.listSleepRuns(1);
     const lastSleepRun = sleepRuns[0] ?? null;
     const nextAutoSleepAt = lastSleepRun ? lastSleepRun.ranAt + 24 * 60 * 60_000 : Date.now() + 60 * 60_000;
+    const capTokens = this.config.memoryBudgetTokens ?? 8_000;
     return {
-      budget: computeContextBudget(this.store, this.paths, this.config.activeModel),
-      memoryBudget: computeCuratedMemoryBudget(this.paths, this.store, this.config.memoryBudgetTokens ?? 8_000),
+      budget: computeContextBudget(this.store, this.paths, this.config.activeModel, capTokens),
+      memoryBudget: computeCuratedMemoryBudget(this.paths, this.store, capTokens),
       archiveStats: {
         totalTopics: this.store.listTopics(500).length,
         totalEpisodes: this.store.listEpisodes(200).length,
         totalEntities: this.store.countIndexedEntities(),
         unsortedEvents: this.store.countUnsortedEvents(),
+        prospectiveActiveCount: this.store.countActiveProspectiveMemories(),
+        entityEdgesCount: this.store.countEntityEdges(),
       },
       embeddings: this.embeddings.status(this.store),
+      classifierHealth: getClassifierHealthSnapshot(),
+      gitHistoryCount: listBrainHistory(this.paths, 50).length,
       compactions: this.store.listCompactions(10),
       lastSleepRun,
       nextAutoSleepAt,
@@ -989,17 +1007,21 @@ export class NeevDaemon {
 
   private async maybeAutoCompact(): Promise<void> {
     if (this.compactingInFlight || this.stopping) return;
-    const budget = computeContextBudget(this.store, this.paths, this.config.activeModel);
+    const capTokens = this.config.memoryBudgetTokens ?? 8_000;
+    const budget = computeContextBudget(this.store, this.paths, this.config.activeModel, capTokens);
     if (!budget.shouldCompact) return;
     this.compactingInFlight = true;
     try {
       const res = await runContextCompaction(this.store, this.paths, this.config.activeModel, {
         runLlm: this.makeFastLlmRunner(),
         embeddings: this.embeddings,
+        decisionClient: this.decisionModel,
+        memoryBudgetTokens: capTokens,
       });
       if (res.compacted) {
         invalidateFrozenSnapshots();
         this.frontDesk.invalidateSessions();
+        commitBrainSnapshot(this.paths, `compaction: #${res.compaction?.fromSeq ?? 0}-${res.compaction?.toSeq ?? 0}`);
         // Fast near-real-time topic filing right alongside compaction so archive stays fresh!
         void runDailyTopicOrganization(this.store, {
           runLlm: this.makeFastLlmRunner(),
@@ -2201,18 +2223,25 @@ export class NeevDaemon {
           sendJson(res, 400, { error: "Memory content is required" });
           return;
         }
-        const mem = this.store.addMemory({
-          content,
-          category: typeof body.category === "string" ? body.category : "fact",
-          permanence:
-            body.permanence === "immutable" || body.permanence === "long" || body.permanence === "medium" || body.permanence === "short"
-              ? body.permanence
-              : "long",
-          entities: Array.isArray(body.entities) ? body.entities.map(String) : [],
-        });
+        const upsert = await upsertMemorySmart(
+          this.store,
+          this.paths,
+          {
+            content,
+            category: typeof body.category === "string" ? body.category : "fact",
+            permanence:
+              body.permanence === "immutable" || body.permanence === "long" || body.permanence === "medium" || body.permanence === "short"
+                ? body.permanence
+                : "long",
+            entities: Array.isArray(body.entities) && body.entities.length > 0 ? body.entities.map(String) : extractEntities(content),
+          },
+          { embeddings: this.embeddings, decisionClient: this.decisionModel },
+        );
         syncMemoryMarkdown(this.paths, this.store);
+        invalidateFrozenSnapshots();
+        commitBrainSnapshot(this.paths, `memory ${upsert.action}: ${upsert.memory.content.slice(0, 60)}`);
         this.broker.publish({ type: "memory_changed" });
-        sendJson(res, 201, { ok: true, memory: mem });
+        sendJson(res, 201, { ok: true, memory: upsert.memory, action: upsert.action, supersededId: upsert.supersededId });
         return;
       }
 
@@ -2350,6 +2379,95 @@ export class NeevDaemon {
         return;
       }
 
+      if (p === "/api/memories/prospective" && method === "GET") {
+        sendJson(res, 200, { prospective: this.store.listProspectiveMemories({ status: "all", limit: 60 }) });
+        return;
+      }
+
+      if (p === "/api/memories/prospective" && method === "POST") {
+        const body = await readJsonBody(req);
+        const triggerText = String(body.triggerText ?? "").trim();
+        const actionNote = String(body.actionNote ?? "").trim();
+        if (triggerText.length < 2 || actionNote.length < 3) {
+          sendJson(res, 400, { error: "Both triggerText and actionNote are required." });
+          return;
+        }
+        const expiresInDays = typeof body.expiresInDays === "number" && body.expiresInDays > 0 ? body.expiresInDays : null;
+        const pm = this.store.addProspectiveMemory({
+          triggerText,
+          actionNote,
+          expiresAt: expiresInDays ? Date.now() + expiresInDays * 24 * 60 * 60_000 : null,
+        });
+        void this.embeddings
+          .indexOne(this.store, "prospective", pm.id, `${pm.triggerText} ${pm.actionNote}`)
+          .catch(() => {});
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 201, { ok: true, prospective: pm, overview: this.memoryOverview() });
+        return;
+      }
+
+      const pmDismissMatch = /^\/api\/memories\/prospective\/([^/]+)\/dismiss$/.exec(p);
+      if (pmDismissMatch && method === "POST") {
+        const pm = this.store.dismissProspectiveMemory(decodeURIComponent(pmDismissMatch[1]!));
+        if (!pm) {
+          sendJson(res, 404, { error: "Prospective memory not found" });
+          return;
+        }
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, prospective: pm, overview: this.memoryOverview() });
+        return;
+      }
+
+      const pmDelMatch = /^\/api\/memories\/prospective\/([^/]+)$/.exec(p);
+      if (pmDelMatch && method === "DELETE") {
+        const ok = this.store.deleteProspectiveMemory(decodeURIComponent(pmDelMatch[1]!));
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok });
+        return;
+      }
+
+      if (p === "/api/memory/entities" && method === "GET") {
+        sendJson(res, 200, {
+          entities: this.store.listTopEntities(50),
+          edges: this.store.listEntityEdges(undefined, 80),
+        });
+        return;
+      }
+
+      const entDossierMatch = /^\/api\/memory\/entities\/([^/]+)$/.exec(p);
+      if (entDossierMatch && method === "GET") {
+        const entity = decodeURIComponent(entDossierMatch[1]!);
+        sendJson(res, 200, { ok: true, dossier: this.store.getEntityDossier(entity) });
+        return;
+      }
+
+      if (p === "/api/memory/history" && method === "GET") {
+        sendJson(res, 200, { commits: listBrainHistory(this.paths, 30) });
+        return;
+      }
+
+      const histDiffMatch = /^\/api\/memory\/history\/([^/]+)\/diff$/.exec(p);
+      if (histDiffMatch && method === "GET") {
+        const sha = decodeURIComponent(histDiffMatch[1]!);
+        sendJson(res, 200, { ok: true, sha, diff: getBrainCommitDiff(this.paths, sha) });
+        return;
+      }
+
+      const histRestoreMatch = /^\/api\/memory\/history\/([^/]+)\/restore$/.exec(p);
+      if (histRestoreMatch && method === "POST") {
+        const sha = decodeURIComponent(histRestoreMatch[1]!);
+        const restored = restoreBrainSnapshot(this.paths, sha);
+        if (!restored.ok) {
+          sendJson(res, 400, restored);
+          return;
+        }
+        invalidateFrozenSnapshots();
+        this.frontDesk.invalidateSessions();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ...restored, overview: this.memoryOverview(), commits: listBrainHistory(this.paths, 30) });
+        return;
+      }
+
       if (p === "/api/archive/search" && method === "POST") {
         const body = await readJsonBody(req);
         const parseDate = (v: unknown, endOfDay = false): number | undefined => {
@@ -2358,7 +2476,9 @@ export class NeevDaemon {
           if (!Number.isFinite(ms)) return undefined;
           return endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(v.trim()) ? ms + 24 * 60 * 60_000 - 1 : ms;
         };
-        const query = typeof body.query === "string" ? body.query.trim() : undefined;
+        const rawQuery = typeof body.query === "string" ? body.query.trim() : undefined;
+        const temporal = rawQuery ? parseTemporalQuery(rawQuery) : { cleanedQuery: "" };
+        const query = temporal.cleanedQuery || rawQuery;
         const topicId = typeof body.topicId === "string" ? body.topicId.trim() : undefined;
         const entity = typeof body.entity === "string" ? body.entity.trim() : undefined;
         const limit = typeof body.limit === "number" ? Math.min(50, Math.max(1, body.limit)) : 20;
@@ -2366,13 +2486,21 @@ export class NeevDaemon {
           query,
           topicId,
           entity,
-          dateFrom: parseDate(body.dateFrom, false),
-          dateTo: parseDate(body.dateTo, true),
+          dateFrom: parseDate(body.dateFrom, false) ?? temporal.dateFrom,
+          dateTo: parseDate(body.dateTo, true) ?? temporal.dateTo,
           limit,
         });
         const topics = query ? this.store.listTopics(10, { query }) : [];
         const episodes = query ? this.store.searchEpisodes(query, 8) : [];
-        sendJson(res, 200, { ok: true, messages, topics, episodes });
+        const dossier = entity ? this.store.getEntityDossier(entity) : null;
+        sendJson(res, 200, {
+          ok: true,
+          temporalWindow: temporal.label ?? null,
+          messages,
+          topics,
+          episodes,
+          ...(dossier ? { dossier } : {}),
+        });
         return;
       }
 
@@ -2381,10 +2509,13 @@ export class NeevDaemon {
           force: true,
           runLlm: this.makeFastLlmRunner(),
           embeddings: this.embeddings,
+          decisionClient: this.decisionModel,
+          memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
         });
         if (resCmp.compacted) {
           invalidateFrozenSnapshots();
           this.frontDesk.invalidateSessions();
+          commitBrainSnapshot(this.paths, `manual compaction: #${resCmp.compaction?.fromSeq ?? 0}-${resCmp.compaction?.toSeq ?? 0}`);
         }
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 200, { ok: true, ...resCmp, overview: this.memoryOverview() });
@@ -4185,10 +4316,33 @@ export class NeevDaemon {
       this.liveEngine.start(45_000, () => (this.broker.clientCount > 0 ? 45_000 : 180_000));
       this.autonomy.start();
 
-      // Native desktop notifications ONLY when all Web/Desktop UI windows are closed
+      // Native desktop notifications (when UI closed) + Proactive Prospective Memory Triggers on live connector events!
       if (!this.unsubNotifyBroker) {
         this.unsubNotifyBroker = this.broker.onNotice((notice) => {
-          if (this.stopping || this.broker.clientCount > 0) return;
+          if (this.stopping) return;
+          if (notice.type === "connector_event") {
+            const ev = notice.event;
+            const hay = `${ev.source} ${ev.title} ${ev.summary}`;
+            void matchProspectiveMemories(this.store, hay, { embeddings: this.embeddings, limit: 2 })
+              .then((hits) => {
+                for (const pm of hits) {
+                  this.store.markProspectiveTriggered(pm.id, ev.id);
+                  const nm = this.store.createNeedsMeItem({
+                    category: "proactive_move",
+                    severity: "medium",
+                    title: `Reminder triggered: ${pm.triggerText}`,
+                    impact: `Matched ${ev.source}: "${ev.title.slice(0, 90)}" — ${pm.actionNote}`,
+                    recommendation: pm.actionNote,
+                    primaryLabel: "Got it",
+                    secondaryLabel: "Dismiss",
+                  });
+                  this.broker.publish({ type: "needs_me_changed", itemId: nm.id });
+                  this.broker.publish({ type: "memory_changed" });
+                }
+              })
+              .catch(() => {});
+          }
+          if (this.broker.clientCount > 0) return;
           if (notice.type === "approval_changed" && notice.status === "waiting") {
             const card = this.store.getApproval(notice.approvalId);
             sendDesktopNotification({

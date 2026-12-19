@@ -10,6 +10,7 @@ import type {
   ApprovalCard,
   AsyncJob,
   AutonomySnapshot,
+  BrainHistoryCommit,
   CalendarData,
   ConnectorId,
   ConnectorPackId,
@@ -18,6 +19,8 @@ import type {
   DecisionModelStatus,
   DeliverableItem,
   DriveFileEntry,
+  EntityDossier,
+  EntityEdge,
   EventOrigin,
   FolderMount,
   GitHubData,
@@ -40,6 +43,7 @@ import type {
   NeedsMeItem,
   NeevConfig,
   NodeDescriptor,
+  ProspectiveMemory,
   ProviderTestResult,
   RightWingContext,
   RunnerHealth,
@@ -513,6 +517,32 @@ export const api = {
   pinMemory: (id: string) =>
     req<{ ok: boolean; memory: MemoryFact; overview: MemoryOverviewSnapshot }>(
       `/api/memories/${encodeURIComponent(id)}/pin`,
+      { method: "POST" },
+    ),
+  prospectiveMemories: () => req<{ prospective: ProspectiveMemory[] }>("/api/memories/prospective"),
+  addProspectiveMemory: (payload: { triggerText: string; actionNote: string; expiresInDays?: number }) =>
+    req<{ ok: boolean; prospective: ProspectiveMemory; overview: MemoryOverviewSnapshot }>("/api/memories/prospective", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  dismissProspectiveMemory: (id: string) =>
+    req<{ ok: boolean; prospective: ProspectiveMemory; overview: MemoryOverviewSnapshot }>(
+      `/api/memories/prospective/${encodeURIComponent(id)}/dismiss`,
+      { method: "POST" },
+    ),
+  deleteProspectiveMemory: (id: string) =>
+    req<{ ok: boolean }>(`/api/memories/prospective/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  memoryEntities: () =>
+    req<{
+      entities: { entity: string; entityNorm: string; mentionCount: number; edgeCount: number; lastSeenAt: number }[];
+      edges: EntityEdge[];
+    }>("/api/memory/entities"),
+  entityDossier: (entity: string) =>
+    req<{ ok: boolean; dossier: EntityDossier }>(`/api/memory/entities/${encodeURIComponent(entity)}`),
+  memoryHistory: () => req<{ commits: BrainHistoryCommit[] }>("/api/memory/history"),
+  restoreMemoryHistory: (sha: string) =>
+    req<{ ok: boolean; restoredFiles: string[]; overview: MemoryOverviewSnapshot; commits: BrainHistoryCommit[] }>(
+      `/api/memory/history/${encodeURIComponent(sha)}/restore`,
       { method: "POST" },
     ),
   archiveSearch: (payload: {

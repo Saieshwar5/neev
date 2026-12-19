@@ -110,6 +110,8 @@ export interface MemoryFact {
   entities: string[];
   sourceEventId: string | null;
   sourceQuote: string | null;
+  /** Bi-temporal start: when this fact became true in real life (null = same as createdAt). */
+  validFrom?: number | null;
   validUntil: number | null;
   archived: boolean;
   sleepRunId: string | null;
@@ -345,17 +347,67 @@ export interface MemoryEpisode {
   createdAt: number;
 }
 
+export type ProspectiveMemoryStatus = "active" | "triggered" | "dismissed" | "expired";
+
+export interface ProspectiveMemory {
+  id: string;
+  triggerText: string;
+  actionNote: string;
+  sourceEventId: string | null;
+  status: ProspectiveMemoryStatus;
+  expiresAt: number | null;
+  createdAt: number;
+  triggeredAt: number | null;
+  lastMatchedEventId: string | null;
+}
+
+export interface EntityEdge {
+  id: string;
+  srcEntity: string;
+  srcNorm: string;
+  relation: string;
+  dstEntity: string;
+  dstNorm: string;
+  confidence: number;
+  sourceEventId: string | null;
+  validFrom: number | null;
+  validUntil: number | null;
+  createdAt: number;
+}
+
+export interface EntityDossier {
+  entity: string;
+  entityNorm: string;
+  edges: EntityEdge[];
+  memories: MemoryFact[];
+  recentEvents: TimelineEvent[];
+}
+
+export interface MemoryAttribution {
+  memories: { id: string; content: string; category: string }[];
+  episodes: { id: string; title: string }[];
+  prospective: { id: string; triggerText: string; actionNote: string }[];
+  archiveSeqs: number[];
+}
+
 export interface MemoryRecallResult {
   facts: MemoryFact[];
   episodes: MemoryEpisode[];
   knowhow: string[];
+  prospective?: ProspectiveMemory[];
+  archiveHits?: TimelineEvent[];
+  graphEntities?: string[];
+  temporalLabel?: string | null;
+  attribution?: MemoryAttribution;
 }
 
-// ─── Neev Memory v3: Context-Length Compaction, Embeddings & Overview ──────
+// ─── Neev Memory v3–v5: Context-Length Compaction, Embeddings & Overview ────
 
 export interface CompactionStructuredData {
   activeGoals: string[];
   decisionsAndConstraints: string[];
+  /** Non-droppable standing rules & negative constraints preserved verbatim across compactions. */
+  hardConstraints?: string[];
   filesAndIds: string[];
   openQuestions: string[];
   userPreferences: string[];
@@ -413,6 +465,22 @@ export interface ArchiveStatsSnapshot {
   totalEpisodes: number;
   totalEntities: number;
   unsortedEvents: number;
+  prospectiveActiveCount?: number;
+  entityEdgesCount?: number;
+}
+
+export interface ClassifierHealthSnapshot {
+  llmCalls: number;
+  fallbackCalls: number;
+  retries: number;
+  lastFallbackReason: string | null;
+  lastFallbackAt: number | null;
+}
+
+export interface BrainHistoryCommit {
+  sha: string;
+  date: string;
+  message: string;
 }
 
 export interface MemoryOverviewSnapshot {
@@ -420,6 +488,8 @@ export interface MemoryOverviewSnapshot {
   memoryBudget?: CuratedMemoryBudgetSnapshot;
   archiveStats?: ArchiveStatsSnapshot;
   embeddings: EmbeddingEngineStatus;
+  classifierHealth?: ClassifierHealthSnapshot;
+  gitHistoryCount?: number;
   compactions: ContextCompaction[];
   lastSleepRun: SleepRunSummary | null;
   nextAutoSleepAt: number | null;

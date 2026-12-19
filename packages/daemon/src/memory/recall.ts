@@ -1,22 +1,37 @@
 /**
- * Neev Memory v2 — Dynamic Hybrid Recall Engine.
+ * Neev Memory v5 — Unified Reciprocal Rank Fusion (RRF) Hybrid Retriever.
  *
- * Given an incoming user message, retrieves ONLY the most relevant:
- *   1. Semantic Facts (weighted by BM25 match, entity overlap, permanence, and recency)
- *   2. Past Episodes (completed tasks, articles, and consolidated conversations)
- *   3. Domain-relevant Procedural Know-How entries
+ * Unifies:
+ *   1. Semantic Facts (BM25 FTS5 + Local ONNX Vectors + 2-Hop Entity Graph + Ebbinghaus Strength via RRF)
+ *   2. Immutable Episodes (BM25 + ONNX Vectors via RRF)
+ *   3. Temporal-Expanded Verbatim Archive + Dialogue-Round Semantic Hits ("last week", "yesterday", etc.)
+ *   4. Prospective Memory Triggers ("Next time we talk about X, remind me Y")
+ *   5. Domain-Relevant Procedural Know-How
+ *   6. Structured `MemoryAttribution` (powers transparent "Memory used" UI in chat `•••` menu)
  *
- * Fast (< 5 ms), 100% local, zero API keys, and automatically skips recall on short greetings
- * so casual messages like "hi" or "thanks" stay ultra-fast and unbloated.
+ * Fixes v4's double-`touchMemories()` bug: reinforces matched memories AT MOST ONCE per turn,
+ * strictly above a real relevance floor (so unrelated or abstention queries never inflate strength).
  */
-import type { MemoryEpisode, MemoryFact, MemoryRecallResult } from "@neev/core";
+import type {
+  MemoryAttribution,
+  MemoryEpisode,
+  MemoryFact,
+  MemoryRecallResult,
+  ProspectiveMemory,
+  TimelineEvent,
+} from "@neev/core";
 import type { NeevPaths } from "../paths.ts";
-import type { NeevStore } from "../store.ts";
+import { extractQuickEntities, type NeevStore } from "../store.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
 import { listKnowHow } from "./knowhow.ts";
+import { matchProspectiveMemories } from "./prospective.ts";
+import { parseTemporalQuery } from "./temporal.ts";
 
 const GREETING_RE =
   /^(hi+|hey+|hello+|yo|sup|good\s+(morning|afternoon|evening|night)|thanks|thank\s+you|ok|okay|cool|nice|got\s+it|sounds\s+good|yes|no|sure|yep|nope)[\s!.,?]*$/i;
+
+const PAST_REF_RE =
+  /\b(last week|yesterday|earlier|remember when|what did we|previously|days? ago|weeks? ago|months? ago|last month|before we|earlier today|we decided|we discussed|we talked|in (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))\b/i;
 
 const STOP_WORDS = new Set([
   "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "from",
@@ -27,6 +42,8 @@ const STOP_WORDS = new Set([
   "please", "tell", "about", "just", "like", "more", "make", "give", "show", "need", "want",
   "work", "into", "also", "then", "than", "very", "some", "any", "all", "not", "now", "here", "there",
 ]);
+
+const RRF_K = 60;
 
 export function extractQueryKeywords(text: string): string[] {
   const cleaned = text
@@ -40,82 +57,171 @@ export function extractQueryKeywords(text: string): string[] {
     if (!seen.has(w)) {
       seen.add(w);
       unique.push(w);
-      if (unique.length >= 10) break;
+      if (unique.length >= 12) break;
     }
   }
   return unique;
 }
 
-function permanenceBoost(p: MemoryFact["permanence"]): number {
-  if (p === "immutable") return 3.0;
-  if (p === "long") return 2.0;
-  if (p === "medium") return 1.2;
-  return 0.7;
+function permanenceTieBonus(p: MemoryFact["permanence"]): number {
+  if (p === "immutable") return 0.0024;
+  if (p === "long") return 0.0016;
+  if (p === "medium") return 0.0008;
+  return 0.0002;
 }
 
-function scoreFact(fact: MemoryFact, keywords: string[], now: number): number {
-  const hay = `${fact.content} ${fact.category} ${fact.entities.join(" ")}`.toLowerCase();
+function lexicalOverlapCount(haystackLower: string, keywords: string[]): number {
   let hits = 0;
-  let entityHits = 0;
-  const entityLower = fact.entities.map((e) => e.toLowerCase());
   for (const kw of keywords) {
-    if (hay.includes(kw)) hits += 1;
-    if (entityLower.some((e) => e.includes(kw) || kw.includes(e))) entityHits += 1;
+    if (haystackLower.includes(kw)) hits += 1;
   }
-  const ageDays = Math.max(0, (now - fact.lastUsedAt) / (24 * 60 * 60_000));
-  const recency = 1 / (1 + ageDays / 30);
-  return hits * 2.5 + entityHits * 3.0 + permanenceBoost(fact.permanence) * 0.6 + recency;
+  return hits;
 }
 
-function scoreEpisode(ep: MemoryEpisode, keywords: string[], now: number): number {
-  const hay = `${ep.title} ${ep.summary} ${ep.entities.join(" ")}`.toLowerCase();
-  let hits = 0;
-  for (const kw of keywords) {
-    if (hay.includes(kw)) hits += 1;
-  }
-  const ageDays = Math.max(0, (now - ep.createdAt) / (24 * 60 * 60_000));
-  const recency = 1 / (1 + ageDays / 21);
-  return hits * 3.0 + recency;
+function emptyRecall(): MemoryRecallResult {
+  return {
+    facts: [],
+    episodes: [],
+    knowhow: [],
+    prospective: [],
+    archiveHits: [],
+    graphEntities: [],
+    temporalLabel: null,
+    attribution: { memories: [], episodes: [], prospective: [], archiveSeqs: [] },
+  };
+}
+
+function buildAttribution(
+  facts: MemoryFact[],
+  episodes: MemoryEpisode[],
+  prospective: ProspectiveMemory[],
+  archiveHits: TimelineEvent[],
+): MemoryAttribution {
+  return {
+    memories: facts.map((f) => ({ id: f.id, content: f.content.slice(0, 140), category: f.category })),
+    episodes: episodes.map((e) => ({ id: e.id, title: e.title })),
+    prospective: prospective.map((p) => ({ id: p.id, triggerText: p.triggerText, actionNote: p.actionNote })),
+    archiveSeqs: archiveHits.map((e) => e.seq),
+  };
+}
+
+export interface RecallOptions {
+  maxFacts?: number;
+  maxEpisodes?: number;
+  maxKnowhow?: number;
+  maxArchiveHits?: number;
+  excludeEventId?: string | null;
+  /** Internal flag so `recallForMessageHybrid` touches matched memories at most ONCE. */
+  touch?: boolean;
+  /** Optional `now` override for deterministic temporal benchmarks/tests. */
+  now?: number;
 }
 
 export function recallForMessage(
   store: NeevStore,
   paths: NeevPaths,
   query: string,
-  opts: { maxFacts?: number; maxEpisodes?: number; maxKnowhow?: number } = {},
+  opts: RecallOptions = {},
 ): MemoryRecallResult {
   const trimmed = query.trim();
   if (!trimmed || trimmed.length < 4 || GREETING_RE.test(trimmed)) {
-    return { facts: [], episodes: [], knowhow: [] };
+    return emptyRecall();
   }
 
-  const keywords = extractQueryKeywords(trimmed);
-  if (keywords.length === 0) {
-    return { facts: [], episodes: [], knowhow: [] };
+  const now = opts.now ?? Date.now();
+  const temporal = parseTemporalQuery(trimmed, now);
+  const searchBase = temporal.cleanedQuery || trimmed;
+  const keywords = extractQueryKeywords(searchBase);
+  if (keywords.length === 0 && !temporal.dateFrom) {
+    return emptyRecall();
   }
 
-  const now = Date.now();
-  const ftsQuery = keywords.join(" ");
+  // 2-Hop Local SQLite Entity Graph expansion: pull neighbor entities connected to named entities!
+  const seedEntities = [
+    ...extractQuickEntities(searchBase),
+    ...keywords.filter((k) => k.length >= 4).slice(0, 4),
+  ];
+  const graph = store.getConnectedEntities(seedEntities, 2, 8);
+  const expandedKeywords = [...new Set([...keywords, ...graph.entities.map((e) => e.toLowerCase())])];
+
+  const ftsQuery = expandedKeywords.slice(0, 10).join(" ");
   const maxFacts = opts.maxFacts ?? 6;
   const maxEpisodes = opts.maxEpisodes ?? 3;
   const maxKnowhow = opts.maxKnowhow ?? 3;
+  const maxArchiveHits = opts.maxArchiveHits ?? 2;
 
-  // 1. Semantic Facts via FTS5 + entity/recency reranking
-  const rawFacts = store.searchMemories(ftsQuery, 20);
-  const rankedFacts = rawFacts
-    .map((fact) => ({ fact, score: scoreFact(fact, keywords, now) }))
+  // 1. Semantic Facts via BM25 FTS5 + 2-Hop Entity Graph + Ebbinghaus Strength RRF
+  const bm25Facts = ftsQuery ? store.searchMemories(ftsQuery, 20) : [];
+  const factCandidates = new Map<string, { fact: MemoryFact; bm25Rank?: number; entityHits: number; lexHits: number }>();
+
+  bm25Facts.forEach((fact, idx) => {
+    const hay = `${fact.content} ${fact.category} ${fact.entities.join(" ")}`.toLowerCase();
+    const entLow = fact.entities.map((e) => e.toLowerCase());
+    let entityHits = 0;
+    for (const kw of expandedKeywords) {
+      if (entLow.some((e) => e.includes(kw) || kw.includes(e))) entityHits += 1;
+    }
+    factCandidates.set(fact.id, {
+      fact,
+      bm25Rank: idx + 1,
+      entityHits,
+      lexHits: lexicalOverlapCount(hay, expandedKeywords),
+    });
+  });
+
+  // Also pull graph-neighbor entity memories directly if not yet in BM25 top 20
+  for (const gEnt of graph.entities.slice(0, 4)) {
+    for (const fact of store.searchMemories(gEnt, 4)) {
+      if (!factCandidates.has(fact.id)) {
+        const hay = `${fact.content} ${fact.category} ${fact.entities.join(" ")}`.toLowerCase();
+        factCandidates.set(fact.id, {
+          fact,
+          entityHits: 1,
+          lexHits: lexicalOverlapCount(hay, expandedKeywords),
+        });
+      }
+    }
+  }
+
+  const rankedFacts = [...factCandidates.values()]
+    .filter((c) => {
+      // Abstention guard: require strong match (avoid accidental 1-word coincidence on long unrelated queries)
+      if (c.lexHits === 0 && c.entityHits === 0) return false;
+      if (keywords.length >= 3 && c.lexHits < 2 && c.entityHits === 0) return false;
+      // Bi-temporal guard: if user asks about a past date range (`dateTo`), don't return facts that started AFTER that range
+      if (typeof temporal.dateTo === "number" && (c.fact.validFrom ?? c.fact.createdAt) > temporal.dateTo) {
+        return false;
+      }
+      return true;
+    })
+    .map((c) => {
+      const bm25Rrf = c.bm25Rank ? 1 / (RRF_K + c.bm25Rank) : 0;
+      const entBoost = Math.min(3, c.entityHits) * 0.006;
+      const lexBoost = Math.min(4, c.lexHits) * 0.004;
+      const strengthBonus = (c.fact.effectiveStrength ?? c.fact.strength ?? 0.78) * 0.003;
+      const score = bm25Rrf + entBoost + lexBoost + strengthBonus + permanenceTieBonus(c.fact.permanence);
+      return { fact: c.fact, score };
+    })
     .sort((a, b) => b.score - a.score)
     .slice(0, maxFacts)
     .map((x) => x.fact);
 
-  if (rankedFacts.length > 0) {
+  if (opts.touch !== false && rankedFacts.length > 0) {
     store.touchMemories(rankedFacts.map((f) => f.id));
   }
 
-  // 2. Episodic Memory via FTS5 + recency reranking
-  const rawEpisodes = store.searchEpisodes(ftsQuery, 12);
+  // 2. Episodic Memory via BM25 + temporal filtering
+  const rawEpisodes = ftsQuery ? store.searchEpisodes(ftsQuery, 12) : [];
   const rankedEpisodes = rawEpisodes
-    .map((ep) => ({ ep, score: scoreEpisode(ep, keywords, now) }))
+    .map((ep, idx) => {
+      const hay = `${ep.title} ${ep.summary} ${ep.entities.join(" ")}`.toLowerCase();
+      const lexHits = lexicalOverlapCount(hay, expandedKeywords);
+      const ageDays = Math.max(0, (now - ep.createdAt) / (24 * 60 * 60_000));
+      const recency = 1 / (1 + ageDays / 30);
+      const score = 1 / (RRF_K + idx + 1) + lexHits * 0.005 + recency * 0.002;
+      return { ep, score, lexHits };
+    })
+    .filter((x) => x.lexHits > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, maxEpisodes)
     .map((x) => x.ep);
@@ -127,7 +233,7 @@ export function recallForMessage(
     const fileLower = g.file.toLowerCase();
     for (const entry of g.entries) {
       const textLower = `${fileLower} ${entry.line}`.toLowerCase();
-      if (keywords.some((kw) => textLower.includes(kw))) {
+      if (expandedKeywords.some((kw) => textLower.includes(kw))) {
         knowhowHits.push(`[${g.file}] ${entry.line}`);
         if (knowhowHits.length >= maxKnowhow) break;
       }
@@ -135,81 +241,182 @@ export function recallForMessage(
     if (knowhowHits.length >= maxKnowhow) break;
   }
 
+  // 4. Temporal-Expanded Verbatim Archive Hits (when temporal phrase or past reference is present)
+  let archiveHits: TimelineEvent[] = [];
+  if (temporal.dateFrom !== undefined || PAST_REF_RE.test(trimmed)) {
+    archiveHits = store
+      .searchEventsFiltered({
+        query: keywords.length > 0 ? keywords.slice(0, 6).join(" ") : undefined,
+        dateFrom: temporal.dateFrom,
+        dateTo: temporal.dateTo,
+        limit: Math.max(6, maxArchiveHits * 3),
+      })
+      .filter((ev) => ev.id !== opts.excludeEventId && !ev.offRecord)
+      .slice(0, maxArchiveHits);
+  }
+
   return {
     facts: rankedFacts,
     episodes: rankedEpisodes,
     knowhow: knowhowHits,
+    prospective: [],
+    archiveHits,
+    graphEntities: graph.entities,
+    temporalLabel: temporal.label ?? null,
+    attribution: buildAttribution(rankedFacts, rankedEpisodes, [], archiveHits),
   };
 }
 
 /**
- * True Hybrid Recall: fuses BM25 FTS5 keyword hits with local ONNX/cosine semantic vector similarity
- * so `tony` matches by MEANING as well as exact words.
+ * True Unified Hybrid Recall (v5):
+ * Fuses BM25 FTS5 + Local ONNX Dense Vectors + 2-Hop Entity Graph + Temporal Expansion +
+ * Dialogue-Round Semantic Archive + Prospective Memory Trigger Gates via Reciprocal Rank Fusion (RRF).
+ *
+ * Reinforces matched facts AT MOST ONCE (strictly fixing v4's double-touch bug).
  */
 export async function recallForMessageHybrid(
   store: NeevStore,
   paths: NeevPaths,
   embeddings: NeevEmbeddingEngine,
   query: string,
-  opts: { maxFacts?: number; maxEpisodes?: number; maxKnowhow?: number } = {},
+  opts: RecallOptions = {},
 ): Promise<MemoryRecallResult> {
   const trimmed = query.trim();
   if (!trimmed || trimmed.length < 4 || GREETING_RE.test(trimmed)) {
-    return { facts: [], episodes: [], knowhow: [] };
+    return emptyRecall();
   }
 
-  const base = recallForMessage(store, paths, trimmed, opts);
+  const now = opts.now ?? Date.now();
+  const temporal = parseTemporalQuery(trimmed, now);
+  const searchBase = temporal.cleanedQuery || trimmed;
+  const keywords = extractQueryKeywords(searchBase);
+
+  // Run sync lexical/graph/temporal pass WITHOUT touching memories yet (`touch: false`)!
+  const base = recallForMessage(store, paths, trimmed, { ...opts, touch: false, now });
   const maxFacts = opts.maxFacts ?? 6;
   const maxEpisodes = opts.maxEpisodes ?? 3;
-  const keywords = extractQueryKeywords(trimmed);
-  const now = Date.now();
+  const maxArchiveHits = opts.maxArchiveHits ?? 2;
 
-  const [memVecs, epVecs] = await Promise.all([
-    embeddings.searchVectorsAsync(store, "memory", trimmed, 10),
-    embeddings.searchVectorsAsync(store, "episode", trimmed, 8),
+  const [memVecs, epVecs, roundVecs, prospectiveHits] = await Promise.all([
+    embeddings.searchVectorsAsync(store, "memory", searchBase, 12),
+    embeddings.searchVectorsAsync(store, "episode", searchBase, 8),
+    embeddings.searchVectorsAsync(store, "round", searchBase, 6),
+    matchProspectiveMemories(store, trimmed, {
+      embeddings,
+      excludeEventId: opts.excludeEventId,
+      limit: 3,
+    }),
   ]);
 
-  // Merge FTS5 hits + Semantic Vector hits for facts
+  // 1. RRF Fusion for Facts (BM25/Graph rank + Vector rank + Ebbinghaus Strength)
   const factMap = new Map<string, MemoryFact>();
-  for (const f of base.facts) factMap.set(f.id, f);
-  for (const id of memVecs.keys()) {
-    if (!factMap.has(id)) {
+  const bm25Rank = new Map<string, number>();
+  base.facts.forEach((f, i) => {
+    factMap.set(f.id, f);
+    bm25Rank.set(f.id, i + 1);
+  });
+
+  const sortedVecMem = [...memVecs.entries()].sort((a, b) => b[1] - a[1]);
+  const vecRank = new Map<string, number>();
+  sortedVecMem.forEach(([id, sim], i) => {
+    vecRank.set(id, i + 1);
+    // Abstention precision floor: require genuine semantic similarity (>= 0.34) for vector-only candidates
+    if (sim >= 0.34 && !factMap.has(id)) {
       const m = store.getMemory(id);
-      if (m && !m.archived && m.validUntil === null) factMap.set(id, m);
+      if (m && !m.archived && m.validUntil === null) {
+        if (typeof temporal.dateTo === "number" && (m.validFrom ?? m.createdAt) > temporal.dateTo) {
+          return;
+        }
+        factMap.set(id, m);
+      }
+    }
+  });
+
+  const mergedFacts = [...factMap.values()]
+    .map((fact) => {
+      const rBm25 = bm25Rank.get(fact.id);
+      const rVec = vecRank.get(fact.id);
+      const sim = memVecs.get(fact.id) ?? 0;
+      const rrf =
+        (rBm25 ? 1 / (RRF_K + rBm25) : 0) +
+        (rVec && sim >= 0.28 ? 1.15 / (RRF_K + rVec) : 0) +
+        (fact.effectiveStrength ?? fact.strength ?? 0.78) * 0.002 +
+        permanenceTieBonus(fact.permanence);
+      return { fact, rrf, sim, hasBm25: rBm25 !== undefined };
+    })
+    // Strict abstention filter: drop weak noise that neither matched keywords nor strong semantic cosine
+    .filter((x) => x.hasBm25 || x.sim >= 0.34)
+    .sort((a, b) => b.rrf - a.rrf)
+    .slice(0, maxFacts);
+
+  const finalFacts = mergedFacts.map((x) => x.fact);
+
+  // Reinforce ONLY ONCE per turn, and ONLY for genuinely relevant hits!
+  if (opts.touch !== false && mergedFacts.length > 0) {
+    const strongIds = mergedFacts
+      .filter((x) => x.hasBm25 || x.sim >= 0.42)
+      .map((x) => x.fact.id);
+    if (strongIds.length > 0) {
+      store.touchMemories(strongIds);
     }
   }
-  const mergedFacts = [...factMap.values()]
-    .map((fact) => ({
-      fact,
-      score: scoreFact(fact, keywords, now) + (memVecs.get(fact.id) ?? 0) * 6.5,
-    }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, maxFacts)
-    .map((x) => x.fact);
 
-  if (mergedFacts.length > 0) {
-    store.touchMemories(mergedFacts.map((f) => f.id));
-  }
-
-  // Merge FTS5 hits + Semantic Vector hits for episodes
+  // 2. RRF Fusion for Episodes
   const epMap = new Map<string, MemoryEpisode>();
-  for (const ep of base.episodes) epMap.set(ep.id, ep);
-  const allRecentEps = epVecs.size > 0 ? store.listEpisodes(120) : [];
-  for (const ep of allRecentEps) {
-    if (epVecs.has(ep.id) && !epMap.has(ep.id)) epMap.set(ep.id, ep);
+  const epBm25Rank = new Map<string, number>();
+  base.episodes.forEach((ep, i) => {
+    epMap.set(ep.id, ep);
+    epBm25Rank.set(ep.id, i + 1);
+  });
+  const sortedVecEp = [...epVecs.entries()].sort((a, b) => b[1] - a[1]);
+  const epVecRank = new Map<string, number>();
+  sortedVecEp.forEach(([id], i) => epVecRank.set(id, i + 1));
+
+  if (epVecs.size > 0) {
+    for (const ep of store.listEpisodes(120)) {
+      const sim = epVecs.get(ep.id) ?? 0;
+      if (sim >= 0.34 && !epMap.has(ep.id)) epMap.set(ep.id, ep);
+    }
   }
   const mergedEpisodes = [...epMap.values()]
-    .map((ep) => ({
-      ep,
-      score: scoreEpisode(ep, keywords, now) + (epVecs.get(ep.id) ?? 0) * 7.0,
-    }))
-    .sort((a, b) => b.score - a.score)
+    .map((ep) => {
+      const rB = epBm25Rank.get(ep.id);
+      const rV = epVecRank.get(ep.id);
+      const sim = epVecs.get(ep.id) ?? 0;
+      const rrf = (rB ? 1 / (RRF_K + rB) : 0) + (rV && sim >= 0.28 ? 1.15 / (RRF_K + rV) : 0);
+      return { ep, rrf };
+    })
+    .sort((a, b) => b.rrf - a.rrf)
     .slice(0, maxEpisodes)
     .map((x) => x.ep);
 
+  // 3. Merge Temporal Archive Hits + Semantic Dialogue-Round Hits!
+  const archiveMap = new Map<string, TimelineEvent>();
+  for (const ev of base.archiveHits ?? []) archiveMap.set(ev.id, ev);
+  for (const [rndId, sim] of [...roundVecs.entries()].sort((a, b) => b[1] - a[1])) {
+    if (archiveMap.size >= maxArchiveHits) break;
+    if (sim < 0.48) continue;
+    const evId = rndId.startsWith("rnd_") ? rndId.slice(4) : rndId;
+    if (evId === opts.excludeEventId || archiveMap.has(evId)) continue;
+    const ev = store.getEvent(evId);
+    if (!ev || ev.offRecord) continue;
+    if (typeof temporal.dateFrom === "number" && ev.createdAt < temporal.dateFrom) continue;
+    if (typeof temporal.dateTo === "number" && ev.createdAt > temporal.dateTo) continue;
+    archiveMap.set(ev.id, ev);
+  }
+  const archiveHits = [...archiveMap.values()].slice(0, maxArchiveHits);
+
+  // Check if temporal label matched nothing semantically yet — keep clean empty
+  void keywords;
+
   return {
-    facts: mergedFacts,
+    facts: finalFacts,
     episodes: mergedEpisodes,
     knowhow: base.knowhow,
+    prospective: prospectiveHits,
+    archiveHits,
+    graphEntities: base.graphEntities ?? [],
+    temporalLabel: temporal.label ?? null,
+    attribution: buildAttribution(finalFacts, mergedEpisodes, prospectiveHits, archiveHits),
   };
 }

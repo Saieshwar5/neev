@@ -12,12 +12,14 @@ import type { CuratedMemoryBudgetSnapshot, MemoryPermanence, SleepRunSummary } f
 import { invalidateFrozenSnapshots } from "../context.ts";
 import { atomicWriteText, readOptionalText, readUserProfileText, writeUserProfileText, type NeevPaths } from "../paths.ts";
 import { computeEffectiveMemoryStrength, type NeevStore } from "../store.ts";
+import { commitBrainSnapshot } from "./brain-git.ts";
 import {
   classifyStructured,
   DailyConsolidationBatchSchema,
   type DailyConsolidationBatch,
   type FastLlmRunner,
 } from "./classifier.ts";
+import { upsertMemorySmart } from "./contradiction.ts";
 import type { GeminiDecisionClient, DecisionQuestion } from "./decision-model.ts";
 import { addKnowHowEntry, renderKnowHowForPrompt } from "./knowhow.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
@@ -407,6 +409,7 @@ export async function runSmartSleepConsolidation(
     });
     syncMemoryMarkdown(paths, store);
     invalidateFrozenSnapshots();
+    commitBrainSnapshot(paths, `sleep: ${run.notes.slice(0, 80)}`);
     if (opts.embeddings) {
       await opts.embeddings.syncIndex(store).catch(() => {});
     }
@@ -426,14 +429,44 @@ export async function runSmartSleepConsolidation(
     .listApprovals({ status: "declined", limit: 15 })
     .filter((a) => (a.decidedAt ?? a.createdAt) >= since);
 
+  // Sleep-Time Trajectory Reflection (Letta pattern): inspect recent done/failed tasks to distill procedural lessons!
+  const recentTasks = store
+    .listAgentTasks({ statuses: ["done", "failed"], limit: 15 })
+    .filter((t) => (t.finishedAt ?? t.updatedAt) >= since)
+    .slice(0, 10);
+
   const existing = store.listMemories({ includeArchived: false, limit: 120 });
 
-  if (recentEvents.length === 0 && declined.length === 0) {
-    return runSleepConsolidation(paths, store);
+  // Quiet-day fix: even when 0 new messages arrived, ALWAYS run Ebbinghaus decay + budget pruning + git snapshot!
+  if (recentEvents.length === 0 && declined.length === 0 && recentTasks.length === 0) {
+    const decayRes = await applyEbbinghausDecayAndBudgetPruning(paths, store, {
+      now: ranAt,
+      capTokens: opts.memoryBudgetTokens,
+      decisionClient: opts.decisionClient,
+    });
+    const totalDecayed = decayRes.decayed + decayRes.prunedForBudget;
+    const quietRun = store.recordSleepRun({
+      ranAt,
+      turnsScanned: 0,
+      factsAdded: 0,
+      factsDecayed: totalDecayed,
+      profileUpdated: totalDecayed > 0 || decayRes.promotedByDecision > 0,
+      notes:
+        totalDecayed > 0 || decayRes.promotedByDecision > 0
+          ? `Quiet-day maintenance: archived ${totalDecayed} stale memory item(s)${decayRes.promotedByDecision > 0 ? `, promoted ${decayRes.promotedByDecision}` : ""}.`
+          : "Quiet-day check complete — all active memories are fresh.",
+    });
+    syncMemoryMarkdown(paths, store);
+    invalidateFrozenSnapshots();
+    commitBrainSnapshot(paths, `sleep: ${quietRun.notes.slice(0, 80)}`);
+    if (opts.embeddings) {
+      await opts.embeddings.syncIndex(store).catch(() => {});
+    }
+    return quietRun;
   }
 
   const prompt = [
-    "You are Neev's Typesafe Daily Memory Consolidation Classifier. Distill clean, atomic, durable memories from ONLY the user's own high-trust signals below.",
+    "You are Neev's Typesafe Daily Memory Consolidation & Trajectory Reflection Classifier. Distill clean, atomic, durable memories, entity relationships, prospective triggers, and workflow lessons from ONLY the high-trust signals below.",
     "",
     "STRICT RULES:",
     "- Output ONLY valid JSON matching the exact schema below (no prose).",
@@ -441,7 +474,10 @@ export async function runSmartSleepConsolidation(
     "- NEVER store greetings, pasted emails, temporary chatter, or noisy quotes.",
     "- If a new fact updates or contradicts an EXISTING memory, put its id in `supersede`.",
     "- Use `lifecycle` to `promote` repeatedly useful short/medium facts to longer permanence, `reinforce` active ones, or `archive` obsolete ones.",
-    "- Put concise 1-line user profile/style updates in `profileBullets`, current active project/domain focus in `companyBullets`, major choices in `decisionBullets`, and workflow lessons/pitfalls in `knowhowLessons`.",
+    "- Extract crisp entity-relationship triplets in `edges` (e.g. `{src:'Vessel 750', relation:'designed_in', dst:'Tvashter'}`).",
+    "- If the user mentioned a future conditional reminder ('next time we talk about X, remind me Y'), add it to `prospective`.",
+    "- From RECENT TASK TRAJECTORIES (especially failures or tricky wins), distill 1-line reusable workflow lessons into `knowhowLessons`.",
+    "- Put concise 1-line user profile/style updates in `profileBullets`, current active project/domain focus in `companyBullets`, major choices in `decisionBullets`.",
     "- Return empty arrays for any section with nothing genuinely new.",
     "",
     "EXISTING MEMORIES:",
@@ -450,13 +486,20 @@ export async function runSmartSleepConsolidation(
       : "(none)",
     "",
     "RECENT USER MESSAGES (last 48h):",
-    recentEvents.map((e) => `- ${e.content.replace(/\s+/g, " ").trim().slice(0, 260)}`).join("\n"),
+    recentEvents.length > 0
+      ? recentEvents.map((e) => `- ${e.content.replace(/\s+/g, " ").trim().slice(0, 260)}`).join("\n")
+      : "(none)",
     declined.length > 0
       ? `\nDECLINED APPROVALS (boundaries):\n${declined.map((d) => `- Declined ${d.toolName}: ${d.summary}`).join("\n")}`
       : "",
+    recentTasks.length > 0
+      ? `\nRECENT TASK TRAJECTORIES (for procedural playbook learning):\n${recentTasks
+          .map((t) => `- [${t.status}] ${t.title}: ${(t.error || t.resultSummary || "").replace(/\s+/g, " ").slice(0, 180)}`)
+          .join("\n")}`
+      : "",
     "",
     "OUTPUT JSON SCHEMA:",
-    `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short","entities":["..."]}],"supersede":[{"oldId":"mem_...","reason":"..."}],"lifecycle":[{"id":"mem_...","action":"reinforce|promote|archive","nextPermanence":"immutable|long|medium|short","reason":"..."}],"episodes":[{"title":"...","summary":"...","entities":["..."]}],"profileBullets":["..."],"companyBullets":["..."],"decisionBullets":["..."],"knowhowLessons":["..."]}`,
+    `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short","entities":["..."]}],"supersede":[{"oldId":"mem_...","reason":"..."}],"lifecycle":[{"id":"mem_...","action":"reinforce|promote|archive","nextPermanence":"immutable|long|medium|short","reason":"..."}],"episodes":[{"title":"...","summary":"...","entities":["..."]}],"edges":[{"src":"...","relation":"...","dst":"..."}],"prospective":[{"triggerText":"...","actionNote":"...","expiresInDays":30}],"profileBullets":["..."],"companyBullets":["..."],"decisionBullets":["..."],"knowhowLessons":["..."]}`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -471,6 +514,8 @@ export async function runSmartSleepConsolidation(
       supersede: [],
       lifecycle: [],
       episodes: [],
+      edges: [],
+      prospective: [],
       profileBullets: [],
       companyBullets: [],
       decisionBullets: [],
@@ -480,6 +525,14 @@ export async function runSmartSleepConsolidation(
 
   if (!classified.ok) {
     const run = runSleepConsolidation(paths, store);
+    await applyEbbinghausDecayAndBudgetPruning(paths, store, {
+      now: ranAt,
+      capTokens: opts.memoryBudgetTokens,
+      decisionClient: opts.decisionClient,
+    });
+    syncMemoryMarkdown(paths, store);
+    invalidateFrozenSnapshots();
+    commitBrainSnapshot(paths, `sleep-fallback: ${run.notes.slice(0, 80)}`);
     if (opts.embeddings) {
       await opts.embeddings.syncIndex(store).catch(() => {});
     }
@@ -552,6 +605,23 @@ export async function runSmartSleepConsolidation(
     episodesAdded += 1;
   }
 
+  let edgesAdded = 0;
+  for (const edge of plan.edges ?? []) {
+    if (store.upsertEntityEdge({ srcEntity: edge.src, relation: edge.relation, dstEntity: edge.dst })) {
+      edgesAdded += 1;
+    }
+  }
+
+  let prospectiveAdded = 0;
+  for (const pm of plan.prospective ?? []) {
+    store.addProspectiveMemory({
+      triggerText: pm.triggerText,
+      actionNote: pm.actionNote,
+      expiresAt: pm.expiresInDays ? ranAt + pm.expiresInDays * 24 * 60 * 60_000 : null,
+    });
+    prospectiveAdded += 1;
+  }
+
   let docsUpdated = false;
   if (appendUniqueBullets(paths.profileMdPath, "## learned preferences & facts", plan.profileBullets, 4800)) {
     writeUserProfileText(paths, readOptionalText(paths.profileMdPath, 16_000));
@@ -561,7 +631,8 @@ export async function runSmartSleepConsolidation(
   if (appendUniqueBullets(paths.decisionsMdPath, "## Consolidated Decisions", plan.decisionBullets, 4800)) docsUpdated = true;
   for (const lesson of plan.knowhowLessons) {
     if (lesson.trim().length >= 8) {
-      addKnowHowEntry(paths, "rules", lesson.trim(), "sleep");
+      const targetBook = /\b(fail|error|pitfall|avoid|bug|broke|timeout|never)\b/i.test(lesson) ? "pitfalls" : "playbook";
+      addKnowHowEntry(paths, targetBook, lesson.trim(), "sleep");
       docsUpdated = true;
     }
   }
@@ -587,7 +658,9 @@ export async function runSmartSleepConsolidation(
   if (promoted > 0) notesParts.push(`promoted ${promoted}`);
   if (superseded > 0) notesParts.push(`updated ${superseded} outdated`);
   if (episodesAdded > 0) notesParts.push(`saved ${episodesAdded} episode(s)`);
-  if (docsUpdated) notesParts.push("refreshed profile/know-how");
+  if (edgesAdded > 0) notesParts.push(`linked ${edgesAdded} graph edge(s)`);
+  if (prospectiveAdded > 0) notesParts.push(`set ${prospectiveAdded} trigger(s)`);
+  if (docsUpdated) notesParts.push("refreshed profile/playbook");
   if (decayed + archivedByClassifier > 0) {
     notesParts.push(
       `archived ${decayed + archivedByClassifier} stale${decayRes.prunedForBudget > 0 ? ` (${decayRes.prunedForBudget} budget-pruned)` : ""}`,
@@ -607,11 +680,17 @@ export async function runSmartSleepConsolidation(
   });
 
   for (const item of toAdd) {
-    store.addMemory({ ...item, sleepRunId: run.id });
+    await upsertMemorySmart(
+      store,
+      paths,
+      { ...item, sleepRunId: run.id },
+      { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
+    );
   }
 
   syncMemoryMarkdown(paths, store);
   invalidateFrozenSnapshots();
+  commitBrainSnapshot(paths, `sleep: ${run.notes.slice(0, 80)}`);
   if (opts.embeddings) {
     await opts.embeddings.syncIndex(store).catch(() => {});
   }

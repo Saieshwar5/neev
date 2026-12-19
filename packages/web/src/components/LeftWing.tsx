@@ -5,6 +5,7 @@ import type {
   AgentTask,
   ApprovalCard,
   AsyncJob,
+  MemoryAttribution,
   NeevConfig,
   RunnerHealth,
   RunnerId,
@@ -161,6 +162,15 @@ function UserMessageCard(props: {
 }) {
   const { ev, grouped, tick } = props;
   const [copied, setCopied] = useState(false);
+  const [actedMemIds, setActedMemIds] = useState<Record<string, "pinned" | "forgotten">>({});
+  const memAttr = (ev.meta?.memoryAttribution ?? null) as MemoryAttribution | null;
+  const hasMemAttr = Boolean(
+    memAttr &&
+      ((memAttr.memories?.length ?? 0) > 0 ||
+        (memAttr.prospective?.length ?? 0) > 0 ||
+        (memAttr.episodes?.length ?? 0) > 0 ||
+        (memAttr.archiveSeqs?.length ?? 0) > 0),
+  );
 
   async function handleCopy() {
     try {
@@ -228,6 +238,15 @@ interface AssistantCardProps {
 function AssistantMessageCard(props: AssistantCardProps) {
   const { ev, grouped, progressNote, replyContext, menuOpen } = props;
   const [copied, setCopied] = useState(false);
+  const [actedMemIds, setActedMemIds] = useState<Record<string, "pinned" | "forgotten">>({});
+  const memAttr = (ev.meta?.memoryAttribution ?? null) as MemoryAttribution | null;
+  const hasMemAttr = Boolean(
+    memAttr &&
+      ((memAttr.memories?.length ?? 0) > 0 ||
+        (memAttr.prospective?.length ?? 0) > 0 ||
+        (memAttr.episodes?.length ?? 0) > 0 ||
+        (memAttr.archiveSeqs?.length ?? 0) > 0),
+  );
 
   const segments = useMemo(() => parseMessageWithWidgets(ev.content), [ev.content]);
 
@@ -336,6 +355,85 @@ function AssistantMessageCard(props: AssistantCardProps) {
             <span>⤢</span>
             <span>Reading view</span>
           </button>
+          {hasMemAttr && memAttr && (
+            <div
+              style={{
+                borderTop: "1px solid var(--border-subtle)",
+                marginTop: 4,
+                paddingTop: 6,
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+            >
+              <div style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--ink-muted)", padding: "0 6px" }}>
+                Memory used
+              </div>
+              {memAttr.prospective.map((pm) => (
+                <div key={pm.id} style={{ fontSize: 11, color: "var(--agent-accent)", padding: "2px 6px", lineHeight: 1.35 }}>
+                  🔔 Trigger: {pm.triggerText}
+                </div>
+              ))}
+              {memAttr.memories.slice(0, 3).map((m) => {
+                const state = actedMemIds[m.id];
+                return (
+                  <div
+                    key={m.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      padding: "2px 6px",
+                      fontSize: 11,
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 155 }} title={m.content}>
+                      {state === "forgotten" ? "Forgot" : m.content}
+                    </span>
+                    {!state && (
+                      <span style={{ display: "inline-flex", gap: 3, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="micro-action-btn"
+                          title="Pin forever (∞)"
+                          onClick={async () => {
+                            await api.pinMemory(m.id);
+                            setActedMemIds((prev) => ({ ...prev, [m.id]: "pinned" }));
+                          }}
+                        >
+                          ∞
+                        </button>
+                        <button
+                          type="button"
+                          className="micro-action-btn"
+                          title="Move to Cold Archive"
+                          onClick={async () => {
+                            await api.deleteMemory(m.id);
+                            setActedMemIds((prev) => ({ ...prev, [m.id]: "forgotten" }));
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    )}
+                    {state === "pinned" && <span style={{ fontSize: 10, color: "var(--agent-accent)" }}>∞</span>}
+                  </div>
+                );
+              })}
+              {memAttr.episodes.slice(0, 2).map((ep) => (
+                <div key={ep.id} style={{ fontSize: 11, color: "var(--ink-muted)", padding: "1px 6px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  📖 {ep.title}
+                </div>
+              ))}
+              {memAttr.archiveSeqs.length > 0 && (
+                <div style={{ fontSize: 10.5, color: "var(--ink-muted)", padding: "1px 6px" }}>
+                  🗂 Archive turns {memAttr.archiveSeqs.map((s) => `#${s}`).join(", ")}
+                </div>
+              )}
+            </div>
+          )}
           {metaParts.length > 0 && (
             <div className="msg-more-meta tabular">{metaParts.join(" · ")}</div>
           )}

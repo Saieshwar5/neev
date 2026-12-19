@@ -7,26 +7,48 @@
  * Always includes a deterministic fallback so Neev never breaks offline or on malformed JSON.
  */
 import { z } from "zod";
+import type { ClassifierHealthSnapshot } from "@neev/core";
 
 export type FastLlmRunner = (prompt: string) => Promise<string>;
 
-// 1. Turn Intake Classification (fast gate for greetings, preferences, corrections, noise)
-export const TurnIntakeSchema = z.object({
-  kind: z.enum(["greeting", "chitchat", "question", "work", "preference", "correction", "noise"]),
-  shouldRecall: z.boolean(),
-  isImplicitCorrection: z.boolean().default(false),
-  lesson: z.string().max(240).nullable().optional(),
-  topicHint: z.string().max(80).nullable().optional(),
-});
-export type TurnIntakeResult = z.infer<typeof TurnIntakeSchema>;
+const classifierStats: ClassifierHealthSnapshot = {
+  llmCalls: 0,
+  fallbackCalls: 0,
+  retries: 0,
+  lastFallbackReason: null,
+  lastFallbackAt: null,
+};
 
-// 2. Engineered 6-Section Compaction Checkpoint Schema
+export function getClassifierHealthSnapshot(): ClassifierHealthSnapshot {
+  return { ...classifierStats };
+}
+
+export function resetClassifierHealthSnapshot(): void {
+  classifierStats.llmCalls = 0;
+  classifierStats.fallbackCalls = 0;
+  classifierStats.retries = 0;
+  classifierStats.lastFallbackReason = null;
+  classifierStats.lastFallbackAt = null;
+}
+
+// 1. Engineered 7-Section Compaction Checkpoint Schema (with non-droppable hardConstraints + pre-flush facts)
 export const CompactionCheckpointSchema = z.object({
   activeGoals: z.array(z.string().max(200)).max(8).default([]),
   decisionsAndConstraints: z.array(z.string().max(240)).max(12).default([]),
+  hardConstraints: z.array(z.string().max(240)).max(12).default([]),
   filesAndIds: z.array(z.string().max(180)).max(16).default([]),
   openQuestions: z.array(z.string().max(200)).max(8).default([]),
   userPreferences: z.array(z.string().max(200)).max(10).default([]),
+  durableFactsToFlush: z
+    .array(
+      z.object({
+        content: z.string().min(6).max(260),
+        category: z.enum(["preference", "constraint", "project", "person", "fact"]).default("fact"),
+        permanence: z.enum(["immutable", "long", "medium", "short"]).default("medium"),
+      }),
+    )
+    .max(6)
+    .default([]),
   narrativeSummary: z.string().max(1200).default(""),
 });
 export type CompactionCheckpointResult = z.infer<typeof CompactionCheckpointSchema>;
@@ -78,6 +100,26 @@ export const DailyConsolidationBatchSchema = z.object({
   companyBullets: z.array(z.string().max(180)).max(4).default([]),
   decisionBullets: z.array(z.string().max(200)).max(4).default([]),
   knowhowLessons: z.array(z.string().max(220)).max(4).default([]),
+  edges: z
+    .array(
+      z.object({
+        src: z.string().min(2).max(80),
+        relation: z.string().min(2).max(48),
+        dst: z.string().min(2).max(80),
+      }),
+    )
+    .max(12)
+    .default([]),
+  prospective: z
+    .array(
+      z.object({
+        triggerText: z.string().min(3).max(200),
+        actionNote: z.string().min(4).max(320),
+        expiresInDays: z.number().int().min(1).max(365).optional(),
+      }),
+    )
+    .max(5)
+    .default([]),
 });
 export type DailyConsolidationBatch = z.infer<typeof DailyConsolidationBatchSchema>;
 
@@ -138,17 +180,38 @@ export async function classifyStructured<T>(opts: {
   if (!opts.runLlm) {
     return { ok: true, via: "fallback", data: opts.fallback() };
   }
+  let lastReason = "malformed_json";
   try {
     const raw = await opts.runLlm(opts.prompt);
     const parsed = extractJsonObject(raw);
     if (parsed !== null) {
       const checked = opts.schema.safeParse(parsed);
       if (checked.success) {
+        classifierStats.llmCalls += 1;
         return { ok: true, via: "llm", data: checked.data };
       }
+      lastReason = `schema:${checked.error.issues[0]?.path.join(".") || "invalid"}`;
     }
-  } catch {
-    // fall through to deterministic fallback
+    // Single lightweight JSON-repair retry on malformed output before falling back
+    if (raw.trim().length > 0) {
+      classifierStats.retries += 1;
+      const repaired = await opts.runLlm(
+        `Fix the following response into STRICT valid JSON ONLY (no markdown, no explanation) for task "${opts.name}":\n${raw.slice(0, 2400)}`,
+      );
+      const parsed2 = extractJsonObject(repaired);
+      if (parsed2 !== null) {
+        const checked2 = opts.schema.safeParse(parsed2);
+        if (checked2.success) {
+          classifierStats.llmCalls += 1;
+          return { ok: true, via: "llm", data: checked2.data };
+        }
+      }
+    }
+  } catch (err) {
+    lastReason = err instanceof Error ? err.message.slice(0, 100) : String(err).slice(0, 100);
   }
+  classifierStats.fallbackCalls += 1;
+  classifierStats.lastFallbackReason = `${opts.name}: ${lastReason}`;
+  classifierStats.lastFallbackAt = Date.now();
   return { ok: false, via: "fallback", data: opts.fallback() };
 }

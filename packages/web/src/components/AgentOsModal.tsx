@@ -6,10 +6,12 @@ import type {
   AgentRolePreset,
   AgentTask,
   AutonomySnapshot,
+  BrainHistoryCommit,
   BrowserAutoOpenMode,
   DailySpendSummary,
   DecisionModelStatus,
   DriveFileEntry,
+  EntityDossier,
   FolderMount,
   LiveConnectorEvent,
   McpStatusSnapshot,
@@ -19,6 +21,7 @@ import type {
   NeedsMeItem,
   NeevConfig,
   NodeDescriptor,
+  ProspectiveMemory,
   RunnerHealth,
   RunnerId,
   ScheduleRule,
@@ -216,9 +219,16 @@ export function AgentOsModal(props: AgentOsModalProps) {
   // Memory state
   const [memInput, setMemInput] = useState("");
   const [memCategory, setMemCategory] = useState<"preference" | "constraint" | "project" | "fact">("preference");
-  const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes" | "archive">("all");
+  const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes" | "triggers" | "entities" | "archive">("all");
   const [memSearch, setMemSearch] = useState("");
   const [archivedMemories, setArchivedMemories] = useState<MemoryFact[]>([]);
+  const [prospectiveList, setProspectiveList] = useState<ProspectiveMemory[]>([]);
+  const [pmTriggerInput, setPmTriggerInput] = useState("");
+  const [pmActionInput, setPmActionInput] = useState("");
+  const [entityList, setEntityList] = useState<{ entity: string; entityNorm: string; mentionCount: number; edgeCount: number; lastSeenAt: number }[]>([]);
+  const [selectedDossier, setSelectedDossier] = useState<EntityDossier | null>(null);
+  const [brainCommits, setBrainCommits] = useState<BrainHistoryCommit[]>([]);
+  const [restoringSha, setRestoringSha] = useState<string | null>(null);
   const [consolidating, setConsolidating] = useState(false);
   const [organizingTopics, setOrganizingTopics] = useState(false);
   const [compacting, setCompacting] = useState(false);
@@ -380,16 +390,30 @@ export function AgentOsModal(props: AgentOsModalProps) {
   useEffect(() => {
     if (!props.open || view !== "memory") return;
     let alive = true;
-    void api
-      .archivedMemories()
-      .then((res) => {
-        if (alive) setArchivedMemories(res.memories ?? []);
-      })
-      .catch(() => {});
+    void Promise.all([
+      api.archivedMemories().catch(() => ({ memories: [] })),
+      api.prospectiveMemories().catch(() => ({ prospective: [] })),
+      api.memoryEntities().catch(() => ({ entities: [], edges: [] })),
+      api.memoryHistory().catch(() => ({ commits: [] })),
+    ]).then(([arch, pm, ent, hist]) => {
+      if (!alive) return;
+      setArchivedMemories(arch.memories ?? []);
+      setProspectiveList(pm.prospective ?? []);
+      setEntityList(ent.entities ?? []);
+      setBrainCommits(hist.commits ?? []);
+    });
     return () => {
       alive = false;
     };
-  }, [props.open, view, props.memories.length, props.memoryOverview?.memoryBudget?.archivedCount]);
+  }, [
+    props.open,
+    view,
+    props.memories.length,
+    props.memoryOverview?.memoryBudget?.archivedCount,
+    props.memoryOverview?.archiveStats?.prospectiveActiveCount,
+    props.memoryOverview?.archiveStats?.totalEntities,
+    props.memoryOverview?.gitHistoryCount,
+  ]);
 
   // Load files & content search cleanly when the Files view is open
   useEffect(() => {
@@ -1185,8 +1209,16 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       {(
                         [
                           { id: "all", label: `Everything (${props.memories.length})` },
-                          { id: "rules", label: "Preferences & Rules" },
+                          { id: "rules", label: "Rules" },
                           { id: "projects", label: "Projects" },
+                          {
+                            id: "triggers",
+                            label: `🔔 Triggers (${props.memoryOverview?.archiveStats?.prospectiveActiveCount ?? prospectiveList.filter((x) => x.status === "active").length})`,
+                          },
+                          {
+                            id: "entities",
+                            label: `Entities (${props.memoryOverview?.archiveStats?.totalEntities ?? entityList.length})`,
+                          },
                           { id: "episodes", label: `Past Work (${(props.episodes ?? []).length})` },
                           {
                             id: "archive",
@@ -1213,7 +1245,185 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     />
                   </div>
 
-                  {memFilter === "episodes" ? (
+                  {memFilter === "triggers" ? (
+                    <div className="os-section">
+                      <form
+                        className="os-card"
+                        style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: "10px 12px" }}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!pmTriggerInput.trim() || !pmActionInput.trim()) return;
+                          const res = await api.addProspectiveMemory({
+                            triggerText: pmTriggerInput.trim(),
+                            actionNote: pmActionInput.trim(),
+                          });
+                          setProspectiveList((prev) => [res.prospective, ...prev.filter((x) => x.id !== res.prospective.id)]);
+                          setPmTriggerInput("");
+                          setPmActionInput("");
+                          await flash(`Set prospective trigger for "${res.prospective.triggerText}".`);
+                        }}
+                      >
+                        <input
+                          className="neev-input"
+                          style={{ flex: "1 1 170px", fontSize: 12 }}
+                          placeholder="When we talk about… (e.g. LinkedIn, Rahul)"
+                          value={pmTriggerInput}
+                          onChange={(e) => setPmTriggerInput(e.target.value)}
+                        />
+                        <input
+                          className="neev-input"
+                          style={{ flex: "2 1 240px", fontSize: 12 }}
+                          placeholder="Remind me / do… (e.g. update portfolio URL)"
+                          value={pmActionInput}
+                          onChange={(e) => setPmActionInput(e.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          className="neev-btn neev-btn-accent"
+                          style={{ padding: "7px 13px", fontSize: 12 }}
+                          disabled={!pmTriggerInput.trim() || !pmActionInput.trim()}
+                        >
+                          Set Trigger
+                        </button>
+                      </form>
+                      {prospectiveList
+                        .filter((pm) => {
+                          const q = memSearch.trim().toLowerCase();
+                          return !q || pm.triggerText.toLowerCase().includes(q) || pm.actionNote.toLowerCase().includes(q);
+                        })
+                        .map((pm) => (
+                          <div key={pm.id} className="os-card os-mem-row">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", marginBottom: 3 }}>
+                                <span className={`os-mem-tier ${pm.status === "active" ? "is-immutable" : ""}`}>
+                                  {pm.status === "active" ? "🔔 armed" : pm.status}
+                                </span>
+                                <strong style={{ fontSize: 13 }}>When: {pm.triggerText}</strong>
+                              </div>
+                              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                                → {pm.actionNote}
+                              </div>
+                              <div className="os-mem-meta tabular">
+                                <span>Set {formatPastShort(pm.createdAt)}</span>
+                                {pm.triggeredAt && <span>· Triggered {formatPastShort(pm.triggeredAt)}</span>}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                              {pm.status === "active" && (
+                                <button
+                                  type="button"
+                                  className="neev-btn"
+                                  style={{ padding: "4px 9px", fontSize: 11 }}
+                                  onClick={async () => {
+                                    await api.dismissProspectiveMemory(pm.id);
+                                    setProspectiveList((prev) =>
+                                      prev.map((x) => (x.id === pm.id ? { ...x, status: "dismissed" } : x)),
+                                    );
+                                    props.onRefresh();
+                                  }}
+                                >
+                                  Dismiss
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="micro-action-btn"
+                                title="Delete trigger"
+                                onClick={async () => {
+                                  await api.deleteProspectiveMemory(pm.id);
+                                  setProspectiveList((prev) => prev.filter((x) => x.id !== pm.id));
+                                  props.onRefresh();
+                                }}
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      {prospectiveList.length === 0 && (
+                        <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          No prospective triggers yet. Say &ldquo;Next time we talk about X, remind me to Y&rdquo; in chat — or add one above. Triggers fire automatically in chat and on matching live Gmail/GitHub signals!
+                        </div>
+                      )}
+                    </div>
+                  ) : memFilter === "entities" ? (
+                    <div className="os-section">
+                      <div className="os-card" style={{ padding: "10px 12px", display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        {entityList
+                          .filter((e) => !memSearch.trim() || e.entityNorm.includes(memSearch.trim().toLowerCase()))
+                          .slice(0, 32)
+                          .map((ent) => {
+                            const active = selectedDossier?.entityNorm === ent.entityNorm;
+                            return (
+                              <button
+                                key={ent.entityNorm}
+                                type="button"
+                                className={`studio-pill ${active ? "is-active" : ""}`}
+                                style={{ fontSize: 11.5, padding: "4px 10px" }}
+                                onClick={async () => {
+                                  const res = await api.entityDossier(ent.entity);
+                                  setSelectedDossier(res.dossier);
+                                }}
+                              >
+                                {ent.entity}
+                                <span style={{ opacity: 0.65, marginLeft: 5 }}>
+                                  {ent.mentionCount}
+                                  {ent.edgeCount > 0 ? ` · ${ent.edgeCount}↗` : ""}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        {entityList.length === 0 && (
+                          <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                            Entities (people, projects, companies, filenames) appear here automatically as you chat.
+                          </span>
+                        )}
+                      </div>
+                      {selectedDossier && (
+                        <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10, padding: "12px 14px" }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <strong style={{ fontSize: 14 }}>Entity Dossier: {selectedDossier.entity}</strong>
+                            <button type="button" className="micro-action-btn" onClick={() => setSelectedDossier(null)}>
+                              ✕
+                            </button>
+                          </div>
+                          {selectedDossier.edges.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                              <div className="os-section-title" style={{ marginBottom: 2 }}>Knowledge Graph Links</div>
+                              {selectedDossier.edges.slice(0, 8).map((ed) => (
+                                <div key={ed.id} style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                                  <strong>{ed.srcEntity}</strong>{" "}
+                                  <span className="os-mem-tier">{ed.relation.replace(/_/g, " ")}</span>{" "}
+                                  <strong>{ed.dstEntity}</strong>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {selectedDossier.memories.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                              <div className="os-section-title" style={{ marginBottom: 2 }}>Curated Memories ({selectedDossier.memories.length})</div>
+                              {selectedDossier.memories.slice(0, 5).map((m) => (
+                                <div key={m.id} style={{ fontSize: 12, color: "var(--ink-primary)", lineHeight: 1.45 }}>
+                                  • {m.content}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {selectedDossier.recentEvents.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                              <div className="os-section-title" style={{ marginBottom: 2 }}>Recent Mentions ({selectedDossier.recentEvents.length})</div>
+                              {selectedDossier.recentEvents.slice(0, 5).map((ev) => (
+                                <div key={ev.id} style={{ fontSize: 11.5, color: "var(--ink-muted)", lineHeight: 1.45 }}>
+                                  <span className="tabular">[{new Date(ev.createdAt).toLocaleDateString()} · {ev.role}]</span>{" "}
+                                  {ev.content.slice(0, 160)}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : memFilter === "episodes" ? (
                     <div className="os-section">
                       {(props.episodes ?? [])
                         .filter((ep) => {
@@ -1559,6 +1769,58 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             </button>
                           )}
                         </div>
+
+                        {props.memoryOverview.classifierHealth && (
+                          <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)", borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                            <strong>Classifier health:</strong>{" "}
+                            {props.memoryOverview.classifierHealth.llmCalls} LLM ·{" "}
+                            {props.memoryOverview.classifierHealth.retries} retries ·{" "}
+                            <span style={{ color: props.memoryOverview.classifierHealth.fallbackCalls > 0 ? "#d9822b" : "var(--pigment-emerald)" }}>
+                              {props.memoryOverview.classifierHealth.fallbackCalls} fallbacks
+                            </span>
+                            {props.memoryOverview.classifierHealth.lastFallbackReason
+                              ? ` (last: ${props.memoryOverview.classifierHealth.lastFallbackReason})`
+                              : ""}
+                          </div>
+                        )}
+
+                        {brainCommits.length > 0 && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 5, borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                            <div className="tabular" style={{ fontSize: 11.5 }}>
+                              <strong>Brain Time-Travel (Git History):</strong> {brainCommits.length} snapshot(s)
+                            </div>
+                            {brainCommits.slice(0, 4).map((c, idx) => (
+                              <div
+                                key={c.sha}
+                                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5 }}
+                              >
+                                <span className="tabular" style={{ color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  <code style={{ fontSize: 10.5, opacity: 0.75 }}>{c.sha}</code> · {c.message}
+                                </span>
+                                {idx > 0 && (
+                                  <button
+                                    type="button"
+                                    className="neev-btn"
+                                    style={{ padding: "2px 8px", fontSize: 10.5, flexShrink: 0 }}
+                                    disabled={restoringSha === c.sha}
+                                    onClick={async () => {
+                                      setRestoringSha(c.sha);
+                                      try {
+                                        const res = await api.restoreMemoryHistory(c.sha);
+                                        setBrainCommits(res.commits ?? []);
+                                        await flash(`Restored brain snapshot ${c.sha} (${res.restoredFiles.length} files).`);
+                                      } finally {
+                                        setRestoringSha(null);
+                                      }
+                                    }}
+                                  >
+                                    {restoringSha === c.sha ? "Restoring…" : "Restore"}
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
                         {props.memoryOverview.lastSleepRun && !props.memoryOverview.lastSleepRun.undone && (
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
