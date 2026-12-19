@@ -998,6 +998,7 @@ export function App() {
         node={data.node}
         memories={data.memories}
         episodes={data.episodes ?? []}
+        memoryOverview={data.memoryOverview}
         mcp={data.mcp}
         autonomy={data.autonomy}
         liveEvents={data.liveEvents}

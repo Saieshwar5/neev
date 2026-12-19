@@ -559,6 +559,83 @@ export class ToolRegistry {
       },
     });
 
+    // 11c. history_search (search full verbatim raw chat history, even compacted turns!)
+    this.register({
+      name: "history_search",
+      description:
+        "Search the complete verbatim raw chat history (including older turns that were compacted out of the active context window). Use when the founder asks about past conversations, exact quotes, or earlier decisions.",
+      actionKind: "read",
+      schema: z.object({
+        query: z.string().optional(),
+        daysBack: z.number().int().min(1).max(365).optional(),
+        limit: z.number().int().min(1).max(30).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          daysBack: { type: "number" },
+          limit: { type: "number" },
+        },
+      },
+      summarize: (a) => `Search raw chat history${a.query ? ` for "${a.query}"` : ""}`,
+      execute: async (args, ctx) => {
+        const sinceMs = args.daysBack ? Date.now() - args.daysBack * 24 * 60 * 60_000 : undefined;
+        const hits = ctx.store.searchHistory(args.query ?? "", {
+          ...(sinceMs !== undefined ? { sinceMs } : {}),
+          limit: args.limit ?? 12,
+        });
+        return {
+          data: {
+            hits: hits.map((e) => ({
+              id: e.id,
+              seq: e.seq,
+              role: e.role,
+              content: e.content.slice(0, 420),
+              at: new Date(e.createdAt).toISOString(),
+            })),
+          },
+          summary: `Found ${hits.length} verbatim chat history hit(s)${args.query ? ` for "${args.query}"` : ""}.`,
+        };
+      },
+    });
+
+    // 11d. history_read_around (read ±window verbatim turns around a specific history event)
+    this.register({
+      name: "history_read_around",
+      description:
+        "Read the exact raw conversation messages before and after a specific eventId returned by history_search (like scrolling to that moment in chat).",
+      actionKind: "read",
+      schema: z.object({
+        eventId: z.string().min(4),
+        window: z.number().int().min(1).max(20).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["eventId"],
+        properties: {
+          eventId: { type: "string" },
+          window: { type: "number" },
+        },
+      },
+      summarize: (a) => `Read chat history around ${a.eventId}`,
+      execute: async (args, ctx) => {
+        const turns = ctx.store.getEventsAround(args.eventId, args.window ?? 6);
+        return {
+          data: {
+            turns: turns.map((e) => ({
+              id: e.id,
+              seq: e.seq,
+              role: e.role,
+              content: e.content.slice(0, 800),
+              at: new Date(e.createdAt).toISOString(),
+            })),
+          },
+          summary: turns.length > 0 ? `Loaded ${turns.length} verbatim turn(s) around ${args.eventId}.` : `Event ${args.eventId} not found.`,
+        };
+      },
+    });
+
     // 12. knowhow_add
     this.register({
       name: "knowhow_add",

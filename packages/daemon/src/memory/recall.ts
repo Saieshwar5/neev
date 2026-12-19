@@ -12,6 +12,7 @@
 import type { MemoryEpisode, MemoryFact, MemoryRecallResult } from "@neev/core";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
+import type { NeevEmbeddingEngine } from "./embeddings.ts";
 import { listKnowHow } from "./knowhow.ts";
 
 const GREETING_RE =
@@ -138,5 +139,77 @@ export function recallForMessage(
     facts: rankedFacts,
     episodes: rankedEpisodes,
     knowhow: knowhowHits,
+  };
+}
+
+/**
+ * True Hybrid Recall: fuses BM25 FTS5 keyword hits with local ONNX/cosine semantic vector similarity
+ * so `tony` matches by MEANING as well as exact words.
+ */
+export async function recallForMessageHybrid(
+  store: NeevStore,
+  paths: NeevPaths,
+  embeddings: NeevEmbeddingEngine,
+  query: string,
+  opts: { maxFacts?: number; maxEpisodes?: number; maxKnowhow?: number } = {},
+): Promise<MemoryRecallResult> {
+  const trimmed = query.trim();
+  if (!trimmed || trimmed.length < 4 || GREETING_RE.test(trimmed)) {
+    return { facts: [], episodes: [], knowhow: [] };
+  }
+
+  const base = recallForMessage(store, paths, trimmed, opts);
+  const maxFacts = opts.maxFacts ?? 6;
+  const maxEpisodes = opts.maxEpisodes ?? 3;
+  const keywords = extractQueryKeywords(trimmed);
+  const now = Date.now();
+
+  const [memVecs, epVecs] = await Promise.all([
+    embeddings.searchVectorsAsync(store, "memory", trimmed, 10),
+    embeddings.searchVectorsAsync(store, "episode", trimmed, 8),
+  ]);
+
+  // Merge FTS5 hits + Semantic Vector hits for facts
+  const factMap = new Map<string, MemoryFact>();
+  for (const f of base.facts) factMap.set(f.id, f);
+  for (const id of memVecs.keys()) {
+    if (!factMap.has(id)) {
+      const m = store.getMemory(id);
+      if (m && !m.archived && m.validUntil === null) factMap.set(id, m);
+    }
+  }
+  const mergedFacts = [...factMap.values()]
+    .map((fact) => ({
+      fact,
+      score: scoreFact(fact, keywords, now) + (memVecs.get(fact.id) ?? 0) * 6.5,
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxFacts)
+    .map((x) => x.fact);
+
+  if (mergedFacts.length > 0) {
+    store.touchMemories(mergedFacts.map((f) => f.id));
+  }
+
+  // Merge FTS5 hits + Semantic Vector hits for episodes
+  const epMap = new Map<string, MemoryEpisode>();
+  for (const ep of base.episodes) epMap.set(ep.id, ep);
+  const allRecentEps = epVecs.size > 0 ? store.listEpisodes(120) : [];
+  for (const ep of allRecentEps) {
+    if (epVecs.has(ep.id) && !epMap.has(ep.id)) epMap.set(ep.id, ep);
+  }
+  const mergedEpisodes = [...epMap.values()]
+    .map((ep) => ({
+      ep,
+      score: scoreEpisode(ep, keywords, now) + (epVecs.get(ep.id) ?? 0) * 7.0,
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxEpisodes)
+    .map((x) => x.ep);
+
+  return {
+    facts: mergedFacts,
+    episodes: mergedEpisodes,
+    knowhow: base.knowhow,
   };
 }

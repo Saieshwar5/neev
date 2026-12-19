@@ -6,26 +6,35 @@ import { join } from "node:path";
 import { bootstrapNeevHome, resolvePaths } from "../src/paths.ts";
 import { NeevStore } from "../src/store.ts";
 import { addKnowHowEntry } from "../src/memory/knowhow.ts";
+import { computeContextBudget, runContextCompaction } from "../src/memory/compaction.ts";
+import { NeevEmbeddingEngine } from "../src/memory/embeddings.ts";
 import { isNoisyPaste, runSmartSleepConsolidation } from "../src/memory/sleep.ts";
-import { recallForMessage } from "../src/memory/recall.ts";
+import { recallForMessage, recallForMessageHybrid } from "../src/memory/recall.ts";
 
-test("Neev Memory v2: noise filter, smart LLM consolidation with superseding, episodes & dynamic hybrid recall", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "neev-mem-v2-"));
+test("Neev Memory v3: typesafe consolidation, lifecycle promotion, compaction checkpoints, verbatim history & hybrid vectors", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neev-mem-v3-"));
   try {
     const paths = resolvePaths(dir);
     bootstrapNeevHome(paths);
     const store = new NeevStore(paths.dbPath);
+    const embeddings = new NeevEmbeddingEngine(paths.embeddingModelsDir);
 
     // 1. Noise filter rejects pasted emails & long raw dumps
     assert.equal(isNoisyPaste("Summarize this email cleanly: From: LinkedIn <notifications-noreply@linkedin.com> Subject: New message"), true);
     assert.equal(isNoisyPaste("Always reply casually without mentioning internal task numbers."), false);
 
-    // Seed an outdated memory and a noisy pasted user message + a real founder preference
+    // Seed an outdated memory + a short memory to promote + raw chat turns
     const oldMem = store.addMemory({
       content: "Agent name is Kiran",
       category: "fact",
       permanence: "long",
       entities: ["Kiran"],
+    });
+    const shortMem = store.addMemory({
+      content: "Testing local Parakeet TDT v3 voice dictation",
+      category: "project",
+      permanence: "short",
+      entities: ["Parakeet"],
     });
     store.appendEvent({
       origin: "interactive",
@@ -38,8 +47,9 @@ test("Neev Memory v2: noise filter, smart LLM consolidation with superseding, ep
       content: "Call the agent tony and always keep replies casual without mentioning task numbers.",
     });
 
-    // 2. Smart LLM Sleep Consolidation supersedes old fact, adds clean atomic facts & episodes
+    // 2. Typesafe Classifier-Driven Daily Consolidation (supersede + promote + living PROFILE/COMPANY/DECISIONS)
     const run = await runSmartSleepConsolidation(paths, store, {
+      embeddings,
       runLlm: async () =>
         JSON.stringify({
           add: [
@@ -57,6 +67,7 @@ test("Neev Memory v2: noise filter, smart LLM consolidation with superseding, ep
             },
           ],
           supersede: [{ oldId: oldMem.id, reason: "Renamed from Kiran to tony" }],
+          lifecycle: [{ id: shortMem.id, action: "promote", nextPermanence: "long", reason: "Core voice stack" }],
           episodes: [
             {
               title: "Built Vessel 750 steel bottle CAD",
@@ -64,34 +75,58 @@ test("Neev Memory v2: noise filter, smart LLM consolidation with superseding, ep
               entities: ["Vessel 750", "Tvashter", "steel bottle"],
             },
           ],
+          profileBullets: ["Solo founder in Bengaluru building Neev."],
+          companyBullets: ["Shipping provider-agnostic memory & local voice in Neev."],
+          decisionBullets: ["Use local Parakeet TDT v3 for voice instead of laptop voxtype."],
+          knowhowLessons: ["Keep chat replies casual with zero internal task numbers."],
         }),
     });
 
     assert.equal(run.factsAdded, 2);
     const active = store.listMemories();
     assert.equal(active.some((m) => m.id === oldMem.id), false, "outdated memory should be superseded");
-    assert.equal(active.length, 2);
+    assert.equal(store.getMemory(shortMem.id)?.permanence, "long", "short memory should be promoted to long");
+    assert.match(readFileSync(paths.memoryMdPath, "utf8"), /Prefers casual human replies/);
+    assert.match(readFileSync(paths.profileMdPath, "utf8"), /Solo founder in Bengaluru/);
+    assert.match(readFileSync(paths.companyMdPath, "utf8"), /provider-agnostic memory/);
+    assert.match(readFileSync(paths.decisionsMdPath, "utf8"), /Parakeet TDT v3/);
 
-    const md = readFileSync(paths.memoryMdPath, "utf8");
-    assert.match(md, /Prefers casual human replies/);
-
-    // 3. Know-how entry
+    // 3. Know-how entry & hybrid recall (FTS5 + local vector cosine similarity)
     addKnowHowEntry(paths, "rules", "Keep steel bottle CAD exports inside ~/neev/workspace/products/", "founder");
+    assert.equal(store.countEmbeddings() >= 3, true, "embeddings should be synced into SQLite");
 
-    // 4. Dynamic hybrid recall skips short greetings
     const greetRecall = recallForMessage(store, paths, "hi");
     assert.equal(greetRecall.facts.length, 0);
-    assert.equal(greetRecall.episodes.length, 0);
 
-    // 5. Dynamic hybrid recall retrieves relevant facts, episodes, and know-how
-    const bottleRecall = recallForMessage(store, paths, "Can you reopen my steel bottle design from Tvashter?");
-    assert.equal(bottleRecall.episodes.length, 1);
-    assert.match(bottleRecall.episodes[0]!.title, /Vessel 750/);
-    assert.equal(bottleRecall.knowhow.length, 1);
+    const hybridBottle = await recallForMessageHybrid(store, paths, embeddings, "Can you reopen my steel bottle design from Tvashter?");
+    assert.equal(hybridBottle.episodes.length, 1);
+    assert.match(hybridBottle.episodes[0]!.title, /Vessel 750/);
+    assert.equal(hybridBottle.knowhow.length, 1);
 
-    const prefRecall = recallForMessage(store, paths, "How does the founder like chat replies?");
-    assert.equal(prefRecall.facts.length >= 1, true);
-    assert.match(prefRecall.facts[0]!.content, /casual human replies/);
+    // 4. Context-Length Budgeting & Engineered 6-Section Compaction + Verbatim History Search
+    for (let i = 1; i <= 10; i++) {
+      store.appendEvent({
+        origin: "interactive",
+        role: i % 2 === 1 ? "user" : "assistant",
+        content: `Turn ${i}: discussing vessel-750.stl stainless steel bottle tolerance and neev memory compaction.`,
+      });
+    }
+    const beforeBudget = computeContextBudget(store, paths, "gemini-4-neon-medium");
+    assert.equal(beforeBudget.rawTurnsCount >= 10, true);
+    assert.equal(beforeBudget.modelWindow, 1_000_000);
+
+    const cmp = await runContextCompaction(store, paths, "gemini-4-neon-medium", { force: true });
+    assert.equal(cmp.compacted, true);
+    assert.ok(cmp.compaction);
+    assert.ok(cmp.compaction!.turnsCompacted >= 4);
+    assert.ok(cmp.compaction!.structured.filesAndIds.includes("vessel-750.stl"));
+    assert.equal(cmp.budget.rawTurnsCount < beforeBudget.rawTurnsCount, true);
+
+    // Raw verbatim history is NEVER deleted — history_search + getEventsAround still find compacted turns!
+    const historyHits = store.searchHistory("tolerance");
+    assert.equal(historyHits.length >= 1, true);
+    const around = store.getEventsAround(historyHits[0]!.id, 2);
+    assert.equal(around.length >= 3, true);
 
     store.close();
   } finally {

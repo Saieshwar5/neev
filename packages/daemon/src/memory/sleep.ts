@@ -9,8 +9,16 @@
  * and long-term memory immune to prompt-injection poisoning.
  */
 import type { MemoryPermanence, SleepRunSummary } from "@neev/core";
-import { atomicWriteText, type NeevPaths } from "../paths.ts";
+import { atomicWriteText, readOptionalText, type NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
+import {
+  classifyStructured,
+  DailyConsolidationBatchSchema,
+  type DailyConsolidationBatch,
+  type FastLlmRunner,
+} from "./classifier.ts";
+import { addKnowHowEntry } from "./knowhow.ts";
+import type { NeevEmbeddingEngine } from "./embeddings.ts";
 
 const EXPLICIT_MEMORY_RE =
   /\b(remember|always|never|i prefer|my name is|call me|we are building|our company|our price|our supplier|constraint|rule:)\b/i;
@@ -170,55 +178,61 @@ export function runSleepConsolidation(paths: NeevPaths, store: NeevStore): Sleep
   return run;
 }
 
-interface SmartConsolidationPlan {
-  add?: {
-    content?: string;
-    category?: string;
-    permanence?: string;
-    entities?: string[];
-  }[];
-  supersede?: {
-    oldId?: string;
-    reason?: string;
-  }[];
-  episodes?: {
-    title?: string;
-    summary?: string;
-    entities?: string[];
-  }[];
-}
+function appendUniqueBullets(filePath: string, heading: string, bullets: string[], maxChars = 2800): boolean {
+  const clean = bullets.map((b) => b.replace(/\s+/g, " ").trim()).filter((b) => b.length >= 8 && !isNoisyPaste(b));
+  if (clean.length === 0) return false;
+  const existing = readOptionalText(filePath, 6000).trim();
+  const existingLower = existing.toLowerCase();
+  const fresh = clean.filter((b) => !existingLower.includes(b.toLowerCase().slice(0, 48)));
+  if (fresh.length === 0) return false;
 
-function parseJsonPlan(raw: string): SmartConsolidationPlan | null {
-  const stripped = raw
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-  const start = stripped.indexOf("{");
-  const end = stripped.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(stripped.slice(start, end + 1)) as SmartConsolidationPlan;
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
+  const addition = fresh.map((b) => `- ${b}`).join("\n");
+  let next = existing
+    ? existing.includes(heading)
+      ? `${existing}\n${addition}\n`
+      : `${existing}\n\n${heading}\n${addition}\n`
+    : `${heading}\n${addition}\n`;
+  if (next.length > maxChars) {
+    // Keep the top header and newest lines within budget
+    const lines = next.split("\n");
+    while (lines.join("\n").length > maxChars && lines.length > 8) {
+      lines.splice(4, 1);
+    }
+    next = `${lines.join("\n")}\n`;
   }
+  atomicWriteText(filePath, next);
+  return true;
 }
 
-const VALID_CATEGORIES = new Set(["preference", "constraint", "project", "person", "fact"]);
-const VALID_PERMANENCE = new Set<MemoryPermanence>(["immutable", "long", "medium", "short"]);
+const PROMOTE_NEXT: Record<MemoryPermanence, MemoryPermanence> = {
+  short: "medium",
+  medium: "long",
+  long: "immutable",
+  immutable: "immutable",
+};
 
 /**
- * Smart LLM-Assisted Sleep Consolidation.
- * Distills clean atomic facts, supersedes outdated memories, and records episodic summaries
- * from high-trust founder signals only. Falls back gracefully to deterministic consolidation.
+ * Typesafe Classifier-Driven Daily Consolidation (Neev Memory v3).
+ *
+ * Uses `DailyConsolidationBatchSchema` (Zod-validated) in ONE batched fast-tier call to:
+ *   1. Distill clean atomic facts (`preference`, `constraint`, `project`, `person`, `fact`)
+ *   2. Resolve contradictions by superseding outdated memories
+ *   3. Manage memory life (`reinforce`, `promote` short→medium→long→immutable, or `archive`)
+ *   4. Save episodic summaries & implicit Know-How lessons
+ *   5. Keep `PROFILE.md`, `COMPANY.md`, `DECISIONS.md` and `MEMORY.md` fresh and compact
+ *   6. Re-index local semantic embeddings
  */
 export async function runSmartSleepConsolidation(
   paths: NeevPaths,
   store: NeevStore,
-  opts: { runLlm?: (prompt: string) => Promise<string> } = {},
+  opts: { runLlm?: FastLlmRunner; embeddings?: NeevEmbeddingEngine } = {},
 ): Promise<SleepRunSummary> {
   if (!opts.runLlm) {
-    return runSleepConsolidation(paths, store);
+    const run = runSleepConsolidation(paths, store);
+    if (opts.embeddings) {
+      await opts.embeddings.syncIndex(store).catch(() => {});
+    }
+    return run;
   }
 
   const ranAt = Date.now();
@@ -241,17 +255,16 @@ export async function runSmartSleepConsolidation(
   }
 
   const prompt = [
-    "You are Neev's Memory Consolidation Engine. Distill clean, atomic, durable memories from ONLY the founder's own messages below.",
+    "You are Neev's Typesafe Daily Memory Consolidation Classifier. Distill clean, atomic, durable memories from ONLY the founder's own high-trust signals below.",
     "",
     "STRICT RULES:",
-    "- Output ONLY valid JSON matching the schema below (no markdown prose).",
-    "- Extract ONLY durable preferences, standing constraints/rules, active projects, key people, or biographical facts about the founder.",
-    "- NEVER store one-off greetings, pasted emails, temporary questions, or noisy quotes.",
-    "- Write each memory as a crisp, self-contained 1-sentence fact (e.g., \"Prefers casual human replies with no internal task numbers.\").",
-    "- If a new fact contradicts or updates an EXISTING memory, include the old memory's id in `supersede`.",
-    "- Categories must be one of: preference, constraint, project, person, fact.",
-    "- Permanence must be one of: immutable, long, medium, short.",
-    "- Return empty arrays if nothing genuinely durable is worth adding.",
+    "- Output ONLY valid JSON matching the exact schema below (no prose).",
+    "- Extract ONLY durable preferences, standing constraints/rules, active projects, key people, or biographical facts.",
+    "- NEVER store greetings, pasted emails, temporary chatter, or noisy quotes.",
+    "- If a new fact updates or contradicts an EXISTING memory, put its id in `supersede`.",
+    "- Use `lifecycle` to `promote` repeatedly useful short/medium facts to longer permanence, `reinforce` active ones, or `archive` obsolete ones.",
+    "- Put concise 1-line founder identity updates in `profileBullets`, current project/company focus in `companyBullets`, major architectural/business choices in `decisionBullets`, and implicit workflow lessons/corrections in `knowhowLessons`.",
+    "- Return empty arrays for any section with nothing genuinely new.",
     "",
     "EXISTING MEMORIES:",
     existing.length > 0
@@ -265,31 +278,62 @@ export async function runSmartSleepConsolidation(
       : "",
     "",
     "OUTPUT JSON SCHEMA:",
-    `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short","entities":["..."]}],"supersede":[{"oldId":"mem_...","reason":"..."}],"episodes":[{"title":"...","summary":"...","entities":["..."]}]}`,
+    `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short","entities":["..."]}],"supersede":[{"oldId":"mem_...","reason":"..."}],"lifecycle":[{"id":"mem_...","action":"reinforce|promote|archive","nextPermanence":"immutable|long|medium|short","reason":"..."}],"episodes":[{"title":"...","summary":"...","entities":["..."]}],"profileBullets":["..."],"companyBullets":["..."],"decisionBullets":["..."],"knowhowLessons":["..."]}`,
   ]
     .filter(Boolean)
     .join("\n");
 
-  let plan: SmartConsolidationPlan | null = null;
-  try {
-    const raw = await opts.runLlm(prompt);
-    plan = parseJsonPlan(raw);
-  } catch {
-    plan = null;
+  const classified = await classifyStructured<DailyConsolidationBatch>({
+    name: "daily_memory_consolidation",
+    schema: DailyConsolidationBatchSchema,
+    prompt,
+    runLlm: opts.runLlm,
+    fallback: () => ({
+      add: [],
+      supersede: [],
+      lifecycle: [],
+      episodes: [],
+      profileBullets: [],
+      companyBullets: [],
+      decisionBullets: [],
+      knowhowLessons: [],
+    }),
+  });
+
+  if (!classified.ok) {
+    const run = runSleepConsolidation(paths, store);
+    if (opts.embeddings) {
+      await opts.embeddings.syncIndex(store).catch(() => {});
+    }
+    return run;
   }
 
-  if (!plan) {
-    return runSleepConsolidation(paths, store);
-  }
-
-  const existingIds = new Set(existing.map((m) => m.id));
+  const plan = classified.data;
+  const existingMap = new Map(existing.map((m) => [m.id, m]));
   const existingNorm = new Set(existing.map((m) => m.content.toLowerCase().trim()));
 
   let superseded = 0;
-  for (const s of plan.supersede ?? []) {
-    if (s.oldId && existingIds.has(s.oldId)) {
+  for (const s of plan.supersede) {
+    if (s.oldId && existingMap.has(s.oldId)) {
       store.supersedeMemory(s.oldId);
       superseded += 1;
+    }
+  }
+
+  let promoted = 0;
+  let archivedByClassifier = 0;
+  for (const lc of plan.lifecycle) {
+    const target = existingMap.get(lc.id);
+    if (!target) continue;
+    if (lc.action === "archive") {
+      store.archiveMemory(target.id);
+      archivedByClassifier += 1;
+    } else if (lc.action === "reinforce") {
+      store.touchMemories([target.id]);
+    } else if (lc.action === "promote") {
+      const nextPerm = lc.nextPermanence ?? PROMOTE_NEXT[target.permanence];
+      store.updateMemory(target.id, { permanence: nextPerm });
+      promoted += 1;
     }
   }
 
@@ -300,34 +344,40 @@ export async function runSmartSleepConsolidation(
     entities: string[];
   }[] = [];
 
-  for (const item of (plan.add ?? []).slice(0, 12)) {
-    const content = (item.content ?? "").replace(/\s+/g, " ").trim();
-    if (content.length < 10 || isNoisyPaste(content)) continue;
+  for (const item of plan.add) {
+    const content = item.content.replace(/\s+/g, " ").trim();
+    if (content.length < 8 || isNoisyPaste(content)) continue;
     const key = content.toLowerCase();
     if (existingNorm.has(key)) continue;
     existingNorm.add(key);
-    const category = VALID_CATEGORIES.has(String(item.category ?? "")) ? String(item.category) : "fact";
-    const permanence: MemoryPermanence = VALID_PERMANENCE.has(item.permanence as MemoryPermanence)
-      ? (item.permanence as MemoryPermanence)
-      : "long";
-    const entities = Array.isArray(item.entities)
-      ? item.entities.map((e) => String(e).trim()).filter(Boolean).slice(0, 6)
-      : extractEntities(content);
-    toAdd.push({ content, category, permanence, entities });
+    toAdd.push({
+      content,
+      category: item.category,
+      permanence: item.permanence,
+      entities: item.entities.length > 0 ? item.entities : extractEntities(content),
+    });
   }
 
   let episodesAdded = 0;
-  for (const ep of (plan.episodes ?? []).slice(0, 5)) {
-    const title = (ep.title ?? "").trim();
-    const summary = (ep.summary ?? "").trim();
-    if (title.length < 4 || summary.length < 12) continue;
+  for (const ep of plan.episodes) {
     store.addEpisode({
-      title,
-      summary,
+      title: ep.title.trim(),
+      summary: ep.summary.trim(),
       kind: "conversation",
-      entities: Array.isArray(ep.entities) ? ep.entities.map(String).slice(0, 6) : extractEntities(`${title} ${summary}`),
+      entities: ep.entities.length > 0 ? ep.entities : extractEntities(`${ep.title} ${ep.summary}`),
     });
     episodesAdded += 1;
+  }
+
+  let docsUpdated = false;
+  if (appendUniqueBullets(paths.profileMdPath, "## learned preferences & facts", plan.profileBullets)) docsUpdated = true;
+  if (appendUniqueBullets(paths.companyMdPath, "## Active Focus", plan.companyBullets)) docsUpdated = true;
+  if (appendUniqueBullets(paths.decisionsMdPath, "## Consolidated Decisions", plan.decisionBullets)) docsUpdated = true;
+  for (const lesson of plan.knowhowLessons) {
+    if (lesson.trim().length >= 8) {
+      addKnowHowEntry(paths, "rules", lesson.trim(), "sleep");
+      docsUpdated = true;
+    }
   }
 
   // Decay stale `short` memories older than 14 days
@@ -342,20 +392,22 @@ export async function runSmartSleepConsolidation(
 
   const notesParts: string[] = [];
   if (toAdd.length > 0) notesParts.push(`learned ${toAdd.length} fact(s)`);
-  if (superseded > 0) notesParts.push(`updated ${superseded} outdated fact(s)`);
+  if (promoted > 0) notesParts.push(`promoted ${promoted}`);
+  if (superseded > 0) notesParts.push(`updated ${superseded} outdated`);
   if (episodesAdded > 0) notesParts.push(`saved ${episodesAdded} episode(s)`);
-  if (decayed > 0) notesParts.push(`archived ${decayed} stale note(s)`);
+  if (docsUpdated) notesParts.push("refreshed profile/know-how");
+  if (decayed + archivedByClassifier > 0) notesParts.push(`archived ${decayed + archivedByClassifier} stale`);
 
   const run = store.recordSleepRun({
     ranAt,
     turnsScanned: recentEvents.length,
     factsAdded: toAdd.length,
-    factsDecayed: decayed + superseded,
+    factsDecayed: decayed + superseded + archivedByClassifier,
     profileUpdated: notesParts.length > 0,
     notes:
       notesParts.length > 0
-        ? `Smart consolidation: ${notesParts.join(", ")}.`
-        : "Smart consolidation complete — memory is clean and up to date.",
+        ? `Daily consolidation: ${notesParts.join(", ")}.`
+        : "Daily consolidation complete — memory is clean and up to date.",
   });
 
   for (const item of toAdd) {
@@ -363,5 +415,8 @@ export async function runSmartSleepConsolidation(
   }
 
   syncMemoryMarkdown(paths, store);
+  if (opts.embeddings) {
+    await opts.embeddings.syncIndex(store).catch(() => {});
+  }
   return run;
 }

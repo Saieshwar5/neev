@@ -10,6 +10,8 @@ import {
   type SessionTransport,
   type ApprovalCard,
   type AsyncJob,
+  type CompactionStructuredData,
+  type ContextCompaction,
   type ContextSlice,
   type DailySpendSummary,
   type DeliverableItem,
@@ -309,6 +311,29 @@ export class NeevStore {
         profile_updated INTEGER NOT NULL DEFAULT 0,
         undone INTEGER NOT NULL DEFAULT 0,
         notes TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE TABLE IF NOT EXISTS compactions (
+        id TEXT PRIMARY KEY,
+        from_seq INTEGER NOT NULL,
+        to_seq INTEGER NOT NULL,
+        turns_compacted INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL,
+        structured_json TEXT NOT NULL DEFAULT '{}',
+        token_estimate INTEGER NOT NULL DEFAULT 0,
+        model_window INTEGER NOT NULL DEFAULT 128000,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS embeddings (
+        item_type TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        vector_blob BLOB NOT NULL,
+        text_hash TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (item_type, item_id)
       );
 
       CREATE TABLE IF NOT EXISTS connector_events (
@@ -770,6 +795,91 @@ export class NeevStore {
       .prepare(`SELECT * FROM (SELECT * FROM events ${where} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`)
       .all(...params, limit) as Record<string, unknown>[];
     return rows.map((r) => this.hydrateEvent(r));
+  }
+
+  /** Returns all raw verbatim events strictly after `afterSeq`, ordered chronologically. */
+  getEventsSinceSeq(
+    afterSeq: number,
+    opts: { origin?: EventOrigin; includeOffRecord?: boolean; limit?: number } = {},
+  ): TimelineEvent[] {
+    const clauses: string[] = ["seq > ?"];
+    const params: (string | number)[] = [afterSeq];
+    if (opts.origin) {
+      clauses.push("origin = ?");
+      params.push(opts.origin);
+    }
+    if (!opts.includeOffRecord) {
+      clauses.push("off_record = 0");
+    }
+    const limit = Math.min(Math.max(opts.limit ?? 600, 1), 2000);
+    const rows = this.db
+      .prepare(`SELECT * FROM events WHERE ${clauses.join(" AND ")} ORDER BY seq ASC LIMIT ?`)
+      .all(...params, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateEvent(r));
+  }
+
+  /** Returns ±window raw events surrounding a specific event ID (for deep history inspection). */
+  getEventsAround(eventId: string, window = 6): TimelineEvent[] {
+    const anchor = this.getEvent(eventId);
+    if (!anchor) return [];
+    const w = Math.min(Math.max(window, 1), 25);
+    const before = this.db
+      .prepare("SELECT * FROM events WHERE origin = ? AND seq < ? ORDER BY seq DESC LIMIT ?")
+      .all(anchor.origin, anchor.seq, w) as Record<string, unknown>[];
+    const after = this.db
+      .prepare("SELECT * FROM events WHERE origin = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+      .all(anchor.origin, anchor.seq, w) as Record<string, unknown>[];
+    return [...before.reverse(), anchor, ...after.map((r) => this.hydrateEvent(r))].map((item) =>
+      "seq" in item && typeof (item as TimelineEvent).createdAt === "number"
+        ? (item as TimelineEvent)
+        : this.hydrateEvent(item as Record<string, unknown>),
+    );
+  }
+
+  /** Deep verbatim history search with optional time bounds (never loses compacted turns). */
+  searchHistory(
+    query: string,
+    opts: { sinceMs?: number; untilMs?: number; limit?: number; includeOffRecord?: boolean } = {},
+  ): TimelineEvent[] {
+    const clean = query.trim().replace(/['"]/g, " ");
+    const limit = Math.min(Math.max(opts.limit ?? 15, 1), 50);
+    const clauses: string[] = ["e.role IN ('user', 'assistant', 'steer')"];
+    const params: (string | number)[] = [];
+    if (!opts.includeOffRecord) clauses.push("e.off_record = 0");
+    if (opts.sinceMs !== undefined) {
+      clauses.push("e.created_at >= ?");
+      params.push(opts.sinceMs);
+    }
+    if (opts.untilMs !== undefined) {
+      clauses.push("e.created_at <= ?");
+      params.push(opts.untilMs);
+    }
+
+    if (!clean) {
+      const rows = this.db
+        .prepare(`SELECT e.* FROM events e WHERE ${clauses.join(" AND ")} ORDER BY e.created_at DESC LIMIT ?`)
+        .all(...params, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEvent(r));
+    }
+
+    const terms = clean.split(/\s+/).filter((t) => t.length >= 2);
+    const ftsQuery = terms.map((t) => `"${t}"*`).join(" OR ");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT e.* FROM events_fts f JOIN events e ON e.seq = f.rowid
+           WHERE events_fts MATCH ? AND ${clauses.join(" AND ")}
+           ORDER BY bm25(events_fts), e.created_at DESC LIMIT ?`,
+        )
+        .all(ftsQuery, ...params, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEvent(r));
+    } catch {
+      const like = `%${clean}%`;
+      const rows = this.db
+        .prepare(`SELECT e.* FROM events e WHERE e.content LIKE ? AND ${clauses.join(" AND ")} ORDER BY e.created_at DESC LIMIT ?`)
+        .all(like, ...params, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateEvent(r));
+    }
   }
 
   searchEvents(query: string, limit = 30): TimelineEvent[] {
@@ -1479,6 +1589,146 @@ export class NeevStore {
   deleteEpisode(id: string): boolean {
     const info = this.db.prepare("DELETE FROM episodes WHERE id = ?").run(id);
     return Number(info.changes ?? 0) > 0;
+  }
+
+  // ─── Engineered Context Compaction Checkpoints ───────────────────────────
+  private hydrateCompaction(r: Record<string, unknown>): ContextCompaction {
+    let structured: CompactionStructuredData = {
+      activeGoals: [],
+      decisionsAndConstraints: [],
+      filesAndIds: [],
+      openQuestions: [],
+      userPreferences: [],
+      narrativeSummary: "",
+    };
+    try {
+      const parsed = JSON.parse(String(r.structured_json ?? "{}")) as Partial<CompactionStructuredData>;
+      structured = {
+        activeGoals: Array.isArray(parsed.activeGoals) ? parsed.activeGoals.map(String) : [],
+        decisionsAndConstraints: Array.isArray(parsed.decisionsAndConstraints) ? parsed.decisionsAndConstraints.map(String) : [],
+        filesAndIds: Array.isArray(parsed.filesAndIds) ? parsed.filesAndIds.map(String) : [],
+        openQuestions: Array.isArray(parsed.openQuestions) ? parsed.openQuestions.map(String) : [],
+        userPreferences: Array.isArray(parsed.userPreferences) ? parsed.userPreferences.map(String) : [],
+        narrativeSummary: typeof parsed.narrativeSummary === "string" ? parsed.narrativeSummary : "",
+      };
+    } catch {
+      // keep defaults
+    }
+    return {
+      id: String(r.id),
+      fromSeq: Number(r.from_seq),
+      toSeq: Number(r.to_seq),
+      turnsCompacted: Number(r.turns_compacted ?? 0),
+      summary: String(r.summary),
+      structured,
+      tokenEstimate: Number(r.token_estimate ?? 0),
+      modelWindow: Number(r.model_window ?? 128000),
+      createdAt: Number(r.created_at),
+    };
+  }
+
+  addCompaction(input: {
+    fromSeq: number;
+    toSeq: number;
+    turnsCompacted: number;
+    summary: string;
+    structured: CompactionStructuredData;
+    tokenEstimate: number;
+    modelWindow: number;
+  }): ContextCompaction {
+    const id = `cmp_${randomBytes(5).toString("hex")}`;
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO compactions (id, from_seq, to_seq, turns_compacted, summary, structured_json, token_estimate, model_window, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.fromSeq,
+        input.toSeq,
+        input.turnsCompacted,
+        redactSecrets(input.summary),
+        JSON.stringify(input.structured),
+        input.tokenEstimate,
+        input.modelWindow,
+        now,
+      );
+    return this.hydrateCompaction(
+      this.db.prepare("SELECT * FROM compactions WHERE id = ?").get(id) as Record<string, unknown>,
+    );
+  }
+
+  getLatestCompaction(): ContextCompaction | null {
+    const row = this.db
+      .prepare("SELECT * FROM compactions ORDER BY to_seq DESC, created_at DESC LIMIT 1")
+      .get() as Record<string, unknown> | undefined;
+    return row ? this.hydrateCompaction(row) : null;
+  }
+
+  listCompactions(limit = 20): ContextCompaction[] {
+    const rows = this.db
+      .prepare("SELECT * FROM compactions ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateCompaction(r));
+  }
+
+  deleteCompaction(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM compactions WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // ─── Local Vector Embeddings Store (SQLite BLOB) ─────────────────────────
+  upsertEmbedding(input: {
+    itemType: "memory" | "episode" | "event";
+    itemId: string;
+    modelId: string;
+    vector: Float32Array;
+    textHash: string;
+  }): void {
+    const buf = Buffer.from(input.vector.buffer, input.vector.byteOffset, input.vector.byteLength);
+    this.db
+      .prepare(
+        `INSERT INTO embeddings (item_type, item_id, model_id, dim, vector_blob, text_hash, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(item_type, item_id) DO UPDATE SET
+           model_id = excluded.model_id,
+           dim = excluded.dim,
+           vector_blob = excluded.vector_blob,
+           text_hash = excluded.text_hash,
+           updated_at = excluded.updated_at`,
+      )
+      .run(input.itemType, input.itemId, input.modelId, input.vector.length, buf, input.textHash, Date.now());
+  }
+
+  getEmbeddingsByType(
+    itemType: "memory" | "episode" | "event",
+    modelId: string,
+  ): { itemId: string; vector: Float32Array; textHash: string }[] {
+    const rows = this.db
+      .prepare("SELECT item_id, dim, vector_blob, text_hash FROM embeddings WHERE item_type = ? AND model_id = ?")
+      .all(itemType, modelId) as { item_id: string; dim: number; vector_blob: Uint8Array; text_hash: string }[];
+    return rows.map((r) => {
+      const bytes = new Uint8Array(r.vector_blob);
+      const aligned = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(aligned).set(bytes);
+      return {
+        itemId: String(r.item_id),
+        vector: new Float32Array(aligned, 0, Math.min(r.dim, Math.floor(bytes.byteLength / 4))),
+        textHash: String(r.text_hash),
+      };
+    });
+  }
+
+  deleteEmbedding(itemType: "memory" | "episode" | "event", itemId: string): void {
+    this.db.prepare("DELETE FROM embeddings WHERE item_type = ? AND item_id = ?").run(itemType, itemId);
+  }
+
+  countEmbeddings(modelId?: string): number {
+    const row = modelId
+      ? (this.db.prepare("SELECT COUNT(*) AS c FROM embeddings WHERE model_id = ?").get(modelId) as { c: number })
+      : (this.db.prepare("SELECT COUNT(*) AS c FROM embeddings").get() as { c: number });
+    return Number(row?.c ?? 0);
   }
 
   archiveMemory(id: string): void {

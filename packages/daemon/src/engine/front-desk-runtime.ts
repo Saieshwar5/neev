@@ -21,7 +21,9 @@ import {
   type UiFeedbackChip,
 } from "@neev/core";
 import { assembleContext } from "../context.ts";
-import { recallForMessage } from "../memory/recall.ts";
+import { getTargetRawBudget } from "../memory/compaction.ts";
+import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
+import { recallForMessage, recallForMessageHybrid } from "../memory/recall.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
@@ -53,6 +55,8 @@ export interface FrontDeskDeps {
   getLockedUi: () => LockedUiElement[];
   getDoctor: () => RunnerHealth[];
   onRateLimited: (providerId: RunnerId) => void;
+  embeddings?: NeevEmbeddingEngine;
+  onCheckCompaction?: () => void;
 }
 
 interface ActiveFrontDeskTurn {
@@ -345,11 +349,17 @@ export class FrontDeskRuntime {
       }
     };
 
-    const recalled = recallForMessage(this.deps.store, this.deps.paths, userText, {
-      maxFacts: 5,
-      maxEpisodes: 3,
-      maxKnowhow: 2,
-    });
+    const recalled = this.deps.embeddings
+      ? await recallForMessageHybrid(this.deps.store, this.deps.paths, this.deps.embeddings, userText, {
+          maxFacts: 5,
+          maxEpisodes: 3,
+          maxKnowhow: 2,
+        })
+      : recallForMessage(this.deps.store, this.deps.paths, userText, {
+          maxFacts: 5,
+          maxEpisodes: 3,
+          maxKnowhow: 2,
+        });
     const recallHintLines: string[] = [];
     if (recalled.facts.length > 0) {
       recallHintLines.push(...recalled.facts.map((f) => `- [fact] ${f.content}`));
@@ -359,13 +369,18 @@ export class FrontDeskRuntime {
     }
     const recallHint = recallHintLines.length > 0 ? `\n\nRECALLED MEMORY:\n${recallHintLines.join("\n")}` : "";
 
+    const latestCompaction = this.deps.store.getLatestCompaction();
     const incremental = `${tasksBlock}${recallHint}\n\nFounder: ${userText}${steerText}\n\n(Start with the ROUTE header.)`;
     const result = await session.send(
       {
         text: forceAnswer ? `${incremental}\n(Answer directly: ROUTE: answer.)` : incremental,
         buildFullPrompt: () => {
           const recent = this.deps.store
-            .listEvents({ origin: msg.origin, limit: 8 })
+            .getEventsSinceSeq(latestCompaction?.toSeq ?? 0, {
+              origin: msg.origin,
+              includeOffRecord: msg.offRecord,
+              limit: 400,
+            })
             .filter((e) => e.role !== "steer" && e.id !== msg.userEvent.id);
           return assembleContext({
             paths: this.deps.paths,
@@ -377,6 +392,8 @@ export class FrontDeskRuntime {
             toolsGuide: "",
             memories: this.deps.getMemories(),
             recalled,
+            compaction: latestCompaction,
+            maxRawTokens: Math.min(getTargetRawBudget(model), 32_000),
             turnNote: `${protocol}\n\n${tasksBlock}`,
             rightWingContext: this.deps.getRightWingContext(),
             lockedUiElements: this.deps.getLockedUi(),

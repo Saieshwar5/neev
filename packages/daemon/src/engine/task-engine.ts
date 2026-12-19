@@ -19,6 +19,8 @@ import type {
 } from "@neev/core";
 import { LoopWatch } from "@neev/core";
 import { assembleContext, type AssembledPrompt } from "../context.ts";
+import { getTargetRawBudget } from "../memory/compaction.ts";
+import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
 import { recallForMessage } from "../memory/recall.ts";
 import { extractEntities } from "../memory/sleep.ts";
 import type { EventBroker } from "../events-bus.ts";
@@ -44,6 +46,8 @@ export interface TaskEngineDeps {
   onRateLimited?: (providerId: RunnerId) => void;
   safeMode?: boolean;
   isAutonomousPaused?: () => boolean;
+  embeddings?: NeevEmbeddingEngine;
+  onCheckCompaction?: () => void;
 }
 
 interface RunningTask {
@@ -360,6 +364,7 @@ export class TaskEngine {
       );
     // The first user message is the task prompt itself; when it's the latest text, don't duplicate it.
     const recent = history.length > 0 && history[0]!.content === task.prompt && latestText.includes(task.prompt) ? history.slice(1) : history;
+    const latestCompaction = this.deps.store.getLatestCompaction();
     const recalled = recallForMessage(this.deps.store, this.deps.paths, `${task.title} ${task.prompt}`, {
       maxFacts: 6,
       maxEpisodes: 4,
@@ -374,6 +379,8 @@ export class TaskEngine {
       toolsGuide: this.deps.getToolGuide(),
       memories: this.deps.getMemories(),
       recalled,
+      compaction: latestCompaction,
+      maxRawTokens: getTargetRawBudget(task.model),
       turnNote: `${TASK_WORKER_PROTOCOL}\nWork item: "${task.title}" (internal id ${task.id}).`,
     });
   }
@@ -691,8 +698,12 @@ export class TaskEngine {
         entities: extractEntities(`${task.title} ${compactSummary}`),
         sourceId: task.id,
       });
+      if (this.deps.embeddings) {
+        void this.deps.embeddings.syncIndex(this.deps.store).catch(() => {});
+      }
       this.deps.broker.publish({ type: "memory_changed" });
     }
+    this.deps.onCheckCompaction?.();
 
     if (status === "waiting_on_you" && this.deps.isUserAway()) {
       this.deps.raiseNeedsMe({

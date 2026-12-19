@@ -11,6 +11,7 @@ import type {
   McpStatusSnapshot,
   MemoryEpisode,
   MemoryFact,
+  MemoryOverviewSnapshot,
   NeedsMeItem,
   NeevConfig,
   NodeDescriptor,
@@ -48,6 +49,7 @@ export interface AgentOsModalProps {
   node: NodeDescriptor;
   memories: MemoryFact[];
   episodes?: MemoryEpisode[];
+  memoryOverview?: MemoryOverviewSnapshot;
   mcp: McpStatusSnapshot;
   autonomy: AutonomySnapshot;
   liveEvents: LiveConnectorEvent[];
@@ -170,6 +172,9 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes">("all");
   const [memSearch, setMemSearch] = useState("");
   const [consolidating, setConsolidating] = useState(false);
+  const [compacting, setCompacting] = useState(false);
+  const [showCheckpoint, setShowCheckpoint] = useState(false);
+  const [enablingVectors, setEnablingVectors] = useState(false);
   const [showAdvancedBrain, setShowAdvancedBrain] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [keyName, setKeyName] = useState("OPENROUTER_API_KEY");
@@ -1070,6 +1075,119 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       {consolidating ? "Consolidating…" : "Consolidate now"}
                     </button>
                   </div>
+
+                  {/* Live Context-Length Meter + Local Semantic Vector Status */}
+                  {props.memoryOverview && (
+                    <div className="os-card os-ctx-card">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div className="tabular" style={{ fontSize: 12, color: "var(--ink-primary)", fontWeight: 600 }}>
+                          Raw context: {(props.memoryOverview.budget.usedTokens / 1000).toFixed(1)}k /{" "}
+                          {Math.round(props.memoryOverview.budget.targetBudgetTokens / 1000)}k tok ({props.memoryOverview.budget.pct}%)
+                          <span style={{ color: "var(--ink-muted)", fontWeight: 500 }}>
+                            {" "}· {props.memoryOverview.budget.rawTurnsCount} raw turns · auto-compacts at {props.memoryOverview.budget.compactThresholdPct}%
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {props.memoryOverview.budget.latestCompaction && (
+                            <button
+                              type="button"
+                              className="micro-action-btn"
+                              style={{ fontSize: 11, color: "var(--ink-secondary)" }}
+                              onClick={() => setShowCheckpoint((v) => !v)}
+                            >
+                              {showCheckpoint ? "Hide checkpoint ↑" : `Checkpoint (${props.memoryOverview.budget.totalCompactions})`}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="neev-btn"
+                            style={{ padding: "3px 9px", fontSize: 11 }}
+                            disabled={compacting || props.memoryOverview.budget.rawTurnsCount < 4}
+                            onClick={async () => {
+                              setCompacting(true);
+                              try {
+                                const res = await api.compactContext();
+                                await flash(res.compacted ? "Compacted older raw turns into a structured checkpoint." : "Not enough raw turns to compact yet.");
+                              } finally {
+                                setCompacting(false);
+                              }
+                            }}
+                          >
+                            {compacting ? "Compacting…" : "Compact now"}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="os-ctx-bar">
+                        <div
+                          className={`os-ctx-fill ${props.memoryOverview.budget.pct >= props.memoryOverview.budget.compactThresholdPct ? "is-hot" : ""}`}
+                          style={{ width: `${Math.max(2, props.memoryOverview.budget.pct)}%` }}
+                        />
+                      </div>
+
+                      {showCheckpoint && props.memoryOverview.budget.latestCompaction && (
+                        <div className="os-ctx-checkpoint">
+                          <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginBottom: 4 }}>
+                            Events #{props.memoryOverview.budget.latestCompaction.fromSeq}–#{props.memoryOverview.budget.latestCompaction.toSeq} ·{" "}
+                            {props.memoryOverview.budget.latestCompaction.turnsCompacted} turns compacted (raw history still searchable anytime)
+                          </div>
+                          <div style={{ fontSize: 12, lineHeight: 1.45, color: "var(--ink-primary)" }}>
+                            {props.memoryOverview.budget.latestCompaction.summary}
+                          </div>
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 11.5, color: "var(--ink-muted)" }}>
+                        <span className="tabular">
+                          Semantic recall:{" "}
+                          <strong style={{ color: props.memoryOverview.embeddings.ready ? "var(--pigment-emerald)" : "var(--ink-secondary)" }}>
+                            {props.memoryOverview.embeddings.ready
+                              ? "Local ONNX MiniLM + FTS5"
+                              : "Hybrid Lexical + FTS5"}
+                          </strong>{" "}
+                          ({props.memoryOverview.embeddings.indexedCount} indexed)
+                        </span>
+                        {!props.memoryOverview.embeddings.ready && (
+                          <button
+                            type="button"
+                            className="micro-action-btn"
+                            style={{ fontSize: 11, color: "var(--agent-accent)", fontWeight: 600 }}
+                            disabled={enablingVectors || props.memoryOverview.embeddings.downloading}
+                            onClick={async () => {
+                              setEnablingVectors(true);
+                              try {
+                                await api.setupEmbeddings();
+                                await flash("Downloading local ONNX embedding model (~23 MB)…");
+                              } finally {
+                                setEnablingVectors(false);
+                              }
+                            }}
+                          >
+                            {props.memoryOverview.embeddings.downloading ? "Downloading ONNX…" : "Enable ONNX vectors (~23 MB)"}
+                          </button>
+                        )}
+                      </div>
+
+                      {props.memoryOverview.lastSleepRun && !props.memoryOverview.lastSleepRun.undone && (
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5, color: "var(--ink-muted)", borderTop: "1px solid var(--glass-border-outer)", paddingTop: 6 }}>
+                          <span>
+                            Last daily consolidation: {props.memoryOverview.lastSleepRun.notes}
+                          </span>
+                          <button
+                            type="button"
+                            className="micro-action-btn"
+                            style={{ fontSize: 11, color: "var(--pigment-vermilion)" }}
+                            onClick={async () => {
+                              await api.undoSleepRun(props.memoryOverview!.lastSleepRun!.id);
+                              await flash("Undid last consolidation run.");
+                            }}
+                          >
+                            Undo
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="os-mem-toolbar">
                     <div className="os-mem-pills">

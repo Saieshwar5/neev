@@ -264,6 +264,62 @@ export interface MemoryRecallResult {
   knowhow: string[];
 }
 
+// ─── Neev Memory v3: Context-Length Compaction, Embeddings & Overview ──────
+
+export interface CompactionStructuredData {
+  activeGoals: string[];
+  decisionsAndConstraints: string[];
+  filesAndIds: string[];
+  openQuestions: string[];
+  userPreferences: string[];
+  narrativeSummary: string;
+}
+
+export interface ContextCompaction {
+  id: string;
+  fromSeq: number;
+  toSeq: number;
+  turnsCompacted: number;
+  summary: string;
+  structured: CompactionStructuredData;
+  tokenEstimate: number;
+  modelWindow: number;
+  createdAt: number;
+}
+
+export interface ContextBudgetSnapshot {
+  model: string;
+  modelWindow: number;
+  targetBudgetTokens: number;
+  compactThresholdPct: number;
+  prefixTokens: number;
+  checkpointTokens: number;
+  rawHistoryTokens: number;
+  usedTokens: number;
+  pct: number;
+  rawTurnsCount: number;
+  shouldCompact: boolean;
+  latestCompaction: ContextCompaction | null;
+  totalCompactions: number;
+}
+
+export interface EmbeddingEngineStatus {
+  mode: "onnx" | "lexical-fallback";
+  modelId: string;
+  ready: boolean;
+  downloading: boolean;
+  indexedCount: number;
+  lastError: string | null;
+}
+
+export interface MemoryOverviewSnapshot {
+  budget: ContextBudgetSnapshot;
+  embeddings: EmbeddingEngineStatus;
+  compactions: ContextCompaction[];
+  lastSleepRun: SleepRunSummary | null;
+  nextAutoSleepAt: number | null;
+}
+
 // ─── Async Agent Engine: Tasks, Front Desk routing ─────────────────────────
 
 export const AgentTaskStatusSchema = z.enum(["queued", "running", "waiting_on_you", "done", "failed", "cancelled"]);

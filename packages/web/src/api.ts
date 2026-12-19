@@ -31,6 +31,7 @@ import type {
   McpStatusSnapshot,
   MemoryEpisode,
   MemoryFact,
+  MemoryOverviewSnapshot,
   MemoryPermanence,
   NeedsMeCategory,
   NeedsMeItem,
@@ -203,6 +204,7 @@ export interface BootstrapPayload {
   jobs: AsyncJob[];
   memories: MemoryFact[];
   episodes?: MemoryEpisode[];
+  memoryOverview?: MemoryOverviewSnapshot;
   knowhow: { file: string; entries: KnowHowEntry[] }[];
   sleepRuns: SleepRunSummary[];
   tools: { name: string; description: string; actionKind: ActionKind }[];
@@ -398,7 +400,13 @@ export const api = {
     }),
   addKnowHow: (target: string, lesson: string) =>
     req<{ ok: boolean }>("/api/knowhow", { method: "POST", body: JSON.stringify({ target, lesson }) }),
-  runSleep: () => req<{ ok: boolean; run: SleepRunSummary }>("/api/sleep/run", { method: "POST" }),
+  runSleep: () => req<{ ok: boolean; run: SleepRunSummary; overview?: MemoryOverviewSnapshot }>("/api/sleep/run", { method: "POST" }),
+  undoSleepRun: (id: string) => req<{ ok: boolean; removed: number }>(`/api/sleep/${encodeURIComponent(id)}/undo`, { method: "POST" }),
+  memoryOverview: () => req<MemoryOverviewSnapshot>("/api/memory/overview"),
+  compactContext: () =>
+    req<{ ok: boolean; compacted: boolean; overview: MemoryOverviewSnapshot }>("/api/memory/compact", { method: "POST" }),
+  setupEmbeddings: () =>
+    req<{ ok: boolean; embeddings: MemoryOverviewSnapshot["embeddings"] }>("/api/memory/embeddings/setup", { method: "POST" }),
   undoSleep: (id: string) => req<{ ok: boolean; removed: number }>(`/api/sleep/${encodeURIComponent(id)}/undo`, { method: "POST" }),
 
   // Stage 3A: Connector Hub & Native Apps
