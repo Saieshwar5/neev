@@ -1306,6 +1306,89 @@ export function AgentOsModal(props: AgentOsModalProps) {
               {/* ═══ 4. AUTOMATIONS ═══ */}
               {view === "automations" && (
                 <>
+                  {/* PROACTIVE WAKE-UP TRIAGE (DRAFT & ASK) */}
+                  {(() => {
+                    const hb = props.autonomy.heartbeat;
+                    const triageOn = hb.proactiveTriageEnabled !== false;
+                    const activeSources = new Set(hb.proactiveSources ?? ["gmail", "calendar", "github"]);
+                    const sourceDefs: { id: "gmail" | "calendar" | "github"; label: string }[] = [
+                      { id: "gmail", label: "Gmail" },
+                      { id: "calendar", label: "Calendar" },
+                      { id: "github", label: "GitHub" },
+                    ];
+                    const toggleSource = async (src: "gmail" | "calendar" | "github") => {
+                      const next = new Set(activeSources);
+                      if (next.has(src)) {
+                        if (next.size <= 1) return;
+                        next.delete(src);
+                      } else {
+                        next.add(src);
+                      }
+                      await scheduleApi("/heartbeat", "PATCH", { proactiveSources: Array.from(next) });
+                      props.onRefresh();
+                    };
+                    return (
+                      <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                              <span style={{ fontSize: 14, fontWeight: 700 }}>⚡ Proactive Wake-Up (Draft &amp; Ask)</span>
+                              <span className="neev-badge" style={{ color: triageOn ? "var(--pigment-emerald)" : "var(--ink-muted)" }}>
+                                {triageOn ? "Draft-only · Safe" : "Off"}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 12.25, color: "var(--ink-secondary)", lineHeight: 1.45, marginTop: 3 }}>
+                              {props.identity.name} filters out promos &amp; newsletters automatically, wakes up on actionable emails or events, saves Gmail drafts or preps answers, and asks you in chat before sending anything.
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={triageOn}
+                            className={`os-switch ${triageOn ? "is-on" : ""}`}
+                            onClick={async () => {
+                              await scheduleApi("/heartbeat", "PATCH", { proactiveTriageEnabled: !triageOn });
+                              props.onRefresh();
+                              await flash(!triageOn ? `Proactive Wake-Up enabled for ${props.identity.name}.` : "Proactive Wake-Up paused.");
+                            }}
+                            title={triageOn ? "Pause Proactive Wake-Up" : "Enable Proactive Wake-Up"}
+                          >
+                            <i />
+                          </button>
+                        </div>
+
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            {sourceDefs.map((s) => {
+                              const on = activeSources.has(s.id);
+                              return (
+                                <button
+                                  key={s.id}
+                                  type="button"
+                                  className={`studio-pill ${on && triageOn ? "is-active" : ""}`}
+                                  style={{ padding: "4px 10px", fontSize: 11.5, opacity: triageOn ? 1 : 0.55 }}
+                                  disabled={!triageOn}
+                                  onClick={() => void toggleSource(s.id)}
+                                >
+                                  {on ? "✓ " : ""}{s.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                            Quiet hours {String(hb.quietStartHour).padStart(2, "0")}:00–{String(hb.quietEndHour).padStart(2, "0")}:00
+                          </span>
+                        </div>
+
+                        {hb.proactiveLastSummary && (
+                          <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                            {hb.proactiveLastSummary}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   <form className="os-card" style={{ display: "flex", flexDirection: "column", gap: 9 }} onSubmit={(e) => void handleCreateSchedule(e)}>
                     <div style={{ fontSize: 13.5, fontWeight: 680 }}>Create a routine in plain English</div>
                     <div style={{ display: "flex", gap: 8 }}>

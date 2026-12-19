@@ -2911,6 +2911,12 @@ export class NeevStore {
       quietEndHour: 7,
       lastCheckedAt: null,
       lastSummary: "Waiting for first proactive check.",
+      proactiveTriageEnabled: true,
+      proactiveSources: ["gmail", "calendar", "github"],
+      proactiveCoalesceSeconds: 90,
+      proactiveMaxWakeupsPerDay: 12,
+      proactiveLastSummary: "Watching Gmail, Calendar & GitHub for actionable signals.",
+      proactiveWakeupsToday: 0,
     };
     if (!raw) return defaults;
     try {

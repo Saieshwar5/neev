@@ -137,6 +137,44 @@ export function buildConnectorTools(): RegisterableTool[] {
   });
 
   add({
+    name: "gmail_create_draft",
+    pack: "google-mail",
+    description:
+      "Save a draft email or reply in Gmail WITHOUT sending it. Ideal for preparing replies proactively so the founder can review and approve with 1 click.",
+    actionKind: "write",
+    schema: z.object({
+      to: z.string().email(),
+      subject: z.string().min(1),
+      body: z.string().min(1),
+      cc: z.string().optional(),
+      threadId: z.string().optional(),
+    }),
+    jsonSchema: {
+      type: "object",
+      required: ["to", "subject", "body"],
+      properties: {
+        to: { type: "string" },
+        subject: { type: "string" },
+        body: { type: "string" },
+        cc: { type: "string" },
+        threadId: { type: "string" },
+      },
+    },
+    summarize: (a) => `Save Gmail draft to ${a.to}: "${a.subject}"`,
+    execute: async (args, ctx) => {
+      if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+      const out = await ctx.connectors.google.createDraft(args.to, args.subject, args.body, {
+        cc: args.cc,
+        threadId: args.threadId,
+      });
+      return {
+        data: { drafted: true, draftId: out.draftId, threadId: out.threadId, to: args.to, subject: args.subject },
+        summary: `Saved Gmail draft to ${args.to}: "${args.subject}"`,
+      };
+    },
+  });
+
+  add({
     name: "gmail_archive",
     pack: "google-mail",
     description: "Archive a Gmail message out of Inbox (requires approval).",

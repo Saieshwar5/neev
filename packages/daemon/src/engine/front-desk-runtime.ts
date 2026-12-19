@@ -194,7 +194,7 @@ export class FrontDeskRuntime {
           if (this.stopped) return;
           this.deps.store.appendEvent({
             origin: msg.origin,
-            role: "assistant",
+            role: "system",
             content: `[Front Desk error: ${e instanceof Error ? e.message : String(e)}]`,
             topicId: msg.userEvent.topicId,
             offRecord: msg.offRecord,
@@ -227,8 +227,8 @@ export class FrontDeskRuntime {
     }
   }
 
-  /** Apply a non-answer decision. Returns the ack text for chat. */
-  private applyDecision(msg: FrontDeskMessage, decision: TaskRouteDecision, body: string): { decision: TaskRouteDecision; ack: string } {
+  /** Apply a non-answer routing decision immediately (zero deterministic chat prose). */
+  private applyDecision(msg: FrontDeskMessage, decision: TaskRouteDecision, body: string): { decision: TaskRouteDecision } {
     if (decision.kind === "new_task") {
       const task = this.deps.tasks.create({
         prompt: body,
@@ -240,95 +240,29 @@ export class FrontDeskRuntime {
       });
       const d: TaskRouteDecision = { ...decision, taskId: task.id, title: task.title };
       this.recordRoute(msg, d);
-      const isQueued = task.status === "queued" && this.deps.tasks.runningCount >= this.deps.tasks.maxParallel;
-      const ack = isQueued
-        ? "Got it — I've got a few things in flight right now, I'll jump on this right after."
-        : "On it — I'll handle that and get back to you here shortly.";
-      return { decision: d, ack };
+      return { decision: d };
     }
     if (decision.kind === "route_to_task" && decision.taskId) {
       const task = this.deps.tasks.deliverNote(decision.taskId, body, msg.userEvent.id);
       if (task) {
         const d: TaskRouteDecision = { ...decision, title: task.title };
         this.recordRoute(msg, d);
-        return { decision: d, ack: `Got it — folding that into "${task.title}".` };
+        return { decision: d };
       }
     }
-    return { decision: { kind: "answer", reason: decision.reason, via: "fallback" }, ack: "" };
+    return { decision: { kind: "answer", reason: decision.reason, via: "fallback" } };
   }
 
   private async handle(msg: FrontDeskMessage): Promise<void> {
     const explicit = parseExplicitRoute(msg.text, this.findTask);
     if (explicit && explicit.decision.kind !== "answer") {
-      const { decision, ack } = this.applyDecision(msg, explicit.decision, explicit.body);
-      const ev = this.deps.store.appendEvent({
-        origin: msg.origin,
-        role: "assistant",
-        content: ack,
-        topicId: msg.userEvent.topicId,
-        offRecord: msg.offRecord,
-        meta: { frontDesk: true, route: decision, taskId: decision.taskId ?? null },
-      });
-      this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
-      void ev;
+      // Explicit `/task` or `#N` routes immediately with zero canned deterministic bubble.
+      this.applyDecision(msg, explicit.decision, explicit.body);
       return;
     }
 
-    // Fast Decision Model pre-routing (gemini-decision-2, $0 output cost) when enabled & GEMINI_API_KEY is set!
-    if (!explicit && this.deps.decisionClient?.isReady()) {
-      const openTasks = this.deps.tasks.listOpen();
-      const recentSnippet = this.deps.store
-        .listEvents({ origin: msg.origin, limit: 8 })
-        .filter((e) => (msg.offRecord || !e.offRecord) && (e.role === "user" || e.role === "assistant") && e.id !== msg.userEvent.id)
-        .slice(-4)
-        .map((e) => `${e.role === "user" ? "Founder" : "Agent"}: ${e.content.slice(0, 180)}`)
-        .join("\n");
-      const decided = await this.deps.decisionClient.routeFrontDesk(msg.text, openTasks, recentSnippet).catch(() => null);
-      if (decided && decided.confidence >= 0.78) {
-        if (decided.kind === "new_task") {
-          const { decision, ack } = this.applyDecision(
-            msg,
-            { kind: "new_task", reason: "Routed by gemini-decision-2", via: "llm" },
-            msg.text,
-          );
-          this.deps.store.appendEvent({
-            origin: msg.origin,
-            role: "assistant",
-            content: ack,
-            topicId: msg.userEvent.topicId,
-            offRecord: msg.offRecord,
-            meta: { frontDesk: true, route: decision, taskId: decision.taskId ?? null, viaDecisionModel: true },
-          });
-          this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
-          return;
-        }
-        if (decided.kind === "route_to_task" && decided.taskNumber) {
-          const matched = openTasks.find((t) => t.number === decided.taskNumber);
-          if (matched) {
-            const { decision, ack } = this.applyDecision(
-              msg,
-              { kind: "route_to_task", taskId: matched.id, title: matched.title, reason: "Routed by gemini-decision-2", via: "llm" },
-              msg.text,
-            );
-            this.deps.store.appendEvent({
-              origin: msg.origin,
-              role: "assistant",
-              content: ack,
-              topicId: msg.userEvent.topicId,
-              offRecord: msg.offRecord,
-              meta: { frontDesk: true, route: decision, taskId: decision.taskId ?? null, viaDecisionModel: true },
-            });
-            this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
-            return;
-          }
-        }
-        if (decided.kind === "answer") {
-          await this.runLlmTurn(msg, msg.text);
-          return;
-        }
-      }
-    }
-
+    // Always route interactive chat through the warm Front Desk LLM so every assistant reply
+    // is a genuine, natural, pure-LLM response (never a canned deterministic template).
     await this.runLlmTurn(msg, explicit?.decision.kind === "answer" ? explicit.body : null);
   }
 
@@ -386,7 +320,10 @@ export class FrontDeskRuntime {
           })
         : await this.getSession(runnerId, model);
     } catch (e) {
-      this.finishTurn(state, msg, `[Front Desk unavailable: ${(e as Error).message}]`, "error", { error: (e as Error).message });
+      this.finishTurn(state, msg, `[Front Desk unavailable: ${(e as Error).message}]`, "error", {
+        error: (e as Error).message,
+        role: "system",
+      });
       return;
     }
 
@@ -395,15 +332,21 @@ export class FrontDeskRuntime {
     let loopBroken = false;
     let loopSample = "";
     let visible = "";
-    let routed: { decision: TaskRouteDecision; ack: string } | null = null;
+    let routed: { decision: TaskRouteDecision } | null = null;
+    let routedSoftCapTimer: ReturnType<typeof setTimeout> | null = null;
     const forceAnswer = forcedAnswerText !== null || steers.length > 0;
 
     const emit = (text: string) => {
-      if (!text || routed) return;
+      if (!text) return;
       visible += text;
       state.text = visible;
       this.deps.broker.publish({ type: "turn_delta", turnId, delta: text });
       this.deps.broker.publish({ type: "frontdesk_delta", turnId, delta: text, ...(parser.decision ? { decision: parser.decision } : {}) });
+      if (routed && visible.length >= 420) {
+        // Safety cap so a routed 1-line reaction never rambles into an essay while worker runs.
+        abort.abort();
+        return;
+      }
       if (loopWatch.feed(text)) {
         loopBroken = true;
         loopSample = loopWatch.sample();
@@ -415,13 +358,17 @@ export class FrontDeskRuntime {
       const d = parser.decision!;
       state.decision = d;
       if (forceAnswer || d.kind === "answer") return;
+      // Immediately start/route the worker task in parallel (0ms delay),
+      // while letting the Front Desk LLM finish streaming its natural 1-line reaction!
       routed = this.applyDecision(msg, d, userText);
       state.decision = routed.decision;
-      if (routed.decision.kind !== "answer") {
-        // Front Desk is done as soon as it has routed: free it for the next message.
-        abort.abort();
-      } else {
+      if (routed.decision.kind === "answer") {
         routed = null;
+      } else {
+        routedSoftCapTimer = setTimeout(() => {
+          abort.abort();
+        }, 5000);
+        routedSoftCapTimer.unref?.();
       }
     };
 
@@ -494,7 +441,7 @@ export class FrontDeskRuntime {
             if (this.firstTokenMs.length > 50) this.firstTokenMs.shift();
           },
           onDelta: (d) => {
-            if (loopBroken || routed) return;
+            if (loopBroken) return;
             const hadDecision = parser.hasDecision;
             const out = parser.feed(d);
             if (!hadDecision && parser.hasDecision) onDecision();
@@ -506,6 +453,7 @@ export class FrontDeskRuntime {
         },
       );
     } finally {
+      if (routedSoftCapTimer) clearTimeout(routedSoftCapTimer);
       if (isEphemeralSession) session.close();
     }
     if (this.stopped) return;
@@ -552,27 +500,47 @@ export class FrontDeskRuntime {
     }
 
     if (routed) {
-      const r = routed as { decision: TaskRouteDecision; ack: string };
-      this.finishTurn(state, msg, r.ack, "done", { decision: r.decision, result, model });
+      const r = routed as { decision: TaskRouteDecision };
+      // Use ONLY the LLM's actual natural reaction (if any); NEVER stamp a hardcoded canned string.
+      const naturalReaction = visible.trim();
+      this.finishTurn(state, msg, naturalReaction, "done", {
+        decision: r.decision,
+        result,
+        model,
+        skipEventIfEmpty: true,
+      });
       return;
     }
     let status: ActiveTurnState["status"] = "done";
     let content = visible.trim() || result.text.trim();
+    let eventRole: "assistant" | "system" = "assistant";
     if (loopBroken) {
       status = "loop_broken";
       content += `\n\n[Neev LoopWatch] Stopped runaway repetition ("${loopSample}").`;
     } else if (abort.signal.aborted) {
       status = "aborted";
-      content = content ? `${content}\n\n[Stopped by founder]` : "[Stopped by founder]";
+      if (!content) {
+        eventRole = "system";
+        content = "[Stopped by founder]";
+      } else {
+        content = `${content}\n\n[Stopped by founder]`;
+      }
     } else if (result.error) {
       status = "error";
-      content = content ? `${content}\n\n[Runner error: ${result.error}]` : `[Runner error: ${result.error}]`;
+      if (!content) {
+        eventRole = "system";
+        content = `[Runner error: ${result.error}]`;
+      } else {
+        content = `${content}\n\n[Runner error: ${result.error}]`;
+      }
     }
     void cfg;
-    this.finishTurn(state, msg, content || "(empty response)", status, {
+    this.finishTurn(state, msg, content, status, {
       decision: parser.decision ?? undefined,
       result,
       model,
+      role: eventRole,
+      skipEventIfEmpty: true,
       ...(result.error ? { error: result.error } : {}),
     });
   }
@@ -602,38 +570,45 @@ export class FrontDeskRuntime {
       result?: { costUsd: number; inputTokens: number; outputTokens: number; durationMs: number; rawCli: string; rateLimited?: boolean };
       model?: string;
       error?: string;
+      role?: "assistant" | "system";
+      skipEventIfEmpty?: boolean;
     },
   ): void {
     if (this.stopped) return;
     const r = extra.result;
-    const ev = this.deps.store.appendEvent({
-      origin: msg.origin,
-      role: "assistant",
-      content,
-      topicId: msg.userEvent.topicId,
-      runnerId: state.runnerId,
-      model: extra.model ?? state.model,
-      offRecord: msg.offRecord,
-      costUsd: r?.costUsd ?? 0,
-      inputTokens: r?.inputTokens ?? 0,
-      outputTokens: r?.outputTokens ?? 0,
-      durationMs: r?.durationMs ?? 0,
-      rawCli: r?.rawCli ?? null,
-      meta: {
-        status,
-        frontDesk: true,
-        ...(extra.decision ? { route: extra.decision } : {}),
-        ...(extra.decision?.taskId ? { taskId: extra.decision.taskId } : {}),
-        ...(r?.rateLimited ? { rateLimited: true } : {}),
-        ...(extra.error ? { error: extra.error } : {}),
-      },
-    });
+    const trimmed = content.trim();
+    let eventId: string | undefined;
+    if (trimmed || !extra.skipEventIfEmpty) {
+      const ev = this.deps.store.appendEvent({
+        origin: msg.origin,
+        role: extra.role ?? "assistant",
+        content: trimmed,
+        topicId: msg.userEvent.topicId,
+        runnerId: state.runnerId,
+        model: extra.model ?? state.model,
+        offRecord: msg.offRecord,
+        costUsd: r?.costUsd ?? 0,
+        inputTokens: r?.inputTokens ?? 0,
+        outputTokens: r?.outputTokens ?? 0,
+        durationMs: r?.durationMs ?? 0,
+        rawCli: r?.rawCli ?? null,
+        meta: {
+          status,
+          frontDesk: true,
+          ...(extra.decision ? { route: extra.decision } : {}),
+          ...(extra.decision?.taskId ? { taskId: extra.decision.taskId } : {}),
+          ...(r?.rateLimited ? { rateLimited: true } : {}),
+          ...(extra.error ? { error: extra.error } : {}),
+        },
+      });
+      eventId = ev.id;
+    }
     state.status = status;
     if (this.active?.state.turnId === state.turnId) this.active = null;
     this.deps.broker.publish({
       type: "turn_finished",
       turnId: state.turnId,
-      eventId: ev.id,
+      ...(eventId ? { eventId } : {}),
       status,
       ...(extra.error ? { error: extra.error } : {}),
       ...(r?.rateLimited ? { rateLimited: true } : {}),

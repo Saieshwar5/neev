@@ -27,6 +27,7 @@ import {
   type NodeCapability,
   type RightWingContext,
   type RunnerId,
+  type TriggerSource,
   type UiFeedbackChip,
   type VoiceClipMeta,
   type VoiceModelId,
@@ -335,6 +336,8 @@ export class NeevDaemon {
       broker: this.broker,
       jobs: this.jobs,
       getConfig: () => this.config,
+      getAgentName: () => this.identity.name,
+      decisionClient: this.decisionModel,
       safeMode: this.safeMode,
       onRunSleep: async () => {
         const run = await runSmartSleepConsolidation(this.paths, this.store, {
@@ -450,6 +453,14 @@ export class NeevDaemon {
         scheduleId: schedule.id,
       });
       return task;
+    });
+    this.autonomy.setProactiveSink(({ title, prompt }) => {
+      return this.tasks.create({
+        prompt,
+        title,
+        origin: "autonomous",
+        announce: false,
+      });
     });
   }
 
@@ -3549,14 +3560,33 @@ export class NeevDaemon {
 
       if (p === "/api/autonomy/heartbeat" && method === "PATCH") {
         const body = await readJsonBody(req);
+        const validSources = new Set(["gmail", "github", "calendar", "mcp", "any"]);
+        const proactiveSources = Array.isArray(body.proactiveSources)
+          ? body.proactiveSources.filter((s): s is TriggerSource => typeof s === "string" && validSources.has(s))
+          : undefined;
         const heartbeat = this.store.saveHeartbeatConfig({
           ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
           ...(typeof body.intervalMinutes === "number" ? { intervalMinutes: Math.max(5, Math.min(720, body.intervalMinutes)) } : {}),
           ...(typeof body.quietStartHour === "number" ? { quietStartHour: Math.max(0, Math.min(23, body.quietStartHour)) } : {}),
           ...(typeof body.quietEndHour === "number" ? { quietEndHour: Math.max(0, Math.min(23, body.quietEndHour)) } : {}),
+          ...(typeof body.proactiveTriageEnabled === "boolean" ? { proactiveTriageEnabled: body.proactiveTriageEnabled } : {}),
+          ...(proactiveSources ? { proactiveSources } : {}),
+          ...(typeof body.proactiveCoalesceSeconds === "number"
+            ? { proactiveCoalesceSeconds: Math.max(0, Math.min(600, Math.floor(body.proactiveCoalesceSeconds))) }
+            : {}),
+          ...(typeof body.proactiveMaxWakeupsPerDay === "number"
+            ? { proactiveMaxWakeupsPerDay: Math.max(1, Math.min(50, Math.floor(body.proactiveMaxWakeupsPerDay))) }
+            : {}),
         });
         this.broker.publish({ type: "autonomy_changed" });
         sendJson(res, 200, { ok: true, heartbeat, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      if (p === "/api/autonomy/proactive/flush" && method === "POST") {
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
+        const out = await this.autonomy.proactiveTriage.flushNow({ force: body.force === true });
+        sendJson(res, 200, { ok: true, ...out, autonomy: this.autonomy.getSnapshot() });
         return;
       }
 

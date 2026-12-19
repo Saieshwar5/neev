@@ -668,6 +668,13 @@ export interface HeartbeatConfig {
   quietEndHour: number;
   lastCheckedAt: number | null;
   lastSummary: string;
+  /** Proactive Inbox & Signal Triage: wake agent on actionable live signals to prep drafts & ask founder. */
+  proactiveTriageEnabled?: boolean;
+  proactiveSources?: TriggerSource[];
+  proactiveCoalesceSeconds?: number;
+  proactiveMaxWakeupsPerDay?: number;
+  proactiveLastSummary?: string;
+  proactiveWakeupsToday?: number;
 }
 
 export interface AutonomySnapshot {

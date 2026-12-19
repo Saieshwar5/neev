@@ -18,10 +18,12 @@ import type {
 } from "@neev/core";
 import type { EventBroker } from "../events-bus.ts";
 import type { JobManager } from "../jobs.ts";
+import type { GeminiDecisionClient } from "../memory/decision-model.ts";
 import { runSleepConsolidation } from "../memory/sleep.ts";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
 import { computeNextRunAt, isWithinQuietHours } from "./cron.ts";
+import { ProactiveSignalTriage, type ProactiveWakeupRequest } from "./proactive-triage.ts";
 
 export interface AutonomyEngineDeps {
   paths: NeevPaths;
@@ -29,6 +31,8 @@ export interface AutonomyEngineDeps {
   broker: EventBroker;
   jobs: JobManager;
   getConfig: () => NeevConfig;
+  getAgentName?: () => string;
+  decisionClient?: GeminiDecisionClient;
   safeMode: boolean;
   /** Optional smart sleep runner (LLM consolidation + daily topic organizer + embeddings). */
   onRunSleep?: () => Promise<SleepRunSummary>;
@@ -49,6 +53,7 @@ export interface ScheduleRunResult {
 }
 
 export type ScheduleTaskSink = (schedule: ScheduleRule) => { id: string; number: number };
+export type ProactiveTaskSink = (req: ProactiveWakeupRequest) => { id: string; number: number };
 
 export interface TriggerTestSample {
   title?: string;
@@ -95,14 +100,29 @@ export class AutonomyEngine {
   private unsubBroker: (() => void) | null = null;
   private ticking = false;
   private taskSink: ScheduleTaskSink | null = null;
+  private proactiveSink: ProactiveTaskSink | null = null;
+  readonly proactiveTriage: ProactiveSignalTriage;
 
   constructor(deps: AutonomyEngineDeps) {
     this.deps = deps;
+    this.proactiveTriage = new ProactiveSignalTriage({
+      store: deps.store,
+      canRunAutonomous: (respectQuietHours) => this.canRunAutonomous(respectQuietHours),
+      getAgentName: () => deps.getAgentName?.() || "Kiran",
+      onWakeUp: (req) => (this.proactiveSink ? this.proactiveSink(req) : null),
+      onStateChanged: () => this.deps.broker.publish({ type: "autonomy_changed" }),
+      decisionClient: deps.decisionClient,
+    });
   }
 
   /** Route schedule runs into the Async Agent Engine task queue instead of legacy jobs. */
   setTaskSink(sink: ScheduleTaskSink | null): void {
     this.taskSink = sink;
+  }
+
+  /** Route proactive wake-up batches into the Async Agent Engine task queue. */
+  setProactiveSink(sink: ProactiveTaskSink | null): void {
+    this.proactiveSink = sink;
   }
 
   start(): void {
@@ -134,6 +154,7 @@ export class AutonomyEngine {
       this.unsubBroker();
       this.unsubBroker = null;
     }
+    this.proactiveTriage.stop();
   }
 
   private refreshMissingNextRuns(now: number): void {
@@ -432,6 +453,12 @@ export class AutonomyEngine {
       });
       this.deps.broker.publish({ type: "autonomy_changed" });
       fired.push({ triggerId: trigger.id, jobId: job.id });
+    }
+
+    // If no explicit custom trigger already handled this signal, feed it into Smart Proactive Wake-Up Triage
+    // ($0 noise shield -> coalesced batch -> draft-only agent wake-up & ask!).
+    if (fired.length === 0) {
+      this.proactiveTriage.enqueue(ev);
     }
 
     return { fired, skipped };

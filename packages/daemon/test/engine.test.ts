@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NeevDaemon } from "../src/server.ts";
 import { RouteHeaderParser, parseExplicitRoute } from "../src/engine/front-desk.ts";
+import { extractProgressLine, stripProgressMarkers } from "../src/engine/task-engine.ts";
 import { naturalLanguageToCron } from "../src/engine/nl-cron.ts";
 import { NeevStore } from "../src/store.ts";
 import type { AgentTask, ServerNotice } from "@neev/core";
@@ -76,6 +77,28 @@ describe("Async Agent Engine — pure helpers", () => {
     assert.equal(naturalLanguageToCron("weekends at 11am")?.cronExpr, "0 11 * * 0,6");
     assert.equal(naturalLanguageToCron("banana"), null);
   });
+
+  it("extracts and strips raw [progress N%] lines cleanly while keeping final summary prose", () => {
+    assert.deepEqual(extractProgressLine("[progress 35%] Submitted 3 roles 🚀"), {
+      pct: 35,
+      note: "Submitted 3 roles 🚀",
+    });
+    assert.deepEqual(extractProgressLine("[progress 25%]"), { pct: 25, note: "" });
+    assert.equal(extractProgressLine("Normal reply text"), null);
+
+    const raw = [
+      "[progress 25%]",
+      "[progress 35%] Submitted Testsigma, Flam & RhythmX AI.",
+      "[progress 100%] Done — all 8 applications submitted! 🚀",
+      "",
+      "Here is the summary.",
+    ].join("\n");
+    const cleaned = stripProgressMarkers(raw);
+    assert.doesNotMatch(cleaned, /\[progress/i);
+    assert.doesNotMatch(cleaned, /Submitted Testsigma/);
+    assert.match(cleaned, /Done — all 8 applications submitted! 🚀/);
+    assert.match(cleaned, /Here is the summary\./);
+  });
 });
 
 describe("Async Agent Engine — daemon E2E (replay runner)", () => {
@@ -125,14 +148,54 @@ describe("Async Agent Engine — daemon E2E (replay runner)", () => {
     }, 10_000);
     assert.equal(done.length, 5);
     assert.ok(done.every((t) => (t.resultSummary ?? "").includes("Finished slow work")));
-    // Each finished task posted a result into the chat timeline linked by taskId.
+    // Each finished task posted a result into the chat timeline linked by taskId,
+    // and ZERO robotic deterministic canned acks were fabricated!
     const ev = await j(`${url}/api/events?origin=interactive&limit=300`);
+    assert.equal(
+      ev.events.some(
+        (e: { role: string; content: string }) =>
+          e.role === "assistant" && /handle that and get back to you here shortly|folding that into/i.test(e.content),
+      ),
+      false,
+      "Must never post robotic deterministic canned ack bubbles",
+    );
     for (const t of done) {
       assert.ok(ev.events.some((e: { meta?: { taskId?: string; taskEvent?: string } }) => e.meta?.taskId === t.id && e.meta?.taskEvent === "finished"));
     }
     assert.ok(notices.some((n) => n.type === "task_created"));
     assert.ok(notices.some((n) => n.type === "task_finished"));
     assert.ok(notices.some((n) => n.type === "task_progress"));
+  });
+
+  it("chat_progress posts a live milestone note and throttles rapid spam", async () => {
+    const first = await post(`${url}/api/tools/invoke`, {
+      name: "chat_progress",
+      args: { message: "3 down on LinkedIn — Testsigma, Flam & RhythmX AI submitted 🚀", percent: 40 },
+    });
+    assert.equal(first.ok, true);
+    const d1 = first.data ?? first.result?.data;
+    assert.equal(d1?.posted, true);
+
+    const evs = await j(`${url}/api/events?origin=interactive&limit=50`);
+    assert.ok(
+      evs.events.some(
+        (e: { role: string; content: string; meta?: { taskEvent?: string } }) =>
+          e.role === "assistant" &&
+          e.meta?.taskEvent === "progress" &&
+          e.content.includes("Testsigma, Flam & RhythmX AI"),
+      ),
+      "chat_progress must post a live progress bubble in chat",
+    );
+
+    // Immediate back-to-back call is throttled silently so chat is never spammed
+    const second = await post(`${url}/api/tools/invoke`, {
+      name: "chat_progress",
+      args: { message: "Clicking next button now", percent: 42 },
+    });
+    assert.equal(second.ok, true);
+    const d2 = second.data ?? second.result?.data;
+    assert.equal(d2?.posted, false);
+    assert.equal(d2?.throttled, true);
   });
 
   it("routes a follow-up message to an existing task and supports reroute (make it a new task)", async () => {

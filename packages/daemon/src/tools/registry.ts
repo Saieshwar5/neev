@@ -139,6 +139,7 @@ function listFilesRecursive(root: string, base = root, depth = 0): { path: strin
 export class ToolRegistry {
   private tools = new Map<string, ToolDef>();
   private upstreamProxy: UpstreamMcpProxy | null = null;
+  private lastChatProgressAt = new Map<string, number>();
   private deps: {
     paths: NeevPaths;
     store: NeevStore;
@@ -1402,6 +1403,94 @@ export class ToolRegistry {
         const item = ctx.store.createNeedsMeItem(args);
         ctx.broker.publish({ type: "needs_me_changed", itemId: item.id });
         return { data: { item }, summary: `Raised Needs Me item: "${item.title}"` };
+      },
+    });
+
+    // Live Meaningful Progress Note — lets a worker share a human milestone mid-task (throttled to avoid noise)
+    this.register({
+      name: "chat_progress",
+      description:
+        "Post a short, natural mid-task progress note into the founder's chat ONLY during long multi-step work when an update genuinely matters (e.g. a major batch finished, unexpected scope found, or a pivot/snag). Do NOT call for quick (<25s) tasks or routine single tool calls.",
+      actionKind: "read",
+      schema: z.object({
+        message: z.string().min(4).max(360),
+        percent: z.number().int().min(0).max(100).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["message"],
+        properties: {
+          message: { type: "string", description: "1 short, natural, human milestone update (1–2 sentences max, tasteful emoji ok)." },
+          percent: { type: "number", minimum: 0, maximum: 100 },
+        },
+      },
+      summarize: (a) => `Post live progress note: ${a.message.slice(0, 80)}`,
+      execute: async (args, ctx) => {
+        const cleanMsg = args.message.replace(/^\[progress\s+\d{1,3}%\]\s*/i, "").trim();
+        if (!cleanMsg) return { data: { posted: false, reason: "empty" }, summary: "Skipped empty progress note" };
+
+        const runningTasks = ctx.store.listAgentTasks({ statuses: ["running"], limit: 5 });
+        const activeTask = runningTasks[0] ?? null;
+        const throttleKey = activeTask?.id ?? "global";
+        const now = Date.now();
+        const prevAt = this.lastChatProgressAt.get(throttleKey) ?? 0;
+        if (now - prevAt < 20_000) {
+          if (activeTask) {
+            ctx.store.updateAgentTask(activeTask.id, {
+              lastProgress: cleanMsg.slice(0, 140),
+              ...(args.percent !== undefined ? { progressPct: args.percent } : {}),
+            });
+            ctx.broker.publish({
+              type: "task_progress",
+              taskId: activeTask.id,
+              progress: cleanMsg.slice(0, 140),
+              ...(args.percent !== undefined ? { progressPct: args.percent } : {}),
+            });
+          }
+          return {
+            data: { posted: false, throttled: true, retryAfterMs: 20_000 - (now - prevAt) },
+            summary: "Updated status bar silently (cooldown active)",
+          };
+        }
+
+        this.lastChatProgressAt.set(throttleKey, now);
+        if (activeTask) {
+          const updated = ctx.store.updateAgentTask(activeTask.id, {
+            lastProgress: cleanMsg.slice(0, 140),
+            ...(args.percent !== undefined ? { progressPct: args.percent } : {}),
+          });
+          if (updated) ctx.broker.publish({ type: "task_updated", task: updated });
+          ctx.broker.publish({
+            type: "task_progress",
+            taskId: activeTask.id,
+            progress: cleanMsg.slice(0, 140),
+            ...(args.percent !== undefined ? { progressPct: args.percent } : {}),
+          });
+        }
+
+        const ev = ctx.store.appendEvent({
+          origin: "interactive",
+          role: "assistant",
+          content: cleanMsg,
+          topicId: activeTask?.topicId ?? null,
+          runnerId: activeTask?.providerId ?? null,
+          model: activeTask?.model ?? null,
+          offRecord: false,
+          meta: {
+            taskEvent: "progress",
+            ...(activeTask
+              ? {
+                  taskId: activeTask.id,
+                  taskNumber: activeTask.number,
+                  taskTitle: activeTask.title,
+                  sourceEventId: activeTask.sourceEventId ?? null,
+                }
+              : {}),
+            ...(args.percent !== undefined ? { progressPct: args.percent } : {}),
+          },
+        });
+        ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        return { data: { posted: true, eventId: ev.id }, summary: "Posted progress update to chat" };
       },
     });
 

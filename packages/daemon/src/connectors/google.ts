@@ -550,6 +550,56 @@ export class GoogleWorkspaceConnector {
     return { ok: true };
   }
 
+  /** Save a draft email in Gmail without sending it (safe for proactive background prep). */
+  async createDraft(
+    to: string,
+    subject: string,
+    body: string,
+    opts?: { cc?: string; threadId?: string; inReplyTo?: string; references?: string },
+  ): Promise<{ ok: true; draftId: string | null; threadId: string | null }> {
+    const gws = this.findGws();
+    if (!gws) throw new Error("gws CLI not found");
+    const headers: string[] = [
+      `To: ${to}`,
+      ...(opts?.cc ? [`Cc: ${opts.cc}`] : []),
+      `Subject: ${encodeMimeSubject(subject)}`,
+      ...(opts?.inReplyTo ? [`In-Reply-To: ${opts.inReplyTo}`] : []),
+      ...(opts?.references ? [`References: ${opts.references}`] : []),
+      "MIME-Version: 1.0",
+      "Content-Type: text/plain; charset=UTF-8",
+    ];
+    const rfc2822 = `${headers.join("\r\n")}\r\n\r\n${body}`;
+    const raw = Buffer.from(rfc2822, "utf8")
+      .toString("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+
+    const message: Record<string, unknown> = { raw };
+    if (opts?.threadId) message.threadId = opts.threadId;
+
+    const { stdout } = await execFileAsync(
+      gws,
+      [
+        "gmail",
+        "users",
+        "drafts",
+        "create",
+        "--params",
+        JSON.stringify({ userId: "me" }),
+        "--json",
+        JSON.stringify({ message }),
+      ],
+      { encoding: "utf8", timeout: 15_000 },
+    );
+    const parsed = parseJsonFromGws(stdout) as { id?: string; message?: { threadId?: string } } | null;
+    return {
+      ok: true,
+      draftId: typeof parsed?.id === "string" ? parsed.id : null,
+      threadId: typeof parsed?.message?.threadId === "string" ? parsed.message.threadId : opts?.threadId ?? null,
+    };
+  }
+
   async listCalendars(): Promise<CalendarSource[]> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");

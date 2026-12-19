@@ -58,6 +58,8 @@ interface RunningTask {
   cancelReason: "cancelled" | "timeout" | "provider_switch" | "loop_broken" | null;
   text: string;
   lastProgressFlush: number;
+  lastLiveProgressPostAt: number;
+  emittedProgressLines: Set<string>;
   costUsd: number;
   inputTokens: number;
   outputTokens: number;
@@ -75,17 +77,66 @@ const PARKED_TTL_MS = 15 * 60_000;
 const MAX_PARKED = 4;
 const MAX_ATTEMPTS = 3;
 const NEEDS_INPUT_RE = /(?:^|\n)\s*NEEDS_INPUT:\s*(.+)\s*$/i;
+const NO_ACTION_RE = /^\s*NO_ACTION\b[^\n]*$/i;
 const PROGRESS_PCT_RE = /\[progress\s+(\d{1,3})%\]|PROGRESS:\s*(\d{1,3})%/gi;
+const PROGRESS_LINE_RE = /^\s*(?:\[progress\s+(\d{1,3})%\]|PROGRESS:\s*(\d{1,3})%)\s*(.*)$/i;
+const LIVE_PROGRESS_COOLDOWN_MS = 20_000;
+
+/** Parse a single `[progress N%] <note>` or `PROGRESS: N% <note>` line. */
+export function extractProgressLine(line: string): { pct: number | null; note: string } | null {
+  const m = PROGRESS_LINE_RE.exec(line);
+  if (!m) return null;
+  const rawPct = m[1] ?? m[2];
+  const pct = rawPct !== undefined ? Math.max(0, Math.min(100, Number(rawPct))) : null;
+  return { pct, note: (m[3] ?? "").trim() };
+}
+
+/**
+ * Strip raw `[progress N%]` protocol tags and already-posted live progress milestone lines
+ * from a worker's final answer so chat stays crisp, human, and uncluttered.
+ */
+export function stripProgressMarkers(text: string, emittedLines?: Set<string>): string {
+  const rawLines = text.split("\n");
+  const kept: string[] = [];
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (emittedLines && trimmed && emittedLines.has(trimmed)) {
+      continue;
+    }
+    const parsed = extractProgressLine(line);
+    if (parsed) {
+      // Standalone tag like `[progress 25%]` → drop completely.
+      if (!parsed.note) continue;
+      // Intermediate progress line (`< 100%`) that looks like a mid-run status note → drop if emitted or stale mid-batch marker,
+      // while preserving `[progress 100%] Done — ...` content cleanly with the tag stripped!
+      if (parsed.pct !== null && parsed.pct < 100) {
+        continue;
+      }
+      kept.push(parsed.note);
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 export const TASK_WORKER_PROTOCOL = [
-  "--- BACKGROUND TASK PROTOCOL ---",
-  "You are running as a background task worker inside Neev. The founder is NOT waiting on this chat; work autonomously to completion.",
+  "--- BACKGROUND WORKER PROTOCOL ---",
+  "You are working asynchronously inside Neev as the founder's lively, sharp, high-agency co-founder.",
   "- Use your tools as needed. Save deliverables into the Neev workspace.",
-  "- Optionally report coarse progress on its own line like: [progress 40%]",
+  "- PROGRESS UPDATES (ONLY WHEN MEANINGFUL):",
+  "  • For quick tasks (< ~25s), stay quiet until done — do NOT send filler play-by-play updates.",
+  "  • For longer multi-step tasks (batch applications, bulk email operations, deep multi-site research, multi-part builds), send 1–3 brief, natural milestone notes via `neev-tool chat_progress '{\"message\":\"...\"}'` ONLY when something genuinely useful happens (e.g. a major batch done, unexpected scope discovered, or a snag/pivot).",
+  "  • Do NOT put raw `[progress N%]` tags in your final answer.",
   "- If you are genuinely blocked on a decision only the founder can make, end your reply with ONE final line:",
   "  NEEDS_INPUT: <your concise question>",
-  "- Otherwise finish with a crisp, natural result summary (what you did, key findings, file paths).",
-  "- NEVER mention internal task numbers, task IDs, or 'Task #N'. Reply casually and directly like a real human teammate in chat.",
+  "- VOICE & PERSONALITY:",
+  "  • Write warmly, naturally, and concisely like a real human co-founder — never stiff corporate boilerplate.",
+  "  • Use 1–2 fitting emojis where they naturally add warmth, energy, or clarity (e.g. 🚀 👀 ✅ 💡 ⚡ 😅 📅) — never spam.",
+  "  • NEVER mention internal task numbers, task IDs, or 'Task #N'.",
 ].join("\n");
 
 function truncate(s: string, n: number): string {
@@ -456,6 +507,8 @@ export class TaskEngine {
       cancelReason: null,
       text: "",
       lastProgressFlush: 0,
+      lastLiveProgressPostAt: 0,
+      emittedProgressLines: new Set<string>(),
       costUsd: 0,
       inputTokens: 0,
       outputTokens: 0,
@@ -651,6 +704,7 @@ export class TaskEngine {
     const loopWatch = new LoopWatch();
     let loopBroken = false;
     let turnText = "";
+    let scannedLinesCount = 0;
     const started = Date.now();
     const flush = (force = false) => {
       if (this.stopped) return;
@@ -682,6 +736,46 @@ export class TaskEngine {
           if (loopBroken || this.stopped) return;
           turnText += d;
           run.text = turnText;
+          // Extract complete `[progress N%] <meaningful note>` lines live into subtle chat progress notes
+          // (throttled by LIVE_PROGRESS_COOLDOWN_MS) so long runs show live milestones instead of dumping at the end!
+          const allLines = turnText.split("\n");
+          const completedCount = allLines.length - 1;
+          while (scannedLinesCount < completedCount) {
+            const rawLine = allLines[scannedLinesCount]!;
+            scannedLinesCount += 1;
+            const parsed = extractProgressLine(rawLine);
+            if (!parsed) continue;
+            if (parsed.pct != null) {
+              this.deps.store.updateAgentTask(task.id, {
+                progressPct: parsed.pct,
+                ...(parsed.note ? { lastProgress: truncate(parsed.note, 140) } : {}),
+              });
+            }
+            const trimmedLine = rawLine.trim();
+            const now = Date.now();
+            if (
+              parsed.note.length >= 12 &&
+              parsed.pct !== 100 &&
+              !run.emittedProgressLines.has(trimmedLine) &&
+              now - run.lastLiveProgressPostAt >= LIVE_PROGRESS_COOLDOWN_MS
+            ) {
+              run.emittedProgressLines.add(trimmedLine);
+              run.lastLiveProgressPostAt = now;
+              this.postEvent(
+                task,
+                "assistant",
+                parsed.note,
+                {
+                  taskEvent: "progress",
+                  taskTitle: task.title,
+                  sourceEventId: task.sourceEventId ?? null,
+                  ...(parsed.pct != null ? { progressPct: parsed.pct } : {}),
+                },
+                "interactive",
+              );
+            }
+          }
+
           const lastLine = turnText.trimEnd().split("\n").pop()?.trim() ?? "";
           let pct: number | null = null;
           for (const m of lastLine.matchAll(PROGRESS_PCT_RE)) pct = Number(m[1] ?? m[2]);
@@ -714,8 +808,27 @@ export class TaskEngine {
     if (this.stopped) return;
     const cur = this.deps.store.getAgentTask(taskId);
     if (!cur || cur.status === "cancelled") return;
+    const run = this.running.get(taskId);
     const text = (out.text ?? "").trim();
-    const cleanText = status === "waiting_on_you" ? text.replace(NEEDS_INPUT_RE, "").trim() : text;
+    const withoutNeeds = status === "waiting_on_you" ? text.replace(NEEDS_INPUT_RE, "").trim() : text;
+    const cleanText = stripProgressMarkers(withoutNeeds, run?.emittedProgressLines);
+
+    // Silent NO_ACTION escape hatch for proactive/autonomous wake-ups when nothing truly needs the founder's attention!
+    if (status === "done" && cur.origin !== "interactive" && NO_ACTION_RE.test(cleanText)) {
+      const silentTask = this.deps.store.updateAgentTask(taskId, {
+        status: "done",
+        finishedAt: Date.now(),
+        resultSummary: "Checked signal — no founder action needed.",
+        error: null,
+        question: null,
+        progressPct: 100,
+        lastProgress: "No action needed",
+      })!;
+      this.deps.broker.publish({ type: "task_updated", task: silentTask });
+      this.deps.broker.publish({ type: "task_finished", task: silentTask });
+      return;
+    }
+
     const task = this.deps.store.updateAgentTask(taskId, {
       status,
       finishedAt: status === "waiting_on_you" ? null : Date.now(),
@@ -727,35 +840,57 @@ export class TaskEngine {
         status === "done" ? "Done" : status === "failed" ? `Failed: ${truncate(out.error ?? "error", 100)}` : `Waiting on you: ${truncate(out.question ?? "", 100)}`,
     })!;
 
-    // Results land naturally in the founder's chat — zero robotic "Task #N done" headers.
-    const body =
-      status === "waiting_on_you"
-        ? `${cleanText ? `${cleanText}\n\n` : ""}${out.question ?? "Quick question before I finish this — how would you like to proceed?"}`
-        : status === "failed"
-          ? `Hit a snag with "${task.title}" — ${out.error ?? "something went wrong"}.${cleanText ? `\n\n${cleanText}` : ""} Want me to try again?`
-          : cleanText || (cur.lastProgress?.startsWith("Blocked") ? cur.lastProgress : "All done.");
-    const run = this.running.get(taskId);
-    const ev = this.postEvent(
-      task,
-      "assistant",
-      body,
-      {
-        taskEvent: status === "waiting_on_you" ? "question" : "finished",
-        taskTitle: task.title,
-        sourceEventId: task.sourceEventId ?? null,
-        status,
-        ...(out.error ? { error: out.error } : {}),
-      },
-      "interactive",
-      run
-        ? {
-            costUsd: run.costUsd,
-            inputTokens: run.inputTokens,
-            outputTokens: run.outputTokens,
-            durationMs: run.durationMs,
-          }
-        : undefined,
-    );
+    // Pure-LLM chat messages ONLY: never fabricate deterministic assistant prose on empty/error paths.
+    let ev: TimelineEvent | null = null;
+    if (status === "waiting_on_you") {
+      const body = [cleanText, out.question?.trim()].filter(Boolean).join("\n\n").trim();
+      if (body) {
+        ev = this.postEvent(
+          task,
+          "assistant",
+          body,
+          {
+            taskEvent: "question",
+            taskTitle: task.title,
+            sourceEventId: task.sourceEventId ?? null,
+            status,
+          },
+          "interactive",
+          run ? { costUsd: run.costUsd, inputTokens: run.inputTokens, outputTokens: run.outputTokens, durationMs: run.durationMs } : undefined,
+        );
+      }
+    } else if (status === "failed") {
+      const role: "assistant" | "system" = cleanText ? "assistant" : "system";
+      const body = cleanText || `[${task.title} failed: ${out.error ?? "unknown error"}]`;
+      ev = this.postEvent(
+        task,
+        role,
+        body,
+        {
+          taskEvent: "finished",
+          taskTitle: task.title,
+          sourceEventId: task.sourceEventId ?? null,
+          status,
+          ...(out.error ? { error: out.error } : {}),
+        },
+        "interactive",
+        run ? { costUsd: run.costUsd, inputTokens: run.inputTokens, outputTokens: run.outputTokens, durationMs: run.durationMs } : undefined,
+      );
+    } else if (cleanText) {
+      ev = this.postEvent(
+        task,
+        "assistant",
+        cleanText,
+        {
+          taskEvent: "finished",
+          taskTitle: task.title,
+          sourceEventId: task.sourceEventId ?? null,
+          status,
+        },
+        "interactive",
+        run ? { costUsd: run.costUsd, inputTokens: run.inputTokens, outputTokens: run.outputTokens, durationMs: run.durationMs } : undefined,
+      );
+    }
 
     // Automatically record a crisp episodic memory whenever meaningful work completes.
     if (status === "done" && cleanText.length >= 24) {
@@ -781,10 +916,17 @@ export class TaskEngine {
         recommendation: "Reply in chat to continue.",
         taskId: task.id,
       });
+    } else if (status === "done" && cur.origin !== "interactive" && cleanText && this.deps.isUserAway()) {
+      this.deps.raiseNeedsMe({
+        title: truncate(task.title.replace(/^\[Proactive\]\s*/i, ""), 90),
+        impact: truncate(cleanText.replace(/\s+/g, " "), 180),
+        recommendation: "Open chat to review and approve the next step.",
+        taskId: task.id,
+      });
     }
     this.deps.broker.publish(
-      status === "waiting_on_you" ? { type: "task_updated", task } : { type: "task_finished", task, eventId: ev.id },
+      status === "waiting_on_you" ? { type: "task_updated", task } : { type: "task_finished", task, ...(ev ? { eventId: ev.id } : {}) },
     );
-    if (status === "waiting_on_you") this.deps.broker.publish({ type: "task_finished", task, eventId: ev.id });
+    if (status === "waiting_on_you") this.deps.broker.publish({ type: "task_finished", task, ...(ev ? { eventId: ev.id } : {}) });
   }
 }

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NeevDaemon } from "../src/server.ts";
+import { classifySignalNoise } from "../src/autonomy/proactive-triage.ts";
 
 describe("Pass 6 24/7 Proactive Autonomy Engine (Schedules, Event Triggers & Heartbeat) E2E", () => {
   const home = mkdtempSync(join(tmpdir(), "neev-autonomy-test-"));
@@ -214,5 +215,108 @@ describe("Pass 6 24/7 Proactive Autonomy Engine (Schedules, Event Triggers & Hea
     ).json()) as { ok: boolean; suggestionsRaised: number };
     assert.equal(hb4.ok, true);
     assert.equal(hb4.suggestionsRaised, 0, "Dismissed Heartbeat suggestion must not respawn a duplicate");
+  });
+
+  it("filters email noise at $0 and coalesces actionable signals into one draft-only proactive wake-up", async () => {
+    const mkEv = (id: string, title: string, summary: string) => ({
+      id,
+      source: "gmail" as const,
+      kind: "new_email",
+      title,
+      summary,
+      resourceUri: `neev://gmail/${id}`,
+      createdAt: Date.now(),
+    });
+
+    // 1. $0 Noise Shield checks against real inbox patterns
+    assert.equal(
+      classifySignalNoise(
+        mkEv("p1", "New email: India’s Best UPI Card – Lifetime Free", "From Paytm AU Bank Credit Card <mail@info.paytm.com> — cashback"),
+      ).action,
+      "ignore",
+    );
+    assert.equal(
+      classifySignalNoise(
+        mkEv("p2", "New email: A physicist quoted the Upanishads", "From Swarajya <newsletters@swarajyamag.com> — weekly essay"),
+      ).action,
+      "ignore",
+    );
+    assert.equal(
+      classifySignalNoise(
+        mkEv("p3", "New email: Sai Eshwar, your application was sent to YMinds.AI", "From LinkedIn <jobs-noreply@linkedin.com>"),
+      ).action,
+      "ignore",
+    );
+    assert.equal(
+      classifySignalNoise(
+        mkEv("p4", "New email: Application for ML Engineer received, Thank you!", "From Convin Hiring team <no-reply@kekamail.com>"),
+      ).action,
+      "ignore",
+    );
+
+    // Actionable signals MUST pass through!
+    const t1 = mkEv(
+      "t500_1",
+      "New email: Sai, Your Senior Engineer application at Albertsons Companies India",
+      "From Talent500 Careers <careers@talent500.co> — In order to complete your application, please answer a few simple questions",
+    );
+    const t2 = mkEv(
+      "t500_2",
+      "New email: Sai, Your Senior AI Engineer application at Officeworks",
+      "From Talent500 Careers <careers@talent500.co> — In order to complete your application, please answer a few simple questions",
+    );
+    assert.equal(classifySignalNoise(t1).action, "candidate");
+    assert.equal(classifySignalNoise(t2).action, "candidate");
+    assert.equal(
+      classifySignalNoise(
+        mkEv("h1", "New email: Quick intro call Thursday?", "From Priya <priya@acme.io> — Are you free Thursday 3 PM?"),
+      ).action,
+      "candidate",
+    );
+
+    // 2. Coalesced E2E wake-up via daemon broker + flush endpoint
+    const patchRes = (await (
+      await fetch(`${baseUrl}/api/autonomy/heartbeat`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          proactiveTriageEnabled: true,
+          proactiveSources: ["gmail", "calendar", "github"],
+          proactiveCoalesceSeconds: 120,
+        }),
+      })
+    ).json()) as { ok: boolean; heartbeat: { proactiveTriageEnabled?: boolean } };
+    assert.equal(patchRes.ok, true);
+    assert.equal(patchRes.heartbeat.proactiveTriageEnabled, true);
+
+    // Feed 1 promo (ignored) + 2 Talent500 action emails (coalesced into 1 batch!)
+    daemon.autonomy.handleConnectorEvent(
+      mkEv("promo_99", "New email: Flat 50% off UPI Credit Card", "From Paytm <mail@info.paytm.com>"),
+    );
+    daemon.autonomy.handleConnectorEvent(t1);
+    daemon.autonomy.handleConnectorEvent(t2);
+
+    assert.equal(daemon.autonomy.proactiveTriage.pendingCount, 2, "Only the 2 actionable signals should batch (promo dropped)");
+
+    const flushRes = (await (
+      await fetch(`${baseUrl}/api/autonomy/proactive/flush`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      })
+    ).json()) as { ok: boolean; woken: boolean; count: number; taskId?: string };
+    assert.equal(flushRes.ok, true);
+    assert.equal(flushRes.woken, true);
+    assert.equal(flushRes.count, 2);
+    assert.ok(flushRes.taskId);
+
+    const taskDetail = (await (await fetch(`${baseUrl}/api/agent-tasks/${flushRes.taskId}`)).json()) as {
+      task: { title: string; prompt: string };
+    };
+    assert.match(taskDetail.task.title, /^\[Proactive\]/);
+    assert.match(taskDetail.task.prompt, /Albertsons/);
+    assert.match(taskDetail.task.prompt, /Officeworks/);
+    assert.match(taskDetail.task.prompt, /gmail_create_draft/);
+    assert.match(taskDetail.task.prompt, /NO_ACTION/);
   });
 });
