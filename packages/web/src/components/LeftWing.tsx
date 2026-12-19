@@ -173,7 +173,10 @@ function UserMessageCard(props: {
   }
 
   return (
-    <div className={`msg-bubble role-${ev.role} msg-human ${grouped ? "is-grouped" : ""} ${ev.offRecord ? "off-record" : ""}`}>
+    <div
+      data-event-id={ev.id}
+      className={`msg-bubble role-${ev.role} msg-human ${grouped ? "is-grouped" : ""} ${ev.offRecord ? "off-record" : ""}`}
+    >
       {ev.role === "steer" && (
         <div className="tabular" style={{ fontSize: 10.5, fontWeight: 700, color: "var(--pigment-turmeric)", marginBottom: 2 }}>
           ↳ Note
@@ -249,6 +252,7 @@ function AssistantMessageCard(props: AssistantCardProps) {
 
   return (
     <div
+      data-event-id={ev.id}
       className={`msg-bubble role-assistant msg-human ${grouped ? "is-grouped" : ""} ${progressNote ? "is-progress-note" : ""} ${ev.offRecord ? "off-record" : ""}`}
     >
       {replyContext && (
@@ -442,6 +446,19 @@ export function LeftWing(props: Props) {
   const [liveWaveBars, setLiveWaveBars] = useState<number[]>(() => Array.from({ length: 24 }, () => 0.14));
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const timelineInnerRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef(true);
+  const smoothJumpingToBottomRef = useRef(false);
+  const programmaticTargetTopRef = useRef<number | null>(null);
+  const lastScrollMetricsRef = useRef({
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    clientWidth: 0,
+  });
+  const visibleAnchorRef = useRef<{ eventId: string; offsetFromTop: number } | null>(null);
+  const topReservePxRef = useRef(props.topReservePx ?? 24);
+  topReservePxRef.current = props.topReservePx ?? 24;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folioSheetRef = useRef<HTMLDivElement | null>(null);
@@ -503,11 +520,143 @@ export function LeftWing(props: Props) {
     };
   }, [focusedEvent]);
 
-  // Smart auto-scroll: only scroll to bottom if user hasn't scrolled up to read history
+  function pinToBottom(el: HTMLDivElement) {
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    el.scrollTop = maxTop;
+    const appliedTop = el.scrollTop;
+    programmaticTargetTopRef.current = appliedTop;
+    lastScrollMetricsRef.current = {
+      scrollTop: appliedTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      clientWidth: el.clientWidth,
+    };
+  }
+
+  function captureVisibleAnchor(el: HTMLDivElement) {
+    const inner = timelineInnerRef.current;
+    if (!inner) return;
+    const containerRect = el.getBoundingClientRect();
+    const topEdge = containerRect.top + topReservePxRef.current;
+    const nodes = inner.querySelectorAll<HTMLElement>("[data-event-id]");
+    let best: { eventId: string; offsetFromTop: number } | null = null;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i]!;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom >= topEdge) {
+        const eventId = node.getAttribute("data-event-id");
+        if (eventId) {
+          best = { eventId, offsetFromTop: rect.top - containerRect.top };
+        }
+        break;
+      }
+    }
+    visibleAnchorRef.current = best;
+  }
+
+  function restoreVisibleAnchor(el: HTMLDivElement) {
+    const anchor = visibleAnchorRef.current;
+    const inner = timelineInnerRef.current;
+    if (anchor && inner) {
+      let targetNode: HTMLElement | null = null;
+      const nodes = inner.querySelectorAll<HTMLElement>("[data-event-id]");
+      for (let i = 0; i < nodes.length; i += 1) {
+        if (nodes[i]!.getAttribute("data-event-id") === anchor.eventId) {
+          targetNode = nodes[i]!;
+          break;
+        }
+      }
+      if (targetNode) {
+        const containerRect = el.getBoundingClientRect();
+        const nodeRect = targetNode.getBoundingClientRect();
+        const delta = nodeRect.top - containerRect.top - anchor.offsetFromTop;
+        if (Math.abs(delta) > 1) {
+          el.scrollTop = Math.max(0, el.scrollTop + delta);
+          programmaticTargetTopRef.current = el.scrollTop;
+        }
+      }
+    }
+    lastScrollMetricsRef.current = {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      clientWidth: el.clientWidth,
+    };
+  }
+
+  function repinToBottom(smooth = false) {
+    pinnedToBottomRef.current = true;
+    visibleAnchorRef.current = null;
+    setUserScrolledUp(false);
+    const el = scrollRef.current;
+    if (!el) return;
+    if (smooth) {
+      smoothJumpingToBottomRef.current = true;
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      smoothJumpingToBottomRef.current = false;
+      pinToBottom(el);
+    }
+  }
+
+  // Re-pin cleanly when switching topic filter views
+  useLayoutEffect(() => {
+    pinnedToBottomRef.current = true;
+    visibleAnchorRef.current = null;
+    smoothJumpingToBottomRef.current = false;
+    setUserScrolledUp(false);
+    if (scrollRef.current) pinToBottom(scrollRef.current);
+  }, [props.activeTopicTitle]);
+
+  // Synchronous pre-paint scroll anchoring on new messages, in-place message growth, or Viewport open/close
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (pinnedToBottomRef.current) {
+      pinToBottom(el);
+    } else {
+      restoreVisibleAnchor(el);
+    }
+    // Follow-up frame in case sibling grid/flex track finishes settling on Viewport toggle
+    const raf = requestAnimationFrame(() => {
+      const cur = scrollRef.current;
+      if (!cur) return;
+      if (pinnedToBottomRef.current) {
+        pinToBottom(cur);
+      } else {
+        restoreVisibleAnchor(cur);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    props.chatEvents.length,
+    lastEvent?.id,
+    lastEvent?.content.length,
+    props.activeTurn?.text,
+    props.centeredMode,
+    props.topReservePx,
+    props.compact,
+  ]);
+
+  // Dual ResizeObserver: keep bottom-pinned (or message-anchored) during Viewport open/close,
+  // 40/60 divider drag, window resize, composer multi-line growth, and async Markdown/image reflows.
   useEffect(() => {
-    if (userScrolledUp || !scrollRef.current) return;
-    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [props.chatEvents.length, props.activeTurn?.text, userScrolledUp]);
+    const scrollEl = scrollRef.current;
+    const innerEl = timelineInnerRef.current;
+    if (!scrollEl || !innerEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const cur = scrollRef.current;
+      if (!cur) return;
+      if (pinnedToBottomRef.current) {
+        pinToBottom(cur);
+      } else {
+        restoreVisibleAnchor(cur);
+      }
+    });
+    ro.observe(scrollEl);
+    ro.observe(innerEl);
+    return () => ro.disconnect();
+  }, []);
 
   // Accept 1-click "Send to Kiran" drafts from apps/panels
   useEffect(() => {
@@ -584,15 +733,63 @@ export function LeftWing(props: Props) {
   function handleScroll() {
     const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setUserScrolledUp(distanceFromBottom > 90);
+    const { scrollTop, scrollHeight, clientHeight, clientWidth } = el;
+    const prev = lastScrollMetricsRef.current;
+
+    // 1. Echo scroll event fired right after our own programmatic scrollTop sync
+    if (
+      programmaticTargetTopRef.current !== null &&
+      Math.abs(scrollTop - programmaticTargetTopRef.current) <= 2
+    ) {
+      programmaticTargetTopRef.current = null;
+      lastScrollMetricsRef.current = { scrollTop, scrollHeight, clientHeight, clientWidth };
+      return;
+    }
+
+    // 2. Dimensions changed due to layout reflow (Viewport open/close, divider drag, composer grow):
+    //    NEVER misclassify reflow as user scrolling up — preserve bottom pin or message anchor!
+    const layoutChanged =
+      scrollHeight !== prev.scrollHeight ||
+      clientHeight !== prev.clientHeight ||
+      clientWidth !== prev.clientWidth;
+    if (layoutChanged) {
+      if (pinnedToBottomRef.current) {
+        pinToBottom(el);
+      } else {
+        restoreVisibleAnchor(el);
+      }
+      return;
+    }
+
+    const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
+    const movedUp = scrollTop < prev.scrollTop - 1;
+    lastScrollMetricsRef.current = { scrollTop, scrollHeight, clientHeight, clientWidth };
+
+    // 3. Genuine user scroll reached near the bottom → re-pin to follow latest chat
+    if (distanceFromBottom <= 64) {
+      smoothJumpingToBottomRef.current = false;
+      pinnedToBottomRef.current = true;
+      visibleAnchorRef.current = null;
+      setUserScrolledUp((cur) => (cur ? false : cur));
+      return;
+    }
+
+    // 4. Mid-flight smooth jump to bottom: ignore downward ticks unless user actively scrolls back up
+    if (smoothJumpingToBottomRef.current) {
+      if (!movedUp) return;
+      smoothJumpingToBottomRef.current = false;
+    }
+
+    // 5. Genuine upward user scroll (or continuing to scroll while unpinned) → update message anchor
+    if (movedUp || !pinnedToBottomRef.current) {
+      pinnedToBottomRef.current = false;
+      setUserScrolledUp((cur) => (cur ? cur : true));
+      captureVisibleAnchor(el);
+    }
   }
 
   function jumpToLatest() {
-    setUserScrolledUp(false);
-    if (scrollRef.current) {
-      scrollRef.current.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-    }
+    repinToBottom(true);
   }
 
   function handleQuote(snippet: string) {
@@ -728,7 +925,7 @@ export function LeftWing(props: Props) {
 
         setSendingVoice(true);
         setTargetTask(null);
-        setUserScrolledUp(false);
+        repinToBottom(false);
         try {
           const audioBase64 = await blobToBase64(blob);
           await api.sendVoiceChat({
@@ -834,7 +1031,7 @@ export function LeftWing(props: Props) {
     const trimmed = prompt.trim();
     if (!trimmed) return;
     setErrorMsg(null);
-    setUserScrolledUp(false);
+    repinToBottom(false);
     try {
       await api.sendChat({
         text: trimmed,
@@ -860,7 +1057,7 @@ export function LeftWing(props: Props) {
     setInput("");
     setComposerPop(null);
     setTargetTask(null);
-    setUserScrolledUp(false);
+    repinToBottom(false);
 
     try {
       if (prevTarget && !chipsToSend && !offRecord) {
@@ -998,7 +1195,10 @@ export function LeftWing(props: Props) {
             ref={scrollRef}
             onScroll={handleScroll}
           >
-            <div className={props.centeredMode ? "timeline-inner-centered" : "timeline-inner-fluid"}>
+            <div
+              ref={timelineInnerRef}
+              className={props.centeredMode ? "timeline-inner-centered" : "timeline-inner-fluid"}
+            >
             {props.chatEvents.length === 0 && !isRunning && (
               <div className="neev-card" style={{ padding: 22, marginTop: 18 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 10 }}>
@@ -1076,7 +1276,7 @@ export function LeftWing(props: Props) {
                     return (
                       <React.Fragment key={ev.id}>
                         {chapterBanner}
-                        <div className={`article-chat-wrap ${grouped ? "is-grouped" : ""}`}>
+                        <div data-event-id={ev.id} className={`article-chat-wrap ${grouped ? "is-grouped" : ""}`}>
                           <button
                             type="button"
                             className="article-chat-card"
@@ -1205,6 +1405,7 @@ export function LeftWing(props: Props) {
                     <React.Fragment key={ev.id}>
                       {chapterBanner}
                       <div
+                        data-event-id={ev.id}
                         className="neev-card-quiet"
                         style={{
                           padding: "8px 12px",
@@ -1286,6 +1487,7 @@ export function LeftWing(props: Props) {
                   <React.Fragment key={ev.id}>
                     {chapterBanner}
                     <div
+                      data-event-id={ev.id}
                       className="neev-card-quiet"
                       style={{
                         padding: "7px 11px",
@@ -1328,6 +1530,7 @@ export function LeftWing(props: Props) {
                   <React.Fragment key={ev.id}>
                     {chapterBanner}
                     <div
+                      data-event-id={ev.id}
                       className="neev-card"
                       style={{
                         padding: "10px 12px",
@@ -1393,6 +1596,7 @@ export function LeftWing(props: Props) {
                   <React.Fragment key={ev.id}>
                     {chapterBanner}
                     <div
+                      data-event-id={ev.id}
                       className="neev-card-quiet"
                       style={{
                         padding: "9px 12px",
@@ -1465,7 +1669,7 @@ export function LeftWing(props: Props) {
 
               if (ev.role === "system") {
                 return (
-                  <div key={ev.id} className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", textAlign: "center" }}>
+                  <div key={ev.id} data-event-id={ev.id} className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", textAlign: "center" }}>
                     — {ev.content} —
                   </div>
                 );

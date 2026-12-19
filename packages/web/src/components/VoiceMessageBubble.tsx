@@ -153,6 +153,7 @@ export function VoiceMessageBubble(props: Props) {
 
   return (
     <div
+      data-event-id={ev.id}
       className={`msg-bubble role-user msg-human voice-bubble ${grouped ? "is-grouped" : ""} ${ev.offRecord ? "off-record" : ""}`}
     >
       <div className="voice-player-row">
