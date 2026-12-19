@@ -5,6 +5,7 @@ import type {
   AgentTask,
   AutonomySnapshot,
   DailySpendSummary,
+  DecisionModelStatus,
   DriveFileEntry,
   FolderMount,
   LiveConnectorEvent,
@@ -62,6 +63,7 @@ export interface AgentOsModalProps {
   vaultStatus?: VaultStatus;
   vaultRefreshSeq: number;
   voiceStatus?: VoiceEngineStatus;
+  decisionModel?: DecisionModelStatus;
   onOpenFileInBrowser: (rootId: string, relPath: string) => void;
   onAttachFileToChat: (entry: DriveFileEntry) => void;
   onOpenRightTarget: (target: NonNullable<NeedsMeItem["rightTarget"]>) => void;
@@ -175,6 +177,9 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [compacting, setCompacting] = useState(false);
   const [showCheckpoint, setShowCheckpoint] = useState(false);
   const [enablingVectors, setEnablingVectors] = useState(false);
+  const [testingDecision, setTestingDecision] = useState(false);
+  const [apiKeyDraftName, setApiKeyDraftName] = useState("GEMINI_API_KEY");
+  const [apiKeyDraftVal, setApiKeyDraftVal] = useState("");
   const [showAdvancedBrain, setShowAdvancedBrain] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [keyName, setKeyName] = useState("OPENROUTER_API_KEY");
@@ -1049,6 +1054,162 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     If a provider hits its limit, tasks continue on the next one in this order (1 → 2 → 3) with the same memory and transcript. Each task can also override its provider in <b>Now</b>.
                     {installedProviders.length === 1 ? " Only Antigravity is installed on this laptop right now." : ""}
                   </div>
+
+                  {/* API MODE (pi-dev + gemini-decision-2) — Full Parity Without Subscriptions */}
+                  {(() => {
+                    const piRunner = props.runners.find((x) => x.id === "pi");
+                    const isPiDefault = props.config.activeRunner === "pi";
+                    const piReady = Boolean(piRunner?.authenticated);
+                    const dm = props.decisionModel;
+                    const configuredKeys = props.credentials.filter((c) =>
+                      ["GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"].includes(c.key) && c.configured,
+                    );
+                    return (
+                      <div className={`os-card ${isPiDefault ? "is-selected" : ""}`} style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                          <div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <strong style={{ fontSize: 13 }}>API Mode · pi-dev + Decision Model</strong>
+                              <span className="os-voice-badge">No Subscription Needed</span>
+                            </div>
+                            <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                              {piReady
+                                ? `Active keys: ${configuredKeys.map((k) => k.key.replace("_API_KEY", "")).join(", ")} · Today: $${props.spend.apiSpendUsd.toFixed(3)} / $${props.config.dailyApiSpendCapUsd.toFixed(2)} cap`
+                                : "Run Neev purely on API keys (Gemini, Anthropic, OpenAI, or OpenRouter) with full tools & async tasks."}
+                            </div>
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            {piReady && piRunner && piRunner.models.length > 0 && (
+                              <select
+                                className="neev-select"
+                                style={{ width: "auto", maxWidth: 215, padding: "4px 8px", fontSize: 11.5 }}
+                                value={isPiDefault ? props.config.activeModel : piRunner.models[0]?.id ?? ""}
+                                onChange={async (e) => {
+                                  await api.updateConfig({ activeRunner: "pi", activeModel: e.target.value });
+                                  props.onRefresh();
+                                }}
+                              >
+                                {piRunner.models.map((m) => (
+                                  <option key={m.id} value={m.id}>{m.label}</option>
+                                ))}
+                              </select>
+                            )}
+                            <button
+                              type="button"
+                              className={`neev-btn ${isPiDefault ? "neev-btn-accent" : ""}`}
+                              style={{ padding: "4px 11px", fontSize: 11.5, opacity: piReady ? 1 : 0.55 }}
+                              disabled={!piReady}
+                              onClick={async () => {
+                                const firstModel = piRunner?.models[0]?.id ?? "google:gemini-2.5-flash";
+                                await api.updateConfig({ activeRunner: "pi", activeModel: firstModel });
+                                await flash("Switched to API Mode (pi-dev).");
+                              }}
+                            >
+                              {isPiDefault ? "Default" : piReady ? "Use API Mode" : "Add API key below"}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Quick Encrypted API Key Adder */}
+                        <form
+                          style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (!apiKeyDraftVal.trim()) return;
+                            await api.setCredential(apiKeyDraftName, apiKeyDraftVal.trim());
+                            setApiKeyDraftVal("");
+                            await api.runDoctor();
+                            await flash(`Saved ${apiKeyDraftName} to Neev Vault.`);
+                          }}
+                        >
+                          <select
+                            className="neev-select"
+                            style={{ width: 162, padding: "5px 8px", fontSize: 11.5 }}
+                            value={apiKeyDraftName}
+                            onChange={(e) => setApiKeyDraftName(e.target.value)}
+                          >
+                            <option value="GEMINI_API_KEY">GEMINI_API_KEY</option>
+                            <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
+                            <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
+                            <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
+                          </select>
+                          <input
+                            className="neev-input"
+                            type="password"
+                            style={{ flex: 1, minWidth: 160, fontSize: 12, padding: "5px 9px" }}
+                            placeholder="Paste API key (stored encrypted locally)…"
+                            value={apiKeyDraftVal}
+                            onChange={(e) => setApiKeyDraftVal(e.target.value)}
+                          />
+                          <button type="submit" className="neev-btn" style={{ padding: "5px 11px", fontSize: 11.5 }} disabled={!apiKeyDraftVal.trim()}>
+                            Save key
+                          </button>
+                        </form>
+
+                        {/* Dedicated Gemini Decision Model (gemini-decision-2) Row */}
+                        {dm && (
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, borderTop: "1px solid var(--glass-border-outer)", paddingTop: 8, flexWrap: "wrap" }}>
+                            <div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <strong style={{ fontSize: 12.5 }}>Decision Model · {dm.model}</strong>
+                                <span
+                                  className="tabular"
+                                  style={{
+                                    fontSize: 10.5,
+                                    fontWeight: 700,
+                                    padding: "1px 7px",
+                                    borderRadius: 999,
+                                    background: dm.configured && dm.enabled ? "var(--emerald-soft)" : "var(--glass-well)",
+                                    color: dm.configured && dm.enabled ? "var(--pigment-emerald)" : "var(--ink-muted)",
+                                  }}
+                                >
+                                  {dm.configured && dm.enabled ? "Ready · $0 output cost" : dm.configured ? "Paused" : "Needs GEMINI_API_KEY"}
+                                </span>
+                              </div>
+                              <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>
+                                Single forward-pass routing &amp; classification (0 output tokens).
+                                {dm.lastLatencyMs !== null ? ` Last: ${dm.lastLatencyMs} ms · ${dm.callsCount} calls` : ""}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              {dm.configured && dm.enabled && (
+                                <button
+                                  type="button"
+                                  className="neev-btn"
+                                  style={{ padding: "4px 10px", fontSize: 11 }}
+                                  disabled={testingDecision}
+                                  onClick={async () => {
+                                    setTestingDecision(true);
+                                    try {
+                                      const res = await api.testDecisionModel();
+                                      await flash(res.ok ? `Decision model responded in ${res.latencyMs} ms.` : (res.error ?? "Test failed."));
+                                    } finally {
+                                      setTestingDecision(false);
+                                    }
+                                  }}
+                                >
+                                  {testingDecision ? "Testing…" : "Test"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={props.config.decisionModelEnabled !== false}
+                                className={`os-switch ${props.config.decisionModelEnabled !== false ? "is-on" : ""}`}
+                                onClick={async () => {
+                                  await api.updateConfig({ decisionModelEnabled: props.config.decisionModelEnabled === false });
+                                  props.onRefresh();
+                                }}
+                              >
+                                <i />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </section>
 
                 {/* MEMORY */}

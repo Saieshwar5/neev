@@ -445,6 +445,7 @@ export interface SessionManagerDeps {
   env: (origin: "interactive" | "autonomous") => Record<string, string>;
   warmEnabled: () => boolean;
   permissionMode?: "allowlist" | "auto";
+  piSessionFactory?: (opts: { origin: "interactive" | "autonomous"; model: string; noTools?: boolean }) => AgentSession;
   log?: (line: string) => void;
 }
 
@@ -481,6 +482,11 @@ export class SessionManager {
   detectTransport(providerId: RunnerId): { transport: SessionTransport; bin?: string; args?: string[] } {
     const cached = this.transportCache.get(providerId);
     if (cached) return cached;
+    if (providerId === "pi" && this.deps.piSessionFactory) {
+      const found = { transport: "pi-api" as const };
+      this.transportCache.set(providerId, found);
+      return found;
+    }
     let found: { transport: SessionTransport; bin?: string; args?: string[] } = { transport: "spawn" };
     if (this.deps.warmEnabled() && providerId !== "replay" && providerId !== "pi") {
       for (const cand of ACP_COMMANDS[providerId] ?? []) {
@@ -585,6 +591,9 @@ export class SessionManager {
    * Falls back ACP → stream-json → spawn.
    */
   async acquire(providerId: RunnerId, opts: { origin: "interactive" | "autonomous"; model: string; resumeSessionId?: string | null; systemPromptAppend?: string; noTools?: boolean }): Promise<AgentSession> {
+    if (providerId === "pi" && this.deps.piSessionFactory) {
+      return this.deps.piSessionFactory({ origin: opts.origin, model: opts.model, noTools: opts.noTools });
+    }
     const det = this.detectTransport(providerId);
     const env = this.deps.env(opts.origin);
     if (det.transport === "acp") {

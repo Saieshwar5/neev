@@ -1,17 +1,17 @@
 import type { RunnerHealth } from "@neev/core";
+import { stream, type Context } from "@earendil-works/pi-ai/compat";
 import type { CredentialStore } from "../credentials.ts";
+import { hasAnyPiApiKey, listConfiguredPiModels, resolvePiModelAndKey } from "../engine/pi-session.ts";
 import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
 
-const PI_MODELS = [
-  { id: "google/gemini-2.5-flash", label: "Gemini 2.5 Flash (OpenRouter · Fast)" },
-  { id: "anthropic/claude-sonnet-4", label: "Claude Sonnet 4 (OpenRouter · Balanced)" },
-  { id: "openai/gpt-4.1", label: "GPT-4.1 (OpenRouter · Balanced)" },
-  { id: "anthropic/claude-opus-4", label: "Claude Opus 4 (OpenRouter · Deep)" },
-];
-
+/**
+ * Unified API-First Runner powered by `@earendil-works/pi-ai`.
+ * Supports direct Google Gemini, Anthropic, OpenAI, and OpenRouter API keys.
+ * (Full multi-step tool-calling loop runs via `PiAgentSession` inside `SessionManager`.)
+ */
 export class PiOpenRouterRunner implements RunnerAdapter {
   readonly id = "pi" as const;
-  readonly label = "pi / OpenRouter API";
+  readonly label = "pi-dev API (Gemini / Anthropic / OpenAI / OpenRouter)";
   readonly billingKind = "api" as const;
   private creds: CredentialStore;
 
@@ -20,26 +20,27 @@ export class PiOpenRouterRunner implements RunnerAdapter {
   }
 
   async probe(cooldownUntil: number | null): Promise<RunnerHealth> {
-    const key = this.creds.getSecret("OPENROUTER_API_KEY");
+    const authed = hasAnyPiApiKey(this.creds);
+    const models = listConfiguredPiModels(this.creds).map((m) => ({ id: m.id, label: m.label }));
     return {
       id: this.id,
       label: this.label,
       billingKind: this.billingKind,
       installed: true,
-      authenticated: Boolean(key),
-      binaryPath: "openrouter-api",
-      version: "pi-openrouter-sse",
+      authenticated: authed,
+      binaryPath: "pi-ai-api",
+      version: "pi-ai-0.87",
       latencyMs: 1,
-      models: PI_MODELS,
+      models,
       cooldownUntil,
-      ...(key ? {} : { error: "Add OPENROUTER_API_KEY in Left Shutter → Runners & Doctor" }),
+      ...(authed ? {} : { error: "Add GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY in tony → Brain" }),
     };
   }
 
   async run(req: RunnerRunRequest, cb: RunnerCallbacks): Promise<RunnerRunResult> {
     const started = Date.now();
-    const apiKey = this.creds.getSecret("OPENROUTER_API_KEY");
-    if (!apiKey) {
+    const resolved = resolvePiModelAndKey(req.model, this.creds);
+    if (!resolved) {
       return {
         text: "",
         inputTokens: 0,
@@ -47,113 +48,81 @@ export class PiOpenRouterRunner implements RunnerAdapter {
         costUsd: 0,
         durationMs: Date.now() - started,
         rawCli: "",
-        error: "OPENROUTER_API_KEY is not configured. Add it inside Left Top Shutter → Credentials.",
+        error: "No API key configured for pi-dev. Add GEMINI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY in tony → Brain.",
       };
     }
 
-    const model = req.model || PI_MODELS[0]!.id;
-    const rawLines: string[] = [];
     let fullText = "";
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let costUsd = 0;
-
     try {
-      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
+      const ctx: Context = {
+        systemPrompt: req.prompt.systemPrefix,
+        messages: req.prompt.messages.map((m) =>
+          m.role === "user"
+            ? { role: "user", content: m.content, timestamp: Date.now() }
+            : {
+                role: "assistant",
+                content: [{ type: "text", text: m.content }],
+                api: resolved.model.api,
+                provider: resolved.model.provider,
+                model: resolved.model.id,
+                usage: {
+                  input: 0,
+                  output: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 0,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+                stopReason: "stop",
+                timestamp: Date.now(),
+              },
+        ),
+      };
+
+      const eventStream = stream(resolved.model, ctx, {
+        apiKey: resolved.apiKey,
         signal: req.signal,
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": "http://127.0.0.1:4747",
-          "X-Title": "Neev Personal Company OS",
-        },
-        body: JSON.stringify({
-          model,
-          stream: true,
-          stream_options: { include_usage: true },
-          messages: [
-            { role: "system", content: req.prompt.systemPrefix },
-            ...req.prompt.messages,
-          ],
-        }),
       });
 
-      if (!res.ok || !res.body) {
-        const bodyText = await res.text().catch(() => "");
-        const errMsg = `OpenRouter HTTP ${res.status}: ${bodyText.slice(0, 240)}`;
+      for await (const ev of eventStream) {
+        if (ev.type === "text_delta" && ev.delta) {
+          fullText += ev.delta;
+          cb.onDelta(ev.delta);
+        }
+      }
+
+      const msg = await eventStream.result();
+      if (msg.stopReason === "error") {
+        const errMsg = msg.errorMessage || "pi-ai API error";
         return {
-          text: "",
-          inputTokens: 0,
-          outputTokens: 0,
-          costUsd: 0,
+          text: fullText.trim(),
+          inputTokens: msg.usage?.input ?? 0,
+          outputTokens: msg.usage?.output ?? 0,
+          costUsd: msg.usage?.cost?.total ?? 0,
           durationMs: Date.now() - started,
           rawCli: errMsg,
-          rateLimited: res.status === 429 || looksRateLimited(errMsg),
+          rateLimited: looksRateLimited(errMsg),
           error: errMsg,
         };
       }
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() ?? "";
-        for (const line of lines) {
-          const t = line.trim();
-          if (!t.startsWith("data:")) continue;
-          const payload = t.slice(5).trim();
-          if (!payload || payload === "[DONE]") continue;
-          rawLines.push(payload);
-          cb.onRaw?.(payload);
-          try {
-            const parsed = JSON.parse(payload) as {
-              choices?: { delta?: { content?: string } }[];
-              usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
-            };
-            const delta = parsed.choices?.[0]?.delta?.content;
-            if (typeof delta === "string" && delta.length > 0) {
-              fullText += delta;
-              cb.onDelta(delta);
-            }
-            if (parsed.usage) {
-              if (typeof parsed.usage.prompt_tokens === "number") inputTokens = parsed.usage.prompt_tokens;
-              if (typeof parsed.usage.completion_tokens === "number") outputTokens = parsed.usage.completion_tokens;
-              if (typeof parsed.usage.cost === "number") costUsd = parsed.usage.cost;
-            }
-          } catch {
-            // ignore malformed SSE chunk
-          }
-        }
-      }
-
-      // Fallback rough cost estimate if OpenRouter omits usage.cost
-      if (costUsd === 0 && (inputTokens > 0 || outputTokens > 0)) {
-        costUsd = Number(((inputTokens * 0.0000003) + (outputTokens * 0.0000012)).toFixed(6));
-      }
-
       return {
         text: fullText.trim(),
-        inputTokens,
-        outputTokens,
-        costUsd,
+        inputTokens: msg.usage?.input ?? 0,
+        outputTokens: msg.usage?.output ?? 0,
+        costUsd: msg.usage?.cost?.total ?? 0,
         durationMs: Date.now() - started,
-        rawCli: rawLines.join("\n"),
+        rawCli: "",
       };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       return {
         text: fullText.trim(),
-        inputTokens,
-        outputTokens,
-        costUsd,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
         durationMs: Date.now() - started,
-        rawCli: rawLines.join("\n"),
+        rawCli: msg,
         rateLimited: looksRateLimited(msg),
         error: msg,
       };

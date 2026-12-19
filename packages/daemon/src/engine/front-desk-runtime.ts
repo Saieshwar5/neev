@@ -22,6 +22,7 @@ import {
 } from "@neev/core";
 import { assembleContext } from "../context.ts";
 import { getTargetRawBudget } from "../memory/compaction.ts";
+import type { GeminiDecisionClient } from "../memory/decision-model.ts";
 import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
 import { recallForMessage, recallForMessageHybrid } from "../memory/recall.ts";
 import type { EventBroker } from "../events-bus.ts";
@@ -56,6 +57,7 @@ export interface FrontDeskDeps {
   getDoctor: () => RunnerHealth[];
   onRateLimited: (providerId: RunnerId) => void;
   embeddings?: NeevEmbeddingEngine;
+  decisionClient?: GeminiDecisionClient;
   onCheckCompaction?: () => void;
 }
 
@@ -262,6 +264,56 @@ export class FrontDeskRuntime {
       void ev;
       return;
     }
+
+    // Fast Decision Model pre-routing (gemini-decision-2, $0 output cost) when enabled & GEMINI_API_KEY is set!
+    if (!explicit && this.deps.decisionClient?.isReady()) {
+      const openTasks = this.deps.tasks.listOpen();
+      const decided = await this.deps.decisionClient.routeFrontDesk(msg.text, openTasks).catch(() => null);
+      if (decided && decided.confidence >= 0.78) {
+        if (decided.kind === "new_task") {
+          const { decision, ack } = this.applyDecision(
+            msg,
+            { kind: "new_task", reason: "Routed by gemini-decision-2", via: "llm" },
+            msg.text,
+          );
+          this.deps.store.appendEvent({
+            origin: msg.origin,
+            role: "assistant",
+            content: ack,
+            topicId: msg.userEvent.topicId,
+            offRecord: msg.offRecord,
+            meta: { frontDesk: true, route: decision, taskId: decision.taskId ?? null, viaDecisionModel: true },
+          });
+          this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+          return;
+        }
+        if (decided.kind === "route_to_task" && decided.taskNumber) {
+          const matched = openTasks.find((t) => t.number === decided.taskNumber);
+          if (matched) {
+            const { decision, ack } = this.applyDecision(
+              msg,
+              { kind: "route_to_task", taskId: matched.id, title: matched.title, reason: "Routed by gemini-decision-2", via: "llm" },
+              msg.text,
+            );
+            this.deps.store.appendEvent({
+              origin: msg.origin,
+              role: "assistant",
+              content: ack,
+              topicId: msg.userEvent.topicId,
+              offRecord: msg.offRecord,
+              meta: { frontDesk: true, route: decision, taskId: decision.taskId ?? null, viaDecisionModel: true },
+            });
+            this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+            return;
+          }
+        }
+        if (decided.kind === "answer") {
+          await this.runLlmTurn(msg, msg.text);
+          return;
+        }
+      }
+    }
+
     await this.runLlmTurn(msg, explicit?.decision.kind === "answer" ? explicit.body : null);
   }
 

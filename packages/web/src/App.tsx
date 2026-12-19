@@ -1011,6 +1011,7 @@ export function App() {
         vaultStatus={data.vaultStatus}
         vaultRefreshSeq={vaultRefreshSeq}
         voiceStatus={data.voice}
+        decisionModel={data.decisionModel}
         onOpenFileInBrowser={handleOpenFileInBrowser}
         onAttachFileToChat={handleAttachFileToChat}
         onOpenRightTarget={handleOpenRightTarget}

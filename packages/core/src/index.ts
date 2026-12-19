@@ -194,6 +194,8 @@ export interface NeevConfig {
   warmSessions?: boolean;
   /** Active local Neev Voice dictation model (default "parakeet-tdt-0.6b-v3"). */
   voiceModel?: VoiceModelId;
+  /** Enable Google gemini-decision-2 ($0 output cost) for closed-ended routing & classification when GEMINI_API_KEY is set. */
+  decisionModelEnabled?: boolean;
 }
 
 // ─── Native Local Voice Engine (Neev Voice / sherpa-onnx) ──────────────────
@@ -327,8 +329,18 @@ export type AgentTaskStatus = z.infer<typeof AgentTaskStatusSchema>;
 
 export type AgentTaskOrigin = "interactive" | "schedule" | "autonomous";
 
-/** Transport used to drive a provider CLI. */
-export type SessionTransport = "acp" | "stream-json" | "spawn";
+/** Transport used to drive a provider CLI or direct pi-ai API session. */
+export type SessionTransport = "acp" | "stream-json" | "spawn" | "pi-api";
+
+export interface DecisionModelStatus {
+  model: string;
+  configured: boolean;
+  enabled: boolean;
+  outputCostUsd: number;
+  callsCount: number;
+  lastLatencyMs: number | null;
+  lastError: string | null;
+}
 
 export interface AgentTask {
   id: string;

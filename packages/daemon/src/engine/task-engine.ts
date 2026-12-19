@@ -421,7 +421,7 @@ export class TaskEngine {
       if (id === current || tried.has(id)) continue;
       const h = doctor.find((d) => d.id === id);
       if (!h || !h.installed || !h.authenticated) continue;
-      if (h.billingKind === "api") continue; // subscriptions only
+      if (h.billingKind === "api" && cfg.activeRunner !== "pi") continue; // only use API runner when API Mode (pi) is active
       const cooldown = this.deps.store.getRunnerCooldown(id);
       if (cooldown && cooldown > now) continue;
       return id;

@@ -13,6 +13,7 @@ import type {
   ConnectorPackId,
   ConnectorStatus,
   DailySpendSummary,
+  DecisionModelStatus,
   DeliverableItem,
   DriveFileEntry,
   EventOrigin,
@@ -199,6 +200,8 @@ export interface BootstrapPayload {
   articles?: AgentArticle[];
   /** Self-contained Neev Voice local dictation engine status. */
   voice?: VoiceEngineStatus;
+  /** Google gemini-decision-2 ($0 output cost) decision model status. */
+  decisionModel?: DecisionModelStatus;
   engine?: EngineStatus;
   approvals: ApprovalCard[];
   deliverables: DeliverableItem[];
@@ -303,6 +306,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ modelId }),
     }),
+  testDecisionModel: () =>
+    req<{ ok: boolean; latencyMs?: number; answers?: Record<string, unknown>; error?: string; decisionModel: DecisionModelStatus }>(
+      "/api/decision/test",
+      { method: "POST" },
+    ),
 
   // Async Agent Engine — tasks, routing undo, provider override, schedules in plain English
   listAgentTasks: (limit = 60) => req<{ tasks: AgentTask[]; engine: EngineStatus }>(`/api/agent-tasks?limit=${limit}`),

@@ -51,6 +51,7 @@ import { JobManager } from "./jobs.ts";
 import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
 import { OFFICIAL_MCP_PRESETS, UpstreamMcpProxy } from "./mcp/upstream-proxy.ts";
 import { computeContextBudget, runContextCompaction } from "./memory/compaction.ts";
+import { GeminiDecisionClient } from "./memory/decision-model.ts";
 import { NeevEmbeddingEngine } from "./memory/embeddings.ts";
 import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
 import { runSleepConsolidation, runSmartSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
@@ -68,6 +69,7 @@ import {
 import { RunnerRegistry } from "./runners/registry.ts";
 import { FrontDeskRuntime } from "./engine/front-desk-runtime.ts";
 import { naturalLanguageToCron } from "./engine/nl-cron.ts";
+import { PiAgentSession, pickFastPiModelId } from "./engine/pi-session.ts";
 import { SessionManager } from "./engine/sessions.ts";
 import { TaskEngine } from "./engine/task-engine.ts";
 import { InProcessNodeTransport } from "./sandbox.ts";
@@ -190,6 +192,7 @@ export class NeevDaemon {
   readonly frontDesk: FrontDeskRuntime;
   readonly voice: NeevVoiceEngine;
   readonly embeddings: NeevEmbeddingEngine;
+  readonly decisionModel: GeminiDecisionClient;
 
   constructor(opts: NeevDaemonOptions = {}) {
     this.paths = resolvePaths(opts.neevHome);
@@ -285,6 +288,7 @@ export class NeevDaemon {
     });
     this.embeddings = new NeevEmbeddingEngine(this.paths.embeddingModelsDir);
     void this.embeddings.syncIndex(this.store).catch(() => {});
+    this.decisionModel = new GeminiDecisionClient(this.creds, () => this.config.decisionModelEnabled !== false);
     this.autonomy = new AutonomyEngine({
       paths: this.paths,
       store: this.store,
@@ -314,6 +318,16 @@ export class NeevDaemon {
       env: (origin) => this.runnerEnv(origin, null, null),
       permissionMode: "auto",
       warmEnabled: () => this.config.warmSessions !== false && !this.replayMode,
+      piSessionFactory: (opts) =>
+        new PiAgentSession({
+          creds: this.creds,
+          tools: this.tools,
+          store: this.store,
+          getConfig: () => this.config,
+          origin: opts.origin,
+          model: opts.model,
+          noTools: opts.noTools,
+        }),
       log: (line) => {
         if (process.env.NEEV_ENGINE_DEBUG === "1") console.error(line);
       },
@@ -375,6 +389,7 @@ export class NeevDaemon {
         void this.refreshNodeCapabilities();
       },
       embeddings: this.embeddings,
+      decisionClient: this.decisionModel,
       onCheckCompaction: () => void this.maybeAutoCompact(),
     });
     this.autonomy.setTaskSink((schedule) => {
@@ -732,8 +747,9 @@ export class NeevDaemon {
   private makeFastLlmRunner(): ((prompt: string) => Promise<string>) | undefined {
     if (this.replayMode || this.config.activeRunner === "replay") return undefined;
     return async (prompt: string) => {
-      const runnerId = this.config.tiers?.fast?.runner ?? this.config.activeRunner;
-      const model = this.config.tiers?.fast?.model ?? this.config.activeModel;
+      const isApiMode = this.config.activeRunner === "pi";
+      const runnerId = isApiMode ? "pi" : (this.config.tiers?.fast?.runner ?? this.config.activeRunner);
+      const model = isApiMode ? pickFastPiModelId(this.creds) : (this.config.tiers?.fast?.model ?? this.config.activeModel);
       const sess = await this.sessions.acquire(runnerId, {
         origin: "autonomous",
         model,
@@ -1154,6 +1170,7 @@ export class NeevDaemon {
           agentTasks: this.tasks.list(60),
           articles: this.store.listArticles(50),
           voice: this.voice.status(),
+          decisionModel: this.decisionModel.status(),
           engine: this.engineStatus(),
           approvals: this.store.listApprovals({ limit: 40 }),
           deliverables: this.store.listDeliverables(undefined, 40),
@@ -1341,6 +1358,9 @@ export class NeevDaemon {
           ...(typeof body.autoFailover === "boolean" ? { autoFailover: body.autoFailover } : {}),
           ...(typeof body.dailyApiSpendCapUsd === "number" && body.dailyApiSpendCapUsd > 0
             ? { dailyApiSpendCapUsd: body.dailyApiSpendCapUsd }
+            : {}),
+          ...(typeof body.decisionModelEnabled === "boolean"
+            ? { decisionModelEnabled: body.decisionModelEnabled }
             : {}),
           ...(body.browserAutoOpen === "smart" || body.browserAutoOpen === "always" || body.browserAutoOpen === "manual"
             ? { browserAutoOpen: body.browserAutoOpen as BrowserAutoOpenMode }
@@ -1716,6 +1736,37 @@ export class NeevDaemon {
         }
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 201, out);
+        return;
+      }
+
+      if (p === "/api/decision/test" && method === "POST") {
+        if (!this.decisionModel.isReady()) {
+          sendJson(res, 400, {
+            ok: false,
+            error: "Add GEMINI_API_KEY and enable gemini-decision-2 first.",
+            decisionModel: this.decisionModel.status(),
+          });
+          return;
+        }
+        const started = Date.now();
+        const ans = await this.decisionModel.decide("Always reply casually without mentioning internal task numbers.", {
+          contains_preference: { type: "bool", instructions: "Does this express a durable user preference?" },
+          kind: {
+            type: "choice",
+            instructions: "Classify the message.",
+            criteria: {
+              greeting: "Pure greeting",
+              preference: "User preference or rule",
+              work: "Task request",
+            },
+          },
+        });
+        sendJson(res, 200, {
+          ok: Boolean(ans),
+          latencyMs: Date.now() - started,
+          answers: ans,
+          decisionModel: this.decisionModel.status(),
+        });
         return;
       }
 
