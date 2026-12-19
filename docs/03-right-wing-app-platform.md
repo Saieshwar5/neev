@@ -1,5 +1,7 @@
 # Neev — Right Wing Design (Customizable App Platform & Maximize-to-Floating Agent)
 
+> **Evolution Notice (v4 Implemented):** The always-open Right Wing evolved into the **Agent-First Adaptive Viewport**: the agent now executes browser/tool tasks silently in the background by default, and opens a **60% Right Adaptive Viewport** (browser takeover, native Neev Drive document/CSV/PDF/Office/HTML/image viewer, visual articles, or sandboxed custom apps) only when presenting deliverables or requesting user login/approval — while chat shifts smoothly to 40% with a **Floating Companion Pill**. Real Chromium also auto-sleeps at 0% CPU when idle. See **[08 — Neev v4 Architecture & Design Evolution](08-context-memory-and-architecture-evolution.md)**.
+
 ![Neev Maximized Custom Mail App & Floating Agent Popover](../designs/renders/02-neev-maximized-mail-floating-agent.jpg)
 
 > **Interactive Prototype:** Open [`prototypes/02-neev-right-apps-maximize.html`](../prototypes/02-neev-right-apps-maximize.html) directly in a browser.

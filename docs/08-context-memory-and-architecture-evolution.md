@@ -1,0 +1,141 @@
+# 08 — Neev v4: Live Architecture, Context & Memory System, and Design Evolution
+
+> **Status:** Live Implemented Architecture (v4 — `packages/core`, `packages/daemon`, `packages/browser`, `packages/web`, `packages/desktop`, `packages/ui-kit`)  
+> **Scope:** Documents how Neev evolved from the original v3.5 specification ([01 — Master Specification](01-master-specification.md)) through real daily usage into a **general-purpose, 24/7 Personal AI Operating System** with swappable Role Packs, warm native provider transports, an Agent-First Adaptive Viewport, and a provider-agnostic 5-layer Context & Memory engine.
+
+---
+
+## 1. How Neev's Architecture & Design Evolved (v3.5 Spec → v4 Live System)
+
+Real day-to-day testing exposed friction points that looked clean on paper in v3.5 but broke down during genuine multi-hour daily work. Below is every major architectural pivot and **why** we made it:
+
+| Area | Original v3.5 Design | Live v4 Architecture | Why It Evolved |
+| :--- | :--- | :--- | :--- |
+| **Product Scope & Identity** | Hardcoded for a *"Solo-Company Co-Founder"* (`IDENTITY.md`, `PROFILE.md`, `COMPANY.md`) | **General Personal AI Agent** with **6 Swappable Role Packs** (`Personal Assistant`, `Co-Founder`, `Coding Partner`, `Design Partner`, `Research Partner`, `Custom Role`) + fixed ~450-token **System Kernel** + shared neutral `USER.md` | One person wears multiple hats across life, engineering, design, research, and business. Swapping *only* `ROLE.md` while sharing one `USER.md`, `MEMORY.md`, `LESSONS.md`, and single chat archive keeps the agent deeply personal without creating siloed bots. |
+| **Main Layout & Viewport** | Permanent 4-column split (`Far-Left Sidebar` + `Left Wing CHAT/ACTIVITY` + `Center Spine` + `Right Wing`) with Top Shutters | **Agent-First Adaptive Viewport:** Calm full-focus single chat by default; agent works **silently in the background**; opens a **40% Chat / 60% Adaptive Viewport** (browser, document viewer, image/CAD studio, custom app, or visual article) **only when presenting work or asking for human takeover**, while the companion floats smoothly at the top of chat as a **Floating Companion Pill** | Users shouldn't be forced to watch raw browser automation or juggle permanent chrome. An agent-first OS hides mechanics during autonomous work and surfaces the exact right viewport only for collaboration, review, or sign-in. |
+| **Agent Control Center** | Top Shutters (`Alt+1` / `Alt+2`) + raw MCP Gateway panel | **Soft Liquid Glass Agent Studio Modal** (`Home`, `Files`, `Memory`, `Automations`, `Integrations`, `Preferences`) with clean **IntegrationsStudio** (compact grid + 1-click official connectors) and **Preferences** horizontal pills (`Role & Avatar`, `AI Brain`, `Voice`, `Safety`) | Top shutters and raw JSON-style MCP panels became cluttered as capabilities grew. Organizing into 6 calm Studio views with collapsible technical disclosures keeps daily use effortless while retaining full power-user control. |
+| **Chat & Async Execution** | Request/response chat + deterministic status/route templates (`Task #3 started...`) | **Pure-LLM Non-Blocking Front Desk + Parallel Async Worker Engine:** Every reply is a genuine, warm, natural LLM response; zero internal task IDs leaked in prose; real-time `chat_progress` milestones when helpful; **Visual Articles** (rich HTML/SVG/table pop-out reader with PDF export) for deep explanations; **Proactive Wake-Up (Draft & Ask)** coalescing Gmail/Calendar/GitHub signals | Deterministic templates felt robotic and leaking internal backend task numbers broke conversational immersion. Separating instant pure-LLM Front Desk routing from parallel background tool-using Workers makes chat feel like texting a smart partner. |
+| **Provider Transports** | Spawn-per-turn CLI subprocesses (`claude`, `agy`, `codex`) + `pi` OpenRouter | **Warm Persistent Native Transports + Full-Parity API Mode:** Persistent `codex app-server` (JSON-RPC 2.0, ~1s warm follow-ups), persistent bidirectional `claude stream-json`, Antigravity ACP, native Neev MCP tool injection into workers, full-parity `@earendil-works/pi-ai` agentic tool loop, and optional **`gemini-decision-2` (\$0 output)** decision model | Spawning a fresh CLI process on every turn added multi-second cold-start latency. Persistent native wire protocols keep sessions warm, hit KV prompt caches, and let subscription CLIs and direct API keys run at full parity. |
+| **Daemon, Onboarding & Auth** | Manual `pnpm dev` process + basic config file | **True 24/7 `systemd --user` Service (`neevd.service`) + CLI-First Setup & Auth Health:** `neev start`, `neev setup`, `neev doctor`, `neev auth status\|login\|switch`, `neev restart`, real native CLI auth probes (`agy login --status`, `codex login status`, `claude auth status`), mid-flight `authExpired` auto-failover + deduplicated Needs Me reconnect card, inline AI Brain sign-in/install UI, wake recovery, and idle Chromium auto-sleep (0% CPU at rest) | A real personal AI agent must stay alive 24/7 without a terminal window open, handle expired CLI logins gracefully without losing work, and consume near-zero idle CPU/battery on a laptop. |
+| **Context & Memory** | Flat `MEMORY.md` + fixed truncation + basic FTS5 + manual vector opt-in | **Neev v4 5-Layer Context & Memory Engine:** Hermes-style **Frozen Prefix Snapshot**, model-aware **Dynamic Working Context** (`35%` of window, capped at `96k`), **OpenClaw Pre-Compaction Memory Flush** + **Immutable Episode Sealing**, **Ebbinghaus Half-Life Decay** (`10d/45d/180d/∞`) + recall reinforcement + **Cold Archive** (1-click Restore & `∞` Pin), **Invisible 4-Axis Archive** (`Topic`, `Entity`, `Date`, `Hybrid FTS5 + Vector`) with **Two-Speed Filing** + **Semantic Topic-Shift Splitting** + **Auto Local ONNX MiniLM Embeddings** + sub-30ms **Past-Reference Pre-Recall** | Eliminates summary drift, protects LLM KV prompt caches, prevents memory bloat with a configurable `6k–10k` curated cap (default `8k`), keeps tool traces out of Working Context, and makes months of single-stream chat instantly searchable. |
+| **Files, Voice & Safety** | Basic file folder + planned Whisper voice | **Neev Drive v2** (workspace + read-only/read-write mounts, native `.xlsx`/`.docx`/`.pptx`/`.pdf` parsing, FTS5 content search, smart in-chat file/document link opening directly in Adaptive Viewport), **Self-Contained Local Voice Engine** (`Parakeet TDT v3` / Whisper ONNX + cached Silero VAD — voice sent natively and transcribed in backend), **AES-256-GCM Password Vault + 3-Tier Blind Autofill**, and hardened localhost origin/path security | Documents and voice are first-class inputs in daily work. Native backend voice avoids brittle OS dictation tools, and smart viewport document opening fixes broken external-browser clicks for CSV/PDF/Markdown/HTML files. |
+
+---
+
+## 2. The Neev v4 5-Layer Context & Memory Architecture
+
+```mermaid
+flowchart TD
+    subgraph FROZEN["FROZEN SYSTEM PREFIX (KV-Cache Stable per Session)"]
+        L1["1. Fixed System Kernel (~450 tok) — Truthfulness, untrusted_data boundary, safety, archive discipline"]
+        L2["2. Swappable Role Pack (ROLE.md) — Personal, Co-Founder, Coding, Design, Research, or Custom"]
+        L3["3. Curated Memory (6k–10k tok, default 8k) — USER.md (20%) + Role Context (20%) + MEMORY.md (42%) + LESSONS.md (18%)"]
+        L4A["4a. Rolling Compaction Checkpoint — Structured 6-section summary linked to fromSeq..toSeq"]
+        L1 --> L2 --> L3 --> L4A
+    end
+
+    BP["=== HARD KV-CACHE BREAKPOINT ==="]
+
+    subgraph DYNAMIC["DYNAMIC PER-TURN CONTEXT"]
+        L4B["4b. Working Context — Clean verbatim User/Agent turns (35% of model window, max 96k)"]
+        PRE["Per-Turn Recalled Hints — Hybrid facts/episodes/lessons + sub-30ms Past-Reference hits"]
+        TURN["Isolated Turn/Task Scratchpad — Tool traces stay strictly inside tasks, never pollute Working Context"]
+    end
+
+    subgraph ARCHIVE["5. INVISIBLE 4-AXIS ARCHIVE (0 tokens by default — On-Demand Retrieval)"]
+        A1["Verbatim SQLite Events + FTS5 (Never deleted)"]
+        A2["Up to 500 Auto-Sorted Topics (Two-Speed Filing + Semantic Topic-Shift Split)"]
+        A3["event_entities Index (People, Projects, Files)"]
+        A4["Immutable Episodes + Local ONNX Vectors (all-MiniLM-L6-v2)"]
+        A5["Cold Archive (Soft-decayed / budget-pruned memories with 1-click Restore)"]
+    end
+
+    FROZEN --> BP --> DYNAMIC
+    ARCHIVE -. "archive_search / archive_read / hybrid recall" .-> PRE
+```
+
+### Layer 1 — Fixed System Kernel & Swappable Role Packs (`packages/daemon/src/roles.ts`)
+- **`FIXED_SYSTEM_KERNEL` (~450 tokens):** Immutable core invariants shared by every role (truthfulness, `<untrusted_data>` prompt-injection boundary, explicit confirmation before irreversible external actions, clean replies without exposing internal task IDs, archive search instead of guessing, continuous learning via `memory_manage`).
+- **6 Built-In Role Packs (`ROLE_PRESETS`):** `personal`, `cofounder`, `engineer`, `designer`, `researcher`, `custom`.
+- **Unified Personal Brain:** Switching roles via `POST /api/roles/select` swaps only `ROLE.md` and the Role Context section heading while preserving `USER.md`, `MEMORY.md`, `LESSONS.md`, and the single chronological chat archive. `readUserProfileText()` / `writeUserProfileText()` keep `USER.md` and legacy `PROFILE.md` seamlessly synchronized, and `resolveActiveRoleId()` automatically preserves `cofounder` on pre-v4 founder workspaces.
+
+### Layer 2 — Curated Memory Cap & Hermes-Style Frozen Prefix Snapshot (`packages/daemon/src/context.ts`)
+- **Configurable Curated Memory Cap (`config.memoryBudgetTokens`):** Defaults to **`8,000` tokens** (UI presets: `6k / 8k / 10k`; safe range `4k–16k`), divided proportionally across:
+  - `USER.md`: **20%** (`1,600` tok at 8k)
+  - Role Context (`COMPANY.md`): **20%** (`1,600` tok)
+  - `MEMORY.md`: **42%** (`3,360` tok)
+  - `LESSONS.md` (`knowhow/*.md`): **18%** (`1,440` tok)
+- **Hermes-Style Frozen Prefix Snapshot (`frozenPrefixes`):**
+  - Cache key: `${frozenSessionKey}|${roleId}|${identity.name}|${compactionId}|${toolsFlag}|${memBudgetTok}`.
+  - Writes to disk happen immediately so zero knowledge is lost, while the compiled system prefix stays **byte-identical** across turns inside an active session to preserve provider KV prompt caches.
+  - Automatically invalidates (`invalidateFrozenSnapshots()`) on compaction, role/identity changes, sleep consolidation, memory cap updates, or manual memory edits/pins/restores.
+  - Off-record turns bypass the frozen cache (`frozenSessionKey: null`) and use ephemeral sessions so private messages can never leak into future sessions.
+
+### Layer 3 — Dynamic Working Context, Pre-Compaction Flush & Immutable Episodes (`packages/daemon/src/memory/compaction.ts`)
+- **Model-Aware Dynamic Working Context:** `getTargetRawBudget(model) = min(floor(modelWindow * 0.35), 96_000)`:
+  - `128k` models → **`44.8k` tokens**
+  - `200k` models (`claude`, `gpt-5`, `codex`, `o3/o4`) → **`70k` tokens**
+  - `1M` models (`gemini` / Neon / Carbon / Helium) → **`96k` tokens**
+- **Two-Stage Micro-Compaction:** Tool outputs older than **6 turns** (`> 320` chars) fold into 1-line receipts; large messages older than **14 turns** (`> 3,600` chars) trim to `1,800` chars with verbatim SQLite pointers.
+- **Background Auto-Compaction (`75%` + `≥ 12` raw turns):** Compacts the oldest **75%** of raw turns since the last checkpoint while keeping the newest **25%** raw verbatim.
+- **OpenClaw Pre-Compaction Memory Flush (`flushMemoriesBeforeCompaction`):** Before summarizing, extracts explicit high-trust user rules/preferences and LLM-surfaced preferences into Curated Memory so compaction never erases durable truths.
+- **Structured 6-Section Checkpoint + Immutable Episode Sealing:** Every compaction writes a Zod-validated checkpoint (`narrativeSummary`, `activeGoals`, `decisionsAndConstraints`, `filesAndIds`, `userPreferences`, `openQuestions`) AND seals that slice into an immutable `MemoryEpisode` (`kind: "conversation"`) indexed into embeddings via `embeddings.indexOne()` — preventing multi-cycle "telephone game" summary drift.
+- **Front Desk vs. Worker Context Sharing:** Front Desk seeds the latest checkpoint + up to `32` recent clean turns (`clamp(targetBudget * 0.18, 6k, 16k)` tokens) into its warm persistent session and grows incrementally turn-by-turn; Workers read the full dynamic Working Context while isolating noisy tool traces strictly inside their own task scratchpads.
+
+### Layer 4 — Memory v4: Ebbinghaus Half-Life Decay, Reinforcement & Cold Archive (`packages/daemon/src/store.ts`, `packages/daemon/src/memory/sleep.ts`)
+- **SQLite Schema Additions:** `memories.strength` (default `0.78`), `memories.recall_count` (default `0`), `memories.superseded_by` (`TEXT`).
+- **Ebbinghaus Exponential Decay Curve:**
+  - `effectiveStrength = clamp(strength, 0.05, 1.0) * 0.5^(ageDays / halfLifeDays)`
+  - Half-lives: `short = 10d`, `medium = 45d`, `long = 180d`, `immutable = ∞` (always `1.0`).
+  - Auto-archive thresholds: `< 0.20` (`short`/`medium`), `< 0.15` (`long`); `immutable` never decays or prunes.
+- **Recall Reinforcement:** `touchMemories()` resets `last_used_at = now`, increments `recall_count`, and boosts `strength = min(1.0, strength + 0.18)`.
+- **Borderline Decision-Model Triage:** Aging memories in the borderline band (`0.20–0.42`) are triaged in a single batch by **`gemini-decision-2`** (`\$0` output cost when `GEMINI_API_KEY` is configured) into `keep | promote | archive` (`confidence >= 0.65`), with full fallback when API keys aren't set.
+- **Curated Cap Enforcement & Cold Archive:** When active memories exceed `48%` of the curated budget, the lowest-strength non-immutable memories soft-archive down to `90%` of the slice cap (hysteresis). Nothing is hard-deleted — archived items remain inspectable in **Cold Archive** with 1-click **Restore** (`POST /api/memories/:id/restore`) and **Pin as Immutable (`∞`)** (`POST /api/memories/:id/pin`).
+- **Anti-Poisoning Guard:** Daily consolidation reads *only* user messages, steering notes, and declined approvals (filtering pasted emails/dumps with `isNoisyPaste`), never raw untrusted web/email text.
+
+### Layer 5 — Invisible 4-Axis Archive, Two-Speed Filing & Hybrid Recall (`packages/daemon/src/memory/topics.ts`, `embeddings.ts`, `registry.ts`)
+- **Single Chronological Chat + Up to 500 Backend Topics:** Users never create manual chat folders; the backend classifies conversations silently into up to 500 topics with secondary links and duplicate merging.
+- **Semantic Topic-Shift Splitting:** `groupEventsIntoBlocks()` splits continuous chat not only on `> 20 min` gaps or `16` messages, but also immediately on sharp subject pivots (`≥ 2` turns, substantial message `≥ 28` chars, `≥ 4` tokens each, `0` lexical overlap).
+- **Two-Speed Filing:**
+  - *Fast speed:* Every **15 minutes** (+ on compaction), files closed blocks idle `> 12 minutes` (`onlyClosedBlocks: true`) while leaving active conversations untouched; uses `gemini-decision-2` pre-matching against Top 12 candidate topics (`confidence >= 0.72`) before calling the fast LLM.
+  - *Deep speed:* Nightly consolidation merges duplicate topics, updates living summaries, runs Ebbinghaus decay + budget pruning, and syncs vectors.
+- **4-Axis Search (`event_entities` + `searchEventsFiltered` + `POST /api/archive/search`):** Slice history simultaneously by **Topic**, **Entity** (people, projects, filenames), **Date Range**, and **Hybrid FTS5 + Vector** similarity.
+- **Auto Local ONNX Embeddings:** Quietly warms `Xenova/all-MiniLM-L6-v2` (`q8` quantized, ~23 MB) in the background on daemon startup (with lexical fallback while loading and disk-cache protection so existing ONNX vectors are never overwritten).
+- **Sub-30ms Past-Reference Pre-Recall:** When a message references past time/decisions (`last week`, `yesterday`, `remember when`, `we decided`, etc.), Front Desk injects the Top 2 verbatim SQLite archive hits in `< 30ms` before replying.
+- **Unified Agent Tools:** `archive_search`, `archive_read`, and `memory_manage` (`remember | update | forget | restore | pin | inspect`).
+
+---
+
+## 3. Live Runtime, CLI & API Reference
+
+### Workspace Files (`~/neev/`)
+```text
+~/neev/
+├── neev.config.json        # Active provider, failover chain, memoryBudgetTokens (6k–10k), quiet hours
+├── identity.json           # Agent name, avatar, pigment, active roleId, roleTitle, personaMarkdown
+├── ROLE.md                 # Active Role Pack instructions (swapped when changing roles)
+├── USER.md (+ PROFILE.md)  # Shared neutral user profile (synced cleanly with legacy PROFILE.md)
+├── COMPANY.md              # Active Role Context / goals / projects
+├── MEMORY.md               # Compiled active curated memories (enforced inside curated budget)
+├── DECISIONS.md            # Compiled key decisions ledger
+├── knowhow/                # Procedural lessons (rules.md, apis.md, pitfalls.md, playbook.md, sites/)
+├── models/                 # Local ONNX models (embeddings/all-MiniLM-L6-v2, voice/Parakeet & Whisper)
+├── workspace/              # Neev Drive workspace (inbox/, docs/, products/, downloads/)
+├── apps/                   # AI-built sandboxed custom Right Apps
+├── browser-profile/        # Isolated Chromium profile (auto-sleeps at 0% CPU when idle)
+└── neev.db                 # SQLite WAL database (events + FTS5, topics, event_entities, memories, episodes, compactions, embeddings, agent_tasks, autonomy)
+```
+
+### Core CLI Commands (`packages/daemon/bin/neev`)
+- `neev start` — First-run setup check + starts/ensures `neevd` + opens UI
+- `neev setup` — Interactive CLI onboarding wizard (detect/install/login providers + workspace identity)
+- `neev doctor` — Full readiness diagnostics (Node, providers, auth status, Chromium, systemd, voice/embeddings)
+- `neev auth status | login <provider> | switch <provider>` — Check real CLI auth state, re-authenticate expired sessions, or switch active brain
+- `neev service install | status | restart | stop | logs` — Manage the 24/7 `systemd --user` background service (`neevd.service`)
+
+### Key v4 Memory, Role & Archive Endpoints
+- `GET /api/roles` · `POST /api/roles/select`
+- `GET /api/memory/overview` (includes `budget`, `memoryBudget`, `archiveStats`, `embeddings`, `lastSleepRun`)
+- `GET /api/memories/archived` · `POST /api/memories/:id/restore` · `POST /api/memories/:id/pin`
+- `POST /api/memory/compact` · `POST /api/sleep/run` · `POST /api/topics/organize`
+- `POST /api/archive/search` · `PATCH /api/config` (`memoryBudgetTokens`)

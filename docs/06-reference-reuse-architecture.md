@@ -1,6 +1,6 @@
-# 06 — Reference Reuse, Brain + Local Node & Adopted Patterns (v3.5)
+# 06 — Reference Reuse, Brain + Local Node & Adopted Patterns (v3.5 → v4)
 
-> **Status:** Locked into Neev Master Architecture (v3.5)  
+> **Status:** Implemented & Extended in Neev v4 — Patterns 1–40 (raw-CDP Chromium, Auto-Diff AXTree, Know-How, High-Trust Consolidation, NoteQueue, LoopWatch, Gate, SQLite WAL jobs, Blind-Fill Vault, etc.) are live in `packages/daemon` and `packages/browser`, and extended in v4 with **Role Packs, Frozen Prefix Snapshots, Dynamic Working Context, Ebbinghaus Decay, 4-Axis Archive, Auto ONNX Vectors, and Warm Native Transports** (see [08 — Neev v4 Architecture & Design Evolution](08-context-memory-and-architecture-evolution.md)).  
 > **Sources Analyzed:** `Saieshwar5/ocean-v1` (primary browser, memory, automation & safety reference), `Saieshwar5/perpetual-v1` (sandbox, UI quartet, cache-friendly context & replay reference), and `Saieshwar5/perpetual` (Go controller durable SQLite jobs, leases & event-invalidation architecture), plus the **Brain (`neevd`) + Local Machine Node (`neev-node`)** hybrid topology.
 
 Rather than inventing fragile new machinery from scratch, **Neev** adopts **20 battle-tested engineering patterns** directly proven across your previous repositories. Every pattern below solves a real production failure mode already observed and measured in live sessions.

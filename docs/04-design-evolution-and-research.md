@@ -1,4 +1,9 @@
-# OpenClaw vs. Hermes Agent — Real Web Client & UI Guide
+# OpenClaw vs. Hermes Agent — Real Web Client, Memory Research & UI Guide
+
+> **How This Research Shaped Neev v4:** Beyond UI ergonomics, our deeper analysis of **OpenClaw**, **Hermes Agent**, **Instinct**, **Letta**, and **Zep/Graphiti** directly informed Neev v4's implemented Context & Memory architecture:
+> - From **OpenClaw:** **Pre-Compaction Memory Flush** (saving durable user preferences before rolling compaction checkpoints) and transparent live context-usage meters.
+> - From **Hermes Agent:** **Frozen System Prefix Snapshots** (keeping `FIXED_SYSTEM_KERNEL + ROLE.md + USER.md + MEMORY.md` byte-identical within an active session to preserve provider KV prompt caches while writing edits immediately to disk) and transparent plain-text memory files (`USER.md`, `MEMORY.md`).
+> - Going further in **Neev v4:** Single chronological chat + invisible **4-Axis Archive** (`Topic`, `Entity`, `Date`, `Hybrid FTS5 + Vector`) with **Two-Speed Filing** + **Semantic Topic-Shift Splitting**, **Ebbinghaus Half-Life Decay (`10d/45d/180d/∞`)** + **Cold Archive** with 1-click Restore, and **6 Swappable Role Packs** sharing one unified brain. See **[08 — Neev v4 Architecture & Design Evolution](08-context-memory-and-architecture-evolution.md)**.
 
 Below are **8 real screenshots** captured directly from the official OpenClaw (`openclaw.ai`) and Hermes Agent (`hermesagent.com`) websites and documentation, paired with a deep breakdown of how each interface is designed and how it feels to use.
 

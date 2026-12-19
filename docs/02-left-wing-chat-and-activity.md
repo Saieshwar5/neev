@@ -1,5 +1,7 @@
 # Neev — Left Agent Wing Design (`CHAT` vs. `ACTIVITY` + Customization Shutter)
 
+> **Evolution Notice (v4 Implemented):** The original `CHAT | ACTIVITY` split and Top Shutters evolved through live usage into a **single chronological chat stream** (pure-LLM non-blocking Front Desk + inline live progress & rich Visual Articles) paired with the **Soft Liquid Glass Agent Studio** modal (`Home` / `Needs Me`, `Files`, `Memory`, `Automations`, `Integrations`, `Preferences → Role & Avatar / AI Brain / Voice / Safety`), while the companion floats smoothly at the top of chat whenever the 60% Adaptive Viewport opens. See **[08 — Neev v4 Architecture & Design Evolution](08-context-memory-and-architecture-evolution.md)** for the current UI & runtime.
+
 ![Neev Left Wing Activity View & Founder Courtyard](../designs/renders/01-neev-left-activity-and-courtyard.jpg)
 
 > **Interactive Prototype:** Open [`prototypes/01-neev-left-chat-vs-activity.html`](../prototypes/01-neev-left-chat-vs-activity.html) directly in a browser.

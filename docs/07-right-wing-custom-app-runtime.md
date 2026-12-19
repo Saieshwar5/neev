@@ -1,6 +1,6 @@
 # 07 — Right-Wing Custom App Runtime & Self-Updating App Architecture
 
-> **Status:** Locked into Neev Master Architecture (v3.5)  
+> **Status:** Implemented in `packages/daemon/src/apps/runtime.ts` (renders inside Neev v4's 60% Agent-First Adaptive Viewport; see [08 — Neev v4 Architecture & Design Evolution](08-context-memory-and-architecture-evolution.md))  
 > **Core Principle:** **The AI Agent _builds_ the app once. After that, `neevd` _runs_ and _syncs_ the app deterministically with ZERO LLM tokens and `0ms` local SQLite reads.**
 
 This document explains exactly how AI-built Right-Side apps (like a custom **Mail App**, **Supplier Order Tracker**, **CRM**, or **GST Ledger**) are built, compiled, sandboxed, synced automatically in the background, and updated without breaking.
