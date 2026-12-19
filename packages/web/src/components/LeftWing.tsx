@@ -370,6 +370,7 @@ interface Props {
   onDropUploadFile?: (file: File) => Promise<void>;
   onStageTarget?: (pathOrUrl: string, label?: string) => void;
   onListeningChange?: (listening: boolean) => void;
+  onTypingChange?: (typing: boolean) => void;
   focusSignal?: number;
   enableTypeAnywhere?: boolean;
   compact?: boolean;
@@ -540,6 +541,10 @@ export function LeftWing(props: Props) {
   useEffect(() => {
     props.onListeningChange?.(isListening);
   }, [isListening, props.onListeningChange]);
+
+  useEffect(() => {
+    props.onTypingChange?.(input.trim().length > 0);
+  }, [input, props.onTypingChange]);
 
   // Auto-grow Pure Pill textarea smoothly (1 to 5 lines)
   useEffect(() => {

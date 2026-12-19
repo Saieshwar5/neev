@@ -804,7 +804,19 @@ export type ServerNotice =
   | { type: "vault_changed" }
   | { type: "tvashter_changed" }
   | { type: "ui_feedback_chip"; chip: UiFeedbackChip }
-  | { type: "browser_open_requested"; reason: string; url?: string; tabId?: string; handoffToUser?: boolean; interactive?: boolean }
+  | {
+      type: "browser_open_requested";
+      reason: string;
+      url?: string;
+      tabId?: string;
+      handoffToUser?: boolean;
+      interactive?: boolean;
+      viewportKind?: ViewportKind;
+      title?: string;
+      beforeUrl?: string;
+      undoId?: string;
+      isUpdate?: boolean;
+    }
   | { type: "task_created"; task: AgentTask; eventId?: string }
   | { type: "task_updated"; task: AgentTask }
   | { type: "task_progress"; taskId: string; progress: string; progressPct?: number | null; delta?: string }
@@ -812,6 +824,41 @@ export type ServerNotice =
   | { type: "task_finished"; task: AgentTask; eventId?: string }
   | { type: "frontdesk_delta"; turnId: string; delta: string; decision?: TaskRouteDecision }
   | { type: "article_changed"; articleId: string };
+
+export type ViewportKind = "product" | "image" | "document" | "preview" | "handoff" | "peek";
+
+export function inferViewportKindFromUrl(url?: string, opts?: { handoffToUser?: boolean; interactive?: boolean }): ViewportKind {
+  if (opts?.handoffToUser) return "handoff";
+  const raw = (url ?? "").trim();
+  const clean = raw.split("?")[0]!.split("#")[0]!.toLowerCase();
+  if (
+    clean.includes("127.0.0.1:7421") ||
+    clean.includes("localhost:7421") ||
+    clean.includes("/products/") ||
+    /\.(stl|obj|step|stp|glb|gltf|fcstd)$/.test(clean)
+  ) {
+    return "product";
+  }
+  if (/\.(png|jpe?g|webp|gif|svg|bmp|avif)$/.test(clean)) {
+    return "image";
+  }
+  if (
+    clean.includes("/view/") &&
+    (/\.(pdf|docx?|xlsx?|csv|tsv|md|markdown|txt|json|jsonl|ya?ml|toml|py|ts|tsx|js|jsx|css|sql|log|sh)$/.test(clean) ||
+      !/\.(html?|htm)$/.test(clean))
+  ) {
+    return "document";
+  }
+  if (
+    clean.includes("/app/") ||
+    /\.(html?|htm)$/.test(clean) ||
+    /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(clean)
+  ) {
+    return "preview";
+  }
+  if (opts?.interactive === false) return "peek";
+  return "handoff";
+}
 
 export * from "./node-transport.ts";
 export * from "./safety.ts";

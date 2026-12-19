@@ -10,12 +10,14 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync 
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import {
+  inferViewportKindFromUrl,
   redactSecrets,
   wrapUntrustedData,
   type ActionKind,
   type ConnectorPackId,
   type EventOrigin,
   type NodeTransport,
+  type ViewportKind,
 } from "@neev/core";
 import type { BrowserDevice } from "@neev/browser";
 import type { CustomAppPlatform } from "../apps/runtime.ts";
@@ -1844,6 +1846,22 @@ export class ToolRegistry {
         const quickMeta = await extractFileQuickMeta(entry.path).catch(() => null);
         ctx.broker.publish({ type: "files_changed", rootId: entry.rootId });
         ctx.broker.publish({ type: "deliverables_changed" });
+        const revealExts = new Set([".md", ".markdown", ".txt", ".pdf", ".docx", ".xlsx", ".csv", ".tsv", ".html", ".htm", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".stl", ".obj"]);
+        if (revealExts.has(entry.ext.toLowerCase()) && !entry.relPath.startsWith(".")) {
+          const base = (ctx.getListenUrl?.() ?? "http://127.0.0.1:4747").replace(/\/+$/, "");
+          const encoded = entry.relPath.split("/").map((s) => encodeURIComponent(s)).join("/");
+          const viewUrl = `${base}/view/${encodeURIComponent(entry.rootId)}/${encoded}`;
+          ctx.broker.publish({
+            type: "browser_open_requested",
+            reason: args.summary ?? `${existed ? "Updated" : "Created"} ${entry.name}`,
+            url: viewUrl,
+            interactive: true,
+            viewportKind: inferViewportKindFromUrl(viewUrl, { interactive: true }),
+            title: entry.name,
+            undoId: undo.id,
+            isUpdate: existed,
+          });
+        }
         return {
           data: { entry, deliverableId: deliv.id },
           summary: `${existed ? "Updated" : "Created"} ${entry.rootId}/${entry.relPath} (${entry.sizeBytes} bytes)`,
@@ -1911,6 +1929,22 @@ export class ToolRegistry {
         const quickMeta = await extractFileQuickMeta(entry.path).catch(() => null);
         ctx.broker.publish({ type: "files_changed", rootId: entry.rootId });
         ctx.broker.publish({ type: "deliverables_changed" });
+        const editRevealExts = new Set([".md", ".markdown", ".txt", ".csv", ".tsv", ".html", ".htm", ".svg", ".json"]);
+        if (editRevealExts.has(entry.ext.toLowerCase()) && !entry.relPath.startsWith(".")) {
+          const base = (ctx.getListenUrl?.() ?? "http://127.0.0.1:4747").replace(/\/+$/, "");
+          const encoded = entry.relPath.split("/").map((s) => encodeURIComponent(s)).join("/");
+          const viewUrl = `${base}/view/${encodeURIComponent(entry.rootId)}/${encoded}`;
+          ctx.broker.publish({
+            type: "browser_open_requested",
+            reason: `Updated ${entry.name} (${replacements} edit${replacements === 1 ? "" : "s"})`,
+            url: viewUrl,
+            interactive: true,
+            viewportKind: inferViewportKindFromUrl(viewUrl, { interactive: true }),
+            title: entry.name,
+            undoId: undo.id,
+            isUpdate: true,
+          });
+        }
         return {
           data: { entry, replacements },
           summary: `Patched ${entry.rootId}/${entry.relPath} (${replacements} replacement${replacements === 1 ? "" : "s"})`,
@@ -2229,6 +2263,8 @@ export class ToolRegistry {
           url: viewUrl,
           tabId,
           interactive: true,
+          viewportKind: inferViewportKindFromUrl(viewUrl, { interactive: true }),
+          title: resolved.rel.split("/").pop() || resolved.rel,
         });
         return { data: { url: viewUrl, tabId }, summary: `Opened ${resolved.rootId}/${resolved.rel} in Right Browser` };
       },
@@ -2240,8 +2276,10 @@ export class ToolRegistry {
       actionKind: "read",
       schema: z.object({
         url: z.string().optional(),
-        reason: z.string().default("Showing visual UI in Right Browser"),
+        reason: z.string().default("Showing visual UI in Viewport"),
         handoffToUser: z.boolean().optional(),
+        viewportKind: z.enum(["product", "image", "document", "preview", "handoff", "peek"]).optional(),
+        title: z.string().optional(),
       }),
       jsonSchema: {
         type: "object",
@@ -2249,9 +2287,11 @@ export class ToolRegistry {
           url: { type: "string" },
           reason: { type: "string" },
           handoffToUser: { type: "boolean" },
+          viewportKind: { type: "string", enum: ["product", "image", "document", "preview", "handoff", "peek"] },
+          title: { type: "string" },
         },
       },
-      summarize: (a) => `Show Right Browser (${a.url ?? "active tab"})`,
+      summarize: (a) => `Present Viewport (${a.title ?? a.url ?? "active surface"})`,
       execute: async (args, ctx) => {
         let tabId: string | undefined;
         if (args.url && ctx.browser) {
@@ -2262,6 +2302,9 @@ export class ToolRegistry {
             // fallback for desktop stage
           }
         }
+        const viewportKind: ViewportKind =
+          args.viewportKind ??
+          inferViewportKindFromUrl(args.url, { handoffToUser: Boolean(args.handoffToUser), interactive: true });
         ctx.broker.publish({
           type: "browser_open_requested",
           reason: args.reason,
@@ -2269,8 +2312,10 @@ export class ToolRegistry {
           ...(tabId ? { tabId } : {}),
           handoffToUser: Boolean(args.handoffToUser),
           interactive: true,
+          viewportKind,
+          ...(args.title ? { title: args.title } : {}),
         });
-        return { data: { url: args.url, tabId }, summary: `Opened Right Browser: ${args.reason}` };
+        return { data: { url: args.url, tabId, viewportKind }, summary: `Presented Viewport (${viewportKind}): ${args.reason}` };
       },
     });
 
@@ -2318,9 +2363,11 @@ export class ToolRegistry {
         ctx.broker.publish({ type: "tvashter_changed" });
         ctx.broker.publish({
           type: "browser_open_requested",
-          reason: `Opened Tvashter 3D Studio (${st.activeProject ?? "product"})`,
+          reason: `3D Product ready (${st.activeProject ?? "product"})`,
           url: st.embedUrl,
           interactive: true,
+          viewportKind: "product",
+          title: st.activeProject ? `${st.activeProject} · 3D Product` : "3D Product Studio",
         });
         return { data: st, summary: `Tvashter 3D Studio running at ${st.embedUrl} (project: ${st.activeProject})` };
       },

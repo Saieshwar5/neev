@@ -11,6 +11,7 @@ interface Props {
   onSelectTopic: (topicId: string | null) => void;
   onOpenArticle: (articleId: string) => void;
   onOpenFile?: (rootId: string, relPath: string) => void;
+  onOpenWebpage?: (url: string) => void;
   onNewChat: () => void;
   onOpenNow: () => void;
   onClose: () => void;
@@ -122,6 +123,27 @@ export function CommandSearchModal(props: Props) {
         </div>
 
         <div className="cmd-search-body">
+          {props.onOpenWebpage &&
+            query.trim() &&
+            (/^(https?:\/\/|localhost[:/]|127\.0\.0\.1)/i.test(query.trim()) ||
+              /^[a-z0-9-]+(\.[a-z]{2,})(\/.*)?$/i.test(query.trim())) && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="cmd-search-label">Webpage</div>
+                <button
+                  type="button"
+                  className="cmd-search-row"
+                  onClick={() => {
+                    const raw = query.trim();
+                    const url = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+                    props.onOpenWebpage?.(url);
+                    props.onClose();
+                  }}
+                >
+                  <span style={{ fontWeight: 600 }}>🌐 Open {query.trim()} in Viewport</span>
+                  <span className="neev-badge">Web</span>
+                </button>
+              </div>
+            )}
           {matchingArticles.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div className="cmd-search-label">Articles</div>

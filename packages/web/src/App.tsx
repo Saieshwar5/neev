@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type {
-  ActiveTurnState,
-  BrowserAgentAction,
-  BrowserAutoOpenMode,
-  DriveFileEntry,
-  LockedUiElement,
-  NeedsMeItem,
-  RightWingContext,
-  ServerNotice,
-  UiFeedbackChip,
+import {
+  inferViewportKindFromUrl,
+  type ActiveTurnState,
+  type BrowserAgentAction,
+  type BrowserAutoOpenMode,
+  type DriveFileEntry,
+  type LockedUiElement,
+  type NeedsMeItem,
+  type RightWingContext,
+  type ServerNotice,
+  type UiFeedbackChip,
+  type ViewportKind,
 } from "@neev/core";
 import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
 import { getStoredAvatarId, setStoredAvatarId, type AgentAvatarId } from "./avatars/catalog.ts";
@@ -18,7 +20,7 @@ import { ArticleReaderModal } from "./components/ArticleReaderModal.tsx";
 import { CommandSearchModal } from "./components/CommandSearchModal.tsx";
 import { CompanionPresenceCard } from "./components/CompanionPresenceCard.tsx";
 import { LeftWing, type AttachedChatFile } from "./components/LeftWing.tsx";
-import { UnifiedBrowserStage } from "./components/UnifiedBrowserStage.tsx";
+import { UnifiedBrowserStage, type ViewportAsset } from "./components/UnifiedBrowserStage.tsx";
 
 declare global {
   interface Window {
@@ -41,9 +43,43 @@ type PendingBrowserUrl = {
   tabId?: string;
   handoffToUser?: boolean;
   reason?: string;
+  viewportKind?: ViewportKind;
+  title?: string;
 };
 
-const AUTO_OPEN_ORDER: BrowserAutoOpenMode[] = ["smart", "always", "manual"];
+const KIND_ICON: Record<ViewportKind, string> = {
+  product: "🧊",
+  image: "🖼️",
+  document: "📄",
+  preview: "✨",
+  handoff: "🔐",
+  peek: "👁",
+};
+
+const KIND_SHORT_LABEL: Record<ViewportKind, string> = {
+  product: "Product Studio",
+  image: "Visual Studio",
+  document: "Document Studio",
+  preview: "Preview Studio",
+  handoff: "Needs your step",
+  peek: "Live Peek",
+};
+
+function friendlyAssetTitle(url?: string, fallback?: string): string {
+  if (fallback && fallback.trim()) return fallback.trim();
+  if (!url) return "Active Viewport";
+  const viewMatch = /\/view\/[^/]+\/(.+?)(?:[?#].*)?$/.exec(url);
+  if (viewMatch) {
+    const seg = decodeURIComponent(viewMatch[1]!.split("/").pop() || viewMatch[1]!);
+    return seg;
+  }
+  if (url.includes(":7421")) return "3D Product Studio";
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url.slice(0, 40);
+  }
+}
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -92,14 +128,18 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [openArticleId, setOpenArticleId] = useState<string | null>(null);
 
-  // Dynamic On-Demand Right Agent Surface (empty at rest!)
+  // Dynamic Agent-First Adaptive Viewport (empty at rest & during silent background work!)
   const [browserOpen, setBrowserOpen] = useState(false);
   const [stageTabCount, setStageTabCount] = useState(0);
   const [browserMaximized, setBrowserMaximized] = useState(false);
   const [floatingOpen, setFloatingOpen] = useState(false);
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<PendingBrowserUrl | null>(null);
   const [lastBrowserAction, setLastBrowserAction] = useState<BrowserAgentAction | null>(null);
-  const [quietBrowsing, setQuietBrowsing] = useState<{ reason: string; url?: string } | null>(null);
+  const [quietBrowsing, setQuietBrowsing] = useState<{ reason: string; url?: string; tabId?: string } | null>(null);
+  const [sessionAssets, setSessionAssets] = useState<ViewportAsset[]>([]);
+  const [activeAssetId, setActiveAssetId] = useState<string | null>(null);
+  const [refreshingAssetId, setRefreshingAssetId] = useState<string | null>(null);
+  const [readyReveal, setReadyReveal] = useState<ViewportAsset | null>(null);
   const [eyeSync, setEyeSync] = useState(true);
 
   // Co-Design Feedback Chips, Locked Elements, Attached Files
@@ -116,10 +156,10 @@ export function App() {
   const [tvashterStarting, setTvashterStarting] = useState(false);
   const [shellToast, setShellToast] = useState<string | null>(null);
 
-  // Resizable Split Ratio (persisted in localStorage)
+  // Resizable Split Ratio (persisted in localStorage — defaults strictly to 40% Chat / 60% Viewport!)
   const [splitRatio, setSplitRatio] = useState<number>(() => {
     try {
-      const saved = Number(localStorage.getItem("neev:splitRatio"));
+      const saved = Number(localStorage.getItem("neev:viewportSplitRatio"));
       return Number.isFinite(saved) && saved >= 0.3 && saved <= 0.65 ? saved : 0.4;
     } catch {
       return 0.4;
@@ -130,6 +170,10 @@ export function App() {
   const shellRef = useRef<HTMLDivElement | null>(null);
   const autoOpenModeRef = useRef<BrowserAutoOpenMode>("smart");
   const browserOpenRef = useRef(browserOpen);
+  const activeAssetIdRef = useRef<string | null>(activeAssetId);
+  const sessionAssetsRef = useRef<ViewportAsset[]>(sessionAssets);
+  const userTypingRef = useRef(false);
+  const shimmerTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     browserOpenRef.current = browserOpen;
@@ -139,12 +183,20 @@ export function App() {
   }, [browserOpen]);
 
   useEffect(() => {
+    activeAssetIdRef.current = activeAssetId;
+  }, [activeAssetId]);
+
+  useEffect(() => {
+    sessionAssetsRef.current = sessionAssets;
+  }, [sessionAssets]);
+
+  useEffect(() => {
     autoOpenModeRef.current = data?.config.browserAutoOpen ?? "smart";
   }, [data?.config.browserAutoOpen]);
 
   useEffect(() => {
     try {
-      localStorage.setItem("neev:splitRatio", splitRatio.toFixed(3));
+      localStorage.setItem("neev:viewportSplitRatio", splitRatio.toFixed(3));
     } catch {
       // ignore
     }
@@ -259,37 +311,116 @@ export function App() {
           };
         });
       } else if (notice.type === "browser_action") {
+        // Agent-First Principle: low-level browser actions NEVER hijack the screen!
+        // Only update the subtle background whisper if the Viewport is closed.
         setLastBrowserAction(notice.action);
-        if (!browserOpenRef.current && autoOpenModeRef.current !== "manual") {
-          setBrowserOpen(true);
-          setQuietBrowsing(null);
+        if (!browserOpenRef.current) {
+          setQuietBrowsing((prev) => ({
+            reason: notice.action.label || prev?.reason || "Working quietly in background…",
+            url: prev?.url,
+            tabId: notice.action.tabId ?? prev?.tabId,
+          }));
         }
       } else if (notice.type === "browser_open_requested") {
         const mode = autoOpenModeRef.current;
-        const shouldOpen =
-          notice.handoffToUser === true ||
-          mode === "always" ||
-          (mode === "smart" && notice.interactive !== false);
-
-        if (notice.url || notice.tabId || notice.handoffToUser) {
-          setPendingBrowserUrl({
-            id: Date.now() + Math.floor(Math.random() * 1000),
-            url: notice.url ?? "",
-            ...(notice.tabId ? { tabId: notice.tabId } : {}),
+        const kind: ViewportKind =
+          notice.viewportKind ??
+          inferViewportKindFromUrl(notice.url, {
             handoffToUser: notice.handoffToUser,
-            reason: notice.reason,
+            interactive: notice.interactive,
           });
+
+        // 1) Silent background work (`interactive: false` or `peek`): NEVER auto-open!
+        if (notice.interactive === false && notice.handoffToUser !== true) {
+          if (!browserOpenRef.current) {
+            setQuietBrowsing({
+              reason: notice.reason || "Working quietly in background…",
+              url: notice.url,
+              tabId: notice.tabId,
+            });
+          }
+          scheduleReload();
+          return;
         }
 
-        if (shouldOpen) {
+        // 2) Upsert asset in the zero-tab Session Asset Shelf (increment version on updates!)
+        const targetUrl = notice.url ?? "";
+        const normKey = targetUrl ? targetUrl.split("?")[0]!.split("#")[0]! : (notice.tabId ?? `asset_${Date.now()}`);
+        const existing = sessionAssetsRef.current.find(
+          (a) => (targetUrl && a.url.split("?")[0] === normKey) || (notice.tabId && a.tabId === notice.tabId),
+        );
+        const nextAsset: ViewportAsset = existing
+          ? {
+              ...existing,
+              url: targetUrl || existing.url,
+              tabId: notice.tabId ?? existing.tabId,
+              kind,
+              title: friendlyAssetTitle(targetUrl || existing.url, notice.title ?? existing.title),
+              reason: notice.reason || existing.reason,
+              handoffToUser: notice.handoffToUser,
+              beforeUrl: notice.beforeUrl ?? existing.beforeUrl,
+              undoId: notice.undoId ?? existing.undoId,
+              version: notice.isUpdate || notice.undoId ? existing.version + 1 : existing.version,
+              updatedAt: Date.now(),
+            }
+          : {
+              id: `va_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+              url: targetUrl,
+              tabId: notice.tabId,
+              kind,
+              title: friendlyAssetTitle(targetUrl, notice.title),
+              reason: notice.reason,
+              handoffToUser: notice.handoffToUser,
+              beforeUrl: notice.beforeUrl,
+              undoId: notice.undoId,
+              version: 1,
+              updatedAt: Date.now(),
+            };
+
+        setSessionAssets((prev) => [nextAsset, ...prev.filter((a) => a.id !== nextAsset.id)].slice(0, 12));
+
+        // 3) Smart Reveal Decision Matrix
+        const sameAssetAlreadyOpen = browserOpenRef.current && activeAssetIdRef.current === nextAsset.id;
+        const viewingDifferentAsset = browserOpenRef.current && activeAssetIdRef.current !== null && activeAssetIdRef.current !== nextAsset.id;
+        const isUrgentHandoff = notice.handoffToUser === true;
+
+        const openNow = () => {
           setAgentOsOpen(false);
           setBrowserOpen(true);
+          setActiveAssetId(nextAsset.id);
+          setReadyReveal(null);
           setQuietBrowsing(null);
-        } else if (!browserOpenRef.current) {
-          setQuietBrowsing({
-            reason: notice.reason || "Working in background",
-            url: notice.url,
-          });
+          if (nextAsset.url || nextAsset.tabId || nextAsset.handoffToUser) {
+            setPendingBrowserUrl({
+              id: Date.now() + Math.floor(Math.random() * 1000),
+              url: nextAsset.url,
+              ...(nextAsset.tabId ? { tabId: nextAsset.tabId } : {}),
+              handoffToUser: nextAsset.handoffToUser,
+              reason: nextAsset.reason,
+              viewportKind: nextAsset.kind,
+              title: nextAsset.title,
+            });
+          }
+        };
+
+        if (sameAssetAlreadyOpen) {
+          // Stay open + silky in-place shimmer cross-fade into v2!
+          setRefreshingAssetId(nextAsset.id);
+          if (shimmerTimerRef.current) window.clearTimeout(shimmerTimerRef.current);
+          shimmerTimerRef.current = window.setTimeout(() => setRefreshingAssetId(null), 950);
+          openNow();
+        } else if (isUrgentHandoff || mode === "always") {
+          openNow();
+        } else if (mode === "smart") {
+          if (userTypingRef.current || viewingDifferentAsset) {
+            // Smart Reveal: user is mid-typing or viewing another asset — show gentle 1-click Ready Chip!
+            setReadyReveal(nextAsset);
+          } else {
+            openNow();
+          }
+        } else {
+          // Manual mode: never steal focus; surface as Ready Chip!
+          setReadyReveal(nextAsset);
         }
         scheduleReload();
       } else if (notice.type === "ui_feedback_chip") {
@@ -517,30 +648,65 @@ export function App() {
     [browserMaximized],
   );
 
-  const handleOpenFileInBrowser = useCallback((rootId: string, relPath: string) => {
-    const url = buildDriveViewerUrl(rootId, relPath);
-    setAgentOsOpen(false);
-    setBrowserOpen(true);
-    setPendingBrowserUrl({
-      id: Date.now(),
-      url,
-      reason: `Viewing ${relPath}`,
-    });
-  }, []);
+  const openViewportAsset = useCallback(
+    (opts: { url: string; tabId?: string; kind?: ViewportKind; title?: string; reason?: string; handoffToUser?: boolean }) => {
+      const kind = opts.kind ?? inferViewportKindFromUrl(opts.url, { handoffToUser: opts.handoffToUser, interactive: true });
+      const title = friendlyAssetTitle(opts.url, opts.title);
+      const normKey = opts.url ? opts.url.split("?")[0]!.split("#")[0]! : (opts.tabId ?? `asset_${Date.now()}`);
+      const existing = sessionAssetsRef.current.find(
+        (a) => (opts.url && a.url.split("?")[0] === normKey) || (opts.tabId && a.tabId === opts.tabId),
+      );
+      const asset: ViewportAsset = existing
+        ? { ...existing, url: opts.url || existing.url, tabId: opts.tabId ?? existing.tabId, kind, title, reason: opts.reason ?? existing.reason, updatedAt: Date.now() }
+        : {
+            id: `va_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            url: opts.url,
+            tabId: opts.tabId,
+            kind,
+            title,
+            reason: opts.reason,
+            handoffToUser: opts.handoffToUser,
+            version: 1,
+            updatedAt: Date.now(),
+          };
+      setSessionAssets((prev) => [asset, ...prev.filter((a) => a.id !== asset.id)].slice(0, 12));
+      setActiveAssetId(asset.id);
+      setReadyReveal(null);
+      setQuietBrowsing(null);
+      setAgentOsOpen(false);
+      setBrowserOpen(true);
+      setPendingBrowserUrl({
+        id: Date.now(),
+        url: asset.url,
+        ...(asset.tabId ? { tabId: asset.tabId } : {}),
+        handoffToUser: asset.handoffToUser,
+        reason: asset.reason,
+        viewportKind: asset.kind,
+        title: asset.title,
+      });
+    },
+    [],
+  );
 
-  const handleStageTarget = useCallback((pathOrUrl: string, label?: string) => {
-    setAgentOsOpen(false);
-    setBrowserOpen(true);
-    const url =
-      /^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith("/view/") || pathOrUrl.startsWith("/app/")
-        ? pathOrUrl
-        : buildDriveViewerUrl("workspace", pathOrUrl);
-    setPendingBrowserUrl({
-      id: Date.now(),
-      url,
-      reason: label || pathOrUrl,
-    });
-  }, []);
+  const handleOpenFileInBrowser = useCallback(
+    (rootId: string, relPath: string) => {
+      const url = buildDriveViewerUrl(rootId, relPath);
+      const name = relPath.split("/").pop() || relPath;
+      openViewportAsset({ url, title: name, reason: `Viewing ${name}` });
+    },
+    [openViewportAsset],
+  );
+
+  const handleStageTarget = useCallback(
+    (pathOrUrl: string, label?: string) => {
+      const url =
+        /^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith("/view/") || pathOrUrl.startsWith("/app/")
+          ? pathOrUrl
+          : buildDriveViewerUrl("workspace", pathOrUrl);
+      openViewportAsset({ url, title: label, reason: label || pathOrUrl });
+    },
+    [openViewportAsset],
+  );
 
   const handleAttachFileToChat = useCallback((entry: DriveFileEntry) => {
     setAttachedFiles((prev) => {
@@ -575,11 +741,11 @@ export function App() {
     try {
       const res = await api.tvashterStart();
       const targetUrl = res.tvashter?.embedUrl || `${res.tvashter?.url || "http://127.0.0.1:4748"}/?embed=neev`;
-      setBrowserOpen(true);
-      setPendingBrowserUrl({
-        id: Date.now(),
+      openViewportAsset({
         url: targetUrl,
-        reason: "Tvashter 3D Physical Product Studio",
+        kind: "product",
+        title: res.tvashter?.activeProject ? `${res.tvashter.activeProject} · 3D Product` : "3D Product Studio",
+        reason: "3D Physical Product Studio",
       });
       void reload();
     } catch (err) {
@@ -587,33 +753,60 @@ export function App() {
     } finally {
       setTvashterStarting(false);
     }
-  }, [reload]);
+  }, [reload, openViewportAsset]);
 
   const handleOpenRightTarget = useCallback(
     (target: NonNullable<NeedsMeItem["rightTarget"]>) => {
-      setAgentOsOpen(false);
-      setBrowserOpen(true);
       if (target.pathOrUrl) {
         const url = /^https?:\/\//i.test(target.pathOrUrl)
           ? target.pathOrUrl
           : buildDriveViewerUrl("workspace", target.pathOrUrl);
-        setPendingBrowserUrl({ id: Date.now(), url, reason: target.label });
+        openViewportAsset({ url, title: target.label, reason: target.label, handoffToUser: target.app === "browser" });
+      } else {
+        setAgentOsOpen(false);
+        setBrowserOpen(true);
       }
     },
-    [],
+    [openViewportAsset],
   );
 
-  const handleCycleAutoOpenMode = useCallback(async () => {
-    const current: BrowserAutoOpenMode = data?.config.browserAutoOpen ?? "smart";
-    const idx = AUTO_OPEN_ORDER.indexOf(current);
-    const next = AUTO_OPEN_ORDER[(idx + 1) % AUTO_OPEN_ORDER.length] ?? "smart";
-    try {
-      await api.updateConfig({ browserAutoOpen: next });
-      void reload();
-    } catch (err) {
-      setShellToast(err instanceof Error ? err.message : String(err));
+  const handlePeekLive = useCallback(() => {
+    if (quietBrowsing?.url || quietBrowsing?.tabId) {
+      openViewportAsset({
+        url: quietBrowsing.url ?? "",
+        tabId: quietBrowsing.tabId,
+        kind: "peek",
+        title: quietBrowsing.reason || "Live Peek",
+        reason: quietBrowsing.reason,
+      });
+    } else if (sessionAssetsRef.current.length > 0) {
+      const latest = sessionAssetsRef.current[0]!;
+      openViewportAsset(latest);
+    } else {
+      setBrowserOpen(true);
+      setQuietBrowsing(null);
     }
-  }, [data?.config.browserAutoOpen, reload]);
+  }, [quietBrowsing, openViewportAsset]);
+
+  const handleOpenReadyReveal = useCallback(() => {
+    if (!readyReveal) return;
+    openViewportAsset(readyReveal);
+  }, [readyReveal, openViewportAsset]);
+
+  const handleUndoAsset = useCallback(
+    async (undoId: string, asset: ViewportAsset) => {
+      const res = await api.undo(undoId);
+      setShellToast(res.summary || `Restored previous version of ${asset.title}.`);
+      setSessionAssets((prev) =>
+        prev.map((a) => (a.id === asset.id ? { ...a, version: a.version + 1, undoId: undefined } : a)),
+      );
+      setRefreshingAssetId(asset.id);
+      if (shimmerTimerRef.current) window.clearTimeout(shimmerTimerRef.current);
+      shimmerTimerRef.current = window.setTimeout(() => setRefreshingAssetId(null), 700);
+      void reload();
+    },
+    [reload],
+  );
 
   const handleToggleTheme = useCallback(async () => {
     if (!data) return;
@@ -694,6 +887,15 @@ export function App() {
         } as React.CSSProperties)
       : undefined;
 
+  const activeAssetObj = sessionAssets.find((a) => a.id === activeAssetId) ?? null;
+  const activeViewportLabel =
+    browserOpen && activeAssetObj
+      ? `${KIND_ICON[activeAssetObj.kind]} ${KIND_SHORT_LABEL[activeAssetObj.kind]}`
+      : null;
+  const readyRevealChip = readyReveal
+    ? { title: readyReveal.title, icon: KIND_ICON[readyReveal.kind] }
+    : null;
+
   return (
     <div ref={shellRef} className="living-viewport">
       {/* ─── WORKSPACE LAYER (Blurs smoothly whenever the Centered Agent OS Sheet opens!) ─── */}
@@ -701,7 +903,7 @@ export function App() {
         style={shellStyle}
         className={`living-workspace-shell ${shellModeClass} ${agentOsOpen || Boolean(openArticleId) ? "is-blurred" : ""}`}
       >
-        {/* 1. VERTICAL LIVING LIQUID GLASS COMPANION CARD (Open left margin in Rest Mode on desktop >= 1080px) */}
+        {/* 1. VERTICAL LIVING LIQUID GLASS COMPANION CARD (Open left margin in Quiet 0% Mode on desktop >= 1080px) */}
         {!browserMaximized && !browserOpen && viewportWidth >= 1080 && (
           <div className={`living-agent-portal-anchor ${agentOsOpen ? "is-morphed-away" : ""}`}>
             <CompanionPresenceCard
@@ -717,13 +919,12 @@ export function App() {
               autonomousPaused={data.config.autonomousPaused}
               quietBrowsing={quietBrowsing}
               stageTabCount={tabCount}
+              readyReveal={readyRevealChip}
+              onOpenReadyReveal={handleOpenReadyReveal}
               live3d={!browserMaximized}
               paused3d={agentOsOpen}
               onOpenAgentOs={openAgentOs}
-              onWatchStage={() => {
-                setBrowserOpen(true);
-                setQuietBrowsing(null);
-              }}
+              onWatchStage={handlePeekLive}
               onOpenRightTarget={handleOpenRightTarget}
               onRefresh={() => void reload()}
               onToast={setShellToast}
@@ -731,43 +932,40 @@ export function App() {
           </div>
         )}
 
-        {/* 2. SUBTLE FLOATING TOP-RIGHT WHISPER PILLS (Only in Rest Mode when Right Stage is empty!) */}
+        {/* 2. QUIET-MODE TOP-RIGHT WHISPER (Zero permanent browser buttons — only Peek/Ready when relevant + theme!) */}
         {!browserOpen && (
           <div className="living-top-right-whisper">
-            <button
-              type="button"
-              className={`stage-pill-action ${quietBrowsing ? "is-accent-soft" : ""}`}
-              onClick={() => {
-                setBrowserOpen(true);
-                setQuietBrowsing(null);
-              }}
-              title={
-                quietBrowsing
-                  ? `${quietBrowsing.reason} — click to watch live`
-                  : "Open Dynamic Right Agent Stage (Alt+B)"
-              }
-            >
-              {quietBrowsing ? (
-                <>
-                  <span className="stage-watch-dot" />
-                  <span>Watch Live</span>
-                </>
-              ) : (
-                <>
-                  <span>✦</span>
-                  <span>{tabCount > 0 ? `Stage (${tabCount})` : "Stage"}</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              className="stage-pill-action"
-              onClick={() => void handleCycleAutoOpenMode()}
-              title={`Stage auto-open: ${autoOpenMode} (click to cycle)`}
-            >
-              {autoOpenMode}
-            </button>
+            {readyRevealChip ? (
+              <button
+                type="button"
+                className="stage-pill-action is-accent"
+                onClick={handleOpenReadyReveal}
+                title={`Open ${readyRevealChip.title} in Viewport`}
+              >
+                <span>{readyRevealChip.icon}</span>
+                <span>{readyRevealChip.title} · View →</span>
+              </button>
+            ) : quietBrowsing ? (
+              <button
+                type="button"
+                className="stage-pill-action is-accent-soft"
+                onClick={handlePeekLive}
+                title={`${quietBrowsing.reason} — click to peek live`}
+              >
+                <span className="stage-watch-dot" />
+                <span>👁 Peek live</span>
+              </button>
+            ) : sessionAssets.length > 0 ? (
+              <button
+                type="button"
+                className="stage-pill-action"
+                onClick={handlePeekLive}
+                title="Reopen last Viewport asset (Alt+B)"
+              >
+                <span>{KIND_ICON[sessionAssets[0]!.kind]}</span>
+                <span>{sessionAssets[0]!.title}</span>
+              </button>
+            ) : null}
 
             <button
               type="button"
@@ -780,36 +978,39 @@ export function App() {
           </div>
         )}
 
-        {/* 3. CENTERED / LEFT CO-WORK STREAM */}
+        {/* 3. CENTERED (0%) OR LEFT 40% CO-WORK CHAT STREAM */}
         <section className="living-stream-col">
-          {/* Auto-Folded Compact Companion Bar (Split Mode or narrow windows < 1080px — zero message overlap!) */}
+          {/* Silky top gradient mask + Floating Top-of-Chat Companion Pill when Viewport is open (40/60) or narrow screen */}
           {!browserMaximized && (browserOpen || viewportWidth < 1080) && (
-            <div className={`living-split-portal-row ${agentOsOpen ? "is-morphed-away" : ""}`}>
-              <CompanionPresenceCard
-                mode="folded"
-                avatarId={avatarId}
-                identity={data.identity}
-                presenceState={presenceState}
-                activeTurn={data.activeTurn}
-                agentTasks={data.agentTasks ?? []}
-                chatEvents={data.chatEvents}
-                needsMe={data.needsMe}
-                autonomy={data.autonomy}
-                autonomousPaused={data.config.autonomousPaused}
-                quietBrowsing={quietBrowsing}
-                stageTabCount={tabCount}
-                live3d={!browserMaximized}
-                paused3d={agentOsOpen}
-                onOpenAgentOs={openAgentOs}
-                onWatchStage={() => {
-                  setBrowserOpen(true);
-                  setQuietBrowsing(null);
-                }}
-                onOpenRightTarget={handleOpenRightTarget}
-                onRefresh={() => void reload()}
-                onToast={setShellToast}
-              />
-            </div>
+            <>
+              <div className="living-chat-top-fade" aria-hidden="true" />
+              <div className={`living-split-portal-row ${agentOsOpen ? "is-morphed-away" : ""}`}>
+                <CompanionPresenceCard
+                  mode="folded"
+                  avatarId={avatarId}
+                  identity={data.identity}
+                  presenceState={presenceState}
+                  activeTurn={data.activeTurn}
+                  agentTasks={data.agentTasks ?? []}
+                  chatEvents={data.chatEvents}
+                  needsMe={data.needsMe}
+                  autonomy={data.autonomy}
+                  autonomousPaused={data.config.autonomousPaused}
+                  quietBrowsing={quietBrowsing}
+                  stageTabCount={tabCount}
+                  activeViewportLabel={activeViewportLabel}
+                  readyReveal={readyRevealChip}
+                  onOpenReadyReveal={handleOpenReadyReveal}
+                  live3d={!browserMaximized}
+                  paused3d={agentOsOpen}
+                  onOpenAgentOs={openAgentOs}
+                  onWatchStage={handlePeekLive}
+                  onOpenRightTarget={handleOpenRightTarget}
+                  onRefresh={() => void reload()}
+                  onToast={setShellToast}
+                />
+              </div>
+            </>
           )}
 
           {shellToast && (
@@ -847,7 +1048,7 @@ export function App() {
               void reload(null);
             }}
             centeredMode={!browserOpen}
-            topReservePx={!browserOpen ? 68 : 28}
+            topReservePx={browserOpen || viewportWidth < 1080 ? 74 : 68}
             feedbackChips={feedbackChips}
             onRemoveFeedbackChip={(id) =>
               setFeedbackChips((prev) => prev.filter((c) => c.id !== id))
@@ -860,6 +1061,9 @@ export function App() {
             onDropUploadFile={handleDropUploadFile}
             onStageTarget={handleStageTarget}
             onListeningChange={setVoiceListening}
+            onTypingChange={(typing) => {
+              userTypingRef.current = typing;
+            }}
             focusSignal={focusComposerSignal}
             enableTypeAnywhere={!browserMaximized && !agentOsOpen && !searchOpen && !openArticleId}
             draftFromApp={draftFromApp}
@@ -868,7 +1072,7 @@ export function App() {
           </div>
         </section>
 
-        {/* 4. DYNAMIC CHROME-FREE RIGHT AGENT SURFACE (Empty at rest; always mounted so surfaces stay alive!) */}
+        {/* 4. DYNAMIC 60% AGENT-FIRST ADAPTIVE VIEWPORT (Empty at rest & during silent background work!) */}
         <main
           className={`living-stage-col ${browserOpen ? "is-open" : "is-hidden"} ${browserMaximized ? "is-deep" : ""}`}
           aria-hidden={!browserOpen}
@@ -878,16 +1082,28 @@ export function App() {
               className={`split-divider-v2 ${draggingSplit ? "is-dragging" : ""}`}
               onPointerDown={startDragSplit}
               onDoubleClick={() => setSplitRatio(0.4)}
-              title="Drag to resize split (double-click to reset)"
+              title="Drag to resize split (double-click to reset to 40 / 60)"
             />
           )}
 
           <UnifiedBrowserStage
             visible={browserOpen}
+            agentName={data.identity.name}
             browser={data.browser}
             tvashter={data.tvashter}
             customApps={data.customApps}
             pendingUrl={pendingBrowserUrl}
+            sessionAssets={sessionAssets}
+            activeAssetId={activeAssetId}
+            refreshingAssetId={refreshingAssetId}
+            onSelectAsset={(asset) => openViewportAsset(asset)}
+            onHandBackComplete={() => {
+              setBrowserOpen(false);
+              setBrowserMaximized(false);
+              setFloatingOpen(false);
+              setShellToast(`Handed back to ${data.identity.name} — finishing quietly in the background.`);
+            }}
+            onUndoAsset={handleUndoAsset}
             lastAgentAction={lastBrowserAction}
             lockedElements={lockedElements}
             suspendedForOverlay={suspendedForOverlay}
@@ -1072,6 +1288,7 @@ export function App() {
         }}
         onOpenArticle={(id) => setOpenArticleId(id)}
         onOpenFile={handleOpenFileInBrowser}
+        onOpenWebpage={(url) => openViewportAsset({ url, kind: "handoff", handoffToUser: true })}
         onNewChat={() => {
           setSelectedTopicId(null);
           setFocusComposerSignal((n) => n + 1);

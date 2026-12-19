@@ -137,6 +137,17 @@ html, body {
 .mono {
   font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
 }
+html.is-embedded .neev-topbar,
+html.is-embedded .topbar {
+  display: none !important;
+}
+html.is-embedded .neev-main,
+html.is-embedded .office-body,
+html.is-embedded .md-preview,
+html.is-embedded .viewer-body,
+html.is-embedded .doc-sheet {
+  padding-bottom: 72px !important;
+}
 .neev-shell {
   display: flex;
   flex-direction: column;
@@ -456,6 +467,7 @@ function renderTopBar(params: {
       ? `<a class="btn btn-subtle" href="${escapeHtml(params.rawUrl)}" download="${escapeHtml(params.name)}">Save Copy</a>`
       : "";
   return `
+  <script>if(window.self!==window.top){document.documentElement.classList.add("is-embedded");try{var pt=window.parent.document.documentElement.getAttribute("data-theme");if(pt)document.documentElement.setAttribute("data-theme",pt);}catch(e){}}</script>
   <header class="neev-topbar">
     <div class="topbar-left">
       <span class="brand-mark" title="Neev Drive">N</span>
@@ -2223,6 +2235,7 @@ function renderOfficeViewer(opts: FileViewerOptions, theme: "limestone" | "basal
   </style>
 </head>
 <body>
+  <script>if(window.self!==window.top){document.documentElement.classList.add("is-embedded");try{var pt=window.parent.document.documentElement.getAttribute("data-theme");if(pt)document.documentElement.setAttribute("data-theme",pt);}catch(e){}}</script>
   <header class="topbar">
     <div class="topbar-left">
       <span class="badge">${escapeHtml(kindLabel)}</span>
@@ -2338,6 +2351,7 @@ export function renderCustomAppTabHtml(appId: string, name: string, bundleCode: 
   `;
 
   const topBarHtml = `
+  <script>if(window.self!==window.top){document.documentElement.classList.add("is-embedded");try{var pt=window.parent.document.documentElement.getAttribute("data-theme");if(pt)document.documentElement.setAttribute("data-theme",pt);}catch(e){}}</script>
   <header class="neev-topbar">
     <div class="topbar-left">
       <span class="brand-mark" title="Neev Living App">N</span>

@@ -15,7 +15,9 @@ import {
 import {
   AgentIdentitySchema,
   RunnerIdSchema,
+  inferViewportKindFromUrl,
   type AgentIdentity,
+  type ViewportKind,
   type BrowserAutoOpenMode,
   type ConnectorPackId,
   type EventOrigin,
@@ -773,6 +775,7 @@ export class NeevDaemon {
           ...(opts.url ? { url: opts.url } : {}),
           handoffToUser: opts.handoffToUser,
           interactive: true,
+          viewportKind: opts.handoffToUser ? "handoff" : inferViewportKindFromUrl(opts.url, { handoffToUser: opts.handoffToUser }),
         });
       },
       raiseNeedsMe: (input) => {
@@ -1527,6 +1530,51 @@ export class NeevDaemon {
         const approve = body.approve === true;
         const out = await this.tools.decideApproval(approvalMatch[1]!, approve);
         sendJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      const undoDiffMatch = /^\/api\/undo\/([^/]+)\/diff$/.exec(p);
+      if (undoDiffMatch && method === "GET") {
+        const snap = this.store.getUndoSnapshot(undoDiffMatch[1]!);
+        if (!snap) {
+          sendJson(res, 404, { ok: false, error: "Undo snapshot not found" });
+          return;
+        }
+        let beforeContent: string | null = null;
+        let afterContent: string | null = null;
+        let rootId = "workspace";
+        let relPath = "";
+        try {
+          const parsed = JSON.parse(snap.beforeJson ?? "{}") as {
+            rootId?: string;
+            relPath?: string;
+            content?: string | null;
+          };
+          if (typeof parsed.content === "string") beforeContent = parsed.content;
+          if (typeof parsed.rootId === "string") rootId = parsed.rootId;
+          if (typeof parsed.relPath === "string") relPath = parsed.relPath;
+        } catch {
+          // ignore malformed JSON
+        }
+        if (relPath) {
+          try {
+            const resolved = this.drive.resolveAnyPath(relPath, rootId, false);
+            if (existsSync(resolved.abs)) {
+              afterContent = readFileSync(resolved.abs, "utf8");
+            }
+          } catch {
+            // file may have been removed or binary
+          }
+        }
+        sendJson(res, 200, {
+          ok: true,
+          id: snap.id,
+          label: snap.label,
+          target: snap.target,
+          undone: snap.undone,
+          beforeContent,
+          afterContent,
+        });
         return;
       }
 
@@ -2788,15 +2836,21 @@ export class NeevDaemon {
             tabId: out.tabId,
             handoffToUser: true,
             interactive: true,
+            viewportKind: "handoff",
+            title: activeTabObj?.title || undefined,
           });
         } else if (out.ok && ["open", "click", "type", "select", "scroll", "upload", "dismiss", "back", "forward", "reload"].includes(verb)) {
+          // Agent-First Principle: normal agent browsing runs invisibly in background (`interactive: false`).
+          // The user can optionally click "Peek live" without ever being interrupted!
           const activeTabObj = this.browser.status().tabs.find((t) => t.id === out.tabId);
           this.broker.publish({
             type: "browser_open_requested",
-            reason: `Kiran ran browser ${verb}${activeTabObj?.title ? ` · ${activeTabObj.title.slice(0, 48)}` : ""}`,
+            reason: `${activeTabObj?.title ? activeTabObj.title.slice(0, 48) : `Browsing (${verb})`}`,
             ...(activeTabObj?.url ? { url: activeTabObj.url } : {}),
             tabId: out.tabId,
-            interactive: args.background !== true,
+            interactive: args.show === true,
+            viewportKind: "peek",
+            title: activeTabObj?.title || undefined,
           });
         }
 
@@ -2807,8 +2861,18 @@ export class NeevDaemon {
       if (p === "/api/browser/show" && method === "POST") {
         const body = await readJsonBody(req);
         const targetUrl = typeof body.url === "string" && body.url.trim() ? body.url.trim() : undefined;
-        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Showing browser stage";
+        const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "Showing asset in viewport";
         const handoffToUser = body.handoffToUser === true;
+        const rawKind = typeof body.viewportKind === "string" ? body.viewportKind : undefined;
+        const validKinds = new Set<ViewportKind>(["product", "image", "document", "preview", "handoff", "peek"]);
+        const viewportKind: ViewportKind =
+          rawKind && validKinds.has(rawKind as ViewportKind)
+            ? (rawKind as ViewportKind)
+            : inferViewportKindFromUrl(targetUrl, { handoffToUser, interactive: true });
+        const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : undefined;
+        const beforeUrl = typeof body.beforeUrl === "string" && body.beforeUrl.trim() ? body.beforeUrl.trim() : undefined;
+        const undoId = typeof body.undoId === "string" && body.undoId.trim() ? body.undoId.trim() : undefined;
+        const isUpdate = body.isUpdate === true;
         let tabId = typeof body.tabId === "string" ? body.tabId : undefined;
         const isLocalInteractiveUrl =
           Boolean(targetUrl) &&
@@ -2830,8 +2894,13 @@ export class NeevDaemon {
           ...(tabId ? { tabId } : {}),
           handoffToUser,
           interactive: true,
+          viewportKind,
+          ...(title ? { title } : {}),
+          ...(beforeUrl ? { beforeUrl } : {}),
+          ...(undoId ? { undoId } : {}),
+          ...(isUpdate ? { isUpdate: true } : {}),
         });
-        sendJson(res, 200, { ok: true, text: `Opened Right Browser: ${reason}`, url: targetUrl, tabId });
+        sendJson(res, 200, { ok: true, text: `Opened Viewport (${viewportKind}): ${reason}`, url: targetUrl, tabId, viewportKind });
         return;
       }
 

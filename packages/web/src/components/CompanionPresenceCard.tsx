@@ -25,6 +25,9 @@ export interface CompanionPresenceCardProps {
   autonomousPaused: boolean;
   quietBrowsing: { reason: string; url?: string } | null;
   stageTabCount: number;
+  activeViewportLabel?: string | null;
+  readyReveal?: { title: string; icon: string } | null;
+  onOpenReadyReveal?: () => void;
   paused3d: boolean;
   live3d: boolean;
   onOpenAgentOs: (tab?: AgentOsTab) => void;
@@ -215,66 +218,69 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
     }
   }
 
-  // ─── FOLDED COMPACT TOP BAR (Auto-used in Split Mode or narrow viewports — zero overlap!) ───
+  // ─── FLOATING TOP-OF-CHAT LIQUID GLASS COMPANION PILL (40/60 Split Mode or narrow viewports) ───
   if (props.mode === "folded") {
     const foldedDetail =
       runningTasks.length > 0
-        ? `#${runningTasks[0]!.number} ${runningTasks[0]!.title}${runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : ""}${queuedTasks.length > 0 ? ` · ${queuedTasks.length} queued` : ""}`
+        ? `${runningTasks[0]!.title}${runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : ""}`
         : cardState === "working"
-          ? `${workProgress.whisper} · ${workProgress.pct}%`
-        : cardState === "needs" && topNeed
-          ? `${props.needsMe.length} Needs Me · ${topNeed.title}`
-          : cardState === "listening"
-            ? "Listening…"
-            : cardState === "heartbeat"
-              ? "Heartbeat check complete"
-              : props.autonomousPaused
-                ? "Routines paused"
-                : totalRoutines > 0
-                  ? `${totalRoutines} routine${totalRoutines === 1 ? "" : "s"} quiet · Ready`
+          ? workProgress.whisper
+          : cardState === "needs" && topNeed
+            ? `${props.needsMe.length} needs you · ${topNeed.title}`
+            : props.activeViewportLabel
+              ? props.activeViewportLabel
+              : cardState === "listening"
+                ? "Listening…"
+                : props.autonomousPaused
+                  ? "Routines paused"
                   : "Ready";
 
     return (
-      <button
-        type="button"
-        className={`companion-folded-bar state-${cardState}`}
-        onClick={handleCardClick}
-        title={`Open ${props.identity.name} Agent Page (Alt+1 · ⌘K)`}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0, flex: 1 }}>
+      <div className="companion-floating-pill-group">
+        <button
+          type="button"
+          className={`companion-folded-bar state-${cardState}`}
+          onClick={handleCardClick}
+          title={`Open ${props.identity.name} Studio (Alt+1 · ⌘K)`}
+        >
           <AgentAvatar3D
             avatarId={props.avatarId}
             state={props.presenceState}
-            size={34}
+            size={32}
             live3d={props.live3d}
             paused={props.paused3d}
           />
-          <div style={{ textAlign: "left", minWidth: 0, flex: 1 }}>
+          <div style={{ textAlign: "left", minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ fontWeight: 700, fontSize: 13, letterSpacing: "-0.01em", lineHeight: 1.1 }}>
+              <span style={{ fontWeight: 740, fontSize: 12.5, letterSpacing: "-0.01em", lineHeight: 1.15 }}>
                 {props.identity.name}
               </span>
-              <span className={`companion-mini-status state-${cardState} tabular`}>
-                {statusPillLabel}
-              </span>
+              <span
+                className={`companion-pill-dot state-${cardState}`}
+                aria-label={statusPillLabel}
+                title={statusPillLabel}
+              />
             </div>
-            <div
-              className="tabular"
-              style={{
-                fontSize: 11,
-                color: "var(--ink-muted)",
-                marginTop: 2,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {foldedDetail}
-            </div>
+            <div className="companion-pill-sub">{foldedDetail}</div>
           </div>
-        </div>
-        <span className="companion-hub-chip">Hub ↗</span>
-      </button>
+        </button>
+
+        {props.readyReveal && props.onOpenReadyReveal && (
+          <button
+            type="button"
+            className="companion-ready-chip"
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onOpenReadyReveal?.();
+            }}
+            title={`Open ${props.readyReveal.title}`}
+          >
+            <span>{props.readyReveal.icon}</span>
+            <span className="companion-ready-chip-text">{props.readyReveal.title}</span>
+            <span>View →</span>
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -388,7 +394,18 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
             )}
 
             <div className="companion-tray-actions">
-              {(props.quietBrowsing || props.stageTabCount > 0) && (
+              {props.readyReveal && props.onOpenReadyReveal ? (
+                <button
+                  type="button"
+                  className="companion-mini-btn is-primary"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    props.onOpenReadyReveal?.();
+                  }}
+                >
+                  {props.readyReveal.icon} View →
+                </button>
+              ) : (props.quietBrowsing || props.stageTabCount > 0) ? (
                 <button
                   type="button"
                   className="companion-mini-btn is-primary"
@@ -397,18 +414,18 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
                     props.onWatchStage();
                   }}
                 >
-                  Watch ↗
+                  👁 Peek live
                 </button>
-              )}
+              ) : null}
               <button
                 type="button"
                 className="companion-mini-btn"
                 onClick={(e) => {
                   e.stopPropagation();
-                  props.onOpenAgentOs("now");
+                  props.onOpenAgentOs("home");
                 }}
               >
-                Now
+                Studio
               </button>
             </div>
           </div>

@@ -372,6 +372,16 @@ export const api = {
       body: JSON.stringify({ approve }),
     }),
   undo: (id: string) => req<{ ok: boolean; summary: string }>(`/api/undo/${encodeURIComponent(id)}`, { method: "POST" }),
+  undoDiff: (id: string) =>
+    req<{
+      ok: boolean;
+      id: string;
+      label: string;
+      target: string;
+      undone: boolean;
+      beforeContent: string | null;
+      afterContent: string | null;
+    }>(`/api/undo/${encodeURIComponent(id)}/diff`),
   createTask: (title: string, priority: "low" | "medium" | "high" = "medium") =>
     req<{ ok: boolean; task: TaskItem }>("/api/tasks", { method: "POST", body: JSON.stringify({ title, priority }) }),
   updateTask: (id: string, patch: Partial<TaskItem>) =>
@@ -948,8 +958,22 @@ export const api = {
     }),
   codesignDeleteLock: (id: string) =>
     req<{ ok: boolean; locks: LockedUiElement[] }>(`/api/codesign/locks/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  browserShow: (payload: { url?: string; reason?: string; handoffToUser?: boolean } = {}) =>
-    req<{ ok: boolean; url?: string; tabId?: string }>("/api/browser/show", { method: "POST", body: JSON.stringify(payload) }),
+  browserShow: (
+    payload: {
+      url?: string;
+      reason?: string;
+      handoffToUser?: boolean;
+      viewportKind?: import("@neev/core").ViewportKind;
+      title?: string;
+      beforeUrl?: string;
+      undoId?: string;
+      isUpdate?: boolean;
+    } = {},
+  ) =>
+    req<{ ok: boolean; url?: string; tabId?: string; viewportKind?: import("@neev/core").ViewportKind }>("/api/browser/show", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   browserSignInChrome: (url?: string) =>
     req<{ ok: boolean; browser: BrowserStatusPayload; message: string }>("/api/browser/signin-chrome", {
       method: "POST",

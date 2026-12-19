@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { BrowserAgentAction, LockedUiElement, TvashterStatus, UiFeedbackChip } from "@neev/core";
+import {
+  inferViewportKindFromUrl,
+  type BrowserAgentAction,
+  type LockedUiElement,
+  type TvashterStatus,
+  type UiFeedbackChip,
+  type ViewportKind,
+} from "@neev/core";
 import { SectionLabel, StatusDot } from "@neev/ui-kit";
 import {
   api,
@@ -17,13 +24,51 @@ import {
   type CoDesignRect,
   type CoDesignToolId,
 } from "./CoDesignToolbar.tsx";
+import { ViewportDiffOverlay } from "./ViewportDiffOverlay.tsx";
+
+export interface ViewportAsset {
+  id: string;
+  url: string;
+  tabId?: string;
+  kind: ViewportKind;
+  title: string;
+  reason?: string;
+  handoffToUser?: boolean;
+  beforeUrl?: string;
+  undoId?: string;
+  version: number;
+  updatedAt: number;
+}
+
+const STUDIO_BADGE: Record<ViewportKind, { icon: string; label: string }> = {
+  product: { icon: "🧊", label: "Product Studio" },
+  image: { icon: "🖼️", label: "Visual Studio" },
+  document: { icon: "📄", label: "Document Studio" },
+  preview: { icon: "✨", label: "Preview Studio" },
+  handoff: { icon: "🔐", label: "Needs You" },
+  peek: { icon: "👁", label: "Live Peek" },
+};
+
+function rawDownloadUrlFromView(url?: string): string | null {
+  if (!url) return null;
+  const match = /\/view\/([^/]+)\/(.+?)(?:[?#].*)?$/.exec(url);
+  if (!match) return null;
+  return `/files/${match[1]}/${match[2]}`;
+}
 
 export interface UnifiedBrowserStageProps {
   visible: boolean;
+  agentName?: string;
   browser: BrowserStatusPayload;
   tvashter?: TvashterStatus;
   customApps: CustomAppManifestPayload[];
-  pendingUrl: { id: number; url: string; tabId?: string; handoffToUser?: boolean; reason?: string } | null;
+  pendingUrl: { id: number; url: string; tabId?: string; handoffToUser?: boolean; reason?: string; viewportKind?: ViewportKind; title?: string } | null;
+  sessionAssets?: ViewportAsset[];
+  activeAssetId?: string | null;
+  refreshingAssetId?: string | null;
+  onSelectAsset?: (asset: ViewportAsset) => void;
+  onHandBackComplete?: () => void;
+  onUndoAsset?: (undoId: string, asset: ViewportAsset) => Promise<void>;
   lastAgentAction: BrowserAgentAction | null;
   lockedElements: LockedUiElement[];
   suspendedForOverlay: boolean;
@@ -523,7 +568,12 @@ function resetSameOriginStylePreview(doc: Document, selector: string): { found: 
 export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const nativeStage = useMemo(() => getNativeBrowserStage(), []);
   const isNative = Boolean(nativeStage);
+  const agentName = props.agentName || "Kiran";
   const [navPopoverOpen, setNavPopoverOpen] = useState(false);
+  const [assetMenuOpen, setAssetMenuOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [previewWidthMode, setPreviewWidthMode] = useState<"desktop" | "mobile">("desktop");
+  const lastAssetVersionRef = useRef<string>("");
 
   // Electron Native tab state
   const [nativeTabs, setNativeTabs] = useState<StageTabInfo[]>([]);
@@ -1271,7 +1321,8 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       await api.browserSetDriver(activeTab.id, "agent").catch(() => {});
       props.onRefresh();
     }
-    showNotice("✓ Handed control back to Kiran", "ok");
+    showNotice(`✓ Handed control back to ${agentName}`, "ok");
+    props.onHandBackComplete?.();
   };
 
   // ─── Clean Real Google Chrome Sign-In Handoff (Google / Apple / Passkeys / 2FA) ──────────────
@@ -1800,10 +1851,62 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
 
   const hasAnyTabs = unifiedTabs.length > 0;
   const dockNativeBarBelowViewport = isNative && coDesignEnabled && activeTool === "off" && !compareOverlay;
+  const sessionAssets = props.sessionAssets ?? [];
+  const activeAsset = useMemo(
+    () =>
+      sessionAssets.find((a) => a.id === props.activeAssetId) ??
+      (activeTab ? sessionAssets.find((a) => a.url === activeTab.url || (a.tabId && a.tabId === activeTab.id)) : undefined) ??
+      null,
+    [sessionAssets, props.activeAssetId, activeTab],
+  );
+  const activeKind: ViewportKind = useMemo(() => {
+    if (handoffBanner) return "handoff";
+    if (activeAsset?.kind) return activeAsset.kind;
+    if (activeTab?.url) return inferViewportKindFromUrl(activeTab.url, { handoffToUser: activeTab.driver === "user" && !isLocalIframeEligible(activeTab.url, props.tvashter) });
+    return "peek";
+  }, [handoffBanner, activeAsset, activeTab, props.tvashter]);
+  const studioMeta = STUDIO_BADGE[activeKind];
+  const isRefreshing = Boolean(activeAsset && props.refreshingAssetId && props.refreshingAssetId === activeAsset.id);
+  const isWebViewport = activeKind === "handoff" || activeKind === "peek";
+  const activeAssetIndex = activeAsset ? sessionAssets.findIndex((a) => a.id === activeAsset.id) : -1;
+  const displayTitle =
+    activeAsset?.title ||
+    (activeTab ? activeTab.title || friendlyTitleForUrl(activeTab.url, props.customApps, props.tvashter) : "Viewport");
+  const downloadHref = rawDownloadUrlFromView(activeAsset?.url ?? activeTab?.url);
+
+  // Seamless in-place reload when the same asset receives an update (v1 -> v2)
+  useEffect(() => {
+    if (!activeAsset) return;
+    const sig = `${activeAsset.id}:v${activeAsset.version}`;
+    if (lastAssetVersionRef.current && lastAssetVersionRef.current !== sig && lastAssetVersionRef.current.startsWith(`${activeAsset.id}:`)) {
+      if (activeTab?.source === "local") {
+        setLocalTabs((prev) =>
+          prev.map((t) => (t.id === activeTab.id ? { ...t, reloadKey: t.reloadKey + 1 } : t)),
+        );
+      } else if (activeTab) {
+        handleNavAction("reload");
+      }
+    }
+    lastAssetVersionRef.current = sig;
+  }, [activeAsset?.id, activeAsset?.version, activeTab]);
+
+  // Close diff overlay if switching away from a document
+  useEffect(() => {
+    setDiffOpen(false);
+    setAssetMenuOpen(false);
+    if (activeKind !== "preview") setPreviewWidthMode("desktop");
+  }, [activeAsset?.id, activeKind]);
+
+  const activateDockTool = async (tool: CoDesignToolId) => {
+    if (!coDesignEnabled) {
+      setCoDesignEnabled(true);
+    }
+    await handleSelectCoDesignTool(activeTool === tool ? "off" : tool);
+  };
 
   return (
     <div
-      className="stage-glass-frame"
+      className="stage-glass-frame studio-vp-frame"
       style={{
         display: props.visible ? "flex" : "none",
         flexDirection: "column",
@@ -1815,125 +1918,93 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         overflow: "hidden",
       }}
     >
-      {/* ─── CHROME-FREE MINIMAL SEMANTIC LIQUID GLASS HEADER (Zero browser tab bar, zero permanent URL bar) ─── */}
-      <div className="stage-semantic-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-          <button
-            type="button"
-            className={`stage-title-pill ${navPopoverOpen ? "is-open" : ""}`}
-            onClick={() => setNavPopoverOpen((v) => !v)}
-            title={activeTab ? `${activeTab.url} — click to inspect source, navigate, or open URL` : "Open URL or navigate"}
-          >
-            <span
-              className="stage-live-dot"
-              style={{
-                background: visibleAction
-                  ? "var(--agent-accent)"
-                  : activeTab?.loading
-                    ? "var(--pigment-turmeric)"
-                    : activeTab
-                      ? "var(--pigment-emerald)"
-                      : "var(--ink-muted)",
-              }}
-            />
-            <span style={{ fontSize: 13, flexShrink: 0 }}>
-              {activeTab ? tabIconForUrl(activeTab.url, props.tvashter) : "✦"}
-            </span>
-            <span className="stage-title-text">
-              {activeTab ? activeTab.title || friendlyTitleForUrl(activeTab.url, props.customApps, props.tvashter) : "Agent Stage"}
-            </span>
-            {activeTab?.private && <span title="Private tab">🔒</span>}
-            <span style={{ fontSize: 10, opacity: 0.6, flexShrink: 0 }}>▾</span>
-          </button>
+      {/* ─── AGENT-FIRST ADAPTIVE STUDIO HEADER (Zero browser tabs, zero URL bar!) ─── */}
+      <div className="stage-semantic-bar studio-vp-head">
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+          <span className={`vp-studio-badge is-${activeKind}`}>
+            <span>{studioMeta.icon}</span>
+            <span>{studioMeta.label}</span>
+          </span>
 
-          {unifiedTabs.length > 1 && (
-            <span className="neev-badge tabular" style={{ fontSize: 10.5, padding: "2px 8px" }}>
-              {unifiedTabs.length} open
-            </span>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="vp-studio-title" title={displayTitle}>
+              {displayTitle}
+              {activeAsset && activeAsset.version > 1 && (
+                <span className="vp-version-pill tabular">v{activeAsset.version}</span>
+              )}
+            </div>
+          </div>
+
+          {/* Zero-Tab Asset Switcher Pill — ONLY shown when 2+ assets exist in session */}
+          {sessionAssets.length >= 2 && (
+            <button
+              type="button"
+              className={`stage-pill-action tabular ${assetMenuOpen ? "is-accent-soft" : ""}`}
+              onClick={() => {
+                setAssetMenuOpen((v) => !v);
+                setNavPopoverOpen(false);
+              }}
+              title="Switch between assets created or opened in this session"
+            >
+              <span>{activeAssetIndex >= 0 ? `${activeAssetIndex + 1} of ${sessionAssets.length}` : `${sessionAssets.length} items`}</span>
+              <span style={{ fontSize: 10, opacity: 0.7 }}>▾</span>
+            </button>
           )}
         </div>
 
-        {/* Clean Essential Action Pills */}
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0, flexWrap: "wrap" }}>
-          {activeTab && activeTab.source === "cdp" && (
-            <button
-              type="button"
-              className={`stage-pill-action ${followKiran ? "is-accent-soft" : ""}`}
-              onClick={() => setFollowKiran((v) => !v)}
-              title={
-                followKiran
-                  ? "Follow Kiran ON — automatically switches to Kiran's live Chrome tab"
-                  : "Follow Kiran OFF — stay on your current surface"
-              }
-            >
-              {followKiran ? "🎯 Follow" : "🎯 Unpinned"}
-            </button>
-          )}
-
-          {activeTab && !isLocalIframeEligible(activeTab.url, props.tvashter) && (
+        {/* Serene Universal Actions */}
+        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+          {activeKind === "product" && hasAnyTabs && (
             <>
               <button
                 type="button"
-                className="stage-pill-action"
-                disabled={vaultBusy}
-                onClick={() => void handleVaultBlindFill()}
-                title="Zero-Leak Blind Autofill from Neev Vault"
+                className={`stage-pill-action ${activeTool === "pin" ? "is-accent" : ""}`}
+                onClick={() => void activateDockTool("pin")}
+                title="Pin feedback directly on a 3D part"
               >
-                {vaultBusy ? "🔐 …" : "🔐 Fill"}
+                📍 Pin 3D
               </button>
-
               <button
                 type="button"
-                className={`stage-pill-action ${signInActive ? "is-emerald" : isOAuthOrSignInPage ? "is-accent-soft" : ""}`}
-                disabled={signInBusy}
-                onClick={() => void (signInActive ? handleResumeAfterSignIn() : handleOpenCleanSignIn())}
-                title="Sign in with Google, Apple, Passkeys, or 2FA in genuine Chrome"
+                className="stage-pill-action"
+                onClick={() => handleNavAction("reload")}
+                title="Refresh 3D Studio"
+                style={{ padding: "0 9px" }}
               >
-                {signInBusy ? "🔑 …" : signInActive ? "✓ Resume" : "🔑 Sign In"}
+                ↻
               </button>
             </>
           )}
 
-          {activeTab && !activeTab.private && (
+          {isWebViewport && (
             <button
               type="button"
-              className={`stage-pill-action ${coDesignEnabled ? "is-accent" : ""}`}
-              onClick={() => void handleToggleCoDesign()}
-              title="Toggle 8-Tool Universal Co-Design Studio (Pick, Pin, Sketch, Region, Tweak, Lock, Compare)"
+              className={`stage-pill-action ${navPopoverOpen ? "is-accent-soft" : ""}`}
+              onClick={() => {
+                setNavPopoverOpen((v) => !v);
+                setAssetMenuOpen(false);
+              }}
+              title="Optional URL & browser controls"
+              style={{ padding: "0 9px" }}
             >
-              <span>✦ Co-Design</span>
-              {props.lockedElements.length > 0 && (
-                <span className="tabular" style={{ fontSize: 10, fontWeight: 800 }}>
-                  🔒{props.lockedElements.length}
-                </span>
-              )}
+              🌐
             </button>
           )}
-
-          <button
-            type="button"
-            className="stage-pill-action"
-            onClick={props.onOpenTvashter}
-            title="Launch Tvashter 3D Physical Product Studio"
-          >
-            <span>🧊 3D</span>
-            {props.tvashter?.running && <StatusDot tone="emerald" />}
-          </button>
 
           <button
             type="button"
             className={`stage-pill-action ${props.isMaximized ? "is-accent" : ""}`}
             onClick={props.onToggleMaximize}
-            title={props.isMaximized ? "Exit 100% Deep Focus (Alt+M)" : "Expand to 100% Deep Focus Mode (Alt+M)"}
+            title={props.isMaximized ? "Return to 40/60 Split (Alt+M)" : "Expand to 100% Deep Focus (Alt+M)"}
           >
-            {props.isMaximized ? "⤡ Exit Focus" : "⤢ Deep Focus"}
+            {props.isMaximized ? "◧ Split" : "⤢ Expand"}
           </button>
 
           <button
             type="button"
             className="stage-pill-action"
             onClick={props.onHide}
-            title="Hide Agent Stage (open surfaces stay alive · Alt+B)"
+            title="Hide Viewport — stays ready in background (Alt+B)"
             style={{ padding: "0 9px" }}
           >
             ✕
@@ -1941,9 +2012,47 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         </div>
       </div>
 
-      {/* ─── CLICK-TO-INSPECT SOURCE / URL & NAVIGATION POPOVER (Hidden until clicked!) ─── */}
+      {/* ─── ZERO-TAB SESSION ASSET SWITCHER POPOVER ─── */}
+      {assetMenuOpen && sessionAssets.length >= 2 && (
+        <div className="vp-asset-menu" role="menu" aria-label="Session assets">
+          <div className="vp-asset-menu-head">
+            <span>Session assets</span>
+            <button type="button" className="micro-action-btn" onClick={() => setAssetMenuOpen(false)}>
+              ✕
+            </button>
+          </div>
+          {sessionAssets.map((asset) => {
+            const meta = STUDIO_BADGE[asset.kind];
+            const isCur = asset.id === activeAsset?.id;
+            return (
+              <button
+                key={asset.id}
+                type="button"
+                className={`vp-asset-menu-row ${isCur ? "is-active" : ""}`}
+                onClick={() => {
+                  props.onSelectAsset?.(asset);
+                  setAssetMenuOpen(false);
+                }}
+              >
+                <span style={{ fontSize: 15, flexShrink: 0 }}>{meta.icon}</span>
+                <div style={{ minWidth: 0, flex: 1, textAlign: "left" }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 660, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {asset.title}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    {meta.label}{asset.version > 1 ? ` · v${asset.version}` : ""}
+                  </div>
+                </div>
+                {isCur && <span style={{ color: "var(--agent-accent)", fontWeight: 700, fontSize: 12 }}>●</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ─── OPTIONAL MANUAL URL / BROWSER ESCAPE-HATCH POPOVER (Hidden unless user clicks 🌐) ─── */}
       {navPopoverOpen && (
-        <div className="stage-nav-popover" role="dialog" aria-label="Surface Source and Navigation">
+        <div className="stage-nav-popover" role="dialog" aria-label="Manual webpage navigation">
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
               type="button"
@@ -1990,42 +2099,44 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
                 style={{ height: 30, padding: "2px 11px", fontSize: 12, fontFamily: "var(--font-mono)" }}
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="Enter URL, /view/..., /app/..., or search…"
+                placeholder="Open a webpage (https://…)"
               />
               <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "4px 12px" }}>
                 Go
               </button>
             </form>
-
-            <button
-              type="button"
-              className="stage-pill-action"
-              onClick={() => {
-                handleNewTab();
-                setNavPopoverOpen(false);
-              }}
-            >
-              + New
-            </button>
           </div>
 
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className={`stage-pill-action ${props.eyeSync ? "is-emerald" : ""}`}
-                onClick={props.onToggleEyeSync}
-              >
-                👁 Eye Sync {props.eyeSync ? "ON" : "OFF"}
-              </button>
               {activeTab && (
                 <button
                   type="button"
                   className={`stage-pill-action ${activeTab.driver === "user" ? "is-accent-soft" : ""}`}
                   onClick={() => void handleToggleDriver()}
                 >
-                  {activeTab.driver === "user" ? "🧑‍💻 You Driving" : "🤖 Kiran Driving"}
+                  {activeTab.driver === "user" ? "🧑‍💻 You Driving" : `🤖 ${agentName} Driving`}
                 </button>
+              )}
+              {!isNative && activeTab?.source === "cdp" && !renderDirectIframe && (
+                <>
+                  <button
+                    type="button"
+                    className="stage-pill-action"
+                    disabled={activeTab.private || cmdBusy !== null}
+                    onClick={() => void handleDismissPopup()}
+                  >
+                    {cmdBusy === "dismiss" ? "Dismissing…" : "Dismiss Popup"}
+                  </button>
+                  <button
+                    type="button"
+                    className="stage-pill-action"
+                    disabled={activeTab.private}
+                    onClick={() => void handleToggleNetLog()}
+                  >
+                    Net Log
+                  </button>
+                </>
               )}
             </div>
             <button type="button" className="micro-action-btn" onClick={() => setNavPopoverOpen(false)}>
@@ -2035,7 +2146,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         </div>
       )}
 
-      {/* ─── INLINE ERROR / VAULT TOAST STRIP ─── */}
+      {/* ─── INLINE ERROR / STATUS STRIP ─── */}
       {errorMsg && (
         <div
           style={{
@@ -2043,7 +2154,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
             alignItems: "center",
             justifyContent: "space-between",
             gap: 8,
-            padding: "5px 10px",
+            padding: "5px 12px",
             background: "color-mix(in srgb, var(--pigment-vermilion) 12%, var(--bg-surface))",
             borderBottom: "1px solid var(--pigment-vermilion)",
             color: "var(--pigment-vermilion)",
@@ -2059,114 +2170,76 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         </div>
       )}
 
-      {/* ─── 🤖 LIVE KIRAN ACTION TICKER STRIP ─── */}
-      {visibleAction && !signInActive && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            padding: "4px 12px",
-            background: "color-mix(in srgb, var(--agent-accent) 11%, var(--bg-elevated))",
-            borderBottom: "1px solid var(--agent-accent)",
-            fontSize: 11.5,
-            fontWeight: 700,
-            color: "var(--ink-primary)",
-            flexShrink: 0,
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: "50%",
-                background: "var(--agent-accent)",
-                boxShadow: "0 0 0 3px color-mix(in srgb, var(--agent-accent) 28%, transparent)",
-                flexShrink: 0,
-              }}
-            />
-            <span style={{ color: "var(--agent-accent)", fontWeight: 900 }}>Kiran Live</span>
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {visibleAction.label || `${visibleAction.kind} action`}
-            </span>
-          </span>
-          <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)", flexShrink: 0 }}>
-            {followKiran ? "Following live" : "Background"}
-          </span>
-        </div>
-      )}
-
-      {/* ─── 🔑 GOOGLE / OAUTH CLEAN CHROME SIGN-IN CALLOUT ─── */}
-      {!signInActive && isOAuthOrSignInPage && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            padding: "6px 12px",
-            background: "color-mix(in srgb, var(--pigment-turmeric) 12%, var(--bg-elevated))",
-            borderBottom: "1px solid var(--border-subtle)",
-            borderLeft: "4px solid var(--pigment-turmeric)",
-            flexWrap: "wrap",
-            flexShrink: 0,
-          }}
-        >
-          <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--ink-primary)", flex: 1, minWidth: 200 }}>
-            🔑 Using <b>Sign in with Google</b>, Apple, or Passkeys? Open a genuine Chrome window once on Neev&apos;s shared profile — Neev resumes automatically when you close it.
+      {/* ─── 🔑 GOOGLE / OAUTH CLEAN CHROME SIGN-IN CALLOUT (Only on sign-in pages) ─── */}
+      {!signInActive && isWebViewport && isOAuthOrSignInPage && (
+        <div className="vp-context-banner is-amber">
+          <span style={{ fontSize: 12, fontWeight: 620, color: "var(--ink-primary)", flex: 1, minWidth: 200 }}>
+            🔑 Signing in with <b>Google</b>, Apple, or Passkeys? Open a genuine Chrome window once — {agentName} resumes automatically.
           </span>
           <button
             type="button"
             className="neev-btn neev-btn-accent"
             disabled={signInBusy}
-            style={{ padding: "4px 10px", fontSize: 11 }}
+            style={{ padding: "4px 11px", fontSize: 11.5 }}
             onClick={() => void handleOpenCleanSignIn()}
           >
-            {signInBusy ? "Opening Chrome…" : "🔑 Sign In in Real Chrome"}
+            {signInBusy ? "Opening Chrome…" : "🔑 Sign In in Chrome"}
           </button>
         </div>
       )}
 
-      {/* ─── 🧑‍💻 YOU DRIVING HANDOFF BANNER (2FA / CAPTCHA / CHECKOUT) ─── */}
+      {/* ─── 🔐 HUMAN HANDOFF BANNER (Sign-In / 2FA / Choice / Doubt) ─── */}
       {handoffBanner && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            padding: "7px 12px",
-            background: "color-mix(in srgb, var(--agent-accent) 16%, var(--bg-elevated))",
-            borderBottom: "1.5px solid var(--border-strong)",
-            borderLeft: "4px solid var(--agent-accent)",
-            flexWrap: "wrap",
-            flexShrink: 0,
-          }}
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
-            <span style={{ fontSize: 12, fontWeight: 800, color: "var(--ink-primary)" }}>
-              ⏸ Kiran paused for your step (2FA / Sign-In / Checkout). Complete it below, then hand control back.
+        <div className="vp-context-banner is-handoff">
+          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 720, color: "var(--ink-primary)" }}>
+              🔐 {agentName} paused here for your step
             </span>
-            {handoffBanner.reason && (
-              <span style={{ fontSize: 11, color: "var(--ink-secondary)", fontWeight: 600 }}>
-                Note: {handoffBanner.reason}
-              </span>
-            )}
+            <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+              {handoffBanner.reason || "Complete this action below — once you hand back, this viewport closes cleanly."}
+            </span>
           </div>
           <button
             type="button"
             className="neev-btn neev-btn-accent"
-            style={{ padding: "4px 11px", fontSize: 11.5 }}
+            style={{ padding: "5px 13px", fontSize: 12 }}
             onClick={() => void handleHandBackToKiran()}
           >
-            ✓ Done — Hand Back to Kiran
+            ✓ Done — Hand Back
           </button>
         </div>
       )}
 
-      {/* ─── MAIN BROWSER VIEWPORT ─── */}
+      {/* ─── 👁 QUIET LIVE PEEK BANNER (When user voluntarily clicked "Peek live") ─── */}
+      {!handoffBanner && activeKind === "peek" && hasAnyTabs && (
+        <div className="vp-context-banner is-peek">
+          <span style={{ fontSize: 12, color: "var(--ink-secondary)", flex: 1, minWidth: 160 }}>
+            👁 <strong>Live Peek</strong> · {visibleAction?.label || `${agentName} is working quietly here`}
+          </span>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            {activeTab && (
+              <button
+                type="button"
+                className="neev-btn"
+                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                onClick={() => void handleToggleDriver()}
+              >
+                {activeTab.driver === "user" ? `Hand to ${agentName}` : "Take Over"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="neev-btn"
+              style={{ padding: "4px 10px", fontSize: 11.5 }}
+              onClick={props.onHide}
+            >
+              Hide to background
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ─── MAIN ADAPTIVE VIEWPORT CANVAS ─── */}
       <div
         ref={viewportRef}
         tabIndex={0}
@@ -2179,7 +2252,12 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           flex: 1,
           minHeight: 0,
           position: "relative",
-          background: hasAnyTabs ? "#12100E" : "var(--bg-ground)",
+          background:
+            activeKind === "image" || activeKind === "product" || activeKind === "document"
+              ? "var(--bg-ground)"
+              : hasAnyTabs
+                ? "#12100E"
+                : "var(--bg-ground)",
           overflow: "hidden",
           outline: "none",
           display: "flex",
@@ -2380,11 +2458,15 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
             src={resolveAbsoluteUrl(activeTab.url)}
             title={activeTab.title}
             style={{
-              width: "100%",
-              height: "100%",
-              border: "none",
+              width: activeKind === "preview" && previewWidthMode === "mobile" ? "390px" : "100%",
+              maxWidth: "100%",
+              height: activeKind === "preview" && previewWidthMode === "mobile" ? "calc(100% - 28px)" : "100%",
+              border: activeKind === "preview" && previewWidthMode === "mobile" ? "1px solid var(--border-strong)" : "none",
+              borderRadius: activeKind === "preview" && previewWidthMode === "mobile" ? 22 : 0,
+              boxShadow: activeKind === "preview" && previewWidthMode === "mobile" ? "var(--glass-modal-shadow)" : undefined,
               background: "var(--bg-ground)",
               display: "block",
+              transition: "width 240ms cubic-bezier(0.22, 0.72, 0.22, 1), border-radius 240ms ease",
             }}
           />
         ) : (
@@ -2522,71 +2604,175 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           />
         )}
 
-        {/* ─── FLOATING BOTTOM LIQUID GLASS SURFACE SWITCHER PILL (Non-Native Web/Hybrid Mode) ─── */}
-        {!isNative && hasAnyTabs && !coDesignEnabled && (
-          <div className="stage-surface-dock" role="tablist" aria-label="Open Surfaces">
-            {unifiedTabs.map((tab) => (
-              <div
-                key={`${tab.source}:${tab.id}`}
-                role="tab"
-                aria-selected={tab.active}
-                className={`stage-dock-pill ${tab.active ? "is-active" : ""}`}
-                onClick={() => handleSelectTab(tab)}
-                title={tab.url}
-              >
-                <span>{tabIconForUrl(tab.url, props.tvashter)}</span>
-                <span className="stage-dock-label">{tab.title || tab.url}</span>
+        {/* ─── REAL DOCUMENT STUDIO CHANGE HIGHLIGHTS (DIFF) OVERLAY ─── */}
+        {diffOpen && activeAsset?.undoId && (
+          <ViewportDiffOverlay
+            undoId={activeAsset.undoId}
+            fileTitle={activeAsset.title}
+            onAddFeedbackChip={props.onAddFeedbackChip}
+            onUndo={async () => {
+              if (props.onUndoAsset) {
+                await props.onUndoAsset(activeAsset.undoId!, activeAsset);
+              } else {
+                await api.undo(activeAsset.undoId!);
+                props.onRefresh();
+              }
+            }}
+            onClose={() => setDiffOpen(false)}
+          />
+        )}
+
+        {/* ─── SILKY IN-PLACE UPDATING SHIMMER (v1 -> v2 cross-fade without closing Viewport!) ─── */}
+        {isRefreshing && (
+          <div className="vp-updating-shimmer" role="status" aria-live="polite">
+            <div className="vp-updating-pill">
+              <span className="stage-live-dot" style={{ background: "var(--agent-accent)" }} />
+              <span>{agentName} updated {displayTitle}…</span>
+            </div>
+          </div>
+        )}
+
+        {/* ─── ASSET-ADAPTIVE FLOATING COLLABORATION DOCK (Morphs tools per Viewport mode — zero browser tabs!) ─── */}
+        {!isNative && hasAnyTabs && activeKind !== "product" && !coDesignEnabled && !compareOverlay && !diffOpen && (
+          <div className="studio-vp-dock" role="toolbar" aria-label={`${studioMeta.label} tools`}>
+            {activeKind === "image" && (
+              <>
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("compare")}>
+                  ⇄ Before / After
+                </button>
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("pin")}>
+                  📍 Pin
+                </button>
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("region")}>
+                  ⬜ Region
+                </button>
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("sketch")}>
+                  ✏️ Sketch
+                </button>
+                {downloadHref && (
+                  <>
+                    <span className="vp-dock-sep" />
+                    <a href={downloadHref} download className="vp-dock-btn is-accent" style={{ textDecoration: "none" }}>
+                      ⬇ Save
+                    </a>
+                  </>
+                )}
+              </>
+            )}
+
+            {activeKind === "document" && (
+              <>
+                {activeAsset?.undoId && (
+                  <button type="button" className="vp-dock-btn is-accent" onClick={() => setDiffOpen(true)}>
+                    ✦ Show Changes
+                  </button>
+                )}
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("pin")}>
+                  💬 Pin Comment
+                </button>
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("region")}>
+                  ⬜ Clip Region
+                </button>
+                {activeAsset?.undoId && (
+                  <button
+                    type="button"
+                    className="vp-dock-btn"
+                    onClick={async () => {
+                      if (props.onUndoAsset) {
+                        await props.onUndoAsset(activeAsset.undoId!, activeAsset);
+                      } else {
+                        await api.undo(activeAsset.undoId!);
+                        props.onRefresh();
+                      }
+                    }}
+                  >
+                    ↩ Undo Edit
+                  </button>
+                )}
+                {downloadHref && (
+                  <>
+                    <span className="vp-dock-sep" />
+                    <a href={downloadHref} download className="vp-dock-btn" style={{ textDecoration: "none" }}>
+                      ⬇ Download
+                    </a>
+                  </>
+                )}
+              </>
+            )}
+
+            {activeKind === "preview" && (
+              <>
                 <button
                   type="button"
-                  className="stage-dock-close"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleCloseTab(tab);
-                  }}
-                  title="Close surface"
+                  className={`vp-dock-btn ${previewWidthMode === "desktop" ? "is-on" : ""}`}
+                  onClick={() => setPreviewWidthMode("desktop")}
                 >
-                  ✕
+                  🖥 Desktop
                 </button>
-              </div>
-            ))}
-            <button
-              type="button"
-              className="stage-dock-add"
-              onClick={handleNewTab}
-              title="Open new surface"
-            >
-              +
-            </button>
+                <button
+                  type="button"
+                  className={`vp-dock-btn ${previewWidthMode === "mobile" ? "is-on" : ""}`}
+                  onClick={() => setPreviewWidthMode("mobile")}
+                >
+                  📱 Mobile
+                </button>
+                <span className="vp-dock-sep" />
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("pin")}>
+                  📍 Pin UI
+                </button>
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("lock")}>
+                  🔒 Lock{props.lockedElements.length > 0 ? ` (${props.lockedElements.length})` : ""}
+                </button>
+                <button type="button" className="vp-dock-btn" onClick={() => handleNavAction("reload")}>
+                  ↻
+                </button>
+              </>
+            )}
+
+            {isWebViewport && (
+              <>
+                <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("pin")}>
+                  📍 Pin Element
+                </button>
+                <button
+                  type="button"
+                  className="vp-dock-btn"
+                  disabled={vaultBusy}
+                  onClick={() => void handleVaultBlindFill()}
+                >
+                  {vaultBusy ? "🔐 …" : "🔐 Autofill"}
+                </button>
+                <span className="vp-dock-sep" />
+                <button type="button" className="vp-dock-btn" onClick={props.onHide}>
+                  Hide to background
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
 
-      {/* DOCKED SURFACE SWITCHER FOR ELECTRON NATIVE MODE (Below WebContentsView so GPU surface never overlaps it) */}
-      {isNative && hasAnyTabs && (
+      {/* DOCKED COLLABORATION BAR FOR ELECTRON NATIVE MODE (Below WebContentsView so GPU surface never overlaps it) */}
+      {isNative && hasAnyTabs && !coDesignEnabled && (
         <div className="stage-native-dock">
-          {unifiedTabs.map((tab) => (
-            <div
-              key={`${tab.source}:${tab.id}`}
-              className={`stage-dock-pill ${tab.active ? "is-active" : ""}`}
-              onClick={() => handleSelectTab(tab)}
-              title={tab.url}
-            >
-              <span>{tabIconForUrl(tab.url, props.tvashter)}</span>
-              <span className="stage-dock-label">{tab.title || tab.url}</span>
-              <button
-                type="button"
-                className="stage-dock-close"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleCloseTab(tab);
-                }}
-              >
-                ✕
-              </button>
-            </div>
-          ))}
-          <button type="button" className="stage-dock-add" onClick={handleNewTab} title="New surface">
-            +
+          <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("pin")}>
+            📍 Pin
+          </button>
+          <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("region")}>
+            ⬜ Region
+          </button>
+          {activeKind === "preview" && (
+            <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("lock")}>
+              🔒 Lock{props.lockedElements.length > 0 ? ` (${props.lockedElements.length})` : ""}
+            </button>
+          )}
+          {isWebViewport && (
+            <button type="button" className="vp-dock-btn" disabled={vaultBusy} onClick={() => void handleVaultBlindFill()}>
+              🔐 Autofill
+            </button>
+          )}
+          <button type="button" className="vp-dock-btn" onClick={props.onHide}>
+            Hide
           </button>
         </div>
       )}
@@ -2767,173 +2953,11 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         </div>
       )}
 
-      {/* ─── COMPACT STATUS FOOTER STRIP (28px) ─── */}
-      <div
-        style={{
-          height: 28,
-          minHeight: 28,
-          flexShrink: 0,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          padding: "0 8px",
-          background: "var(--bg-surface)",
-          borderTop: "1px solid var(--border-subtle)",
-          fontSize: 11,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-          {isNative ? (
-            <span
-              className="tabular"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                padding: "1px 7px",
-                borderRadius: 999,
-                background: "color-mix(in srgb, var(--pigment-emerald) 15%, var(--bg-elevated))",
-                border: "1px solid var(--pigment-emerald)",
-                color: "var(--pigment-emerald)",
-                fontSize: 10,
-                fontWeight: 800,
-                flexShrink: 0,
-              }}
-            >
-              ⚡ Native GPU
-            </span>
-          ) : renderDirectIframe ? (
-            <span
-              className="tabular"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                padding: "1px 7px",
-                borderRadius: 999,
-                background: "color-mix(in srgb, var(--pigment-emerald) 15%, var(--bg-elevated))",
-                border: "1px solid var(--pigment-emerald)",
-                color: "var(--pigment-emerald)",
-                fontSize: 10,
-                fontWeight: 800,
-                flexShrink: 0,
-              }}
-            >
-              ⚡ Direct 60 FPS
-            </span>
-          ) : (
-            <StatusDot
-              tone={
-                visibleAction
-                  ? "vermilion"
-                  : activeTab?.private
-                    ? "turmeric"
-                    : props.browser.running
-                      ? "emerald"
-                      : "muted"
-              }
-            />
-          )}
-
-          <span
-            className="tabular"
-            style={{
-              color:
-                statusNotice?.tone === "err"
-                  ? "var(--pigment-vermilion)"
-                  : statusNotice?.tone === "warn"
-                    ? "var(--pigment-turmeric)"
-                    : statusNotice?.tone === "ok"
-                      ? "var(--pigment-emerald)"
-                      : visibleAction
-                        ? "var(--ink-primary)"
-                        : "var(--ink-secondary)",
-              fontWeight: statusNotice || visibleAction ? 800 : 600,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {statusNotice
-              ? statusNotice.text
-              : lastActionSummary
-                ? `Kiran: ${lastActionSummary}`
-                : isNative
-                  ? "WebContentsView ready"
-                  : renderDirectIframe
-                    ? "Local interactive surface · zero stream latency"
-                    : props.browser.running
-                      ? "Real Chromium (Pipe CDP) connected"
-                      : "Ready"}
-          </span>
+      {statusNotice && (
+        <div className={`vp-status-toast is-${statusNotice.tone ?? "ok"}`} role="status">
+          {statusNotice.text}
         </div>
-
-        {/* Right-side Engine Switch & neev-browser Quick Actions */}
-        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          {!isNative && activeTab && isLocalIframeEligible(activeTab.url, props.tvashter) && (
-            <button
-              type="button"
-              className="micro-action-btn"
-              style={{ border: "1px solid var(--border-subtle)", padding: "1px 7px", fontSize: 10.5 }}
-              onClick={() => void handleToggleIframeCdp()}
-              title={
-                renderDirectIframe
-                  ? "Switch to Chromium CDP live stream (for full CDP automation)"
-                  : "Switch back to zero-latency 60 FPS direct iframe"
-              }
-            >
-              {renderDirectIframe ? "Use CDP Stream" : "⚡ 60 FPS Iframe"}
-            </button>
-          )}
-
-          {!isNative && activeTab?.source === "cdp" && !renderDirectIframe && (
-            <>
-              <button
-                type="button"
-                className="micro-action-btn"
-                style={{ border: "1px solid var(--border-subtle)", padding: "1px 7px", fontSize: 10.5 }}
-                disabled={activeTab.private || cmdBusy !== null}
-                onClick={() => void handleDismissPopup()}
-                title="Auto-dismiss cookie banners, modals, and popups"
-              >
-                {cmdBusy === "dismiss" ? "Dismissing…" : "Dismiss Popup"}
-              </button>
-              <button
-                type="button"
-                className="micro-action-btn"
-                style={{
-                  border: marksCapture ? "1px solid var(--agent-accent)" : "1px solid var(--border-subtle)",
-                  padding: "1px 7px",
-                  fontSize: 10.5,
-                  color: marksCapture ? "var(--agent-accent)" : undefined,
-                }}
-                disabled={activeTab.private || cmdBusy !== null}
-                onClick={() => void handleCaptureMarks()}
-                title="Capture Set-of-Marks annotated screenshot"
-              >
-                {cmdBusy === "marks" ? "Capturing…" : "📸 Marks"}
-              </button>
-              <button
-                type="button"
-                className="micro-action-btn"
-                style={{
-                  border: netOpen ? "1px solid var(--border-strong)" : "1px solid var(--border-subtle)",
-                  background: netOpen ? "var(--bg-elevated)" : undefined,
-                  fontWeight: netOpen ? 800 : undefined,
-                  padding: "1px 7px",
-                  fontSize: 10.5,
-                }}
-                disabled={activeTab.private}
-                onClick={() => void handleToggleNetLog()}
-                title="Toggle recent XHR/fetch network log drawer"
-              >
-                {netOpen ? "Net Log ▾" : "Net Log"}
-              </button>
-            </>
-          )}
-        </div>
-      </div>
+      )}
     </div>
   );
 }
