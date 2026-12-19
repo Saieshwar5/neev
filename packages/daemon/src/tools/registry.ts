@@ -563,10 +563,11 @@ export class ToolRegistry {
     this.register({
       name: "history_search",
       description:
-        "Search the complete verbatim raw chat history (including older turns that were compacted out of the active context window). Use when the founder asks about past conversations, exact quotes, or earlier decisions.",
+        "Search the complete verbatim raw chat history (including older turns compacted out of the active context window). Filter optionally by topicId or daysBack.",
       actionKind: "read",
       schema: z.object({
         query: z.string().optional(),
+        topicId: z.string().optional(),
         daysBack: z.number().int().min(1).max(365).optional(),
         limit: z.number().int().min(1).max(30).optional(),
       }),
@@ -574,6 +575,7 @@ export class ToolRegistry {
         type: "object",
         properties: {
           query: { type: "string" },
+          topicId: { type: "string" },
           daysBack: { type: "number" },
           limit: { type: "number" },
         },
@@ -582,6 +584,7 @@ export class ToolRegistry {
       execute: async (args, ctx) => {
         const sinceMs = args.daysBack ? Date.now() - args.daysBack * 24 * 60 * 60_000 : undefined;
         const hits = ctx.store.searchHistory(args.query ?? "", {
+          ...(args.topicId ? { topicId: args.topicId } : {}),
           ...(sinceMs !== undefined ? { sinceMs } : {}),
           limit: args.limit ?? 12,
         });
@@ -591,11 +594,91 @@ export class ToolRegistry {
               id: e.id,
               seq: e.seq,
               role: e.role,
+              topicId: e.topicId,
               content: e.content.slice(0, 420),
               at: new Date(e.createdAt).toISOString(),
             })),
           },
           summary: `Found ${hits.length} verbatim chat history hit(s)${args.query ? ` for "${args.query}"` : ""}.`,
+        };
+      },
+    });
+
+    // 11e. topic_list (browse up to 500 backend-organized conversation topics/projects)
+    this.register({
+      name: "topic_list",
+      description:
+        "List or search backend-organized conversation topics and projects (up to 500) with summaries, message counts, and dates.",
+      actionKind: "read",
+      schema: z.object({
+        query: z.string().optional(),
+        daysBack: z.number().int().min(1).max(365).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          daysBack: { type: "number" },
+          limit: { type: "number" },
+        },
+      },
+      summarize: (a) => `List conversation topics${a.query ? ` matching "${a.query}"` : ""}`,
+      execute: async (args, ctx) => {
+        const sinceMs = args.daysBack ? Date.now() - args.daysBack * 24 * 60 * 60_000 : undefined;
+        const topics = ctx.store.listTopics(args.limit ?? 30, {
+          ...(args.query ? { query: args.query } : {}),
+          ...(sinceMs !== undefined ? { sinceMs } : {}),
+        });
+        return {
+          data: { topics },
+          summary: `Found ${topics.length} organized topic(s).`,
+        };
+      },
+    });
+
+    // 11f. topic_read (read clean chronological turns of a specific topic/project)
+    this.register({
+      name: "topic_read",
+      description: "Read the chronological conversation history for a specific topicId (from topic_list).",
+      actionKind: "read",
+      schema: z.object({
+        topicId: z.string().min(4),
+        daysBack: z.number().int().min(1).max(365).optional(),
+        limit: z.number().int().min(1).max(120).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["topicId"],
+        properties: {
+          topicId: { type: "string" },
+          daysBack: { type: "number" },
+          limit: { type: "number" },
+        },
+      },
+      summarize: (a) => `Read topic thread ${a.topicId}`,
+      execute: async (args, ctx) => {
+        const topic = ctx.store.getTopic(args.topicId);
+        if (!topic) {
+          return { data: { turns: [] }, summary: `Topic ${args.topicId} not found.` };
+        }
+        const sinceMs = args.daysBack ? Date.now() - args.daysBack * 24 * 60 * 60_000 : undefined;
+        const turns = ctx.store.getTopicEvents(args.topicId, {
+          ...(sinceMs !== undefined ? { sinceMs } : {}),
+          limit: args.limit ?? 40,
+        });
+        return {
+          data: {
+            topic,
+            turns: turns.map((e) => ({
+              id: e.id,
+              seq: e.seq,
+              role: e.role,
+              content: e.content.slice(0, 700),
+              at: new Date(e.createdAt).toISOString(),
+            })),
+          },
+          summary: `Loaded ${turns.length} message(s) from topic "${topic.title}".`,
         };
       },
     });

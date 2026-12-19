@@ -10,6 +10,7 @@ import { computeContextBudget, runContextCompaction } from "../src/memory/compac
 import { NeevEmbeddingEngine } from "../src/memory/embeddings.ts";
 import { isNoisyPaste, runSmartSleepConsolidation } from "../src/memory/sleep.ts";
 import { recallForMessage, recallForMessageHybrid } from "../src/memory/recall.ts";
+import { runDailyTopicOrganization } from "../src/memory/topics.ts";
 
 test("Neev Memory v3: typesafe consolidation, lifecycle promotion, compaction checkpoints, verbatim history & hybrid vectors", async () => {
   const dir = mkdtempSync(join(tmpdir(), "neev-mem-v3-"));
@@ -127,6 +128,78 @@ test("Neev Memory v3: typesafe consolidation, lifecycle promotion, compaction ch
     assert.equal(historyHits.length >= 1, true);
     const around = store.getEventsAround(historyHits[0]!.id, 2);
     assert.equal(around.length >= 3, true);
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Silent Daily Topic Organizer: sorts blocks into <=500 topics, secondary links, merges duplicates & filters history by topic", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neev-topics-"));
+  try {
+    const paths = resolvePaths(dir);
+    bootstrapNeevHome(paths);
+    const store = new NeevStore(paths.dbPath);
+    const embeddings = new NeevEmbeddingEngine(paths.embeddingModelsDir);
+
+    const existingBottle = store.createTopic({
+      title: "Vessel 750 Steel Bottle",
+      summary: "3D CAD design of the stainless steel bottle.",
+      kind: "project",
+    });
+    const dupBottle = store.createTopic({
+      title: "Steel bottle tolerances",
+      summary: "Early duplicate bottle thread.",
+      kind: "topic",
+    });
+
+    // Greeting must NOT create a junk topic
+    const hiEv = store.appendEvent({ origin: "interactive", role: "user", content: "hi" });
+    assert.equal(hiEv.topicId, null);
+
+    // Substantive conversation turns
+    store.appendEvent({ origin: "interactive", role: "user", content: "Make the bottle wall thickness 1.2mm in Tvashter." });
+    store.appendEvent({ origin: "interactive", role: "assistant", content: "Updated wall thickness to 1.2mm and exported STL." });
+
+    const out = await runDailyTopicOrganization(store, {
+      embeddings,
+      runLlm: async () =>
+        JSON.stringify({
+          assignments: [
+            {
+              blockIndex: 0,
+              action: "attach_existing",
+              topicId: existingBottle.id,
+              summaryUpdate: "Updated Vessel 750 wall thickness to 1.2mm and exported STL.",
+              secondaryTopicIds: [],
+            },
+          ],
+          merges: [
+            {
+              sourceId: dupBottle.id,
+              targetId: existingBottle.id,
+              reason: "Same steel bottle project",
+            },
+          ],
+        }),
+    });
+
+    assert.equal(out.messagesSorted >= 3, true);
+    assert.equal(out.topicsMerged, 1);
+    assert.equal(store.getTopic(dupBottle.id), null, "duplicate topic should be merged and removed");
+
+    const updated = store.getTopic(existingBottle.id)!;
+    assert.match(updated.summary, /1\.2mm/);
+    const thread = store.getTopicEvents(existingBottle.id);
+    assert.equal(thread.length >= 2, true);
+
+    const topicSearch = store.searchHistory("thickness", { topicId: existingBottle.id });
+    assert.equal(topicSearch.length >= 1, true);
+
+    // Running again should report 0 unsorted messages
+    const second = await runDailyTopicOrganization(store, { embeddings });
+    assert.equal(second.messagesSorted, 0);
 
     store.close();
   } finally {

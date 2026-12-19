@@ -54,6 +54,7 @@ import { computeContextBudget, runContextCompaction } from "./memory/compaction.
 import { NeevEmbeddingEngine } from "./memory/embeddings.ts";
 import { addKnowHowEntry, listKnowHow } from "./memory/knowhow.ts";
 import { runSleepConsolidation, runSmartSleepConsolidation, syncMemoryMarkdown } from "./memory/sleep.ts";
+import { runDailyTopicOrganization } from "./memory/topics.ts";
 import {
   atomicWriteText,
   bootstrapNeevHome,
@@ -1144,7 +1145,7 @@ export class NeevDaemon {
           browser: this.browser.status(),
           spend: this.store.getDailySpend(this.config.dailyApiSpendCapUsd),
           credentials: this.creds.status(KNOWN_SECRET_KEYS),
-          topics: this.store.listTopics(40),
+          topics: this.store.listTopics(500),
           chatEvents: this.store.listEvents({ origin: "interactive", limit: 120 }),
           activityEvents: this.store.listEvents({ origin: "autonomous", limit: 80 }),
           activeTurn: this.frontDesk.activeState,
@@ -1193,7 +1194,7 @@ export class NeevDaemon {
           originParam === "interactive" || originParam === "autonomous" ? originParam : undefined;
         sendJson(res, 200, {
           events: this.store.listEvents({ origin, topicId, limit }),
-          topics: this.store.listTopics(40),
+          topics: this.store.listTopics(500),
           spend: this.store.getDailySpend(this.config.dailyApiSpendCapUsd),
           activeTurn: this.frontDesk.activeState,
         });
@@ -1739,6 +1740,64 @@ export class NeevDaemon {
           .then(() => this.broker.publish({ type: "memory_changed" }))
           .catch(() => this.broker.publish({ type: "memory_changed" }));
         sendJson(res, 202, { ok: true, embeddings: this.embeddings.status(this.store) });
+        return;
+      }
+
+      if (p === "/api/topics" && method === "GET") {
+        const q = url.searchParams.get("q") ?? undefined;
+        const daysBack = Number(url.searchParams.get("daysBack") ?? 0);
+        const sinceMs = daysBack > 0 ? Date.now() - daysBack * 24 * 60 * 60_000 : undefined;
+        const limit = Number(url.searchParams.get("limit") ?? 500);
+        sendJson(res, 200, {
+          topics: this.store.listTopics(limit, {
+            ...(q ? { query: q } : {}),
+            ...(sinceMs !== undefined ? { sinceMs } : {}),
+          }),
+          unsortedCount: this.store.getUnsortedEvents(250).length,
+        });
+        return;
+      }
+
+      if (p === "/api/topics/organize" && method === "POST") {
+        const summary = await runDailyTopicOrganization(this.store, {
+          runLlm: this.makeFastLlmRunner(),
+          embeddings: this.embeddings,
+        });
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, summary, topics: this.store.listTopics(500) });
+        return;
+      }
+
+      if (p === "/api/topics/merge" && method === "POST") {
+        const body = await readJsonBody(req);
+        const ok = this.store.mergeTopics(String(body.sourceId ?? ""), String(body.targetId ?? ""));
+        if (!ok) {
+          sendJson(res, 400, { error: "Valid sourceId and targetId are required." });
+          return;
+        }
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        sendJson(res, 200, { ok: true, topics: this.store.listTopics(500) });
+        return;
+      }
+
+      const topicMatch = /^\/api\/topics\/([^/]+)$/.exec(p);
+      if (topicMatch && method === "PATCH") {
+        const body = await readJsonBody(req);
+        const updated = this.store.updateTopic(topicMatch[1]!, {
+          ...(typeof body.title === "string" ? { title: body.title } : {}),
+          ...(typeof body.summary === "string" ? { summary: body.summary } : {}),
+          ...(body.kind === "project" || body.kind === "topic" || body.kind === "person" || body.kind === "ops" || body.kind === "general"
+            ? { kind: body.kind }
+            : {}),
+          ...(typeof body.archived === "boolean" ? { archived: body.archived } : {}),
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: "Topic not found" });
+          return;
+        }
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        sendJson(res, 200, { ok: true, topic: updated });
         return;
       }
 

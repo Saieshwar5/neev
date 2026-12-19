@@ -35,6 +35,7 @@ import {
   type TaskItem,
   type TimelineEvent,
   type TopicChapter,
+  type TopicKind,
   type TriggerSource,
   type UndoSnapshot,
 } from "@neev/core";
@@ -104,8 +105,16 @@ export class NeevStore {
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         summary TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'topic',
+        archived INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         last_event_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS event_topics (
+        event_id TEXT NOT NULL,
+        topic_id TEXT NOT NULL,
+        PRIMARY KEY (event_id, topic_id)
       );
 
       CREATE TABLE IF NOT EXISTS events (
@@ -491,6 +500,15 @@ export class NeevStore {
     if (!this.hasColumn("schedules", "last_task_id")) {
       this.db.exec("ALTER TABLE schedules ADD COLUMN last_task_id TEXT");
     }
+    if (!this.hasColumn("topics", "kind")) {
+      this.db.exec("ALTER TABLE topics ADD COLUMN kind TEXT NOT NULL DEFAULT 'topic'");
+    }
+    if (!this.hasColumn("topics", "archived")) {
+      this.db.exec("ALTER TABLE topics ADD COLUMN archived INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.hasColumn("events", "topic_sorted")) {
+      this.db.exec("ALTER TABLE events ADD COLUMN topic_sorted INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   private seedDefaultAutonomyIfEmpty(): void {
@@ -639,14 +657,21 @@ export class NeevStore {
   }
 
   /** Auto-assign a read-only Topic Chapter for non-off-record interactive user messages. */
-  assignTopicForMessage(content: string): string {
+  assignTopicForMessage(content: string): string | null {
+    const clean = content.trim();
+    // Never create junk topics for short greetings or one-word reactions; daily LLM organizer files them cleanly.
+    if (
+      clean.length < 12 ||
+      /^(hi+|hey+|hello+|yo|sup|ok|okay|thanks|thank you|yes|no|sure|cool|nice|got it|work on it|done)[\s!.,?]*$/i.test(clean)
+    ) {
+      return null;
+    }
     const now = Date.now();
     const recent = this.db
-      .prepare("SELECT id, title, last_event_at FROM topics ORDER BY last_event_at DESC LIMIT 8")
+      .prepare("SELECT id, title, last_event_at FROM topics WHERE archived = 0 ORDER BY last_event_at DESC LIMIT 8")
       .all() as { id: string; title: string; last_event_at: number }[];
 
     const msgTokens = tokenizeTopic(content);
-    // Reuse latest topic if within 45 min and no strong divergence, OR if token overlap >= 2.
     for (const t of recent) {
       const topicTokens = tokenizeTopic(t.title);
       let overlap = 0;
@@ -668,7 +693,7 @@ export class NeevStore {
     const id = `top_${randomBytes(4).toString("hex")}`;
     const title = deriveTopicTitle(content);
     this.db
-      .prepare("INSERT INTO topics (id, title, summary, created_at, last_event_at) VALUES (?, ?, ?, ?, ?)")
+      .prepare("INSERT INTO topics (id, title, summary, kind, archived, created_at, last_event_at) VALUES (?, ?, ?, 'topic', 0, ?, ?)")
       .run(id, title, content.slice(0, 140), now, now);
     return id;
   }
@@ -787,8 +812,8 @@ export class NeevStore {
       params.push(opts.origin);
     }
     if (opts.topicId) {
-      clauses.push("topic_id = ?");
-      params.push(opts.topicId);
+      clauses.push("(topic_id = ? OR EXISTS (SELECT 1 FROM event_topics et WHERE et.event_id = events.id AND et.topic_id = ?))");
+      params.push(opts.topicId, opts.topicId);
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
@@ -836,16 +861,20 @@ export class NeevStore {
     );
   }
 
-  /** Deep verbatim history search with optional time bounds (never loses compacted turns). */
+  /** Deep verbatim history search with optional topic & time bounds (never loses compacted turns). */
   searchHistory(
     query: string,
-    opts: { sinceMs?: number; untilMs?: number; limit?: number; includeOffRecord?: boolean } = {},
+    opts: { topicId?: string; sinceMs?: number; untilMs?: number; limit?: number; includeOffRecord?: boolean } = {},
   ): TimelineEvent[] {
     const clean = query.trim().replace(/['"]/g, " ");
     const limit = Math.min(Math.max(opts.limit ?? 15, 1), 50);
     const clauses: string[] = ["e.role IN ('user', 'assistant', 'steer')"];
     const params: (string | number)[] = [];
     if (!opts.includeOffRecord) clauses.push("e.off_record = 0");
+    if (opts.topicId) {
+      clauses.push("(e.topic_id = ? OR EXISTS (SELECT 1 FROM event_topics et WHERE et.event_id = e.id AND et.topic_id = ?))");
+      params.push(opts.topicId, opts.topicId);
+    }
     if (opts.sinceMs !== undefined) {
       clauses.push("e.created_at >= ?");
       params.push(opts.sinceMs);
@@ -908,26 +937,170 @@ export class NeevStore {
     }
   }
 
-  listTopics(limit = 40): TopicChapter[] {
+  listTopics(
+    limit = 500,
+    opts: { includeArchived?: boolean; query?: string; sinceMs?: number } = {},
+  ): TopicChapter[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (!opts.includeArchived) clauses.push("t.archived = 0");
+    if (opts.sinceMs !== undefined) {
+      clauses.push("t.last_event_at >= ?");
+      params.push(opts.sinceMs);
+    }
+    if (opts.query?.trim()) {
+      const like = `%${opts.query.trim()}%`;
+      clauses.push("(t.title LIKE ? OR t.summary LIKE ?)");
+      params.push(like, like);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .prepare(
-        `SELECT t.id, t.title, t.summary, t.created_at, t.last_event_at,
-                COUNT(e.seq) AS event_count
+        `SELECT t.id, t.title, t.summary, t.kind, t.archived, t.created_at, t.last_event_at,
+                (SELECT COUNT(DISTINCT e.seq) FROM events e
+                 LEFT JOIN event_topics et ON et.event_id = e.id
+                 WHERE e.off_record = 0 AND (e.topic_id = t.id OR et.topic_id = t.id)) AS event_count
          FROM topics t
-         LEFT JOIN events e ON e.topic_id = t.id AND e.off_record = 0
-         GROUP BY t.id
+         ${where}
          ORDER BY t.last_event_at DESC
          LIMIT ?`,
       )
-      .all(limit) as Record<string, unknown>[];
+      .all(...params, Math.min(Math.max(limit, 1), 600)) as Record<string, unknown>[];
     return rows.map((r) => ({
       id: String(r.id),
       title: String(r.title),
       summary: String(r.summary ?? ""),
+      kind: (r.kind ? String(r.kind) : "topic") as TopicKind,
+      archived: Number(r.archived ?? 0) === 1,
       eventCount: Number(r.event_count ?? 0),
       createdAt: Number(r.created_at),
       lastEventAt: Number(r.last_event_at),
     }));
+  }
+
+  getTopic(id: string): TopicChapter | null {
+    const list = this.listTopics(600, { includeArchived: true });
+    return list.find((t) => t.id === id) ?? null;
+  }
+
+  createTopic(input: { title: string; summary?: string; kind?: TopicKind }): TopicChapter {
+    const id = `top_${randomBytes(4).toString("hex")}`;
+    const now = Date.now();
+    const title = redactSecrets(input.title.trim().slice(0, 80)) || "Untitled Topic";
+    const summary = redactSecrets((input.summary ?? "").trim().slice(0, 280));
+    const kind: TopicKind = input.kind ?? "topic";
+    this.db
+      .prepare("INSERT INTO topics (id, title, summary, kind, archived, created_at, last_event_at) VALUES (?, ?, ?, ?, 0, ?, ?)")
+      .run(id, title, summary, kind, now, now);
+    return { id, title, summary, kind, archived: false, eventCount: 0, createdAt: now, lastEventAt: now };
+  }
+
+  updateTopic(
+    id: string,
+    patch: { title?: string; summary?: string; kind?: TopicKind; archived?: boolean; lastEventAt?: number },
+  ): TopicChapter | null {
+    const cur = this.getTopic(id);
+    if (!cur) return null;
+    const title = patch.title !== undefined ? redactSecrets(patch.title.trim().slice(0, 80)) || cur.title : cur.title;
+    const summary = patch.summary !== undefined ? redactSecrets(patch.summary.trim().slice(0, 280)) : cur.summary;
+    const kind = patch.kind ?? cur.kind ?? "topic";
+    const archived = patch.archived !== undefined ? (patch.archived ? 1 : 0) : cur.archived ? 1 : 0;
+    const lastEventAt = patch.lastEventAt !== undefined ? Math.max(cur.lastEventAt, patch.lastEventAt) : cur.lastEventAt;
+    this.db
+      .prepare("UPDATE topics SET title = ?, summary = ?, kind = ?, archived = ?, last_event_at = ? WHERE id = ?")
+      .run(title, summary, kind, archived, lastEventAt, id);
+    return this.getTopic(id);
+  }
+
+  /** Returns chronological non-off-record interactive turns not yet sorted by the daily LLM organizer. */
+  getUnsortedEvents(limit = 250): TimelineEvent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM events
+         WHERE origin = 'interactive' AND off_record = 0 AND role IN ('user', 'assistant', 'steer') AND topic_sorted = 0
+         ORDER BY seq ASC LIMIT ?`,
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateEvent(r));
+  }
+
+  /** Assigns a chronological range of events [fromSeq..toSeq] to a primary topic + optional secondary topic links. */
+  assignEventsToTopic(
+    fromSeq: number,
+    toSeq: number,
+    topicId: string | null,
+    secondaryTopicIds: string[] = [],
+  ): number {
+    const info = this.db
+      .prepare(
+        `UPDATE events SET topic_id = ?, topic_sorted = 1
+         WHERE origin = 'interactive' AND off_record = 0 AND seq >= ? AND seq <= ?`,
+      )
+      .run(topicId, fromSeq, toSeq);
+
+    if (topicId) {
+      const maxRow = this.db
+        .prepare("SELECT MAX(created_at) AS ts FROM events WHERE seq >= ? AND seq <= ?")
+        .get(fromSeq, toSeq) as { ts?: number } | undefined;
+      this.db
+        .prepare("UPDATE topics SET last_event_at = MAX(last_event_at, ?) WHERE id = ?")
+        .run(Number(maxRow?.ts ?? Date.now()), topicId);
+    }
+
+    const sec = secondaryTopicIds.filter((sid) => sid && sid !== topicId);
+    if (sec.length > 0) {
+      const evIds = this.db
+        .prepare("SELECT id FROM events WHERE origin = 'interactive' AND off_record = 0 AND seq >= ? AND seq <= ?")
+        .all(fromSeq, toSeq) as { id: string }[];
+      const ins = this.db.prepare("INSERT OR IGNORE INTO event_topics (event_id, topic_id) VALUES (?, ?)");
+      for (const row of evIds) {
+        for (const sid of sec) ins.run(row.id, sid);
+      }
+    }
+    return Number(info.changes ?? 0);
+  }
+
+  /** Merge sourceTopic into targetTopic, preserving all primary and secondary event links. */
+  mergeTopics(sourceId: string, targetId: string): boolean {
+    if (!sourceId || !targetId || sourceId === targetId) return false;
+    const src = this.getTopic(sourceId);
+    const dst = this.getTopic(targetId);
+    if (!src || !dst) return false;
+    this.db.prepare("UPDATE events SET topic_id = ? WHERE topic_id = ?").run(targetId, sourceId);
+    this.db.prepare("UPDATE OR IGNORE event_topics SET topic_id = ? WHERE topic_id = ?").run(targetId, sourceId);
+    this.db.prepare("DELETE FROM event_topics WHERE topic_id = ?").run(sourceId);
+    this.db
+      .prepare("UPDATE topics SET last_event_at = MAX(last_event_at, ?) WHERE id = ?")
+      .run(src.lastEventAt, targetId);
+    this.db.prepare("DELETE FROM topics WHERE id = ?").run(sourceId);
+    this.deleteEmbedding("topic", sourceId);
+    return true;
+  }
+
+  /** Returns clean chronological messages belonging to a topic (primary or secondary linked). */
+  getTopicEvents(
+    topicId: string,
+    opts: { sinceMs?: number; untilMs?: number; limit?: number } = {},
+  ): TimelineEvent[] {
+    const clauses = [
+      "e.off_record = 0",
+      "e.role IN ('user', 'assistant', 'steer')",
+      "(e.topic_id = ? OR EXISTS (SELECT 1 FROM event_topics et WHERE et.event_id = e.id AND et.topic_id = ?))",
+    ];
+    const params: (string | number)[] = [topicId, topicId];
+    if (opts.sinceMs !== undefined) {
+      clauses.push("e.created_at >= ?");
+      params.push(opts.sinceMs);
+    }
+    if (opts.untilMs !== undefined) {
+      clauses.push("e.created_at <= ?");
+      params.push(opts.untilMs);
+    }
+    const limit = Math.min(Math.max(opts.limit ?? 80, 1), 400);
+    const rows = this.db
+      .prepare(`SELECT * FROM (SELECT e.* FROM events e WHERE ${clauses.join(" AND ")} ORDER BY e.seq DESC LIMIT ?) ORDER BY seq ASC`)
+      .all(...params, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateEvent(r));
   }
 
   clearOffRecordEvents(): number {
@@ -1680,7 +1853,7 @@ export class NeevStore {
 
   // ─── Local Vector Embeddings Store (SQLite BLOB) ─────────────────────────
   upsertEmbedding(input: {
-    itemType: "memory" | "episode" | "event";
+    itemType: "memory" | "episode" | "event" | "topic";
     itemId: string;
     modelId: string;
     vector: Float32Array;
@@ -1702,7 +1875,7 @@ export class NeevStore {
   }
 
   getEmbeddingsByType(
-    itemType: "memory" | "episode" | "event",
+    itemType: "memory" | "episode" | "event" | "topic",
     modelId: string,
   ): { itemId: string; vector: Float32Array; textHash: string }[] {
     const rows = this.db
@@ -1720,7 +1893,7 @@ export class NeevStore {
     });
   }
 
-  deleteEmbedding(itemType: "memory" | "episode" | "event", itemId: string): void {
+  deleteEmbedding(itemType: "memory" | "episode" | "event" | "topic", itemId: string): void {
     this.db.prepare("DELETE FROM embeddings WHERE item_type = ? AND item_id = ?").run(itemType, itemId);
   }
 

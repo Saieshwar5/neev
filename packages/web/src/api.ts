@@ -49,6 +49,7 @@ import type {
   TaskItem,
   TimelineEvent,
   TopicChapter,
+  TopicOrganizationSummary,
   TvashterStatus,
   UiFeedbackChip,
   UpstreamMcpAuthSource,
@@ -407,6 +408,20 @@ export const api = {
     req<{ ok: boolean; compacted: boolean; overview: MemoryOverviewSnapshot }>("/api/memory/compact", { method: "POST" }),
   setupEmbeddings: () =>
     req<{ ok: boolean; embeddings: MemoryOverviewSnapshot["embeddings"] }>("/api/memory/embeddings/setup", { method: "POST" }),
+  listTopics: (opts?: { q?: string; daysBack?: number; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.q) qs.set("q", opts.q);
+    if (opts?.daysBack) qs.set("daysBack", String(opts.daysBack));
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    return req<{ topics: TopicChapter[]; unsortedCount: number }>(`/api/topics${qs.toString() ? `?${qs.toString()}` : ""}`);
+  },
+  organizeTopics: () =>
+    req<{ ok: boolean; summary: TopicOrganizationSummary; topics: TopicChapter[] }>("/api/topics/organize", { method: "POST" }),
+  mergeTopics: (sourceId: string, targetId: string) =>
+    req<{ ok: boolean; topics: TopicChapter[] }>("/api/topics/merge", {
+      method: "POST",
+      body: JSON.stringify({ sourceId, targetId }),
+    }),
   undoSleep: (id: string) => req<{ ok: boolean; removed: number }>(`/api/sleep/${encodeURIComponent(id)}/undo`, { method: "POST" }),
 
   // Stage 3A: Connector Hub & Native Apps

@@ -148,6 +148,7 @@ export class NeevEmbeddingEngine {
     const modelId = this.activeModelId();
     const existingMem = new Map(store.getEmbeddingsByType("memory", modelId).map((e) => [e.itemId, e.textHash]));
     const existingEp = new Map(store.getEmbeddingsByType("episode", modelId).map((e) => [e.itemId, e.textHash]));
+    const existingTop = new Map(store.getEmbeddingsByType("topic", modelId).map((e) => [e.itemId, e.textHash]));
 
     let indexed = 0;
     for (const m of store.listMemories({ limit: 200 })) {
@@ -167,13 +168,22 @@ export class NeevEmbeddingEngine {
       store.upsertEmbedding({ itemType: "episode", itemId: ep.id, modelId: usedModel, vector, textHash: h });
       indexed += 1;
     }
+
+    for (const top of store.listTopics(500)) {
+      const text = `${top.title}. ${top.summary}`.trim();
+      const h = hashText(text);
+      if (existingTop.get(top.id) === h) continue;
+      const { modelId: usedModel, vector } = await this.embed(text);
+      store.upsertEmbedding({ itemType: "topic", itemId: top.id, modelId: usedModel, vector, textHash: h });
+      indexed += 1;
+    }
     return indexed;
   }
 
   /** Fast cosine similarity lookup over SQLite-stored embeddings (sync when using lexical fallback). */
   searchVectorsSync(
     store: NeevStore,
-    itemType: "memory" | "episode",
+    itemType: "memory" | "episode" | "topic",
     query: string,
     limit = 10,
   ): Map<string, number> {
@@ -193,7 +203,7 @@ export class NeevEmbeddingEngine {
 
   async searchVectorsAsync(
     store: NeevStore,
-    itemType: "memory" | "episode",
+    itemType: "memory" | "episode" | "topic",
     query: string,
     limit = 10,
   ): Promise<Map<string, number>> {

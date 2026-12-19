@@ -17,6 +17,9 @@ interface Props {
 
 export function CommandSearchModal(props: Props) {
   const [query, setQuery] = useState("");
+  const [dateFilter, setDateFilter] = useState<"all" | "today" | "week" | "month">("all");
+  const [organizing, setOrganizing] = useState(false);
+  const [organizeNote, setOrganizeNote] = useState<string | null>(null);
   const [results, setResults] = useState<TimelineEvent[]>([]);
 
   useEffect(() => {
@@ -38,6 +41,24 @@ export function CommandSearchModal(props: Props) {
   if (!props.open) return null;
 
   const qLower = query.trim().toLowerCase();
+  const now = Date.now();
+  const sinceMs =
+    dateFilter === "today"
+      ? now - 24 * 60 * 60_000
+      : dateFilter === "week"
+        ? now - 7 * 24 * 60 * 60_000
+        : dateFilter === "month"
+          ? now - 30 * 24 * 60 * 60_000
+          : 0;
+  const matchingTopics = props.topics.filter((t) => {
+    if (sinceMs > 0 && t.lastEventAt < sinceMs) return false;
+    if (!qLower) return true;
+    return (
+      t.title.toLowerCase().includes(qLower) ||
+      (t.summary ?? "").toLowerCase().includes(qLower) ||
+      (t.kind ?? "").toLowerCase().includes(qLower)
+    );
+  });
   const matchingArticles = qLower
     ? props.articles.filter(
         (a) =>
@@ -170,7 +191,54 @@ export function CommandSearchModal(props: Props) {
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div className="cmd-search-label">Conversations</div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div className="cmd-search-label" style={{ margin: 0 }}>
+                  Topics ({matchingTopics.length} / 500)
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  {(
+                    [
+                      { id: "all", label: "All" },
+                      { id: "today", label: "Today" },
+                      { id: "week", label: "7d" },
+                      { id: "month", label: "30d" },
+                    ] as const
+                  ).map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      className={`os-mem-pill ${dateFilter === d.id ? "is-active" : ""}`}
+                      onClick={() => setDateFilter(d.id)}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="micro-action-btn"
+                    style={{ fontSize: 11, color: "var(--agent-accent)", fontWeight: 600 }}
+                    disabled={organizing}
+                    onClick={async () => {
+                      setOrganizing(true);
+                      setOrganizeNote(null);
+                      try {
+                        const res = await api.organizeTopics();
+                        setOrganizeNote(res.summary.notes);
+                        props.onSelectTopic(props.selectedTopicId);
+                      } finally {
+                        setOrganizing(false);
+                      }
+                    }}
+                  >
+                    {organizing ? "Sorting…" : "Organize now"}
+                  </button>
+                </div>
+              </div>
+              {organizeNote && (
+                <div style={{ fontSize: 11.5, color: "var(--pigment-emerald)", padding: "2px 4px" }}>
+                  ✓ {organizeNote}
+                </div>
+              )}
               <button
                 type="button"
                 className={`cmd-search-row ${props.selectedTopicId === null ? "is-active" : ""}`}
@@ -179,27 +247,49 @@ export function CommandSearchModal(props: Props) {
                   props.onClose();
                 }}
               >
-                <span style={{ fontWeight: 600 }}>∞ Full timeline</span>
+                <span style={{ fontWeight: 600 }}>∞ Full chronological timeline</span>
                 <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                   All messages
                 </span>
               </button>
-              {props.topics.slice(0, 12).map((t) => (
+              {matchingTopics.slice(0, 24).map((t) => (
                 <button
                   key={t.id}
                   type="button"
                   className={`cmd-search-row ${props.selectedTopicId === t.id ? "is-active" : ""}`}
+                  style={{ flexDirection: "column", alignItems: "stretch", gap: 3 }}
                   onClick={() => {
                     props.onSelectTopic(t.id);
                     props.onClose();
                   }}
                 >
-                  <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {t.title}
-                  </span>
-                  <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", flexShrink: 0 }}>
-                    {t.eventCount} msgs
-                  </span>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      {t.kind && t.kind !== "topic" && (
+                        <span className={`os-mem-cat is-${t.kind}`}>{t.kind}</span>
+                      )}
+                      <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {t.title}
+                      </span>
+                    </span>
+                    <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", flexShrink: 0 }}>
+                      {t.eventCount} msgs · {new Date(t.lastEventAt).toLocaleDateString()}
+                    </span>
+                  </div>
+                  {t.summary && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--ink-muted)",
+                        textAlign: "left",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {t.summary}
+                    </div>
+                  )}
                 </button>
               ))}
             </div>

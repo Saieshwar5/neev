@@ -19,6 +19,7 @@ import {
 } from "./classifier.ts";
 import { addKnowHowEntry } from "./knowhow.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
+import { runDailyTopicOrganization } from "./topics.ts";
 
 const EXPLICIT_MEMORY_RE =
   /\b(remember|always|never|i prefer|my name is|call me|we are building|our company|our price|our supplier|constraint|rule:)\b/i;
@@ -227,6 +228,11 @@ export async function runSmartSleepConsolidation(
   store: NeevStore,
   opts: { runLlm?: FastLlmRunner; embeddings?: NeevEmbeddingEngine } = {},
 ): Promise<SleepRunSummary> {
+  const topicSummary = await runDailyTopicOrganization(store, {
+    runLlm: opts.runLlm,
+    embeddings: opts.embeddings,
+  }).catch(() => null);
+
   if (!opts.runLlm) {
     const run = runSleepConsolidation(paths, store);
     if (opts.embeddings) {
@@ -391,6 +397,11 @@ export async function runSmartSleepConsolidation(
   }
 
   const notesParts: string[] = [];
+  if (topicSummary && topicSummary.messagesSorted > 0) {
+    notesParts.push(
+      `sorted ${topicSummary.messagesSorted} msg(s)${topicSummary.topicsCreated > 0 ? ` (+${topicSummary.topicsCreated} topic)` : ""}${topicSummary.topicsMerged > 0 ? ` (${topicSummary.topicsMerged} merged)` : ""}`,
+    );
+  }
   if (toAdd.length > 0) notesParts.push(`learned ${toAdd.length} fact(s)`);
   if (promoted > 0) notesParts.push(`promoted ${promoted}`);
   if (superseded > 0) notesParts.push(`updated ${superseded} outdated`);

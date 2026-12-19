@@ -81,6 +81,34 @@ export const DailyConsolidationBatchSchema = z.object({
 });
 export type DailyConsolidationBatch = z.infer<typeof DailyConsolidationBatchSchema>;
 
+// 4. Batched Daily Conversation Topic Sorter Schema (scales cleanly up to 500 topics)
+export const DailyTopicSortSchema = z.object({
+  assignments: z
+    .array(
+      z.object({
+        blockIndex: z.number().int().min(0),
+        action: z.enum(["attach_existing", "create_new", "general"]),
+        topicId: z.string().nullable().optional(),
+        newTitle: z.string().max(72).nullable().optional(),
+        newKind: z.enum(["project", "topic", "person", "ops"]).optional(),
+        summaryUpdate: z.string().max(240).nullable().optional(),
+        secondaryTopicIds: z.array(z.string()).max(3).default([]),
+      }),
+    )
+    .default([]),
+  merges: z
+    .array(
+      z.object({
+        sourceId: z.string(),
+        targetId: z.string(),
+        reason: z.string().max(120).optional(),
+      }),
+    )
+    .max(8)
+    .default([]),
+});
+export type DailyTopicSortBatch = z.infer<typeof DailyTopicSortSchema>;
+
 function extractJsonObject(raw: string): unknown | null {
   const cleaned = raw
     .replace(/^```(?:json)?\s*/i, "")

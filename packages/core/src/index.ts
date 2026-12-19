@@ -428,13 +428,26 @@ export interface ContextSlice {
   cachedPrefix: boolean;
 }
 
+export type TopicKind = "project" | "topic" | "person" | "ops" | "general";
+
 export interface TopicChapter {
   id: string;
   title: string;
   summary: string;
+  kind?: TopicKind;
+  archived?: boolean;
   eventCount: number;
   lastEventAt: number;
   createdAt: number;
+}
+
+export interface TopicOrganizationSummary {
+  messagesSorted: number;
+  topicsCreated: number;
+  topicsMerged: number;
+  topicsArchived: number;
+  totalActiveTopics: number;
+  notes: string;
 }
 
 export interface RunnerHealth {
