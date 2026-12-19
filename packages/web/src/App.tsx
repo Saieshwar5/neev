@@ -697,15 +697,72 @@ export function App() {
     [openViewportAsset],
   );
 
-  const handleStageTarget = useCallback(
-    (pathOrUrl: string, label?: string) => {
-      const url =
-        /^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith("/view/") || pathOrUrl.startsWith("/app/")
-          ? pathOrUrl
-          : buildDriveViewerUrl("workspace", pathOrUrl);
-      openViewportAsset({ url, title: label, reason: label || pathOrUrl });
+  const handleOpenLocalPath = useCallback(
+    async (rawPath: string, label?: string) => {
+      const trimmed = rawPath.trim();
+      if (!trimmed) return;
+
+      // Fast path for direct interactive custom apps (/app/<id>)
+      if (/^(?:https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)?\/app\/[^/?#]+/i.test(trimmed)) {
+        const url =
+          trimmed.startsWith("/") && typeof window !== "undefined" && window.location.origin.startsWith("http")
+            ? `${window.location.origin}${trimmed}`
+            : trimmed;
+        openViewportAsset({ url, kind: "preview", title: label, reason: label || "Custom App" });
+        return;
+      }
+
+      try {
+        const res = await api.driveResolve(trimmed);
+        if (res.kind === "article" && res.articleId) {
+          setAgentOsOpen(false);
+          setSearchOpen(false);
+          setOpenArticleId(res.articleId);
+          return;
+        }
+        if (res.kind === "file" && res.viewPath) {
+          const viewUrl =
+            typeof window !== "undefined" && window.location.origin.startsWith("http")
+              ? `${window.location.origin}${res.viewPath}`
+              : res.viewUrl || `http://127.0.0.1:4747${res.viewPath}`;
+          openViewportAsset({
+            url: viewUrl,
+            kind: res.viewportKind,
+            title: res.name || label,
+            reason: `Viewing ${res.name || label || res.relPath}`,
+          });
+          return;
+        }
+        const displayName = label || trimmed.split("/").pop() || trimmed;
+        setShellToast(`"${displayName}" wasn't found in Neev Drive.`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        const displayName = label || trimmed.split("/").pop() || trimmed;
+        if (/outside|secret/i.test(msg)) {
+          setShellToast(msg);
+        } else {
+          setShellToast(`"${displayName}" wasn't found in Neev Drive — it may have been moved or lives outside your workspace.`);
+        }
+      }
     },
     [openViewportAsset],
+  );
+
+  const handleStageTarget = useCallback(
+    (pathOrUrl: string, label?: string) => {
+      const trimmed = pathOrUrl.trim();
+      if (
+        /^file:\/\//i.test(trimmed) ||
+        trimmed.startsWith("/view/") ||
+        trimmed.startsWith("/files/") ||
+        !/^https?:\/\//i.test(trimmed)
+      ) {
+        void handleOpenLocalPath(trimmed, label);
+        return;
+      }
+      openViewportAsset({ url: trimmed, title: label, reason: label || trimmed });
+    },
+    [openViewportAsset, handleOpenLocalPath],
   );
 
   const handleAttachFileToChat = useCallback((entry: DriveFileEntry) => {
@@ -1039,6 +1096,7 @@ export function App() {
               setOpenArticleId(id);
             }}
             onOpenFile={handleOpenFileInBrowser}
+            onOpenLocalPath={handleOpenLocalPath}
             onOpenBrain={() => openAgentOs("tony")}
             chatEvents={data.chatEvents}
             activeTurn={data.activeTurn}
@@ -1200,7 +1258,13 @@ export function App() {
                   jobs={data.jobs}
                   agentTasks={data.agentTasks ?? []}
                   voiceStatus={data.voice}
+                  onOpenArticle={(id) => {
+                    setAgentOsOpen(false);
+                    setSearchOpen(false);
+                    setOpenArticleId(id);
+                  }}
                   onOpenFile={handleOpenFileInBrowser}
+                  onOpenLocalPath={handleOpenLocalPath}
                   onOpenBrain={() => openAgentOs("tony")}
                   chatEvents={data.chatEvents}
                   activeTurn={data.activeTurn}

@@ -503,4 +503,153 @@ describe("NeevDrive, Standalone Viewers & Drive Routes", () => {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
   });
+
+  it("resolves file://, relative, bare filenames, mounted folders, and articles while blocking escapes & secrets", async () => {
+    // Seed files across workspace, legacy files, mounted folder, and articles
+    drive.writeFileText("workspace", "docs/bengaluru-ai-jobs.csv", "Company,Role\nTestsigma,Applied AI\n");
+    drive.writeFileText("workspace", "docs/my resume 2026.pdf", "%PDF-1.4\n%%EOF\n");
+    drive.writeFileText("workspace", ".env", "API_KEY=super-secret\n");
+    drive.writeFileText("workspace", "docs/private.pem", "-----BEGIN PRIVATE KEY-----\n");
+    drive.writeFileText("files", "steel-bottle/vessel-750.stl", "solid bottle\nendsolid bottle\n");
+    drive.writeFileText("files", "steel-bottle/render.png", "PNGDATA");
+    mkdirSync(paths.articlesDir, { recursive: true });
+    writeFileSync(join(paths.articlesDir, "art_future_cities_1234.html"), "<!doctype html><title>Cities</title>", "utf8");
+
+    const existingMount = drive.listMounts().find((m) => m.hostPath === mountDir);
+    const mount = existingMount ?? drive.addMount(mountDir, "ro", "Mounted Docs");
+    const createdLocalMount = !existingMount;
+
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      void handleDriveRoutes(req, res, url, {
+        drive,
+        apps,
+        listenUrl: "http://127.0.0.1:4747",
+        readJson,
+        sendJson,
+        notifyChanged: () => {},
+      }).then((handled) => {
+        if (!handled) sendJson(res, 404, { ok: false, error: "not handled" });
+      });
+    });
+
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const absCsv = join(paths.workspaceDir, "docs", "bengaluru-ai-jobs.csv");
+      const absSpacePdf = join(paths.workspaceDir, "docs", "my resume 2026.pdf");
+      const absArticle = join(paths.articlesDir, "art_future_cities_1234.html");
+
+      // 1. file:// URL with line hash fragment
+      const r1 = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent(`file://${absCsv}#L1-L20`)}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(r1.ok, true);
+      assert.equal(r1.kind, "file");
+      assert.equal(r1.rootId, "workspace");
+      assert.equal(r1.relPath, "docs/bengaluru-ai-jobs.csv");
+      assert.equal(r1.viewPath, "/view/workspace/docs/bengaluru-ai-jobs.csv");
+      assert.equal(r1.viewportKind, "document");
+
+      // 2. file:// URL with percent-encoded spaces via /api/drive/resolve alias
+      const r2 = (await (
+        await fetch(`${base}/api/drive/resolve?path=${encodeURIComponent(`file://${encodeURI(absSpacePdf)}`)}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(r2.ok, true);
+      assert.equal(r2.relPath, "docs/my resume 2026.pdf");
+      assert.equal(r2.viewportKind, "document");
+
+      // 3. Bare filename lookup across workspace & legacy files (CSV, STL 3D, PNG image)
+      const r3 = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("bengaluru-ai-jobs.csv")}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(r3.ok, true);
+      assert.equal(r3.rootId, "workspace");
+      assert.equal(r3.relPath, "docs/bengaluru-ai-jobs.csv");
+
+      const rStl = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("vessel-750.stl")}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(rStl.ok, true);
+      assert.equal(rStl.rootId, "files");
+      assert.equal(rStl.relPath, "steel-bottle/vessel-750.stl");
+      assert.equal(rStl.viewportKind, "product");
+
+      const rImg = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("steel-bottle/render.png")}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(rImg.ok, true);
+      assert.equal(rImg.viewportKind, "image");
+
+      // 4. Local /view/ URL & mounted folder file
+      const rView = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("http://127.0.0.1:4747/view/workspace/docs/bengaluru-ai-jobs.csv")}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(rView.ok, true);
+      assert.equal(rView.relPath, "docs/bengaluru-ai-jobs.csv");
+
+      const rMount = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("supplier-quote.txt")}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(rMount.ok, true);
+      assert.equal(rMount.rootId, mount.id);
+      assert.equal(rMount.relPath, "supplier-quote.txt");
+
+      // 5. Neev Article resolution (absolute file:// and bare filename)
+      const rArt1 = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent(`file://${absArticle}`)}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(rArt1.ok, true);
+      assert.equal(rArt1.kind, "article");
+      assert.equal(rArt1.articleId, "art_future_cities_1234");
+
+      const rArt2 = (await (
+        await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("art_future_cities_1234.html")}`)
+      ).json()) as Record<string, unknown>;
+      assert.equal(rArt2.ok, true);
+      assert.equal(rArt2.kind, "article");
+      assert.equal(rArt2.articleId, "art_future_cities_1234");
+
+      // 6. Missing file inside workspace -> 404
+      const missingRes = await fetch(
+        `${base}/api/files/resolve?path=${encodeURIComponent(`file://${join(paths.workspaceDir, "docs", "missing.csv")}`)}`,
+      );
+      assert.equal(missingRes.status, 404);
+
+      // 7. Outside-drive host path -> 403 OUTSIDE_DRIVE
+      const outsideRes = await fetch(
+        `${base}/api/files/resolve?path=${encodeURIComponent(`file://${join(outsideDir, "secret.txt")}`)}`,
+      );
+      assert.equal(outsideRes.status, 403);
+      assert.equal(((await outsideRes.json()) as { code?: string }).code, "OUTSIDE_DRIVE");
+
+      // 8. Secret files (.env, private.pem, secrets.json) -> 403 SECRET_FILE_BLOCKED (both resolve & /view/)
+      const envRes = await fetch(
+        `${base}/api/files/resolve?path=${encodeURIComponent(`file://${join(paths.workspaceDir, ".env")}`)}`,
+      );
+      assert.equal(envRes.status, 403);
+      assert.equal(((await envRes.json()) as { code?: string }).code, "SECRET_FILE_BLOCKED");
+
+      const pemRes = await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("docs/private.pem")}`);
+      assert.equal(pemRes.status, 403);
+      assert.equal(((await pemRes.json()) as { code?: string }).code, "SECRET_FILE_BLOCKED");
+
+      const pemViewRes = await fetch(`${base}/view/workspace/docs/private.pem`);
+      assert.equal(pemViewRes.status, 403);
+
+      // 9. Traversal attempts -> 403 PATH_TRAVERSAL
+      const travRes = await fetch(`${base}/api/files/resolve?path=${encodeURIComponent("../../etc/passwd")}`);
+      assert.equal(travRes.status, 403);
+      const viewTravRes = await fetch(
+        `${base}/api/files/resolve?path=${encodeURIComponent("/view/workspace/../../etc/passwd")}`,
+      );
+      assert.equal(viewTravRes.status, 403);
+    } finally {
+      if (createdLocalMount) drive.removeMount(mount.id);
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  });
 });

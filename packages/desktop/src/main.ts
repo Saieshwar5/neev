@@ -156,6 +156,10 @@ async function createMainWindow(): Promise<void> {
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://")) {
+      // Never bounce Neev's own shell root URL out into an external browser
+      if (url === ORIGIN || url === `${ORIGIN}/`) {
+        return { action: "deny" };
+      }
       void shell.openExternal(url);
     }
     return { action: "deny" };

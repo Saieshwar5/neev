@@ -219,6 +219,7 @@ interface AssistantCardProps {
   onSecondOpinion: () => void;
   onSendAction: (prompt: string) => void;
   onStageTarget?: (pathOrUrl: string, label?: string) => void;
+  onOpenLocalPath?: (pathOrUrl: string, label?: string) => void;
 }
 
 function AssistantMessageCard(props: AssistantCardProps) {
@@ -265,7 +266,11 @@ function AssistantMessageCard(props: AssistantCardProps) {
               onStageTarget={props.onStageTarget}
             />
           ) : (
-            <MarkdownView key={`m-${idx}`} content={seg.markdown ?? ""} />
+            <MarkdownView
+              key={`m-${idx}`}
+              content={seg.markdown ?? ""}
+              onOpenLocalPath={props.onOpenLocalPath}
+            />
           ),
         )}
       </div>
@@ -355,6 +360,7 @@ interface Props {
   voiceStatus?: VoiceEngineStatus;
   onOpenArticle?: (articleId: string) => void;
   onOpenFile?: (rootId: string, relPath: string) => void;
+  onOpenLocalPath?: (pathOrUrl: string, label?: string) => void;
   onOpenBrain?: () => void;
   chatEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
@@ -1144,6 +1150,7 @@ export function LeftWing(props: Props) {
                         onQuote={handleQuote}
                         onSendAction={(prompt) => void handleDirectActionPrompt(prompt)}
                         onStageTarget={props.onStageTarget}
+                        onOpenLocalPath={props.onOpenLocalPath}
                         onSecondOpinion={async () => {
                           try {
                             await api.secondOpinion(ev.content, ev.runnerId ?? props.config.activeRunner);
@@ -2092,7 +2099,13 @@ export function LeftWing(props: Props) {
                       {focusedEvent.content}
                     </div>
                   ) : (
-                    <MarkdownView content={focusedEvent.content} />
+                    <MarkdownView
+                      content={focusedEvent.content}
+                      onOpenLocalPath={(pathOrUrl, label) => {
+                        setFocusedEventId(null);
+                        props.onOpenLocalPath?.(pathOrUrl, label);
+                      }}
+                    />
                   )}
                 </div>
 

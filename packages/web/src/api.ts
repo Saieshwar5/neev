@@ -865,6 +865,25 @@ export const api = {
     req<{ ok: boolean }>(`/api/files/entry?root=${encodeURIComponent(rootId)}&path=${encodeURIComponent(relPath)}`, {
       method: "DELETE",
     }),
+  driveResolve: (path: string) =>
+    req<{
+      ok: boolean;
+      exists: boolean;
+      kind?: "file" | "article";
+      rootId?: string;
+      rootLabel?: string;
+      relPath?: string;
+      name?: string;
+      ext?: string;
+      sizeBytes?: number;
+      access?: "ro" | "rw";
+      viewPath?: string;
+      viewUrl?: string;
+      viewportKind?: import("@neev/core").ViewportKind;
+      articleId?: string;
+      code?: string;
+      error?: string;
+    }>(`/api/files/resolve?path=${encodeURIComponent(path)}`),
 
   // Agent-First V2: AES-256-GCM Encrypted Browser Password Vault & Blind Autofill
   vaultStatus: () => req<{ ok: boolean; status: VaultStatus }>("/api/vault/status"),

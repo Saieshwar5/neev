@@ -21,7 +21,8 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { DriveFileEntry, FolderMount } from "@neev/core";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
 
@@ -49,6 +50,23 @@ export interface ResolvedDrivePath {
   rootLabel: string;
   access: "ro" | "rw";
 }
+
+export type ResolvedLocalReference =
+  | {
+      kind: "file";
+      rootId: string;
+      rootLabel: string;
+      relPath: string;
+      name: string;
+      ext: string;
+      sizeBytes: number;
+      access: "ro" | "rw";
+    }
+  | {
+      kind: "article";
+      articleId: string;
+      name: string;
+    };
 
 export class DriveError extends Error {
   readonly statusCode: number;
@@ -549,6 +567,279 @@ export class NeevDrive {
     }
 
     return wsResolved;
+  }
+
+  /**
+   * Smart read-only resolver for in-chat document/file links and inline filename references.
+   * Safely resolves `file://...`, absolute host paths inside Neev Drive/mounts/articles,
+   * `/view/<root>/<rel>`, `/api/files/raw?root=...&path=...`, relative workspace paths
+   * (`docs/bengaluru-ai-jobs.csv`), and bare filenames (`bengaluru-ai-jobs.csv`) while
+   * strictly enforcing Drive root containment and the secret-file guard.
+   */
+  resolveLocalReference(rawInput: string): ResolvedLocalReference {
+    const trimmed = typeof rawInput === "string" ? rawInput.trim() : "";
+    if (!trimmed) {
+      throw new DriveError(400, "INVALID_PATH", "File path is required.");
+    }
+    if (trimmed.includes("\0")) {
+      throw new DriveError(403, "PATH_TRAVERSAL", "Invalid path: null byte is forbidden.");
+    }
+
+    const toFileRef = (resolved: ResolvedDrivePath): ResolvedLocalReference => {
+      assertNotSecretFile(resolved.rel);
+      if (!existsSync(resolved.abs)) {
+        throw new DriveError(404, "NOT_FOUND", `File not found in Neev Drive: ${resolved.rootId}/${resolved.rel}`);
+      }
+      const st = statSync(resolved.abs);
+      if (!st.isFile()) {
+        throw new DriveError(400, "NOT_A_FILE", `Path is a directory, not a file: ${resolved.rootId}/${resolved.rel}`);
+      }
+      const name = basename(resolved.abs);
+      return {
+        kind: "file",
+        rootId: resolved.rootId,
+        rootLabel: resolved.rootLabel,
+        relPath: resolved.rel,
+        name,
+        ext: extname(name).toLowerCase(),
+        sizeBytes: st.size,
+        access: resolved.access,
+      };
+    };
+
+    const stripHash = (s: string): string => {
+      const idx = s.indexOf("#");
+      return idx >= 0 ? s.slice(0, idx) : s;
+    };
+
+    // 1. Local raw download URL: (/api/files/raw?root=...&path=...)
+    const rawApiMatch = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)?\/api\/files\/raw\?(.+)$/i.exec(
+      stripHash(trimmed),
+    );
+    if (rawApiMatch) {
+      const qs = new URLSearchParams(rawApiMatch[1]!);
+      const rootId = (qs.get("root") || "workspace").trim();
+      const relPath = (qs.get("path") || "").trim();
+      if (!relPath) {
+        throw new DriveError(400, "INVALID_PATH", "Missing file path in raw URL.");
+      }
+      return toFileRef(this.resolvePath(rootId, relPath, false));
+    }
+
+    // 2. Local viewer URL: (/view/:rootId/* with optional local daemon origin)
+    const noHash = stripHash(trimmed);
+    const noQuery = noHash.includes("?") ? noHash.slice(0, noHash.indexOf("?")) : noHash;
+    const viewMatch = /^(?:https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)?\/view\/([^/]+)\/(.+)$/i.exec(noQuery);
+    if (viewMatch) {
+      let rootId: string;
+      let relPath: string;
+      try {
+        rootId = decodeURIComponent(viewMatch[1]!);
+        relPath = viewMatch[2]!
+          .split("/")
+          .map((seg) => decodeURIComponent(seg))
+          .join("/");
+      } catch {
+        throw new DriveError(400, "INVALID_PATH", "Malformed URI encoding in viewer path.");
+      }
+      if (/(^|[\\/])\.\.([\\/]|$)/.test(viewMatch[2]!) || /(^|[\\/])\.\.([\\/]|$)/.test(relPath)) {
+        throw new DriveError(403, "PATH_TRAVERSAL", "Path traversal denied.");
+      }
+      return toFileRef(this.resolvePath(rootId, relPath, false));
+    }
+
+    // 3. Convert file:// URLs into host paths
+    let candidate = noQuery;
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        candidate = fileURLToPath(candidate);
+      } catch {
+        try {
+          candidate = decodeURIComponent(candidate.replace(/^file:\/\/(?:localhost)?/i, ""));
+        } catch {
+          candidate = candidate.replace(/^file:\/\/(?:localhost)?/i, "");
+        }
+      }
+    } else if (/^\/files\/(.+)$/i.test(candidate)) {
+      // Handle legacy `/files/<rel>` URLs
+      const legacyRel = candidate.slice("/files/".length);
+      try {
+        candidate = legacyRel
+          .split("/")
+          .map((seg) => decodeURIComponent(seg))
+          .join("/");
+      } catch {
+        candidate = legacyRel;
+      }
+      candidate = `files/${candidate}`;
+    }
+
+    candidate = expandTilde(candidate.trim());
+    if (!candidate) {
+      throw new DriveError(400, "INVALID_PATH", "File path is required.");
+    }
+
+    // 4. Absolute host path — must reside inside Neev articlesDir or a registered Drive root
+    if (isAbsolute(candidate)) {
+      const lexicalAbs = resolve(candidate);
+      const existsOnDisk = existsSync(lexicalAbs);
+      let canon = lexicalAbs;
+      if (existsOnDisk) {
+        try {
+          canon = realpathSync(lexicalAbs);
+        } catch {
+          canon = lexicalAbs;
+        }
+      }
+
+      // Check Neev Articles directory first (e.g. ~/neev/articles/art_...html)
+      if (existsSync(this.paths.articlesDir)) {
+        const articlesReal = realpathSync(this.paths.articlesDir);
+        if (isWithinDir(canon, articlesReal)) {
+          if (!existsOnDisk || !statSync(canon).isFile()) {
+            throw new DriveError(404, "NOT_FOUND", `Article not found: ${basename(canon)}`);
+          }
+          const name = basename(canon);
+          if (extname(name).toLowerCase() === ".html") {
+            return {
+              kind: "article",
+              articleId: basename(name, ".html"),
+              name,
+            };
+          }
+        }
+      }
+
+      // Check registered Drive roots (`workspace`, `files`, and mounted folders)
+      let matchedRootForMissing = false;
+      for (const root of this.listRoots()) {
+        if (!existsSync(root.hostPath)) continue;
+        let rootReal: string;
+        try {
+          rootReal = realpathSync(root.hostPath);
+        } catch {
+          continue;
+        }
+        if (isWithinDir(canon, rootReal)) {
+          const rel = toPosixRel(rootReal, canon);
+          assertNotSecretFile(rel);
+          if (!existsOnDisk) {
+            matchedRootForMissing = true;
+            break;
+          }
+          const resolved = this.resolvePath(root.id, rel, false);
+          return toFileRef(resolved);
+        }
+      }
+
+      if (matchedRootForMissing) {
+        throw new DriveError(404, "NOT_FOUND", `File not found in Neev Drive: ${basename(lexicalAbs)}`);
+      }
+      if (isSecretFileName(canon)) {
+        throw new DriveError(
+          403,
+          "SECRET_FILE_BLOCKED",
+          `Access blocked by Neev secret-file guard: "${basename(canon)}" looks like a private key or credential file.`,
+        );
+      }
+      throw new DriveError(
+        403,
+        "OUTSIDE_DRIVE",
+        `Path "${basename(lexicalAbs)}" is outside Neev Drive and your mounted folders.`,
+      );
+    }
+
+    // 5. Relative path or bare filename
+    const unified = candidate.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+    if (!unified || /(^|\/)\.\.(\/|$)/.test(unified)) {
+      throw new DriveError(403, "PATH_TRAVERSAL", `Path traversal denied: "${candidate}".`);
+    }
+    assertNotSecretFile(unified);
+
+    // Check article reference (e.g. `art_singularity-...html` or `articles/art_...html`)
+    const articleRel = unified.startsWith("articles/") ? unified.slice("articles/".length) : unified;
+    if (/^art_[a-zA-Z0-9_-]+\.html$/i.test(articleRel) && existsSync(this.paths.articlesDir)) {
+      const articleAbs = resolve(this.paths.articlesDir, articleRel);
+      const articlesReal = realpathSync(this.paths.articlesDir);
+      if (isWithinDir(articleAbs, articlesReal) && existsSync(articleAbs) && statSync(articleAbs).isFile()) {
+        return {
+          kind: "article",
+          articleId: basename(articleAbs, ".html"),
+          name: basename(articleAbs),
+        };
+      }
+    }
+
+    // Direct lookup across workspace, explicit root prefix (`files/...`, `mnt_xxx/...`), and legacy `files`
+    try {
+      const direct = this.resolveAnyPath(unified, undefined, false);
+      if (existsSync(direct.abs) && statSync(direct.abs).isFile()) {
+        return toFileRef(direct);
+      }
+    } catch (err) {
+      if (err instanceof DriveError && (err.code === "SECRET_FILE_BLOCKED" || err.code === "PATH_TRAVERSAL")) {
+        throw err;
+      }
+    }
+
+    // Direct lookup across mounted folders
+    for (const root of this.listRoots()) {
+      if (root.builtin) continue;
+      try {
+        const mounted = this.resolvePath(root.id, unified, false);
+        if (existsSync(mounted.abs) && statSync(mounted.abs).isFile()) {
+          return toFileRef(mounted);
+        }
+      } catch {
+        // continue searching other roots
+      }
+    }
+
+    // Smart search across all roots by exact path-suffix or exact bare filename
+    const normNeedle = unified.replace(/^neev\/(?:workspace|files)\//i, "").toLowerCase();
+    const baseNeedle = basename(normNeedle);
+    const isBareName = !normNeedle.includes("/");
+    if (baseNeedle) {
+      const candidates = this.listDir("all", "", baseNeedle).filter(
+        (e) => e.kind === "file" && !isSecretFileName(e.relPath),
+      );
+      const rootRank = (rootId: string) => (rootId === "workspace" ? 0 : rootId === "files" ? 1 : 2);
+      const scored = candidates
+        .map((e) => {
+          const relLower = e.relPath.toLowerCase();
+          const nameLower = e.name.toLowerCase();
+          if (relLower === normNeedle || relLower.endsWith(`/${normNeedle}`)) {
+            return { entry: e, tier: 0 };
+          }
+          if (isBareName && nameLower === baseNeedle) {
+            return { entry: e, tier: 1 };
+          }
+          return null;
+        })
+        .filter((x): x is { entry: DriveFileEntry; tier: number } => x !== null)
+        .sort((a, b) => {
+          if (a.tier !== b.tier) return a.tier - b.tier;
+          const rDiff = rootRank(a.entry.rootId) - rootRank(b.entry.rootId);
+          if (rDiff !== 0) return rDiff;
+          return b.entry.mtimeMs - a.entry.mtimeMs;
+        });
+
+      const best = scored[0]?.entry;
+      if (best) {
+        return {
+          kind: "file",
+          rootId: best.rootId,
+          rootLabel: best.rootLabel,
+          relPath: best.relPath,
+          name: best.name,
+          ext: best.ext,
+          sizeBytes: best.sizeBytes,
+          access: best.access,
+        };
+      }
+    }
+
+    throw new DriveError(404, "NOT_FOUND", `File not found in Neev Drive: ${candidate}`);
   }
 
   private buildEntry(root: DriveRoot, rootReal: string, fullAbs: string, st: Stats): DriveFileEntry {

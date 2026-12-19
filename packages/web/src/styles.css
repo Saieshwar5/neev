@@ -1054,6 +1054,69 @@
   text-underline-offset: 2px;
 }
 
+.md-file-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px 2px 6px;
+  margin: 0 1px;
+  vertical-align: -1px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink-primary);
+  background: color-mix(in srgb, var(--agent-accent) 9%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--agent-accent) 30%, var(--border-subtle));
+  border-radius: 7px;
+  cursor: pointer;
+  text-decoration: none;
+  text-align: left;
+  transition: background 140ms ease, border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+}
+
+.md-file-pill:hover {
+  background: color-mix(in srgb, var(--agent-accent) 16%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--agent-accent) 58%, var(--border-subtle));
+  color: var(--agent-accent);
+  transform: translateY(-0.5px);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--agent-accent) 14%, transparent);
+}
+
+.md-file-pill:active {
+  transform: translateY(0);
+}
+
+.md-file-pill.is-code-ref {
+  font-family: var(--font-mono);
+  font-size: 11.75px;
+  font-weight: 550;
+  padding: 1px 7px 1px 5px;
+  background: color-mix(in srgb, var(--bg-inset) 86%, var(--bg-elevated));
+  border-color: var(--border-subtle);
+}
+
+.md-file-pill.is-code-ref:hover {
+  background: color-mix(in srgb, var(--agent-accent) 12%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--agent-accent) 46%, var(--border-subtle));
+  color: var(--agent-accent);
+}
+
+.md-file-pill-icon {
+  flex: 0 0 auto;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.md-file-pill-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
 .md-inline-code {
   font-family: var(--font-mono);
   font-size: 12px;

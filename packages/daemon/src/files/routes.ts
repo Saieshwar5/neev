@@ -1,8 +1,9 @@
 import { existsSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, extname } from "node:path";
+import { inferViewportKindFromUrl } from "@neev/core";
 import type { CustomAppPlatform } from "../apps/runtime.ts";
-import { DriveError, type NeevDrive } from "./drive.ts";
+import { assertNotSecretFile, DriveError, type NeevDrive } from "./drive.ts";
 import { extractFileQuickMeta, isOfficeExt, readOfficeDocument } from "./office.ts";
 import {
   isTextViewerExt,
@@ -15,6 +16,7 @@ export interface DriveRouteContext {
   drive: NeevDrive;
   apps?: CustomAppPlatform;
   theme?: string;
+  listenUrl?: string;
   searchContent?: (query: string, opts?: { rootId?: string; limit?: number }) => Promise<{
     rootId: string;
     relPath: string;
@@ -168,6 +170,59 @@ export async function handleDriveRoutes(
       }
       return true;
     }
+  }
+
+  // ─── Smart Path Resolver (`GET /api/files/resolve?path=...` & `/api/drive/resolve`) ──
+  if ((p === "/api/files/resolve" || p === "/api/drive/resolve") && method === "GET") {
+    try {
+      const rawPath = (url.searchParams.get("path") ?? "").trim();
+      if (!rawPath) {
+        ctx.sendJson(res, 400, { ok: false, exists: false, error: "path query parameter is required" });
+        return true;
+      }
+      const resolved = ctx.drive.resolveLocalReference(rawPath);
+      if (resolved.kind === "article") {
+        ctx.sendJson(res, 200, {
+          ok: true,
+          exists: true,
+          kind: "article",
+          articleId: resolved.articleId,
+          name: resolved.name,
+        });
+        return true;
+      }
+      const encodedRel = resolved.relPath
+        .split("/")
+        .filter(Boolean)
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+      const viewPath = `/view/${encodeURIComponent(resolved.rootId)}/${encodedRel}`;
+      const viewUrl = ctx.listenUrl ? `${ctx.listenUrl}${viewPath}` : viewPath;
+      const viewportKind = inferViewportKindFromUrl(viewUrl, { interactive: true });
+      ctx.sendJson(res, 200, {
+        ok: true,
+        exists: true,
+        kind: "file",
+        rootId: resolved.rootId,
+        rootLabel: resolved.rootLabel,
+        relPath: resolved.relPath,
+        name: resolved.name,
+        ext: resolved.ext,
+        sizeBytes: resolved.sizeBytes,
+        access: resolved.access,
+        viewPath,
+        viewUrl,
+        viewportKind,
+      });
+    } catch (err) {
+      if (err instanceof DriveError) {
+        ctx.sendJson(res, err.statusCode, { ok: false, exists: false, code: err.code, error: err.message });
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.sendJson(res, 500, { ok: false, exists: false, error: msg });
+      }
+    }
+    return true;
   }
 
   // ─── Directory Listing & File CRUD API ─────────────────────────────────────
@@ -351,6 +406,7 @@ export async function handleDriveRoutes(
 
     try {
       const resolved = ctx.drive.resolvePath(rootId, relPath, false);
+      assertNotSecretFile(resolved.rel);
       if (!existsSync(resolved.abs)) {
         sendHtml(
           res,

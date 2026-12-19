@@ -2945,6 +2945,7 @@ export class NeevDaemon {
           drive: this.drive,
           apps: this.apps,
           theme: this.config.theme,
+          listenUrl: this.listenUrl,
           searchContent: (q, opts) => this.fileIndex.search(q, opts),
           readJson: readJsonBody,
           sendJson,
