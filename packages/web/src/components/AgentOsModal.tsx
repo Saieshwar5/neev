@@ -28,8 +28,7 @@ import { AGENT_AVATARS, type AgentAvatarId } from "../avatars/catalog.ts";
 import { AgentAvatar3D, warmAllAvatarSnapshots, type AgentPresenceState } from "./AgentAvatar3D.tsx";
 import { AutonomyPanel } from "./AutonomyPanel.tsx";
 import { FileDrawer } from "./FileDrawer.tsx";
-import { McpHubApp } from "./apps/McpHubApp.tsx";
-import { VaultDrawer } from "./VaultDrawer.tsx";
+import { IntegrationsStudio } from "./IntegrationsStudio.tsx";
 
 export type AgentStudioView = "home" | "files" | "memory" | "automations" | "integrations" | "preferences";
 /** Accepts both new Studio view names and legacy tab names for seamless routing. */
@@ -211,10 +210,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [schedPreview, setSchedPreview] = useState<{ cronExpr: string; description: string; nextRunAt: number | null } | null>(null);
   const [schedBusy, setSchedBusy] = useState(false);
 
-  // Integrations state
-  const [showAllApps, setShowAllApps] = useState(false);
-  const [showVault, setShowVault] = useState(false);
-
   // Memory state
   const [memInput, setMemInput] = useState("");
   const [memCategory, setMemCategory] = useState<"preference" | "constraint" | "project" | "fact">("preference");
@@ -360,8 +355,12 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const doneTasks = props.agentTasks.filter((t) => t.status === "done" || t.status === "failed").slice(0, 6);
   const homeAlertCount = props.needsMe.length + runningTasks.length + queuedTasks.length;
   const enabledSchedules = props.autonomy.schedules.filter((s) => s.enabled).length;
-  const connectedApps = props.mcp.upstreamServers.filter((u) => u.connected).length;
-  const vaultUnlocked = Boolean(props.vaultStatus?.unlocked);
+  const googleConnected = props.mcp.packs.some((p) => p.provider === "google" && p.connected);
+  const githubBuiltInConnected =
+    props.mcp.packs.some((p) => p.provider === "github" && p.connected) &&
+    !props.mcp.upstreamServers.some((s) => s.presetId?.startsWith("github") || s.name.toLowerCase().includes("github"));
+  const connectedApps =
+    props.mcp.upstreamServers.length + (googleConnected ? 1 : 0) + (githubBuiltInConnected ? 1 : 0);
 
   const defaultOrder: RunnerId[] = ["agy", "claude", "codex"];
   const rawOrder = props.config.providerFallbackOrder?.length ? props.config.providerFallbackOrder : defaultOrder;
@@ -1390,98 +1389,21 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 </>
               )}
 
-              {/* ═══ 5. INTEGRATIONS ═══ */}
+              {/* ═══ 5. INTEGRATIONS (UNIFIED CLEAN APP STORE + VAULT) ═══ */}
               {view === "integrations" && (
-                <>
-                  <section className="os-section">
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                      <h3 className="os-section-title">Connected apps</h3>
-                      <button
-                        type="button"
-                        className="micro-action-btn"
-                        style={{ fontSize: 12, color: "var(--agent-accent)", fontWeight: 600 }}
-                        onClick={() => setShowAllApps((v) => !v)}
-                      >
-                        {showAllApps ? "← Compact grid" : "+ Add / Manage MCP apps"}
-                      </button>
-                    </div>
-
-                    {showAllApps ? (
-                      <McpHubApp
-                        mcp={props.mcp}
-                        liveEvents={props.liveEvents}
-                        toolCount={props.toolCount}
-                        embedded
-                        onDraftToChat={(prompt) => {
-                          props.onDraftToChat(prompt);
-                          props.onClose();
-                        }}
-                        onRefresh={props.onRefresh}
-                      />
-                    ) : (
-                      <div className="agent-os-grid-2">
-                        {props.mcp.upstreamServers.length === 0 ? (
-                          <div className="os-card studio-calm-empty" style={{ gridColumn: "1 / -1" }}>
-                            <div style={{ fontSize: 13.5, fontWeight: 600 }}>No apps connected yet</div>
-                            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
-                              Connect Gmail, Calendar, GitHub, Notion, or Linear with 1-click OAuth.
-                            </div>
-                          </div>
-                        ) : (
-                          props.mcp.upstreamServers.map((u) => (
-                            <div key={u.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 13.5, fontWeight: 660, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                  {u.name}
-                                </div>
-                                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2, display: "flex", alignItems: "center", gap: 5 }}>
-                                  <span className={`studio-dot ${u.connected ? "is-on" : ""}`} />
-                                  <span>{u.connected ? "Connected" : "Not connected"}</span>
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                className={`neev-btn ${u.connected ? "" : "neev-btn-accent"}`}
-                                style={{ padding: "5px 11px", fontSize: 12 }}
-                                onClick={() => setShowAllApps(true)}
-                              >
-                                {u.connected ? "Manage" : "Connect"}
-                              </button>
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    )}
-                  </section>
-
-                  <section className="os-section">
-                    <h3 className="os-section-title">Browser password vault</h3>
-                    <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                      <div>
-                        <div style={{ fontSize: 13.5, fontWeight: 660 }}>
-                          🔐 {vaultUnlocked ? "Vault unlocked" : "Encrypted local logins"}
-                        </div>
-                        <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-                          AES-256 encrypted · {props.identity.name} fills login forms blindly without ever seeing your passwords
-                        </div>
-                      </div>
-                      <button type="button" className="neev-btn" style={{ padding: "6px 12px", fontSize: 12 }} onClick={() => setShowVault((v) => !v)}>
-                        {showVault ? "Done" : vaultUnlocked ? "Manage" : "Unlock vault"}
-                      </button>
-                    </div>
-                    {showVault && (
-                      <VaultDrawer
-                        open
-                        embedded
-                        sidebarCollapsed={false}
-                        vaultStatus={props.vaultStatus}
-                        refreshSeq={props.vaultRefreshSeq}
-                        onClose={() => setShowVault(false)}
-                        onRefreshBootstrap={props.onRefresh}
-                      />
-                    )}
-                  </section>
-                </>
+                <IntegrationsStudio
+                  agentName={props.identity.name}
+                  mcp={props.mcp}
+                  liveEvents={props.liveEvents}
+                  toolCount={props.toolCount}
+                  vaultStatus={props.vaultStatus}
+                  vaultRefreshSeq={props.vaultRefreshSeq}
+                  onDraftToChat={(prompt) => {
+                    props.onDraftToChat(prompt);
+                    props.onClose();
+                  }}
+                  onRefresh={props.onRefresh}
+                />
               )}
 
               {/* ═══ 6. PREFERENCES (4 CLEAN HORIZONTAL PILLS — ZERO MEGA-SCROLL!) ═══ */}
