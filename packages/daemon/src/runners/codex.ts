@@ -88,6 +88,7 @@ export class CodexRunner implements RunnerAdapter {
       if (req.signal.aborted) onAbort();
       else req.signal.addEventListener("abort", onAbort, { once: true });
 
+      child.stdin?.on("error", () => {});
       child.stdin?.write(req.prompt.cliPrompt);
       child.stdin?.end();
 
@@ -95,6 +96,7 @@ export class CodexRunner implements RunnerAdapter {
       let stderrText = "";
       const rawLines: string[] = [];
       let fullText = "";
+      let streamedPartials = false;
       let inputTokens = 0;
       let outputTokens = 0;
       let resultError: string | undefined;
@@ -106,16 +108,21 @@ export class CodexRunner implements RunnerAdapter {
         cb.onRaw?.(trimmed);
         try {
           const obj = JSON.parse(trimmed) as Record<string, unknown>;
-          if (obj.type === "item.completed" && obj.item && typeof obj.item === "object") {
+          const evType = typeof obj.type === "string" ? obj.type : "";
+          if (evType === "item.completed" && obj.item && typeof obj.item === "object") {
             const item = obj.item as Record<string, unknown>;
-            if ((item.type === "agent_message" || item.type === "message") && typeof item.text === "string") {
+            if ((item.type === "agent_message" || item.type === "message") && typeof item.text === "string" && !streamedPartials) {
               fullText += (fullText ? "\n" : "") + item.text;
               cb.onDelta(item.text);
             }
-          } else if (typeof obj.delta === "string") {
+          } else if (
+            typeof obj.delta === "string" &&
+            (evType.includes("agent_message") || evType.includes("output_text") || evType === "message.delta")
+          ) {
+            streamedPartials = true;
             fullText += obj.delta;
             cb.onDelta(obj.delta);
-          } else if (obj.type === "turn.completed" && obj.usage && typeof obj.usage === "object") {
+          } else if (evType === "turn.completed" && obj.usage && typeof obj.usage === "object") {
             const u = obj.usage as Record<string, unknown>;
             if (typeof u.input_tokens === "number") inputTokens = u.input_tokens;
             if (typeof u.output_tokens === "number") outputTokens = u.output_tokens;

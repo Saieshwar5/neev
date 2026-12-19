@@ -454,6 +454,17 @@ export class UpstreamMcpProxy {
       maxTools: typeof input.maxTools === "number" && input.maxTools > 0 ? Math.min(100, input.maxTools) : 40,
     };
 
+    const prior = this.runtime.get(cfg.id);
+    if (prior?.stdioProc && !prior.stdioProc.killed) {
+      try {
+        prior.stdioProc.kill();
+      } catch {
+        // ignore
+      }
+      prior.stdioProc = undefined;
+      prior.connected = false;
+    }
+
     const existing = this.listConfigs().filter((c) => c.id !== cfg.id);
     this.saveConfigs([...existing, cfg]);
 
@@ -768,6 +779,19 @@ export class UpstreamMcpProxy {
     st.stdioPending = new Map();
     st.stdioNextId = 1;
 
+    // Drain stderr so verbose upstream servers cannot fill the 64 KB pipe buffer and deadlock.
+    proc.stderr?.resume();
+    proc.stdin?.on("error", () => {});
+    proc.on("error", (err) => {
+      st.connected = false;
+      st.error = `Stdio MCP "${cfg.name}" spawn error: ${err.message}`;
+      for (const h of st.stdioPending?.values() ?? []) {
+        h.reject(new Error(st.error));
+      }
+      st.stdioPending?.clear();
+      if (st.stdioProc === proc) st.stdioProc = undefined;
+    });
+
     const rl = readline.createInterface({ input: proc.stdout! });
     rl.on("line", (line) => {
       const trimmed = line.trim();
@@ -999,6 +1023,15 @@ export class UpstreamMcpProxy {
             error: `Founder ${outcome} this upstream MCP action.`,
           };
         }
+        // ToolRegistry.decideApproval() already executed this upstream call via bypassGateApprovalId
+        // before settling the approval card — return immediately instead of double-executing!
+        return {
+          ok: true,
+          toolName: qualifiedName,
+          summary: decision.resultSummary ?? `Approved & executed: ${summary}`,
+          approvalId: card.id,
+          status: "executed",
+        };
       }
     }
 

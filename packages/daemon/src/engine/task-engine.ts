@@ -55,7 +55,7 @@ interface RunningTask {
   abort: AbortController;
   session: AgentSession | null;
   timer: ReturnType<typeof setTimeout> | null;
-  cancelReason: "cancelled" | "timeout" | "provider_switch" | null;
+  cancelReason: "cancelled" | "timeout" | "provider_switch" | "loop_broken" | null;
   text: string;
   lastProgressFlush: number;
 }
@@ -481,6 +481,12 @@ export class TaskEngine {
       this.deps.broker.publish({ type: "task_updated", task });
 
       let isFirstTurn = run.session.turns === 0;
+      if (run.abort.signal.aborted) {
+        if (run.cancelReason === "timeout") {
+          this.finish(taskId, "failed", { error: `Timed out after ${Math.round(timeoutMs / 60_000)} min`, text: run.text });
+        }
+        return;
+      }
       // Notes queued before start are folded into the first turn.
       let notes = this.deps.store.drainPendingAgentTaskNotes(taskId).map((m) => m.content);
       for (let turn = 0; turn < 12; turn++) {
@@ -538,11 +544,24 @@ export class TaskEngine {
         if (result.text) this.deps.store.addAgentTaskMessage(taskId, "assistant", result.text);
 
         // Founder notes that arrived mid-turn → deliver as the next turn of the same live session.
-        notes = this.deps.store.drainPendingAgentTaskNotes(taskId).map((m) => m.content);
-        if (notes.length > 0) {
-          const t = this.deps.store.updateAgentTask(taskId, { lastProgress: `Applying ${notes.length} founder note(s)…` })!;
-          this.deps.broker.publish({ type: "task_updated", task: t });
-          continue;
+        if (turn < 11) {
+          notes = this.deps.store.drainPendingAgentTaskNotes(taskId).map((m) => m.content);
+          if (notes.length > 0) {
+            const t = this.deps.store.updateAgentTask(taskId, { lastProgress: `Applying ${notes.length} founder note(s)…` })!;
+            this.deps.broker.publish({ type: "task_updated", task: t });
+            continue;
+          }
+        } else {
+          // On the final turn slice, leave any remaining notes undrained and re-queue the task so they are not lost.
+          const pendingCheck = this.deps.store.listAgentTaskMessages(taskId).some((m) => m.pending);
+          if (pendingCheck) {
+            const requeued = this.deps.store.updateAgentTask(taskId, {
+              status: "queued",
+              lastProgress: "Continuing with additional founder notes…",
+            })!;
+            this.deps.broker.publish({ type: "task_updated", task: requeued });
+            return;
+          }
         }
 
         const needs = NEEDS_INPUT_RE.exec(result.text);
@@ -557,8 +576,10 @@ export class TaskEngine {
       if (run.abort.signal.aborted) {
         if (run.cancelReason === "timeout") {
           this.finish(taskId, "failed", { error: `Timed out after ${Math.round(timeoutMs / 60_000)} min`, text: run.text });
+        } else if (run.cancelReason === "loop_broken") {
+          this.finish(taskId, "failed", { error: "LoopWatch stopped runaway repetition", text: run.text });
         }
-        // cancelled: status already written by cancel()
+        // cancelled / provider_switch: status already updated by caller
         return;
       }
       this.finish(taskId, "done", { text: run.text });
@@ -623,13 +644,14 @@ export class TaskEngine {
           if (loopBroken || this.stopped) return;
           turnText += d;
           run.text = turnText;
-          let pct: number | null = null;
-          for (const m of d.matchAll(PROGRESS_PCT_RE)) pct = Number(m[1] ?? m[2]);
           const lastLine = turnText.trimEnd().split("\n").pop()?.trim() ?? "";
+          let pct: number | null = null;
+          for (const m of lastLine.matchAll(PROGRESS_PCT_RE)) pct = Number(m[1] ?? m[2]);
           this.deps.broker.publish({ type: "task_progress", taskId: task.id, progress: truncate(lastLine, 160), delta: d, ...(pct != null ? { progressPct: pct } : {}) });
           if (pct != null) this.deps.store.updateAgentTask(task.id, { progressPct: pct });
           if (loopWatch.feed(d)) {
             loopBroken = true;
+            run.cancelReason = "loop_broken";
             run.abort.abort();
           }
         },

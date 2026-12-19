@@ -6,8 +6,8 @@
  * (`allowAndName` + `eventsEnabled: true`), tracks `Browser.downloadWillBegin`
  * and `Browser.downloadProgress`, and assigns collision-free filenames.
  */
-import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from "node:fs";
-import { basename, join, parse, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, realpathSync, renameSync, statSync } from "node:fs";
+import { basename, isAbsolute, join, parse, resolve, sep } from "node:path";
 import type { PipeConnection } from "../pipe.ts";
 
 /** Maximum number of tracked downloads retained per tracker instance. */
@@ -85,22 +85,46 @@ export async function uploadFilesToInput(
   sessionId: string,
   backendNodeId: number,
   filePaths: string[],
+  allowedRoots?: string[],
 ): Promise<UploadFilesResult> {
   if (!Array.isArray(filePaths) || filePaths.length === 0) {
     throw new Error("uploadFilesToInput: at least one file path is required.");
   }
 
+  const normalizedRoots = (allowedRoots ?? [])
+    .filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+    .map((r) => {
+      const absRoot = resolve(r);
+      try {
+        return existsSync(absRoot) ? realpathSync(absRoot) : absRoot;
+      } catch {
+        return absRoot;
+      }
+    });
+
   const resolved: string[] = [];
   for (const rawPath of filePaths) {
-    const abs = resolve(rawPath);
-    if (!existsSync(abs)) {
-      throw new Error(`uploadFilesToInput: file does not exist: ${abs}`);
+    const candidate =
+      !isAbsolute(rawPath) && normalizedRoots.length > 0
+        ? resolve(normalizedRoots[0]!, rawPath)
+        : resolve(rawPath);
+    if (!existsSync(candidate)) {
+      throw new Error(`uploadFilesToInput: file does not exist: ${candidate}`);
     }
-    const st = statSync(abs);
+    const real = realpathSync(candidate);
+    if (normalizedRoots.length > 0) {
+      const inside = normalizedRoots.some((root) => real === root || real.startsWith(root + sep));
+      if (!inside) {
+        throw new Error(
+          `uploadFilesToInput: blocked upload outside allowed workspace/files roots (${rawPath}). Move or copy the file into ~/neev/files/ first.`,
+        );
+      }
+    }
+    const st = statSync(real);
     if (!st.isFile()) {
-      throw new Error(`uploadFilesToInput: path is not a regular file: ${abs}`);
+      throw new Error(`uploadFilesToInput: path is not a regular file: ${real}`);
     }
-    resolved.push(abs);
+    resolved.push(real);
   }
 
   await cdp.send(

@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, extname, join, normalize, relative, resolve } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 import {
@@ -112,7 +112,30 @@ const KNOWN_SECRET_KEYS = [
   "OPENROUTER_API_KEY",
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
 ] as const;
+
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isAllowedLocalOrigin(origin: string): boolean {
+  if (origin === "null") return true; // Electron file:// renderer
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin);
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -132,13 +155,18 @@ async function readJsonBody(
   for await (const chunk of req) {
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += b.length;
-    if (size > maxBytes) throw new Error("Request body too large");
+    if (size > maxBytes) throw new HttpError(413, "Request body too large");
     chunks.push(b);
   }
   if (chunks.length === 0) return {};
   const text = Buffer.concat(chunks).toString("utf8").trim();
   if (!text) return {};
-  const parsed = JSON.parse(text);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "Invalid JSON request body");
+  }
   return parsed && typeof parsed === "object" && !Array.isArray(parsed)
     ? (parsed as Record<string, unknown>)
     : {};
@@ -1088,8 +1116,9 @@ export class NeevDaemon {
   private serveStatic(res: ServerResponse, pathname: string): boolean {
     if (!this.webDistDir || !existsSync(this.webDistDir)) return false;
     const cleanPath = pathname === "/" ? "/index.html" : pathname;
-    const candidate = resolve(join(this.webDistDir, normalize(cleanPath)));
-    if (!candidate.startsWith(resolve(this.webDistDir))) return false;
+    const rootDir = resolve(this.webDistDir);
+    const candidate = resolve(join(rootDir, normalize(cleanPath)));
+    if (candidate !== rootDir && !candidate.startsWith(rootDir + sep)) return false;
 
     let filePath = candidate;
     if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
@@ -1109,12 +1138,22 @@ export class NeevDaemon {
     const method = req.method ?? "GET";
     const p = url.pathname;
 
-    // Allow local dev Vite server CORS cleanly
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    // Strict local-only Origin policy: prevent arbitrary websites in the user's browser
+    // from issuing cross-origin mutations or reading data from localhost:4747.
+    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    if (originHeader) {
+      if (isAllowedLocalOrigin(originHeader)) {
+        res.setHeader("Access-Control-Allow-Origin", originHeader);
+        res.setHeader("Vary", "Origin");
+      } else if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+        sendJson(res, 403, { error: "Cross-origin mutation blocked by Neev local origin policy" });
+        return;
+      }
+    }
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
     if (method === "OPTIONS") {
-      res.writeHead(204);
+      res.writeHead(originHeader && !isAllowedLocalOrigin(originHeader) ? 403 : 204);
       res.end();
       return;
     }
@@ -2221,7 +2260,7 @@ export class NeevDaemon {
             h1{margin:0 0 8px;font-size:20px}p{margin:0 0 16px;font-size:14px;line-height:1.5;color:#4A423C}
             a{display:inline-block;padding:8px 14px;background:#E85D04;color:#fff;font-weight:700;text-decoration:none;border:1.5px solid #1A1614;border-radius:6px}</style>
             </head><body><div class="card"><div class="tag">${ok ? "● Connected to Neev" : "● Authorization Failed"}</div>
-            <h1>${title}</h1><p>${detail}</p><a href="${this.listenUrl}/">Return to Neev</a></div>
+            <h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p><a href="${escapeHtml(this.listenUrl)}/">Return to Neev</a></div>
             ${ok ? "<script>setTimeout(()=>window.close(), 1800)</script>" : ""}</body></html>`);
         };
         if (oauthErr) {
@@ -3441,8 +3480,9 @@ export class NeevDaemon {
 
       sendJson(res, 404, { error: `Not found: ${method} ${p}` });
     } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
       const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { error: msg });
+      sendJson(res, status, { error: msg });
     }
   }
 
@@ -3472,6 +3512,11 @@ export class NeevDaemon {
           sockSrv.once("error", rejectSock);
           sockSrv.listen(candidateSock, () => resolveSock());
         });
+        try {
+          chmodSync(candidateSock, 0o600);
+        } catch {
+          // ignore on filesystems without POSIX chmod
+        }
         this.socketServer = sockSrv;
         this.socketPath = candidateSock;
       } catch {

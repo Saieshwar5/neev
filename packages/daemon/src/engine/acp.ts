@@ -200,28 +200,37 @@ export class AcpConnection {
     if (id === undefined) return; // other notifications
     if (method === "session/request_permission") {
       const req = params as unknown as AcpPermissionRequest;
-      let optionId: string | null = null;
+      let allowedOptionId: string | null = null;
       try {
-        optionId = this.opts.onPermission ? this.opts.onPermission(req) : null;
+        allowedOptionId = this.opts.onPermission ? this.opts.onPermission(req) : null;
       } catch {
-        optionId = null;
+        allowedOptionId = null;
       }
-      if (optionId === null) {
+      let wireOptionId = allowedOptionId;
+      if (wireOptionId === null) {
         const reject = req.options?.find((o) => String(o.kind ?? "").startsWith("reject"));
-        optionId = reject?.optionId ?? null;
+        wireOptionId = reject?.optionId ?? null;
       }
-      const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
-      // Surface the decision to the session listener for progress/audit.
+      const outcome = wireOptionId ? { outcome: "selected", optionId: wireOptionId } : { outcome: "cancelled" };
+      // Surface the decision to the session listener (`optionId: null` when denied so UI shows blocked).
       this.sessionHandlers.get(String(req.sessionId))?.({
         sessionUpdate: "neev_permission_decision",
         toolCall: req.toolCall,
-        optionId,
+        optionId: allowedOptionId,
       });
-      this.write({ jsonrpc: "2.0", id, result: { outcome } });
+      try {
+        this.write({ jsonrpc: "2.0", id, result: { outcome } });
+      } catch {
+        // child already closed
+      }
       return;
     }
     // We advertise no fs/terminal capabilities.
-    this.write({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not supported by Neev client: ${method}` } });
+    try {
+      this.write({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not supported by Neev client: ${method}` } });
+    } catch {
+      // child already closed
+    }
   }
 
   private write(obj: unknown): void {
@@ -281,13 +290,22 @@ export class AcpConnection {
   }
 
   /** Run one prompt turn. Updates for this session stream to `onUpdate` until the turn resolves. */
-  async prompt(sessionId: string, text: string, onUpdate: (u: AcpSessionUpdate) => void): Promise<AcpPromptResult> {
+  async prompt(
+    sessionId: string,
+    text: string,
+    onUpdate: (u: AcpSessionUpdate) => void,
+    timeoutMs = 15 * 60_000,
+  ): Promise<AcpPromptResult> {
     this.sessionHandlers.set(sessionId, onUpdate);
     try {
-      return (await this.request("session/prompt", {
-        sessionId,
-        prompt: [{ type: "text", text }],
-      })) as AcpPromptResult;
+      return (await this.request(
+        "session/prompt",
+        {
+          sessionId,
+          prompt: [{ type: "text", text }],
+        },
+        timeoutMs,
+      )) as AcpPromptResult;
     } finally {
       if (this.sessionHandlers.get(sessionId) === onUpdate) this.sessionHandlers.delete(sessionId);
     }
@@ -309,7 +327,16 @@ export class AcpConnection {
   }
 
   dispose(): void {
-    if (this.child && !this.exited) {
+    const wasAlive = !this.exited;
+    this.exited = true;
+    const err = new AcpError("ACP connection disposed");
+    for (const [, p] of this.pending) {
+      if (p.timer) clearTimeout(p.timer);
+      p.reject(err);
+    }
+    this.pending.clear();
+    this.sessionHandlers.clear();
+    if (this.child && wasAlive) {
       try {
         this.child.stdin.end();
       } catch {

@@ -6,3 +6,4 @@ allowBuilds:
   electron: true
   "@google/genai": false
   protobufjs: false
+  onnxruntime-node: set this to true or false

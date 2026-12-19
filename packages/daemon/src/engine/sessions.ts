@@ -228,8 +228,8 @@ export class AcpAgentSession implements AgentSession {
       const refusal = res.stopReason === "refusal" ? "Agent refused the request" : undefined;
       return {
         text: text.trim(),
-        inputTokens: usage.inputTokens ?? inputTokens,
-        outputTokens: usage.outputTokens ?? outputTokens,
+        inputTokens: usage.inputTokens || inputTokens,
+        outputTokens: usage.outputTokens || outputTokens,
         costUsd: 0,
         durationMs: Date.now() - started,
         rawCli: raw.join("\n"),
@@ -259,9 +259,16 @@ export class AcpAgentSession implements AgentSession {
     this.currentModel = model;
   }
 
+  private onClose?: () => void;
+
+  setOnClose(fn: () => void): void {
+    this.onClose = fn;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.onClose?.();
     void this.conn.closeSession(this.sessionId);
   }
 }
@@ -283,6 +290,7 @@ export class StreamJsonSession implements AgentSession {
   private cwd: string;
   private env: Record<string, string>;
   private extraArgs: string[];
+  private readonly resumed: boolean;
 
   constructor(
     bin: string,
@@ -298,6 +306,7 @@ export class StreamJsonSession implements AgentSession {
     this.extraArgs = extraArgs;
     this.model = model;
     this.sessionId = resumeId;
+    this.resumed = Boolean(resumeId);
   }
 
   start(): void {
@@ -311,6 +320,8 @@ export class StreamJsonSession implements AgentSession {
       env: { ...process.env, ...this.env },
     });
     this.child = child;
+    // Drain stderr continuously so verbose CLI output never fills the 64 KB pipe buffer and deadlocks.
+    child.stderr.resume();
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (d: string) => {
       this.buf += d;
@@ -329,6 +340,10 @@ export class StreamJsonSession implements AgentSession {
       }
     });
     child.stdin.on("error", () => {});
+    child.on("error", (err) => {
+      this.dead = true;
+      this.lineHandler?.({ event: "__error__", error: err.message }, "");
+    });
     child.on("exit", () => {
       this.dead = true;
       this.lineHandler?.({ event: "__exit__" }, "");
@@ -343,7 +358,7 @@ export class StreamJsonSession implements AgentSession {
       cb.onRaw?.(`[stream-json] model switch to ${input.model} requires a new session; continuing on ${this.model}`);
     }
     this.busy = true;
-    const promptText = this.turns === 0 && !this.sessionId ? input.buildFullPrompt().cliPrompt : input.text;
+    const promptText = this.turns === 0 && !this.resumed ? input.buildFullPrompt().cliPrompt : input.text;
     const raw: string[] = [];
     let text = "";
     let first = false;
@@ -363,6 +378,10 @@ export class StreamJsonSession implements AgentSession {
       };
       input.signal.addEventListener("abort", onAbort, { once: true });
       this.lineHandler = (obj, line) => {
+        if (obj.event === "__error__") {
+          finish({ error: String(obj.error ?? "stream-json spawn failed") });
+          return;
+        }
         if (obj.event === "__exit__") {
           finish({ error: "stream-json agent exited" });
           return;
@@ -394,7 +413,12 @@ export class StreamJsonSession implements AgentSession {
           });
         }
       };
-      this.child!.stdin.write(`${JSON.stringify({ event: "user", message: { role: "user", content: promptText } })}\n`);
+      try {
+        this.child!.stdin.write(`${JSON.stringify({ event: "user", message: { role: "user", content: promptText } })}\n`);
+      } catch (err) {
+        this.dead = true;
+        finish({ error: err instanceof Error ? err.message : "stream-json stdin write failed" });
+      }
     });
   }
 
@@ -472,6 +496,7 @@ export class SessionManager {
   private transportCache = new Map<RunnerId, { transport: SessionTransport; bin?: string; args?: string[] }>();
   private hosts = new Map<string, AcpHost>();
   private noToolsSessions = new Set<string>();
+  private prewarming = new Set<string>();
   private stopped = false;
 
   constructor(deps: SessionManagerDeps) {
@@ -532,49 +557,67 @@ export class SessionManager {
       host.restarts += 1;
       host.idle = [];
     }
-    const sinceFail = Date.now() - host.lastFailureAt;
-    if (host.lastFailureAt && sinceFail < 2_000) await new Promise((r) => setTimeout(r, 2_000 - sinceFail));
     const h = host;
-    const args = [...(det.args ?? [])];
-    for (const d of this.deps.addDirs()) args.push("--add-dir", d);
-    const basePolicy = neevPermissionPolicy(this.deps.permissionMode ?? "allowlist");
-    const conn = new AcpConnection({
-      command: det.bin,
-      args,
-      cwd: this.deps.cwd,
-      env: this.deps.env(origin),
-      onPermission: (req) => {
-        if (this.noToolsSessions.has(String(req.sessionId))) return null;
-        return basePolicy(req);
-      },
-      onExit: (code) => {
-        this.deps.log?.(`[acp] ${key} exited code=${code}`);
-        h.lastFailureAt = Date.now();
-        h.idle = [];
-      },
-    });
-    h.starting = conn
-      .start()
-      .then(() => {
+    const startPromise = (async (): Promise<AcpConnection> => {
+      const sinceFail = Date.now() - h.lastFailureAt;
+      if (h.lastFailureAt && sinceFail < 2_000) {
+        await new Promise((r) => setTimeout(r, 2_000 - sinceFail));
+      }
+      if (this.stopped) throw new Error("SessionManager stopped");
+      const args = [...(det.args ?? [])];
+      if (providerId === "agy") {
+        for (const d of this.deps.addDirs()) args.push("--add-dir", d);
+      }
+      const basePolicy = neevPermissionPolicy(this.deps.permissionMode ?? "allowlist");
+      const conn = new AcpConnection({
+        command: det.bin!,
+        args,
+        cwd: this.deps.cwd,
+        env: this.deps.env(origin),
+        onPermission: (req) => {
+          if (this.noToolsSessions.has(String(req.sessionId))) return null;
+          return basePolicy(req);
+        },
+        onExit: (code) => {
+          this.deps.log?.(`[acp] ${key} exited code=${code}`);
+          h.lastFailureAt = Date.now();
+          h.idle = [];
+        },
+      });
+      try {
+        await conn.start();
+        if (this.stopped) {
+          conn.dispose();
+          throw new Error("SessionManager stopped");
+        }
         h.conn = conn;
         this.deps.log?.(`[acp] ${key} ready pid=${conn.pid}`);
         return conn;
-      })
-      .catch((e) => {
+      } catch (e) {
         h.lastFailureAt = Date.now();
         conn.dispose();
         throw e;
-      })
-      .finally(() => {
-        h.starting = null;
-      });
-    return h.starting;
+      }
+    })().finally(() => {
+      if (h.starting === startPromise) h.starting = null;
+    });
+    h.starting = startPromise;
+    return startPromise;
   }
 
   private async newAcpSession(providerId: RunnerId, origin: "interactive" | "autonomous", systemPromptAppend?: string, model?: string): Promise<AcpAgentSession> {
     const conn = await this.ensureHost(providerId, origin);
-    const res = await conn.newSession({ cwd: this.deps.cwd, mcpServers: [], ...(systemPromptAppend ? { systemPromptAppend } : {}) });
+    const additionalDirectories = this.deps.addDirs();
+    const res = await conn.newSession({
+      cwd: this.deps.cwd,
+      mcpServers: [],
+      ...(systemPromptAppend ? { systemPromptAppend } : {}),
+      ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+    });
     const s = new AcpAgentSession(providerId, conn, res.sessionId, res.models?.currentModelId ?? null);
+    s.setOnClose(() => {
+      this.noToolsSessions.delete(s.sessionId);
+    });
     if (model) {
       try {
         await conn.setModel(res.sessionId, model);
@@ -636,16 +679,25 @@ export class SessionManager {
     if (this.stopped) return;
     if (this.detectTransport(providerId).transport !== "acp") return;
     const key = this.hostKey(providerId, origin);
+    if (this.prewarming.has(key)) return;
+    this.prewarming.add(key);
     try {
       await this.ensureHost(providerId, origin);
-      const host = this.hosts.get(key)!;
+      const host = this.hosts.get(key);
+      if (!host || this.stopped) return;
       host.idle = host.idle.filter((s) => s.isAlive());
       while (host.idle.length < count && !this.stopped) {
         const s = await this.newAcpSession(providerId, origin);
+        if (this.stopped) {
+          s.close();
+          break;
+        }
         host.idle.push(s);
       }
     } catch (e) {
       this.deps.log?.(`[acp] prewarm ${key} failed: ${(e as Error).message}`);
+    } finally {
+      this.prewarming.delete(key);
     }
   }
 
@@ -689,5 +741,7 @@ export class SessionManager {
       host.conn?.dispose();
     }
     this.hosts.clear();
+    this.noToolsSessions.clear();
+    this.prewarming.clear();
   }
 }

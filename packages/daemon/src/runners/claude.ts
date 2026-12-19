@@ -109,6 +109,7 @@ export class ClaudeRunner implements RunnerAdapter {
       if (req.signal.aborted) onAbort();
       else req.signal.addEventListener("abort", onAbort, { once: true });
 
+      child.stdin?.on("error", () => {});
       child.stdin?.write(stdinPayload);
       child.stdin?.end();
 
@@ -149,12 +150,11 @@ export class ClaudeRunner implements RunnerAdapter {
               cb.onDelta(text);
             }
           } else if (obj.type === "result") {
-            if (!fullText && typeof obj.result === "string") {
-              fullText = obj.result;
-              cb.onDelta(obj.result);
-            }
             if (obj.is_error && typeof obj.result === "string") {
               resultError = obj.result;
+            } else if (!fullText && typeof obj.result === "string") {
+              fullText = obj.result;
+              cb.onDelta(obj.result);
             }
             if (obj.usage && typeof obj.usage === "object") {
               const u = obj.usage as Record<string, unknown>;

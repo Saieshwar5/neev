@@ -109,15 +109,28 @@ export class AgyRunner implements RunnerAdapter {
         ],
       },
     });
-    const args = [
-      "-p",
-      req.prompt.cliPrompt,
-      "--output-format",
-      "stream-json",
-      "--disable-slash-commands",
-      "--settings",
-      neevSettings,
-    ];
+    // Pass large prompts over stdin stream-json to avoid Linux MAX_ARG_STRLEN (128 KB) E2BIG failures.
+    const useStdinStream = Buffer.byteLength(req.prompt.cliPrompt, "utf8") > 48_000;
+    const args = useStdinStream
+      ? [
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
+          "--print=",
+          "--disable-slash-commands",
+          "--settings",
+          neevSettings,
+        ]
+      : [
+          "-p",
+          req.prompt.cliPrompt,
+          "--output-format",
+          "stream-json",
+          "--disable-slash-commands",
+          "--settings",
+          neevSettings,
+        ];
     if (req.cwd) args.push("--add-dir", req.cwd);
     if (req.env?.NEEV_HOME && req.env.NEEV_HOME !== req.cwd) args.push("--add-dir", req.env.NEEV_HOME);
     if (req.env?.NEEV_BIN_DIR) args.push("--add-dir", req.env.NEEV_BIN_DIR);
@@ -129,9 +142,15 @@ export class AgyRunner implements RunnerAdapter {
       const child = spawn(bin.path, args, {
         cwd: req.cwd,
         detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [useStdinStream ? "pipe" : "ignore", "pipe", "pipe"],
         env: { ...process.env, ...(req.env ?? {}) },
       });
+
+      if (useStdinStream && child.stdin) {
+        child.stdin.on("error", () => {});
+        child.stdin.write(`${JSON.stringify({ event: "user", message: { role: "user", content: req.prompt.cliPrompt } })}\n`);
+        child.stdin.end();
+      }
 
       const onAbort = () => killProcessGroup(child, 500);
       if (req.signal.aborted) {

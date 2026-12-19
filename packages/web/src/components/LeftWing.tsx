@@ -1064,7 +1064,17 @@ export function LeftWing(props: Props) {
                     const artCategory = typeof ev.meta?.category === "string" ? ev.meta.category : "Visual Guide";
                     const artMins = typeof ev.meta?.readMinutes === "number" ? ev.meta.readMinutes : 2;
                     const artHighlights = typeof ev.meta?.highlights === "string" ? ev.meta.highlights : "Visual guide · PDF ready";
-                    const coverSvg = typeof ev.meta?.coverSvg === "string" && ev.meta.coverSvg.trim().startsWith("<svg") ? ev.meta.coverSvg : null;
+                    const rawCoverSvg =
+                      typeof ev.meta?.coverSvg === "string" && ev.meta.coverSvg.trim().startsWith("<svg")
+                        ? ev.meta.coverSvg
+                        : null;
+                    const coverSvg =
+                      rawCoverSvg &&
+                      !/<\s*(script|foreignObject|iframe|object|embed)\b/i.test(rawCoverSvg) &&
+                      !/\bon[a-z]+\s*=/i.test(rawCoverSvg) &&
+                      !/javascript\s*:/i.test(rawCoverSvg)
+                        ? rawCoverSvg
+                        : null;
                     return (
                       <React.Fragment key={ev.id}>
                         {chapterBanner}

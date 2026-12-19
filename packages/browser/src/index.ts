@@ -270,14 +270,14 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     }
   }
 
-  async ensureStarted(): Promise<BrowserStatus> {
+  async ensureStarted(opts: { skipDefaultTab?: boolean } = {}): Promise<BrowserStatus> {
     if (this.signInSession?.active) {
       throw new Error(
         "Genuine Chrome sign-in window is currently open on Neev's shared profile. Finish signing in and close Chrome (or click Resume in Neev).",
       );
     }
     if (this.launched && !this.launched.cdp.closed) {
-      if (this.tabs.size === 0) {
+      if (this.tabs.size === 0 && !opts.skipDefaultTab) {
         await this.openTab("https://github.com", { driver: "user" });
       }
       return this.status();
@@ -543,7 +543,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   }
 
   async openTab(url = "about:blank", opts: { driver?: "user" | "agent"; private?: boolean } = {}): Promise<BrowserTabSummary> {
-    await this.ensureStarted();
+    await this.ensureStarted({ skipDefaultTab: true });
     const targetUrl = normalizeUrl(url);
     const { targetId } = await this.launched!.cdp.send<{ targetId: string }>("Target.createTarget", {
       url: targetUrl,
@@ -584,6 +584,8 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     if (!this.launched || this.launched.cdp.closed) return;
     const tab = this.tabs.get(tabId);
     if (!tab) return;
+    tab.detachNetLog?.();
+    tab.dialogs.detach();
     this.tabs.delete(tabId);
     this.lastFrameByTab.delete(tabId);
     if (this.activeTabId === tabId) {

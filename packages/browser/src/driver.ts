@@ -651,7 +651,8 @@ export async function executeBrowserCommand(
     if (!resolved.ref) {
       return { ok: false, verb, text: "upload requires a file input ref (e.g. e9).", error: "element ref required" };
     }
-    const up = await uploadFilesToInput(host.cdp, tab.sessionId, resolved.ref.backendNodeId, [filePath]);
+    const allowedUploadRoots = [host.filesRootDir, join(host.filesRootDir, "..", "workspace")];
+    const up = await uploadFilesToInput(host.cdp, tab.sessionId, resolved.ref.backendNodeId, [filePath], allowedUploadRoots);
     return {
       ok: true,
       verb,

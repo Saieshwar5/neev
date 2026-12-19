@@ -57,18 +57,32 @@ function isExecutable(p: string): boolean {
   }
 }
 
+let cachedChromiumKey: string | null = null;
+let cachedChromiumPath: string | null = null;
+
 export function findChromium(env: NodeJS.ProcessEnv = process.env): string | null {
   const override = env.NEEV_CHROMIUM;
-  if (override) return isExecutable(override) ? override : null;
-  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    for (const name of NAMES) {
-      const p = join(dir, name);
-      if (!isExecutable(p)) continue;
-      const realBin = (BEHIND[name] ?? []).map((rel) => join("/", rel)).find(isExecutable);
-      return realBin ?? p;
+  const cacheKey = `${override ?? ""}\0${env.PATH ?? ""}`;
+  if (cachedChromiumKey === cacheKey) return cachedChromiumPath;
+
+  let found: string | null = null;
+  if (override) {
+    found = isExecutable(override) ? override : null;
+  } else {
+    for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
+      for (const name of NAMES) {
+        const p = join(dir, name);
+        if (!isExecutable(p)) continue;
+        const realBin = (BEHIND[name] ?? []).map((rel) => join("/", rel)).find(isExecutable);
+        found = realBin ?? p;
+        break;
+      }
+      if (found) break;
     }
   }
-  return null;
+  cachedChromiumKey = cacheKey;
+  cachedChromiumPath = found;
+  return found;
 }
 
 export function detectChromiumMajor(exe: string): number {
