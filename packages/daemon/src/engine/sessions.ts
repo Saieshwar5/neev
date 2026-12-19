@@ -16,7 +16,7 @@ import type { RunnerId, SessionTransport } from "@neev/core";
 import type { AssembledPrompt } from "../context.ts";
 import type { RunnerRegistry } from "../runners/registry.ts";
 import { resolveWorkingBinary } from "../runners/resolve-bin.ts";
-import { looksRateLimited, type RunnerRunResult } from "../runners/types.ts";
+import { looksAuthExpired, looksRateLimited, type RunnerRunResult } from "../runners/types.ts";
 import { killProcessGroup } from "../sandbox.ts";
 import {
   AcpConnection,
@@ -243,6 +243,7 @@ export class AcpAgentSession implements AgentSession {
         ...emptyResult(started, { text: text.trim(), rawCli: raw.join("\n") }),
         error: msg,
         ...(looksRateLimited(msg) ? { rateLimited: true } : {}),
+        ...(looksAuthExpired(msg) ? { authExpired: true } : {}),
         cancelled: input.signal.aborted,
       };
     } finally {
@@ -409,7 +410,13 @@ export class StreamJsonSession implements AgentSession {
             inputTokens: usage.input_tokens ?? 0,
             outputTokens: usage.output_tokens ?? 0,
             stopReason: String(r.finished_reason ?? "end_turn"),
-            ...(err ? { error: err, ...(looksRateLimited(err) ? { rateLimited: true } : {}) } : {}),
+            ...(err
+              ? {
+                  error: err,
+                  ...(looksRateLimited(err) ? { rateLimited: true } : {}),
+                  ...(looksAuthExpired(err) ? { authExpired: true } : {}),
+                }
+              : {}),
           });
         }
       };
@@ -540,6 +547,26 @@ export class SessionManager {
 
   invalidateDetection(): void {
     this.transportCache.clear();
+  }
+
+  /**
+   * Flush warm ACP hosts & transport cache for a provider (called after auth expires or finishes re-authenticating).
+   */
+  resetProvider(providerId: RunnerId): void {
+    this.transportCache.delete(providerId);
+    for (const [key, host] of this.hosts) {
+      if (!key.startsWith(`${providerId}:`)) continue;
+      host.idle = [];
+      host.activeSessions.clear();
+      try {
+        host.conn?.dispose();
+      } catch {
+        // ignore
+      }
+      host.conn = null;
+      host.starting = null;
+      host.lastFailureAt = 0;
+    }
   }
 
   private hostKey(providerId: RunnerId, origin: string): string {

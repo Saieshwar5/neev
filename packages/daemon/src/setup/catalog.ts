@@ -124,19 +124,38 @@ export function refreshProcessPath(): string {
 export interface StreamExecOptions {
   interactive?: boolean;
   timeoutMs?: number;
+  extraArgs?: string[];
+  signal?: AbortSignal;
   onLine?: (line: string) => void;
   onUrl?: (url: string) => void;
+  onDeviceCode?: (code: string) => void;
 }
 
 const URL_RE = /https?:\/\/[^\s"'<>()]+/g;
+const DEVICE_CODE_RE = /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/g;
 
-function extractAndEmitUrls(chunk: string, seen: Set<string>, onUrl?: (url: string) => void): void {
-  if (!onUrl) return;
-  for (const match of chunk.matchAll(URL_RE)) {
-    const clean = match[0].replace(/[.,;:!?]+$/, "");
-    if (!seen.has(clean)) {
-      seen.add(clean);
-      onUrl(clean);
+function extractAndEmitUrls(
+  chunk: string,
+  seen: Set<string>,
+  onUrl?: (url: string) => void,
+  onDeviceCode?: (code: string) => void,
+): void {
+  if (onUrl) {
+    for (const match of chunk.matchAll(URL_RE)) {
+      const clean = match[0].replace(/[.,;:!?]+$/, "");
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        onUrl(clean);
+      }
+    }
+  }
+  if (onDeviceCode && /code|device|enter/i.test(chunk)) {
+    for (const m of chunk.matchAll(DEVICE_CODE_RE)) {
+      const code = m[1]!;
+      if (/[0-9]/.test(code) || /[A-Z]/.test(code)) {
+        onDeviceCode(code);
+        break;
+      }
     }
   }
 }
@@ -162,19 +181,24 @@ export async function runProviderInstall(
 
     const seenUrls = new Set<string>();
     let errTail = "";
-    const timer = setTimeout(() => {
+    const killChild = () => {
       try {
         child.kill("SIGTERM");
       } catch {
         // ignore
       }
-    }, timeoutMs);
+    };
+    const timer = setTimeout(killChild, timeoutMs);
+    if (opts.signal) {
+      if (opts.signal.aborted) killChild();
+      else opts.signal.addEventListener("abort", killChild, { once: true });
+    }
 
     if (!opts.interactive) {
       const handleChunk = (buf: Buffer, isErr: boolean) => {
         const text = buf.toString("utf8");
         if (isErr) errTail = (errTail + text).slice(-1200);
-        extractAndEmitUrls(text, seenUrls, opts.onUrl);
+        extractAndEmitUrls(text, seenUrls, opts.onUrl, opts.onDeviceCode);
         for (const line of text.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (trimmed) opts.onLine?.(trimmed);
@@ -186,12 +210,15 @@ export async function runProviderInstall(
 
     child.once("error", (err) => {
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", killChild);
       resolve({ ok: false, error: err.message });
     });
     child.once("close", (code) => {
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", killChild);
       refreshProcessPath();
-      if (code === 0) resolve({ ok: true });
+      if (opts.signal?.aborted) resolve({ ok: false, error: "Cancelled by user" });
+      else if (code === 0) resolve({ ok: true });
       else resolve({ ok: false, error: errTail.trim() || `Installer exited with code ${code}` });
     });
   });
@@ -211,27 +238,33 @@ export async function runProviderLogin(
   }
 
   const timeoutMs = opts.timeoutMs ?? 240_000;
+  const loginArgs = [...entry.loginArgs, ...(opts.extraArgs ?? [])];
   return new Promise((resolve) => {
-    const child = spawn(binaryPath, entry.loginArgs!, {
+    const child = spawn(binaryPath, loginArgs, {
       stdio: opts.interactive ? "inherit" : ["ignore", "pipe", "pipe"],
       env: { ...process.env },
     });
 
     const seenUrls = new Set<string>();
     let errTail = "";
-    const timer = setTimeout(() => {
+    const killChild = () => {
       try {
         child.kill("SIGTERM");
       } catch {
         // ignore
       }
-    }, timeoutMs);
+    };
+    const timer = setTimeout(killChild, timeoutMs);
+    if (opts.signal) {
+      if (opts.signal.aborted) killChild();
+      else opts.signal.addEventListener("abort", killChild, { once: true });
+    }
 
     if (!opts.interactive) {
       const handleChunk = (buf: Buffer, isErr: boolean) => {
         const text = buf.toString("utf8");
         if (isErr) errTail = (errTail + text).slice(-1200);
-        extractAndEmitUrls(text, seenUrls, opts.onUrl);
+        extractAndEmitUrls(text, seenUrls, opts.onUrl, opts.onDeviceCode);
         for (const line of text.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (trimmed) opts.onLine?.(trimmed);
@@ -243,11 +276,14 @@ export async function runProviderLogin(
 
     child.once("error", (err) => {
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", killChild);
       resolve({ ok: false, error: err.message });
     });
     child.once("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve({ ok: true });
+      opts.signal?.removeEventListener("abort", killChild);
+      if (opts.signal?.aborted) resolve({ ok: false, error: "Cancelled by user" });
+      else if (code === 0) resolve({ ok: true });
       else resolve({ ok: false, error: errTail.trim() || `Login exited with code ${code}` });
     });
   });

@@ -29,6 +29,7 @@ type SetupJobState = {
   status: "running" | "done" | "error";
   logs: string[];
   urls: string[];
+  deviceCode?: string;
   error?: string;
 };
 
@@ -582,32 +583,73 @@ export function FirstRunWizard({
                     gap: 8,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 600 }}>
                       {activeJob.status === "running"
                         ? `Running ${activeJob.kind} for ${activeJob.runnerId}…`
                         : activeJob.status === "done"
                           ? `✓ Completed ${activeJob.kind} for ${activeJob.runnerId}`
-                          : `✗ ${activeJob.kind} exited with an error`}
+                          : `✗ ${activeJob.error ?? `${activeJob.kind} exited with an error`}`}
                     </span>
-                    {activeJob.urls.length > 0 && (
-                      <a
-                        href={activeJob.urls[0]}
-                        target="_blank"
-                        rel="noreferrer"
-                        style={{
-                          padding: "4px 10px",
-                          borderRadius: 999,
-                          background: "#B05A3E",
-                          color: "#fff",
-                          textDecoration: "none",
-                          fontFamily: "inherit",
-                          fontWeight: 600,
-                        }}
-                      >
-                        Open Sign-In Page ↗
-                      </a>
-                    )}
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {activeJob.deviceCode && (
+                        <button
+                          type="button"
+                          onClick={() => void navigator.clipboard?.writeText(activeJob.deviceCode!)}
+                          style={{
+                            padding: "4px 9px",
+                            borderRadius: 999,
+                            border: "1px solid rgba(255,255,255,0.28)",
+                            background: "rgba(255,255,255,0.12)",
+                            color: "#fff",
+                            fontSize: 11.5,
+                            fontWeight: 700,
+                            cursor: "pointer",
+                          }}
+                          title="Click to copy one-time device code"
+                        >
+                          Code: {activeJob.deviceCode}
+                        </button>
+                      )}
+                      {activeJob.urls.length > 0 && (
+                        <a
+                          href={activeJob.urls[0]}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{
+                            padding: "4px 10px",
+                            borderRadius: 999,
+                            background: "#B05A3E",
+                            color: "#fff",
+                            textDecoration: "none",
+                            fontFamily: "inherit",
+                            fontWeight: 600,
+                          }}
+                        >
+                          Open Sign-In Page ↗
+                        </a>
+                      )}
+                      {activeJob.status === "running" && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.setupCancelAction(activeJob.id).catch(() => {});
+                            setActiveJob((prev) => (prev ? { ...prev, status: "error", error: "Cancelled" } : null));
+                          }}
+                          style={{
+                            padding: "4px 9px",
+                            borderRadius: 999,
+                            border: "1px solid rgba(255,255,255,0.25)",
+                            background: "transparent",
+                            color: "#f2ece3",
+                            fontSize: 11,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div style={{ maxHeight: 110, overflowY: "auto", opacity: 0.88, lineHeight: 1.45 }}>
                     {activeJob.logs.slice(-8).map((line, i) => (

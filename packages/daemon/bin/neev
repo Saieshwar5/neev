@@ -368,6 +368,9 @@ function printHelp() {
       "Usage:",
       "  neev start [--skip-setup]      First-run setup (if needed) & start background neevd daemon",
       "  neev setup [section]           Run setup wizard (optional: brain | profile | service | connectors)",
+      "  neev auth status               Show real sign-in status & account for all AI providers",
+      "  neev auth login [provider]     Sign in or reconnect a provider (agy | codex | claude | pi)",
+      "  neev auth switch [provider]    Switch active AI brain & hot-reload running daemon",
       "  neev doctor [--fix] [--json]   Inspect AI brains, auth status, browser & daemon health",
       "  neev status                    Show daemon health, PID, uptime, RAM & tasks",
       "  neev stop | restart            Stop or restart the background neevd daemon",
@@ -395,6 +398,18 @@ switch (cmd) {
     if (sub && validSections.has(sub)) args.push(`--section=${sub}`);
     const code = runWizardScript(args);
     if (code !== 0 && code !== 10) process.exit(code);
+    break;
+  }
+  case "auth": {
+    const authAction = sub && !sub.startsWith("-") ? sub : "status";
+    const target = rest.find((a) => !a.startsWith("-"));
+    const args = ["--mode=auth", `--auth-action=${authAction}`];
+    if (target) args.push(`--auth-target=${target}`);
+    if (flags.has("--device-auth")) args.push("--device-auth");
+    if (flags.has("--no-browser")) args.push("--no-browser");
+    if (flags.has("--json")) args.push("--json");
+    const code = runWizardScript(args);
+    if (code !== 0) process.exit(code);
     break;
   }
   case "doctor": {

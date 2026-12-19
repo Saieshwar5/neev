@@ -231,6 +231,52 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [apiKeyDraftVal, setApiKeyDraftVal] = useState("");
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [testingRunnerId, setTestingRunnerId] = useState<RunnerId | null>(null);
+  const [brainAuthJob, setBrainAuthJob] = useState<{
+    id: string;
+    kind: "install" | "login";
+    runnerId: Exclude<RunnerId, "replay">;
+    status: "running" | "done" | "error";
+    logs: string[];
+    urls: string[];
+    deviceCode?: string;
+    error?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!brainAuthJob || brainAuthJob.status !== "running") return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.setupGetAction(brainAuthJob.id);
+        setBrainAuthJob(res.job);
+        if (res.job.status !== "running") {
+          props.onRefresh();
+          if (res.job.status === "done") {
+            await flash(`✓ ${res.job.runnerId} ${res.job.kind === "login" ? "signed in & ready" : "installed"}!`);
+          }
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1_100);
+    return () => clearInterval(timer);
+  }, [brainAuthJob]);
+
+  const startBrainAuthAction = async (
+    kind: "install" | "login",
+    runnerId: Exclude<RunnerId, "replay">,
+    opts?: { deviceAuth?: boolean },
+  ) => {
+    try {
+      const res = await api.setupStartAction(kind, runnerId, opts);
+      setBrainAuthJob(res.job);
+      if (res.job.status === "done") {
+        props.onRefresh();
+        await flash(`✓ ${runnerId} ${kind === "login" ? "signed in & ready" : "installed"}!`);
+      }
+    } catch (e) {
+      await flash(`✗ ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
   const [daemonHealth, setDaemonHealth] = useState<{
     pid: number;
     uptimeSec: number;
@@ -394,9 +440,10 @@ export function AgentOsModal(props: AgentOsModalProps) {
     ...defaultOrder.filter((id) => !rawOrder.includes(id)),
   ];
   const runnerMap = new Map<RunnerId, RunnerHealth>(props.runners.map((r) => [r.id, r]));
-  const installedSubProviders = orderedProviderIds
+  const allSubProviders = orderedProviderIds
     .map((id) => runnerMap.get(id))
-    .filter((r): r is RunnerHealth => Boolean(r && r.installed));
+    .filter((r): r is RunnerHealth => Boolean(r));
+  const installedSubProviders = allSubProviders.filter((r) => r.installed);
 
   const heroStatusText =
     props.needsMe.length > 0
@@ -622,6 +669,18 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                 className="neev-btn neev-btn-accent"
                                 style={{ padding: "6px 13px", fontSize: 12 }}
                                 onClick={async () => {
+                                  if (item.rightTarget?.pathOrUrl?.startsWith("neev://reconnect/")) {
+                                    const rid = item.rightTarget.pathOrUrl.slice("neev://reconnect/".length) as Exclude<RunnerId, "replay">;
+                                    setView("preferences");
+                                    setPrefTab("brain");
+                                    if (rid === "pi") {
+                                      setBrainMode("api");
+                                    } else {
+                                      setBrainMode("subscription");
+                                      void startBrainAuthAction("login", rid);
+                                    }
+                                    return;
+                                  }
                                   if (/schedule|automation/i.test(`${item.primaryLabel ?? ""} ${item.rightTarget?.label ?? ""}`)) {
                                     await api.needsMeDecide(item.id, "approve");
                                     setSchedInput(item.title.replace(/^Automate recurring\s+/i, "").replace(/\s+workflow$/i, ""));
@@ -1723,39 +1782,81 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       </div>
 
                       {brainMode === "subscription" ? (
-                        <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                          {installedSubProviders.length === 0 ? (
-                            <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                              No subscription CLI detected on PATH. Install `agy`, `claude`, or `codex` — or switch to API Keys Mode.
-                            </div>
-                          ) : (
-                            installedSubProviders.map((r) => {
-                              const isDefault = props.config.activeRunner === r.id;
-                              return (
-                                <div key={r.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                                  <div>
-                                    <div style={{ fontSize: 13.5, fontWeight: 680 }}>{r.label}</div>
-                                    <div style={{ fontSize: 12, color: r.authenticated ? "var(--pigment-emerald)" : "var(--ink-muted)", marginTop: 2 }}>
-                                      {r.authenticated ? "Signed in & ready" : (r.error ?? `Sign in via \`${r.id} login\``)}
-                                    </div>
-                                  </div>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                                    {r.models.length > 0 && (
-                                      <select
-                                        className="neev-select"
-                                        style={{ width: "auto", maxWidth: 220, padding: "5px 9px", fontSize: 12 }}
-                                        value={isDefault ? props.config.activeModel : r.models[0]?.id ?? ""}
-                                        onChange={async (e) => {
-                                          await api.updateConfig({ activeRunner: r.id, activeModel: e.target.value });
-                                          props.onRefresh();
+                        <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                          {allSubProviders.map((r) => {
+                            const isDefault = props.config.activeRunner === r.id;
+                            const brainId = r.id as Exclude<RunnerId, "replay">;
+                            const canInstall = brainId === "codex" || brainId === "claude";
+                            const jobBusy = brainAuthJob?.status === "running";
+                            return (
+                              <div
+                                key={r.id}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  flexWrap: "wrap",
+                                  paddingBottom: 10,
+                                  borderBottom: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                                    <span style={{ fontSize: 13.5, fontWeight: 680 }}>{r.label}</span>
+                                    {isDefault && r.authenticated && (
+                                      <span
+                                        style={{
+                                          fontSize: 10.5,
+                                          fontWeight: 650,
+                                          padding: "1px 7px",
+                                          borderRadius: 999,
+                                          background: "rgba(176, 90, 62, 0.12)",
+                                          color: "var(--pigment-terracotta, #B05A3E)",
                                         }}
                                       >
-                                        {r.models.slice(0, 14).map((m) => (
-                                          <option key={m.id} value={m.id}>{m.label}</option>
-                                        ))}
-                                      </select>
+                                        Active
+                                      </span>
                                     )}
-                                    {r.authenticated && (
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: 12,
+                                      color: r.authenticated
+                                        ? "var(--pigment-emerald)"
+                                        : r.installed
+                                          ? "#9A6315"
+                                          : "var(--ink-muted)",
+                                      marginTop: 2,
+                                    }}
+                                  >
+                                    {r.authenticated
+                                      ? `Signed in${r.accountLabel ? ` · ${r.accountLabel}` : " & ready"}`
+                                      : r.installed
+                                        ? (r.error ?? `Sign in via \`${r.id} login\``)
+                                        : brainId === "agy"
+                                          ? "Not installed · install Antigravity CLI from antigravity.google"
+                                          : "Not installed on this machine"}
+                                  </div>
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  {r.installed && r.authenticated && r.models.length > 0 && (
+                                    <select
+                                      className="neev-select"
+                                      style={{ width: "auto", maxWidth: 210, padding: "5px 9px", fontSize: 12 }}
+                                      value={isDefault ? props.config.activeModel : r.models[0]?.id ?? ""}
+                                      onChange={async (e) => {
+                                        await api.updateConfig({ activeRunner: r.id, activeModel: e.target.value });
+                                        props.onRefresh();
+                                      }}
+                                    >
+                                      {r.models.slice(0, 14).map((m) => (
+                                        <option key={m.id} value={m.id}>{m.label}</option>
+                                      ))}
+                                    </select>
+                                  )}
+                                  {r.installed && r.authenticated && (
+                                    <>
                                       <button
                                         type="button"
                                         className="neev-btn"
@@ -1778,25 +1879,165 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                       >
                                         {testingRunnerId === r.id ? "Testing…" : "Test"}
                                       </button>
-                                    )}
-                                    {!isDefault && (
                                       <button
                                         type="button"
                                         className="neev-btn"
-                                        style={{ padding: "5px 11px", fontSize: 12 }}
-                                        onClick={async () => {
-                                          await api.updateConfig({ activeRunner: r.id, activeModel: r.models[0]?.id ?? "" });
-                                          await flash(`Active brain set to ${r.label}.`);
-                                        }}
+                                        disabled={jobBusy}
+                                        title={`Re-authenticate or switch ${r.label} account`}
+                                        style={{ padding: "5px 9px", fontSize: 11.5 }}
+                                        onClick={() => void startBrainAuthAction("login", brainId)}
                                       >
-                                        Use
+                                        Re-auth
                                       </button>
-                                    )}
-                                  </div>
+                                      {!isDefault && (
+                                        <button
+                                          type="button"
+                                          className="neev-btn neev-btn-accent"
+                                          style={{ padding: "5px 11px", fontSize: 12 }}
+                                          onClick={async () => {
+                                            await api.updateConfig({ activeRunner: r.id, activeModel: r.models[0]?.id ?? "" });
+                                            await flash(`Active brain set to ${r.label}.`);
+                                          }}
+                                        >
+                                          Use
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+                                  {r.installed && !r.authenticated && (
+                                    <button
+                                      type="button"
+                                      className="neev-btn neev-btn-accent"
+                                      disabled={jobBusy}
+                                      style={{ padding: "5px 12px", fontSize: 12 }}
+                                      onClick={() => void startBrainAuthAction("login", brainId)}
+                                    >
+                                      {jobBusy && brainAuthJob?.runnerId === brainId ? "Signing in…" : "Sign in"}
+                                    </button>
+                                  )}
+                                  {!r.installed && canInstall && (
+                                    <button
+                                      type="button"
+                                      className="neev-btn"
+                                      disabled={jobBusy}
+                                      style={{ padding: "5px 11px", fontSize: 12 }}
+                                      onClick={() => void startBrainAuthAction("install", brainId)}
+                                    >
+                                      {jobBusy && brainAuthJob?.runnerId === brainId ? "Installing…" : "Install CLI"}
+                                    </button>
+                                  )}
                                 </div>
-                              );
-                            })
+                              </div>
+                            );
+                          })}
+
+                          {brainAuthJob && (
+                            <div
+                              style={{
+                                padding: "11px 13px",
+                                borderRadius: 13,
+                                background: "rgba(26, 24, 22, 0.92)",
+                                color: "#f2ece3",
+                                fontSize: 11.5,
+                                fontFamily: "var(--font-mono, monospace)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 7,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                <span style={{ fontWeight: 600 }}>
+                                  {brainAuthJob.status === "running"
+                                    ? `${brainAuthJob.kind === "login" ? "Waiting for sign-in" : "Installing"} (${brainAuthJob.runnerId})…`
+                                    : brainAuthJob.status === "done"
+                                      ? `✓ ${brainAuthJob.runnerId} ${brainAuthJob.kind} complete`
+                                      : `✗ ${brainAuthJob.error ?? "Action did not complete"}`}
+                                </span>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  {brainAuthJob.deviceCode && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void navigator.clipboard?.writeText(brainAuthJob.deviceCode!)}
+                                      style={{
+                                        padding: "3px 9px",
+                                        borderRadius: 999,
+                                        border: "1px solid rgba(255,255,255,0.28)",
+                                        background: "rgba(255,255,255,0.12)",
+                                        color: "#fff",
+                                        fontSize: 11,
+                                        fontWeight: 700,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      Code: {brainAuthJob.deviceCode}
+                                    </button>
+                                  )}
+                                  {brainAuthJob.urls.length > 0 && (
+                                    <a
+                                      href={brainAuthJob.urls[0]}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      style={{
+                                        padding: "3px 10px",
+                                        borderRadius: 999,
+                                        background: "#B05A3E",
+                                        color: "#fff",
+                                        textDecoration: "none",
+                                        fontWeight: 600,
+                                      }}
+                                    >
+                                      Open Sign-In Page ↗
+                                    </a>
+                                  )}
+                                  {brainAuthJob.status === "running" ? (
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        await api.setupCancelAction(brainAuthJob.id).catch(() => {});
+                                        setBrainAuthJob((prev) => (prev ? { ...prev, status: "error", error: "Cancelled" } : null));
+                                      }}
+                                      style={{
+                                        padding: "3px 9px",
+                                        borderRadius: 999,
+                                        border: "1px solid rgba(255,255,255,0.25)",
+                                        background: "transparent",
+                                        color: "#f2ece3",
+                                        fontSize: 11,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      Cancel
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setBrainAuthJob(null)}
+                                      style={{
+                                        padding: "2px 8px",
+                                        borderRadius: 999,
+                                        border: "1px solid rgba(255,255,255,0.2)",
+                                        background: "transparent",
+                                        color: "#f2ece3",
+                                        fontSize: 11,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      Dismiss
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              <div style={{ maxHeight: 96, overflowY: "auto", opacity: 0.88, lineHeight: 1.45 }}>
+                                {brainAuthJob.logs.slice(-6).map((line, i) => (
+                                  <div key={i}>{line}</div>
+                                ))}
+                              </div>
+                            </div>
                           )}
+
+                          <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                            Terminal shortcut: <code>neev auth status</code> · <code>neev auth login claude</code> · <code>neev auth switch codex</code>
+                          </div>
                         </div>
                       ) : (
                         <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

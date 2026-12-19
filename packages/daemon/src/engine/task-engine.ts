@@ -44,6 +44,8 @@ export interface TaskEngineDeps {
   raiseNeedsMe: (input: { title: string; impact: string; recommendation: string; taskId: string }) => string | null;
   /** Persist cooldown for a rate-limited provider. */
   onRateLimited?: (providerId: RunnerId) => void;
+  /** Notify daemon when a provider fails due to expired/missing authentication. */
+  onAuthExpired?: (providerId: RunnerId, error?: string) => void;
   safeMode?: boolean;
   isAutonomousPaused?: () => boolean;
   embeddings?: NeevEmbeddingEngine;
@@ -589,6 +591,35 @@ export class TaskEngine {
         isFirstTurn = false;
 
         if (run.abort.signal.aborted || result.cancelled) break;
+
+        if (result.authExpired) {
+          this.deps.onAuthExpired?.(current.providerId, result.error);
+          triedProviders.add(current.providerId);
+          const next = this.nextFallbackProvider(current.providerId, triedProviders);
+          if (next) {
+            run.session?.close();
+            run.session = null;
+            const switched = this.deps.store.updateAgentTask(taskId, {
+              providerId: next,
+              model: "",
+              status: "queued",
+              lastProgress: `${current.providerId} session expired — switching to ${next}`,
+            })!;
+            this.deps.store.addAgentTaskMessage(
+              taskId,
+              "system",
+              `Provider switched ${current.providerId} → ${next} (auth expired).`,
+            );
+            this.deps.broker.publish({ type: "task_updated", task: switched });
+            this.deps.broker.publish({ type: "task_progress", taskId, progress: switched.lastProgress });
+            return;
+          }
+          this.finish(taskId, "failed", {
+            error: `${current.providerId} authentication expired — reconnect in Preferences → AI Brain or run \`neev auth login ${current.providerId}\`.`,
+            text: result.text,
+          });
+          return;
+        }
 
         if (result.rateLimited) {
           this.deps.onRateLimited?.(current.providerId);

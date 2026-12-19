@@ -210,6 +210,8 @@ export interface SetupProviderStatus {
   installed: boolean;
   authenticated: boolean;
   authDetail: string;
+  accountLabel?: string | null;
+  authExpiresAt?: string | null;
   binaryPath: string | null;
   version: string | null;
   models: { id: string; label: string }[];
@@ -527,6 +529,8 @@ export interface RunnerHealth {
   billingKind: "subscription" | "api" | "local";
   installed: boolean;
   authenticated: boolean;
+  accountLabel?: string | null;
+  authExpiresAt?: string | null;
   binaryPath: string | null;
   version: string | null;
   latencyMs: number | null;

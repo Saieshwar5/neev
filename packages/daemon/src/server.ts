@@ -232,8 +232,10 @@ export class NeevDaemon {
       status: "running" | "done" | "error";
       logs: string[];
       urls: string[];
+      deviceCode?: string;
       error?: string;
       startedAt: number;
+      abort?: AbortController;
     }
   >();
   private startedAtMs = Date.now();
@@ -446,6 +448,9 @@ export class NeevDaemon {
         this.store.setRunnerCooldown(id, Date.now() + 10 * 60_000);
         void this.refreshNodeCapabilities();
       },
+      onAuthExpired: (id, err) => {
+        void this.handleProviderAuthExpired(id, err);
+      },
       safeMode: this.safeMode,
       isAutonomousPaused: () => this.config.autonomousPaused,
       embeddings: this.embeddings,
@@ -467,6 +472,9 @@ export class NeevDaemon {
       onRateLimited: (id) => {
         this.store.setRunnerCooldown(id, Date.now() + 10 * 60_000);
         void this.refreshNodeCapabilities();
+      },
+      onAuthExpired: (id, err) => {
+        void this.handleProviderAuthExpired(id, err);
       },
       embeddings: this.embeddings,
       decisionClient: this.decisionModel,
@@ -521,9 +529,83 @@ export class NeevDaemon {
       }
       this.nodeTransport.updateCapabilities(caps);
       this.broker.publish({ type: "doctor_updated", runners: doctor });
+      this.autoResolveRestoredAuthNeedsMe(doctor);
     } catch {
       // ignore if daemon is shutting down
     }
+  }
+
+  private autoResolveRestoredAuthNeedsMe(doctor: { id: RunnerId; installed: boolean; authenticated: boolean }[]): void {
+    const restoredIds = new Set(
+      doctor.filter((r) => r.installed && r.authenticated).map((r) => `neev://reconnect/${r.id}`),
+    );
+    if (restoredIds.size === 0) return;
+    let resolvedAny = false;
+    for (const item of this.store.listNeedsMeItems()) {
+      if (item.source === "custom" && item.status === "open" && item.rightTarget?.pathOrUrl && restoredIds.has(item.rightTarget.pathOrUrl)) {
+        this.store.decideNeedsMeItem(item.id, "resolved");
+        resolvedAny = true;
+      }
+    }
+    if (resolvedAny) {
+      this.broker.publish({ type: "needs_me_changed" });
+    }
+  }
+
+  async handleProviderAuthExpired(runnerId: RunnerId, reason?: string): Promise<void> {
+    if (this.stopping || runnerId === "replay") return;
+    // 1) Drop any stale warm ACP/CLI process holding expired credentials
+    this.sessions.resetProvider(runnerId);
+    this.frontDesk.invalidateSessions();
+    // 2) Refresh live doctor status so UI badges flip immediately
+    void this.refreshNodeCapabilities();
+    // 3) Raise ONE deduplicated Needs Me reconnect card
+    const targetUrl = `neev://reconnect/${runnerId}`;
+    const existing = this.store
+      .listNeedsMeItems()
+      .find((item) => item.source === "custom" && item.status === "open" && item.rightTarget?.pathOrUrl === targetUrl);
+    const label =
+      runnerId in PROVIDER_CATALOG
+        ? PROVIDER_CATALOG[runnerId as SetupBrainId].label
+        : runnerId;
+    if (!existing) {
+      const item = this.store.createNeedsMeItem({
+        category: "ops_exception",
+        severity: "high",
+        title: `Reconnect ${label} session`,
+        impact: reason
+          ? `${label} authentication expired (${reason.slice(0, 140)}).`
+          : `${label} authentication expired — re-sign in so ${this.identity.name} can keep using it.`,
+        recommendation: `Click Reconnect to sign back in directly, or run \`neev auth login ${runnerId}\` in terminal.`,
+        primaryLabel: "Reconnect",
+        secondaryLabel: "Dismiss",
+        rightTarget: { app: "home", label: `Reconnect ${runnerId}`, pathOrUrl: targetUrl },
+      });
+      this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+    }
+    if (this.broker.clientCount === 0 && !this.replayMode) {
+      sendDesktopNotification({
+        title: `${this.identity.name} · Reconnect ${label}`,
+        body: `Your ${label} session expired. Click Reconnect in Neev or run \`neev auth login ${runnerId}\`.`,
+        urgency: "normal",
+        dedupeKey: `auth-expired:${runnerId}`,
+      });
+    }
+  }
+
+  async handleProviderAuthRestored(runnerId?: RunnerId) {
+    if (runnerId) {
+      this.sessions.resetProvider(runnerId);
+    } else {
+      for (const id of ["agy", "codex", "claude", "pi"] as const) {
+        this.sessions.resetProvider(id);
+      }
+    }
+    this.frontDesk.invalidateSessions();
+    const doctor = await this.runners.runDoctor();
+    this.broker.publish({ type: "doctor_updated", runners: doctor });
+    this.autoResolveRestoredAuthNeedsMe(doctor);
+    return doctor;
   }
 
   private voiceExtForMime(mimeType: string): string {
@@ -1254,7 +1336,11 @@ export class NeevDaemon {
       }
 
       if (p === "/api/setup/action" && method === "POST") {
-        const body = (await readJsonBody(req)) as { kind?: "install" | "login"; runnerId?: SetupBrainId };
+        const body = (await readJsonBody(req)) as {
+          kind?: "install" | "login";
+          runnerId?: SetupBrainId;
+          deviceAuth?: boolean;
+        };
         const kind = body.kind;
         const runnerId = body.runnerId;
         if ((kind !== "install" && kind !== "login") || typeof runnerId !== "string" || !(runnerId in PROVIDER_CATALOG)) {
@@ -1280,6 +1366,8 @@ export class NeevDaemon {
         }
 
         const jobId = `setup_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+        const abort = new AbortController();
+        const extraArgs = kind === "login" && runnerId === "codex" && body.deviceAuth ? ["--device-auth"] : [];
         const job: {
           id: string;
           kind: "install" | "login";
@@ -1287,16 +1375,23 @@ export class NeevDaemon {
           status: "running" | "done" | "error";
           logs: string[];
           urls: string[];
+          deviceCode?: string;
           error?: string;
           startedAt: number;
+          abort?: AbortController;
         } = {
           id: jobId,
           kind,
           runnerId,
           status: "running",
-          logs: [kind === "install" ? `$ ${cat.installCommand}` : `$ ${cat.loginCommand}`],
+          logs: [
+            kind === "install"
+              ? `$ ${cat.installCommand}`
+              : `$ ${cat.loginCommand}${extraArgs.length ? ` ${extraArgs.join(" ")}` : ""}`,
+          ],
           urls: [],
           startedAt: Date.now(),
+          abort,
         };
         this.setupJobs.set(jobId, job);
 
@@ -1307,26 +1402,63 @@ export class NeevDaemon {
         const pushUrl = (u: string) => {
           if (!job.urls.includes(u)) job.urls.push(u);
         };
+        const pushDeviceCode = (code: string) => {
+          job.deviceCode = code;
+        };
 
         const runPromise =
           kind === "install"
-            ? runProviderInstall(runnerId, { interactive: false, onLine: pushLine, onUrl: pushUrl })
-            : runProviderLogin(runnerId, binPath!, { interactive: false, onLine: pushLine, onUrl: pushUrl });
+            ? runProviderInstall(runnerId, {
+                interactive: false,
+                signal: abort.signal,
+                onLine: pushLine,
+                onUrl: pushUrl,
+                onDeviceCode: pushDeviceCode,
+              })
+            : runProviderLogin(runnerId, binPath!, {
+                interactive: false,
+                extraArgs,
+                signal: abort.signal,
+                onLine: pushLine,
+                onUrl: pushUrl,
+                onDeviceCode: pushDeviceCode,
+              });
 
         void runPromise.then(async (outcome) => {
           job.status = outcome.ok ? "done" : "error";
           if (outcome.error) job.error = outcome.error;
-          const freshDoctor = await this.runners.runDoctor();
-          this.broker.publish({ type: "doctor_updated", runners: freshDoctor });
+          delete job.abort;
+          if (outcome.ok) {
+            await this.handleProviderAuthRestored(runnerId);
+          } else {
+            const freshDoctor = await this.runners.runDoctor();
+            this.broker.publish({ type: "doctor_updated", runners: freshDoctor });
+          }
         });
 
-        // Give fast commands / OAuth URL emission ~1.2s so the first response often already contains the login link
         await Promise.race([
           runPromise.catch(() => {}),
           new Promise((r) => setTimeout(r, 1_200)),
         ]);
 
-        sendJson(res, 200, { ok: true, job });
+        const { abort: _omitAbort, ...publicJob } = job;
+        sendJson(res, 200, { ok: true, job: publicJob });
+        return;
+      }
+
+      const setupCancelMatch = /^\/api\/setup\/action\/([^/]+)\/cancel$/.exec(p);
+      if (setupCancelMatch && method === "POST") {
+        const job = this.setupJobs.get(decodeURIComponent(setupCancelMatch[1]!));
+        if (!job) {
+          sendJson(res, 404, { error: "Setup job not found" });
+          return;
+        }
+        job.abort?.abort();
+        job.status = "error";
+        job.error = "Cancelled by user";
+        delete job.abort;
+        const { abort: _omit, ...publicJob } = job;
+        sendJson(res, 200, { ok: true, job: publicJob });
         return;
       }
 
@@ -1337,7 +1469,19 @@ export class NeevDaemon {
           sendJson(res, 404, { error: "Setup job not found" });
           return;
         }
-        sendJson(res, 200, { ok: true, job });
+        const { abort: _omit, ...publicJob } = job;
+        sendJson(res, 200, { ok: true, job: publicJob });
+        return;
+      }
+
+      if (p === "/api/setup/refresh-auth" && method === "POST") {
+        const body = (await readJsonBody(req)) as { runnerId?: RunnerId; reloadConfig?: boolean };
+        if (body.reloadConfig) {
+          this.config = loadConfig(this.paths);
+          this.broker.publish({ type: "config_changed" });
+        }
+        const runners = await this.handleProviderAuthRestored(body.runnerId);
+        sendJson(res, 200, { ok: true, runners, config: this.config });
         return;
       }
 
@@ -3936,6 +4080,10 @@ export class NeevDaemon {
             console.log(`[neevd] system wake detected (+${Math.round(driftMs / 1000)}s sleep) — syncing signals & health`);
             void this.liveEngine.pollOnce().catch(() => {});
             void this.sessions.healthCheck().catch(() => {});
+            void this.runners
+              .runDoctor()
+              .then((r) => this.broker.publish({ type: "doctor_updated", runners: r }))
+              .catch(() => {});
             if (this.autonomy.proactiveTriage.pendingCount > 0) {
               void this.autonomy.proactiveTriage.flushNow().catch(() => {});
             }

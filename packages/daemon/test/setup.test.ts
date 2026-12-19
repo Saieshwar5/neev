@@ -8,7 +8,7 @@ import { bootstrapNeevHome, loadConfig, loadIdentity, resolvePaths } from "../sr
 import { NeevDaemon } from "../src/server.ts";
 import { applySetupCompletion } from "../src/setup/apply.ts";
 import { scanSystemReadiness } from "../src/setup/readiness.ts";
-import type { RunnerAdapter } from "../src/runners/types.ts";
+import { looksAuthExpired, type RunnerAdapter } from "../src/runners/types.ts";
 
 const tempDirs: string[] = [];
 
@@ -186,6 +186,40 @@ describe("First-Run Setup & Readiness Engine", () => {
       assert.equal(completed.ok, true);
       assert.equal(completed.config.setupCompleted, true);
       assert.equal(completed.config.activeRunner, "codex");
+
+      // Refresh-auth endpoint hot-reloads cleanly without daemon restart
+      const refreshRes = await fetch(`${url}/api/setup/refresh-auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runnerId: "codex", reloadConfig: true }),
+      });
+      assert.equal(refreshRes.ok, true);
+      const refreshed = (await refreshRes.json()) as { ok: boolean; runners: { id: string }[] };
+      assert.equal(refreshed.ok, true);
+      assert.equal(Array.isArray(refreshed.runners), true);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it("detects auth expiration and raises one deduplicated Needs Me reconnect card", async () => {
+    assert.equal(looksAuthExpired("HTTP 401 Unauthorized: token expired"), true);
+    assert.equal(looksAuthExpired("Please login using `claude auth login`"), true);
+    assert.equal(looksAuthExpired("invalid_grant: OAuth session expired"), true);
+    assert.equal(looksAuthExpired("HTTP 429 rate limit exceeded"), false);
+    assert.equal(looksAuthExpired("Everything succeeded cleanly."), false);
+
+    const home = makeTempHome();
+    const daemon = new NeevDaemon({ neevHome: home, replayMode: true });
+    await daemon.start({ host: "127.0.0.1", port: 0 });
+    try {
+      await daemon.handleProviderAuthExpired("claude", "HTTP 401 Unauthorized");
+      await daemon.handleProviderAuthExpired("claude", "HTTP 401 Unauthorized");
+      const openReconnect = daemon.store
+        .listNeedsMeItems()
+        .filter((item) => item.status === "open" && item.rightTarget?.pathOrUrl === "neev://reconnect/claude");
+      assert.equal(openReconnect.length, 1);
+      assert.equal(openReconnect[0]!.primaryLabel, "Reconnect");
     } finally {
       await daemon.stop();
     }

@@ -2,7 +2,7 @@ import type { RunnerHealth } from "@neev/core";
 import { stream, type Context } from "@earendil-works/pi-ai/compat";
 import type { CredentialStore } from "../credentials.ts";
 import { hasAnyPiApiKey, listConfiguredPiModels, resolvePiModelAndKey } from "../engine/pi-session.ts";
-import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
+import { looksAuthExpired, looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
 
 /**
  * Unified API-First Runner powered by `@earendil-works/pi-ai`.
@@ -105,6 +105,7 @@ export class PiOpenRouterRunner implements RunnerAdapter {
           durationMs: Date.now() - started,
           rawCli: errMsg,
           rateLimited: looksRateLimited(errMsg),
+          authExpired: looksAuthExpired(errMsg),
           error: errMsg,
         };
       }
@@ -127,6 +128,7 @@ export class PiOpenRouterRunner implements RunnerAdapter {
         durationMs: Date.now() - started,
         rawCli: msg,
         rateLimited: looksRateLimited(msg),
+        authExpired: looksAuthExpired(msg),
         error: msg,
       };
     }

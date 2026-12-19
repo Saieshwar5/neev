@@ -2,7 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import type { RunnerHealth } from "@neev/core";
 import { killProcessGroup } from "../sandbox.ts";
 import { resolveWorkingBinary } from "./resolve-bin.ts";
-import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
+import { looksAuthExpired, looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
 
 const FALLBACK_AGY_MODELS = [
   { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)" },
@@ -39,32 +39,61 @@ export class AgyRunner implements RunnerAdapter {
 
     let models = this.cachedModels ?? FALLBACK_AGY_MODELS;
     let authenticated = true;
+    let accountLabel: string | null = null;
     let error: string | undefined;
 
+    // 1) Fast native auth check: `agy login --status` exits 0 if signed in, 1 otherwise
     try {
-      const out = execFileSync(bin.path, ["models"], {
+      const statusOut = execFileSync(bin.path, ["login", "--status"], {
         encoding: "utf8",
-        timeout: 8_000,
+        timeout: 4_000,
         stdio: ["ignore", "pipe", "pipe"],
-      });
-      const parsed: { id: string; label: string }[] = [];
-      for (const line of out.split("\n")) {
-        const m = /^([a-z0-9][a-z0-9._-]+)\t+(.+)$/i.exec(line.trim());
-        if (m) parsed.push({ id: m[1]!, label: m[2]!.trim() });
-      }
-      if (parsed.length > 0) {
-        models = parsed;
-        this.cachedModels = parsed;
-      }
-      if (/not logged in|please login|unauthorized/i.test(out)) {
+      }).trim();
+      const cleaned = statusOut
+        .replace(/^Signed in as\s+/i, "")
+        .replace(/\.$/, "")
+        .trim();
+      if (cleaned) accountLabel = cleaned;
+      if (/not (logged|signed) in|please login|unauthorized/i.test(statusOut)) {
         authenticated = false;
         error = "Run `agy login` to authenticate";
       }
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (/login|auth|unauthorized/i.test(msg)) {
+      const errObj = e as { status?: number; stdout?: unknown; stderr?: unknown; message?: string };
+      const combined = `${String(errObj.stdout ?? "")} ${String(errObj.stderr ?? "")} ${errObj.message ?? ""}`;
+      if (errObj.status === 1 || /not (logged|signed) in|please login|unauthorized|expired/i.test(combined)) {
         authenticated = false;
         error = "Run `agy login` to authenticate";
+      }
+    }
+
+    // 2) Live model catalog when authenticated (or cached)
+    if (authenticated) {
+      try {
+        const out = execFileSync(bin.path, ["models"], {
+          encoding: "utf8",
+          timeout: 8_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const parsed: { id: string; label: string }[] = [];
+        for (const line of out.split("\n")) {
+          const m = /^([a-z0-9][a-z0-9._-]+)\t+(.+)$/i.exec(line.trim());
+          if (m) parsed.push({ id: m[1]!, label: m[2]!.trim() });
+        }
+        if (parsed.length > 0) {
+          models = parsed;
+          this.cachedModels = parsed;
+        }
+        if (/not logged in|please login|unauthorized/i.test(out)) {
+          authenticated = false;
+          error = "Run `agy login` to authenticate";
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/login|auth|unauthorized/i.test(msg)) {
+          authenticated = false;
+          error = "Run `agy login` to authenticate";
+        }
       }
     }
 
@@ -74,6 +103,7 @@ export class AgyRunner implements RunnerAdapter {
       billingKind: this.billingKind,
       installed: true,
       authenticated,
+      accountLabel,
       binaryPath: bin.path,
       version: bin.version,
       latencyMs: Date.now() - started,
@@ -239,6 +269,7 @@ export class AgyRunner implements RunnerAdapter {
               ? stderrText.trim()
               : undefined);
         const rateLimited = Boolean(combinedErr && looksRateLimited(combinedErr));
+        const authExpired = Boolean(combinedErr && looksAuthExpired(combinedErr));
         resolve({
           text: trimmedText,
           inputTokens,
@@ -247,6 +278,7 @@ export class AgyRunner implements RunnerAdapter {
           durationMs: Date.now() - started,
           rawCli: rawLines.join("\n") + (stderrText ? `\n--- STDERR ---\n${stderrText.trim()}` : ""),
           ...(rateLimited ? { rateLimited: true } : {}),
+          ...(authExpired ? { authExpired: true } : {}),
           ...(combinedErr ? { error: combinedErr } : {}),
         });
       });

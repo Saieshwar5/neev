@@ -26,7 +26,7 @@ import type { CredentialStore } from "../credentials.ts";
 import type { NeevDrive } from "../files/drive.ts";
 import type { NeevStore } from "../store.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import { looksRateLimited } from "../runners/types.ts";
+import { looksAuthExpired, looksRateLimited } from "../runners/types.ts";
 import type { AgentSession, TurnCallbacks, TurnInput, TurnResult } from "./sessions.ts";
 
 export type PiProviderKey = "google" | "anthropic" | "openai" | "openrouter";
@@ -375,6 +375,7 @@ export class PiAgentSession implements AgentSession {
             durationMs: Date.now() - started,
             rawCli: errMsg,
             rateLimited: looksRateLimited(errMsg),
+            authExpired: looksAuthExpired(errMsg),
             error: errMsg,
           };
         }
@@ -468,6 +469,7 @@ export class PiAgentSession implements AgentSession {
         rawCli: errMsg,
         cancelled: input.signal.aborted,
         rateLimited: looksRateLimited(errMsg),
+        authExpired: looksAuthExpired(errMsg),
         error: errMsg,
       };
     } finally {

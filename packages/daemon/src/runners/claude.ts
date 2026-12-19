@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import type { RunnerHealth } from "@neev/core";
 import { killProcessGroup } from "../sandbox.ts";
 import { resolveWorkingBinary } from "./resolve-bin.ts";
-import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
+import { looksAuthExpired, looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
 
 const CLAUDE_MODELS = [
   { id: "sonnet", label: "Claude Sonnet (Default)" },
@@ -38,6 +38,8 @@ export class ClaudeRunner implements RunnerAdapter {
     }
 
     let hasAuth = Boolean(process.env.ANTHROPIC_API_KEY);
+    let accountLabel: string | null = hasAuth ? "Anthropic API Key" : null;
+    let authExpiresAt: string | null = null;
     let authError: string | undefined;
 
     if (!hasAuth) {
@@ -54,9 +56,14 @@ export class ClaudeRunner implements RunnerAdapter {
           const parsed = JSON.parse(raw.slice(firstBrace, lastBrace + 1)) as {
             loggedIn?: boolean;
             authMethod?: string;
+            email?: string;
+            loginExpiresAt?: string | null;
           };
           hasAuth = Boolean(parsed.loggedIn);
-          if (!hasAuth) {
+          if (hasAuth) {
+            accountLabel = parsed.email || (parsed.authMethod && parsed.authMethod !== "none" ? parsed.authMethod : "Claude account");
+            authExpiresAt = parsed.loginExpiresAt ?? null;
+          } else {
             authError = "Sign in with `claude auth login` (or set ANTHROPIC_API_KEY)";
           }
         }
@@ -68,9 +75,19 @@ export class ClaudeRunner implements RunnerAdapter {
         const lastBrace = text.lastIndexOf("}");
         if (firstBrace >= 0 && lastBrace > firstBrace) {
           try {
-            const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1)) as { loggedIn?: boolean };
+            const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1)) as {
+              loggedIn?: boolean;
+              authMethod?: string;
+              email?: string;
+              loginExpiresAt?: string | null;
+            };
             hasAuth = Boolean(parsed.loggedIn);
-            if (!hasAuth) authError = "Sign in with `claude auth login` (or set ANTHROPIC_API_KEY)";
+            if (hasAuth) {
+              accountLabel = parsed.email || parsed.authMethod || "Claude account";
+              authExpiresAt = parsed.loginExpiresAt ?? null;
+            } else {
+              authError = "Sign in with `claude auth login` (or set ANTHROPIC_API_KEY)";
+            }
           } catch {
             hasAuth = existsSync(join(homedir(), ".claude", ".credentials.json"));
           }
@@ -87,6 +104,8 @@ export class ClaudeRunner implements RunnerAdapter {
       billingKind: this.billingKind,
       installed: true,
       authenticated: hasAuth,
+      accountLabel,
+      authExpiresAt,
       binaryPath: bin.path,
       version: bin.version,
       latencyMs: Date.now() - started,
@@ -232,6 +251,7 @@ export class ClaudeRunner implements RunnerAdapter {
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
         const combinedErr = resultError ?? (code !== 0 && !req.signal.aborted ? stderrText.trim() || `claude exited with code ${code}` : undefined);
         const rateLimited = Boolean(combinedErr && looksRateLimited(combinedErr));
+        const authExpired = Boolean(combinedErr && looksAuthExpired(combinedErr));
         resolve({
           text: fullText.trim(),
           inputTokens,
@@ -240,6 +260,7 @@ export class ClaudeRunner implements RunnerAdapter {
           durationMs: Date.now() - started,
           rawCli: rawLines.join("\n") + (stderrText ? `\n--- STDERR ---\n${stderrText.trim()}` : ""),
           ...(rateLimited ? { rateLimited: true } : {}),
+          ...(authExpired ? { authExpired: true } : {}),
           ...(combinedErr ? { error: combinedErr } : {}),
         });
       });

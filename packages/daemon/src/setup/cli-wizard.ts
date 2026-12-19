@@ -826,17 +826,216 @@ async function runWizard(paths: NeevPaths, section?: string): Promise<void> {
   console.log("");
 }
 
+async function notifyDaemonAuthRefresh(runnerId?: RunnerId, reloadConfig = false): Promise<boolean> {
+  try {
+    const res = await fetch(`${ORIGIN}/api/setup/refresh-auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...(runnerId ? { runnerId } : {}), reloadConfig }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function runAuthCommand(
+  paths: NeevPaths,
+  action: string,
+  targetArg: string | undefined,
+  opts: { deviceAuth: boolean; noBrowser: boolean; json: boolean },
+): Promise<void> {
+  bootstrapNeevHome(paths);
+  const config = loadConfig(paths);
+  const creds = new CredentialStore(paths.secretsPath);
+  const report = await scanSystemReadiness({
+    paths,
+    config,
+    creds,
+    hasExistingHistory: hasExistingChatHistory(paths),
+  });
+
+  if (action === "status" || !action) {
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            activeRunner: report.activeRunner,
+            activeModel: report.activeModel,
+            readyBrainCount: report.readyBrainCount,
+            providers: report.providers,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    printBanner("AI Provider Auth Status");
+    console.log("");
+    for (const p of report.providers) {
+      const isWarn = p.billingKind === "subscription" && p.installed && !p.authenticated;
+      const icon = statusIcon(p.installed && p.authenticated, isWarn);
+      const activeBadge = report.activeRunner === p.id ? ` ${c.cyan}[active]${c.reset}` : "";
+      const exp = p.authExpiresAt ? ` ${c.dim}(expires ${p.authExpiresAt})${c.reset}` : "";
+      console.log(`  ${icon} ${c.bold}${p.label.padEnd(28)}${c.reset} ${p.authDetail}${exp}${activeBadge}`);
+    }
+    console.log("");
+    console.log(`${c.dim}  Reconnect or add a brain:  neev auth login <agy|codex|claude|pi>${c.reset}`);
+    console.log(`${c.dim}  Switch active brain:       neev auth switch <agy|codex|claude|pi>${c.reset}\n`);
+    return;
+  }
+
+  const validIds = new Set<SetupBrainId>(["agy", "codex", "claude", "pi"]);
+  let target: SetupBrainId | undefined =
+    targetArg && validIds.has(targetArg as SetupBrainId) ? (targetArg as SetupBrainId) : undefined;
+
+  if (action === "login") {
+    if (!target) {
+      target = await askSelect(
+        "Which AI provider would you like to sign in or reconnect?",
+        report.providers.map((p) => ({
+          value: p.id,
+          label: p.label,
+          hint: p.installed && p.authenticated ? `✓ Signed in (${p.accountLabel ?? "ready"}) · re-auth` : p.authDetail,
+        })),
+        Math.max(0, report.providers.findIndex((p) => p.installed && !p.authenticated)),
+      );
+    }
+
+    const prov = report.providers.find((p) => p.id === target)!;
+    if (prov.id === "pi") {
+      const res = await configureApiKeys(creds);
+      if (!res.ok) return;
+      const synced = await notifyDaemonAuthRefresh("pi", false);
+      console.log(
+        synced
+          ? `${c.green}✓${c.reset} Live daemon refreshed — API key is ready immediately!`
+          : `${c.green}✓${c.reset} API key saved.`,
+      );
+      return;
+    }
+
+    let binPath = prov.binaryPath;
+    const cat = PROVIDER_CATALOG[prov.id];
+    if (!prov.installed) {
+      if (!cat.installCommand) {
+        console.log(`${c.yellow}!${c.reset} ${prov.label} is not installed. ${cat.installNote}`);
+        return;
+      }
+      console.log(`  Official install command: ${c.cyan}${cat.installCommand}${c.reset}`);
+      const doInstall = await askConfirm(`Install ${prov.label} now?`, true);
+      if (!doInstall) return;
+      const ins = await runProviderInstall(prov.id, { interactive: true });
+      if (!ins.ok) {
+        console.log(`${c.red}✗${c.reset} Install failed: ${ins.error}`);
+        process.exit(1);
+      }
+      const resolved = resolveWorkingBinary(cat.binaryName!);
+      if (!resolved) {
+        console.log(`${c.yellow}!${c.reset} Installed, but \`${cat.binaryName}\` was not found on PATH yet.`);
+        process.exit(1);
+      }
+      binPath = resolved.path;
+    }
+
+    const extraArgs: string[] = [];
+    if (prov.id === "codex" && opts.deviceAuth) extraArgs.push("--device-auth");
+    if (prov.id === "agy" && opts.noBrowser) extraArgs.push("--no-browser");
+
+    console.log(
+      `\n${c.dim}Launching \`${cat.loginCommand}${extraArgs.length ? ` ${extraArgs.join(" ")}` : ""}\`...${c.reset}\n`,
+    );
+    const loginRes = await runProviderLogin(prov.id, binPath!, { interactive: true, extraArgs });
+    if (!loginRes.ok) {
+      console.log(`${c.yellow}!${c.reset} Login exited with a notice: ${loginRes.error}`);
+    }
+
+    const runners = buildRunners(creds);
+    const adapter = runners.get(prov.id);
+    const fresh = adapter ? await adapter.probe(null) : null;
+    if (fresh?.installed && fresh.authenticated) {
+      const acct = fresh.accountLabel ? ` (${fresh.accountLabel})` : "";
+      console.log(`${c.green}✓${c.reset} ${prov.label} authenticated${acct} · ${fresh.models.length} model(s) ready!`);
+      const synced = await notifyDaemonAuthRefresh(prov.id, false);
+      if (synced) {
+        console.log(`${c.green}✓${c.reset} Live daemon & UI updated (warm sessions refreshed — no restart needed).`);
+      }
+    } else {
+      console.log(`${c.yellow}!${c.reset} ${prov.label} still reports unauthenticated (${fresh?.error ?? "check login"}).`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (action === "switch") {
+    if (!target) {
+      const ready = report.providers.filter((p) => p.installed && p.authenticated);
+      const list = ready.length > 0 ? ready : report.providers;
+      target = await askSelect(
+        "Switch active AI brain to:",
+        list.map((p) => ({
+          value: p.id,
+          label: p.label,
+          hint: p.id === report.activeRunner ? "current" : p.authDetail,
+        })),
+        0,
+      );
+    }
+    const prov = report.providers.find((p) => p.id === target)!;
+    if (!prov.installed || !prov.authenticated) {
+      console.log(`${c.yellow}!${c.reset} ${prov.label} is not signed in yet (${prov.authDetail}).`);
+      const doLogin = process.stdin.isTTY ? await askConfirm(`Sign in to ${prov.label} now?`, true) : false;
+      if (!doLogin) process.exit(1);
+      await runAuthCommand(paths, "login", prov.id, opts);
+    }
+    const refreshed = await scanSystemReadiness({
+      paths,
+      config,
+      creds,
+      hasExistingHistory: hasExistingChatHistory(paths),
+    });
+    const freshProv = refreshed.providers.find((p) => p.id === target)!;
+    if (!freshProv.installed || !freshProv.authenticated) process.exit(1);
+
+    const applied = applySetupCompletion(paths, {
+      activeRunner: freshProv.id,
+      activeModel: freshProv.defaultModel,
+    });
+    const synced = await notifyDaemonAuthRefresh(freshProv.id, true);
+    console.log(
+      `${c.green}✓${c.reset} Active brain switched to ${c.bold}${freshProv.label}${c.reset} (${applied.config.activeModel})${
+        synced ? " · live daemon updated!" : ""
+      }`,
+    );
+    return;
+  }
+
+  console.log("Usage: neev auth <status | login [agy|codex|claude|pi] | switch [agy|codex|claude|pi]>");
+}
+
 // ─── Main Dispatcher ───────────────────────────────────────────────────────
 
 const argv = process.argv.slice(2);
 const modeArg = argv.find((a) => a.startsWith("--mode="))?.split("=")[1] ?? "setup";
 const sectionArg = argv.find((a) => a.startsWith("--section="))?.split("=")[1];
+const authActionArg = argv.find((a) => a.startsWith("--auth-action="))?.split("=")[1] ?? "status";
+const authTargetArg = argv.find((a) => a.startsWith("--auth-target="))?.split("=")[1];
 const fixFlag = argv.includes("--fix");
 const jsonFlag = argv.includes("--json");
+const deviceAuthFlag = argv.includes("--device-auth");
+const noBrowserFlag = argv.includes("--no-browser");
 
 const paths = resolvePaths();
 
-if (modeArg === "doctor") {
+if (modeArg === "auth") {
+  await runAuthCommand(paths, authActionArg, authTargetArg, {
+    deviceAuth: deviceAuthFlag,
+    noBrowser: noBrowserFlag,
+    json: jsonFlag,
+  });
+} else if (modeArg === "doctor") {
   await runDoctor(paths, fixFlag, jsonFlag);
 } else if (modeArg === "check") {
   // Fast preflight used by `neev start`:

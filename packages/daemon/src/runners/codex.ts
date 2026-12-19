@@ -5,7 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import type { RunnerHealth } from "@neev/core";
 import { killProcessGroup } from "../sandbox.ts";
 import { resolveWorkingBinary } from "./resolve-bin.ts";
-import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
+import { looksAuthExpired, looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
 
 const FALLBACK_CODEX_MODELS = [
   { id: "gpt-5.6-luna", label: "GPT-5.6 Luna (Codex)" },
@@ -100,10 +100,39 @@ export class CodexRunner implements RunnerAdapter {
       };
     }
 
-    const hasAuth =
-      Boolean(process.env.OPENAI_API_KEY) ||
-      existsSync(join(homedir(), ".codex", "auth.json")) ||
-      existsSync(join(homedir(), ".config", "codex", "auth.json"));
+    let hasAuth = Boolean(process.env.OPENAI_API_KEY);
+    let accountLabel: string | null = hasAuth ? "OpenAI API Key" : null;
+    let authError: string | undefined;
+
+    if (!hasAuth) {
+      // Query real `codex login status` so expired ChatGPT sessions are never misreported as signed in
+      try {
+        const statusOut = execFileSync(bin.path, ["login", "status"], {
+          encoding: "utf8",
+          timeout: 4_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+        if (/not logged in|logged out|expired|unauthorized/i.test(statusOut)) {
+          hasAuth = false;
+          authError = "Sign in with `codex login` (or set OPENAI_API_KEY)";
+        } else {
+          hasAuth = true;
+          accountLabel = statusOut.replace(/^Logged in using\s+/i, "").trim() || "ChatGPT";
+        }
+      } catch (e) {
+        const errObj = e as { status?: number; stdout?: unknown; stderr?: unknown; message?: string };
+        const combined = `${String(errObj.stdout ?? "")} ${String(errObj.stderr ?? "")} ${errObj.message ?? ""}`;
+        if (/unknown command|unrecognized/i.test(combined)) {
+          hasAuth =
+            existsSync(join(homedir(), ".codex", "auth.json")) ||
+            existsSync(join(homedir(), ".config", "codex", "auth.json"));
+          if (hasAuth) accountLabel = "Codex CLI";
+        } else {
+          hasAuth = false;
+          authError = "Sign in with `codex login` (or set OPENAI_API_KEY)";
+        }
+      }
+    }
 
     return {
       id: this.id,
@@ -111,12 +140,13 @@ export class CodexRunner implements RunnerAdapter {
       billingKind: this.billingKind,
       installed: true,
       authenticated: hasAuth,
+      accountLabel,
       binaryPath: bin.path,
       version: bin.version,
       latencyMs: Date.now() - started,
       models,
       cooldownUntil,
-      ...(hasAuth ? {} : { error: "Sign in with `codex login` or set OPENAI_API_KEY" }),
+      ...(hasAuth ? {} : { error: authError ?? "Sign in with `codex login` or set OPENAI_API_KEY" }),
     };
   }
 
@@ -227,6 +257,7 @@ export class CodexRunner implements RunnerAdapter {
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
         const combinedErr = resultError ?? (code !== 0 && !req.signal.aborted ? stderrText.trim() || `codex exited with code ${code}` : undefined);
         const rateLimited = Boolean(combinedErr && looksRateLimited(combinedErr));
+        const authExpired = Boolean(combinedErr && looksAuthExpired(combinedErr));
         resolve({
           text: fullText.trim(),
           inputTokens,
@@ -235,6 +266,7 @@ export class CodexRunner implements RunnerAdapter {
           durationMs: Date.now() - started,
           rawCli: rawLines.join("\n") + (stderrText ? `\n--- STDERR ---\n${stderrText.trim()}` : ""),
           ...(rateLimited ? { rateLimited: true } : {}),
+          ...(authExpired ? { authExpired: true } : {}),
           ...(combinedErr ? { error: combinedErr } : {}),
         });
       });

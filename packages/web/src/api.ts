@@ -294,7 +294,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ runnerId, ...(model ? { model } : {}) }),
     }),
-  setupStartAction: (kind: "install" | "login", runnerId: Exclude<RunnerId, "replay">) =>
+  setupStartAction: (
+    kind: "install" | "login",
+    runnerId: Exclude<RunnerId, "replay">,
+    opts?: { deviceAuth?: boolean },
+  ) =>
     req<{
       ok: boolean;
       job: {
@@ -304,12 +308,13 @@ export const api = {
         status: "running" | "done" | "error";
         logs: string[];
         urls: string[];
+        deviceCode?: string;
         error?: string;
         startedAt: number;
       };
     }>("/api/setup/action", {
       method: "POST",
-      body: JSON.stringify({ kind, runnerId }),
+      body: JSON.stringify({ kind, runnerId, ...(opts?.deviceAuth ? { deviceAuth: true } : {}) }),
     }),
   setupGetAction: (id: string) =>
     req<{
@@ -321,10 +326,21 @@ export const api = {
         status: "running" | "done" | "error";
         logs: string[];
         urls: string[];
+        deviceCode?: string;
         error?: string;
         startedAt: number;
       };
     }>(`/api/setup/action/${encodeURIComponent(id)}`),
+  setupCancelAction: (id: string) =>
+    req<{ ok: boolean }>(`/api/setup/action/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  setupRefreshAuth: (runnerId?: RunnerId) =>
+    req<{ ok: boolean; runners: RunnerHealth[] }>("/api/setup/refresh-auth", {
+      method: "POST",
+      body: JSON.stringify(runnerId ? { runnerId } : {}),
+    }),
   setupComplete: (payload: {
     activeRunner: Exclude<RunnerId, "replay">;
     activeModel?: string;

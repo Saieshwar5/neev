@@ -57,6 +57,7 @@ export interface FrontDeskDeps {
   getLockedUi: () => LockedUiElement[];
   getDoctor: () => RunnerHealth[];
   onRateLimited: (providerId: RunnerId) => void;
+  onAuthExpired?: (providerId: RunnerId, error?: string) => void;
   embeddings?: NeevEmbeddingEngine;
   decisionClient?: GeminiDecisionClient;
   onCheckCompaction?: () => void;
@@ -464,6 +465,24 @@ export class FrontDeskRuntime {
     }
     // Spawn transports return text without streaming deltas in some error paths.
     if (!visible && !routed && result.text && !parser.hasDecision) emit(result.text);
+
+    if (result.authExpired && !routed) {
+      this.deps.onAuthExpired?.(runnerId, result.error);
+      this.invalidateSessions();
+      const next = this.nextProvider(runnerId);
+      if (next && attempt === 0) {
+        state.status = "error";
+        this.active = null;
+        this.deps.broker.publish({
+          type: "turn_finished",
+          turnId,
+          status: "error",
+          error: result.error ?? `${runnerId} session expired — failing over to ${next}`,
+        });
+        await this.runLlmTurn({ ...msg, runnerId: next, model: "" }, forcedAnswerText, steers, attempt + 1);
+        return;
+      }
+    }
 
     if (result.rateLimited && !routed) {
       this.deps.onRateLimited(runnerId);

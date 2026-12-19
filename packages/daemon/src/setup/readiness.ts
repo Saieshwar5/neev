@@ -195,7 +195,8 @@ function formatProviderStatus(
 
   let authDetail = "Not installed";
   if (health.installed && health.authenticated) {
-    authDetail = `Signed in (${models.length} model${models.length === 1 ? "" : "s"})`;
+    const acct = health.accountLabel ? `${health.accountLabel} · ` : "";
+    authDetail = `${acct}${models.length} model${models.length === 1 ? "" : "s"}`;
   } else if (health.installed && !health.authenticated) {
     authDetail = health.error ?? `Installed · sign in with \`${cat.loginCommand}\``;
   }
@@ -208,6 +209,8 @@ function formatProviderStatus(
     installed: health.installed,
     authenticated: health.authenticated,
     authDetail,
+    accountLabel: health.accountLabel ?? null,
+    authExpiresAt: health.authExpiresAt ?? null,
     binaryPath: health.binaryPath,
     version: health.version,
     models,
