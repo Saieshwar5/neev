@@ -1721,16 +1721,29 @@ export class ToolRegistry {
     this.register({
       name: "needs_me_raise",
       description:
-        "Raise a high-signal decision fork, ops exception, or proactive recommendation into the founder's permanent Far-Left Sidebar `Needs Me` queue (use ONLY when blocked on founder judgment or urgent business risk).",
+        "Raise a structured, interactive request into the user's `Needs Me` command center whenever human judgment, review, approval, missing info, or login handoff is required. Supports all 8 rich request types: `draft_review` (editable email/Shopify/DM draft), `content_review` (social post/article/media preview), `decision_choice` (2-5 clickable options), `input_needed` (1-4 compact form fields), `money_approval` (amount/currency/payee), `action_approval`, `human_handoff` (login/CAPTCHA/2FA), and `alert_escalation`. ALWAYS include an `onApprove` callback (`resume_task`, `spawn_followup`, or `invoke_tool`) when clicking Approve/Choose/Submit should execute or resume work!",
       actionKind: "write",
       schema: z.object({
-        category: z.enum(["money_commitment", "blocked_job", "ops_exception", "proactive_move"]).default("blocked_job"),
-        severity: z.enum(["high", "medium", "low"]).default("medium"),
+        kind: z
+          .enum([
+            "draft_review",
+            "content_review",
+            "decision_choice",
+            "input_needed",
+            "money_approval",
+            "action_approval",
+            "human_handoff",
+            "alert_escalation",
+          ])
+          .optional(),
+        category: z.enum(["money_commitment", "blocked_job", "ops_exception", "proactive_move"]).optional(),
+        severity: z.enum(["high", "medium", "low"]).optional(),
+        urgency: z.enum(["urgent", "high", "normal", "low"]).optional(),
         title: z.string().min(3).max(160),
-        impact: z.string().max(260).optional(),
-        recommendation: z.string().max(400).optional(),
-        primaryLabel: z.string().max(40).optional(),
-        secondaryLabel: z.string().max(40).optional(),
+        impact: z.string().max(320).optional(),
+        recommendation: z.string().max(500).optional(),
+        primaryLabel: z.string().max(48).optional(),
+        secondaryLabel: z.string().max(48).optional(),
         rightTarget: z
           .object({
             app: z.enum(["home", "browser", "studio", "apps"]),
@@ -1738,26 +1751,171 @@ export class ToolRegistry {
             pathOrUrl: z.string().optional(),
           })
           .optional(),
+        draft: z
+          .object({
+            channel: z.string().min(1).max(60),
+            recipient: z.string().max(180).optional(),
+            subject: z.string().max(200).optional(),
+            body: z.string().min(1).max(6000),
+            draftId: z.string().max(120).optional(),
+            editable: z.boolean().optional(),
+            sourceContext: z.string().max(500).optional(),
+          })
+          .optional(),
+        content: z
+          .object({
+            platform: z.string().max(60).optional(),
+            title: z.string().max(180).optional(),
+            body: z.string().min(1).max(6000),
+            mediaPath: z.string().max(300).optional(),
+            scheduledFor: z.string().max(80).optional(),
+          })
+          .optional(),
+        choices: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(60),
+              label: z.string().min(1).max(100),
+              description: z.string().max(220).optional(),
+              recommended: z.boolean().optional(),
+            }),
+          )
+          .min(2)
+          .max(6)
+          .optional(),
+        fields: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(60),
+              label: z.string().min(1).max(100),
+              type: z.enum(["text", "number", "select", "boolean"]),
+              placeholder: z.string().max(140).optional(),
+              options: z.array(z.string()).max(12).optional(),
+              required: z.boolean().optional(),
+              defaultValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
+            }),
+          )
+          .min(1)
+          .max(6)
+          .optional(),
+        money: z
+          .object({
+            amount: z.number(),
+            currency: z.string().min(1).max(12),
+            payee: z.string().min(1).max(140),
+            reason: z.string().max(260).optional(),
+            recurring: z.boolean().optional(),
+            reversible: z.boolean().optional(),
+          })
+          .optional(),
+        handoff: z
+          .object({
+            wall: z.string().max(80).optional(),
+            url: z.string().max(400).optional(),
+            instructions: z.string().max(400).optional(),
+          })
+          .optional(),
+        onApprove: z
+          .discriminatedUnion("mode", [
+            z.object({ mode: z.literal("resume_task"), taskId: z.string().min(1) }),
+            z.object({ mode: z.literal("spawn_followup"), title: z.string().min(2).max(100), promptTemplate: z.string().min(5).max(3000) }),
+            z.object({
+              mode: z.literal("invoke_tool"),
+              toolName: z.string().min(1),
+              args: z.record(z.unknown()),
+              editedBodyArgKey: z.string().optional(),
+            }),
+            z.object({ mode: z.literal("notify_only") }),
+          ])
+          .optional(),
+        taskId: z.string().optional(),
+        missionId: z.string().optional(),
+        triggerId: z.string().optional(),
+        triggerEventId: z.string().optional(),
+        dedupeKey: z.string().max(160).optional(),
+        expiresInMinutes: z.number().positive().max(24 * 30 * 60).optional(),
       }),
       jsonSchema: {
         type: "object",
         required: ["title"],
         properties: {
+          kind: {
+            type: "string",
+            enum: [
+              "draft_review",
+              "content_review",
+              "decision_choice",
+              "input_needed",
+              "money_approval",
+              "action_approval",
+              "human_handoff",
+              "alert_escalation",
+            ],
+          },
           category: { type: "string", enum: ["money_commitment", "blocked_job", "ops_exception", "proactive_move"] },
           severity: { type: "string", enum: ["high", "medium", "low"] },
+          urgency: { type: "string", enum: ["urgent", "high", "normal", "low"] },
           title: { type: "string" },
           impact: { type: "string" },
           recommendation: { type: "string" },
           primaryLabel: { type: "string" },
           secondaryLabel: { type: "string" },
           rightTarget: { type: "object" },
+          draft: { type: "object", description: "For kind='draft_review': { channel, recipient, subject, body, draftId?, editable?, sourceContext? }" },
+          content: { type: "object", description: "For kind='content_review': { platform?, title?, body, mediaPath?, scheduledFor? }" },
+          choices: { type: "array", description: "For kind='decision_choice': [{ id, label, description?, recommended? }]" },
+          fields: { type: "array", description: "For kind='input_needed': [{ id, label, type, placeholder?, options?, required? }]" },
+          money: { type: "object", description: "For kind='money_approval': { amount, currency, payee, reason?, recurring?, reversible? }" },
+          handoff: { type: "object", description: "For kind='human_handoff': { wall?, url?, instructions? }" },
+          onApprove: {
+            type: "object",
+            description:
+              "Continuation callback fired when user approves/chooses/submits: { mode: 'resume_task', taskId } | { mode: 'spawn_followup', title, promptTemplate } | { mode: 'invoke_tool', toolName, args, editedBodyArgKey? } | { mode: 'notify_only' }",
+          },
+          taskId: { type: "string" },
+          missionId: { type: "string" },
+          triggerId: { type: "string" },
+          triggerEventId: { type: "string" },
+          dedupeKey: { type: "string", description: "Updates an existing open card in place instead of creating duplicates" },
+          expiresInMinutes: { type: "number" },
         },
       },
-      summarize: (a) => `Flag Needs Me: "${a.title}"`,
+      summarize: (a) => `Raise Needs Me (${a.kind ?? a.category ?? "auto"}): "${a.title}"`,
       execute: async (args, ctx) => {
-        const item = ctx.store.createNeedsMeItem(args);
+        const hasPayload = Boolean(args.draft || args.content || args.choices || args.fields || args.money || args.handoff);
+        const payload = hasPayload
+          ? {
+              ...(args.draft ? { draft: { ...args.draft, editable: args.draft.editable !== false } } : {}),
+              ...(args.content ? { content: args.content } : {}),
+              ...(args.choices ? { choices: args.choices } : {}),
+              ...(args.fields ? { fields: args.fields } : {}),
+              ...(args.money ? { money: args.money } : {}),
+              ...(args.handoff ? { handoff: args.handoff } : {}),
+            }
+          : null;
+        const expiresAt = args.expiresInMinutes ? Date.now() + Math.round(args.expiresInMinutes * 60_000) : null;
+        const item = ctx.store.createNeedsMeItem({
+          kind: args.kind,
+          category: args.category,
+          severity: args.severity,
+          urgency: args.urgency,
+          title: args.title,
+          impact: args.impact,
+          recommendation: args.recommendation,
+          primaryLabel: args.primaryLabel,
+          secondaryLabel: args.secondaryLabel,
+          rightTarget: args.rightTarget,
+          payload,
+          onApprove: args.onApprove ?? null,
+          taskId: args.taskId ?? null,
+          missionId: args.missionId ?? null,
+          triggerId: args.triggerId ?? null,
+          triggerEventId: args.triggerEventId ?? null,
+          dedupeKey: args.dedupeKey ?? null,
+          expiresAt,
+        });
         ctx.broker.publish({ type: "needs_me_changed", itemId: item.id });
-        return { data: { item }, summary: `Raised Needs Me item: "${item.title}"` };
+        return { data: { item }, summary: `Raised Needs Me (${item.kind}): "${item.title}"` };
       },
     });
 
@@ -2398,19 +2556,281 @@ export class ToolRegistry {
       },
     });
 
+    // v7 Unified Universal Triggers, Inbound Webhooks & $0 MCP Watchers Tool (`trigger_manage`)
+    this.register({
+      name: "trigger_manage",
+      description:
+        "Create, inspect, test, pause, or delete Universal Event Triggers, Inbound Webhooks (for Shopify, Stripe, or custom user systems), and $0 MCP Delta Watchers (polling read-only MCP tools for new items). Use whenever the user asks to react automatically to incoming emails, Shopify customer support tickets, social post reviews, connected MCP updates, or custom webhooks.",
+      actionKind: "write",
+      schema: z.object({
+        action: z.enum([
+          "create_trigger",
+          "list_triggers",
+          "update_trigger",
+          "test_trigger",
+          "pause_trigger",
+          "resume_trigger",
+          "delete_trigger",
+          "create_webhook",
+          "list_webhooks",
+          "delete_webhook",
+          "create_mcp_watcher",
+          "list_mcp_watchers",
+          "delete_mcp_watcher",
+        ]),
+        id: z.string().optional(),
+        name: z.string().min(2).max(100).optional(),
+        description: z.string().max(240).optional(),
+        source: z.string().min(1).max(80).optional(),
+        eventKind: z.string().max(120).optional(),
+        matchQuery: z.string().max(240).optional(),
+        conditions: z
+          .array(
+            z.object({
+              field: z.string().min(1).max(120),
+              op: z.enum(["eq", "neq", "contains", "not_contains", "gt", "gte", "lt", "lte", "exists"]),
+              value: z.union([z.string(), z.number(), z.boolean()]).optional(),
+            }),
+          )
+          .max(10)
+          .optional(),
+        actionMode: z.enum(["draft_and_ask", "auto_safe", "notify_only"]).optional(),
+        promptTemplate: z.string().min(5).max(3000).optional(),
+        cooldownMinutes: z.number().int().min(0).max(1440).optional(),
+        enabled: z.boolean().optional(),
+        // Webhook fields
+        authMode: z.enum(["bearer", "shopify_hmac", "stripe_hmac", "github_hmac", "none"]).optional(),
+        secret: z.string().max(200).optional(),
+        eventKindPath: z.string().max(120).optional(),
+        titlePath: z.string().max(120).optional(),
+        summaryPath: z.string().max(120).optional(),
+        dedupeKeyPath: z.string().max(120).optional(),
+        // MCP Watcher fields
+        serverId: z.string().max(100).optional(),
+        toolName: z.string().max(120).optional(),
+        toolArgs: z.record(z.unknown()).optional(),
+        itemsPath: z.string().max(120).optional(),
+        idField: z.string().max(80).optional(),
+        titleField: z.string().max(80).optional(),
+        summaryField: z.string().max(80).optional(),
+        intervalMinutes: z.number().int().min(1).max(1440).optional(),
+        // Sample test payload
+        sampleTitle: z.string().max(180).optional(),
+        sampleSummary: z.string().max(400).optional(),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: [
+              "create_trigger",
+              "list_triggers",
+              "update_trigger",
+              "test_trigger",
+              "pause_trigger",
+              "resume_trigger",
+              "delete_trigger",
+              "create_webhook",
+              "list_webhooks",
+              "delete_webhook",
+              "create_mcp_watcher",
+              "list_mcp_watchers",
+              "delete_mcp_watcher",
+            ],
+          },
+          id: { type: "string" },
+          name: { type: "string" },
+          description: { type: "string" },
+          source: { type: "string", description: "Open event source: gmail, calendar, github, shopify, stripe, mcp:<id>, webhook:<id>, or any" },
+          eventKind: { type: "string", description: "Optional event kind filter (e.g. 'order.refund_requested', 'gmail.message.received')" },
+          matchQuery: { type: "string", description: "Optional pipe-separated keyword match (e.g. 'refund|damaged|return')" },
+          conditions: { type: "array", description: "Optional $0 JSON payload predicates [{ field, op, value }]" },
+          actionMode: { type: "string", enum: ["draft_and_ask", "auto_safe", "notify_only"] },
+          promptTemplate: { type: "string", description: "Instructions executed when event matches ({{title}}, {{summary}}, {{source}}, {{kind}}, {{payload}})" },
+          cooldownMinutes: { type: "number" },
+          enabled: { type: "boolean" },
+          authMode: { type: "string", enum: ["bearer", "shopify_hmac", "stripe_hmac", "github_hmac", "none"] },
+          secret: { type: "string" },
+          eventKindPath: { type: "string" },
+          titlePath: { type: "string" },
+          summaryPath: { type: "string" },
+          dedupeKeyPath: { type: "string" },
+          serverId: { type: "string" },
+          toolName: { type: "string" },
+          toolArgs: { type: "object" },
+          itemsPath: { type: "string" },
+          idField: { type: "string" },
+          titleField: { type: "string" },
+          summaryField: { type: "string" },
+          intervalMinutes: { type: "number" },
+          sampleTitle: { type: "string" },
+          sampleSummary: { type: "string" },
+        },
+      },
+      summarize: (a) => `Trigger ${a.action} ${a.name ?? a.id ?? ""}`.trim(),
+      execute: async (args, ctx) => {
+        if (args.action === "list_triggers") {
+          const triggers = ctx.store.listTriggers({ includeRuns: true });
+          const webhooks = ctx.store.listWebhookEndpoints();
+          const mcpWatchers = ctx.store.listMcpWatchers();
+          return {
+            data: { triggers, webhooks, mcpWatchers },
+            summary: `Loaded ${triggers.length} trigger(s), ${webhooks.length} webhook(s), and ${mcpWatchers.length} MCP watcher(s)`,
+          };
+        }
+        if (args.action === "create_trigger") {
+          if (!args.name || !args.promptTemplate) {
+            throw new Error("create_trigger requires 'name' and 'promptTemplate'.");
+          }
+          const trigger = ctx.store.upsertTrigger({
+            id: args.id,
+            name: args.name,
+            description: args.description,
+            source: args.source ?? "any",
+            eventKind: args.eventKind ?? null,
+            matchQuery: args.matchQuery ?? "",
+            conditions: args.conditions,
+            actionMode: args.actionMode ?? "draft_and_ask",
+            promptTemplate: args.promptTemplate,
+            cooldownMinutes: args.cooldownMinutes ?? 5,
+            enabled: args.enabled ?? true,
+          });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { trigger }, summary: `Created trigger "${trigger.name}" (${trigger.source} · ${trigger.actionMode})` };
+        }
+        if (args.action === "update_trigger") {
+          if (!args.id) throw new Error("update_trigger requires 'id'.");
+          const trigger = ctx.store.updateTrigger(args.id, {
+            ...(args.name ? { name: args.name } : {}),
+            ...(args.description !== undefined ? { description: args.description } : {}),
+            ...(args.source ? { source: args.source } : {}),
+            ...(args.eventKind !== undefined ? { eventKind: args.eventKind } : {}),
+            ...(args.matchQuery !== undefined ? { matchQuery: args.matchQuery } : {}),
+            ...(args.conditions !== undefined ? { conditions: args.conditions } : {}),
+            ...(args.actionMode ? { actionMode: args.actionMode } : {}),
+            ...(args.promptTemplate ? { promptTemplate: args.promptTemplate } : {}),
+            ...(args.cooldownMinutes !== undefined ? { cooldownMinutes: args.cooldownMinutes } : {}),
+            ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+          });
+          if (!trigger) throw new Error(`Trigger not found: ${args.id}`);
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { trigger }, summary: `Updated trigger "${trigger.name}"` };
+        }
+        if (args.action === "pause_trigger" || args.action === "resume_trigger") {
+          if (!args.id) throw new Error(`${args.action} requires 'id'.`);
+          const enabled = args.action === "resume_trigger";
+          const trigger = ctx.store.updateTrigger(args.id, { enabled });
+          if (!trigger) throw new Error(`Trigger not found: ${args.id}`);
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { trigger }, summary: `${enabled ? "Enabled" : "Paused"} trigger "${trigger.name}"` };
+        }
+        if (args.action === "delete_trigger") {
+          if (!args.id) throw new Error("delete_trigger requires 'id'.");
+          const ok = ctx.store.deleteTrigger(args.id);
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { deleted: ok, id: args.id }, summary: `Deleted trigger ${args.id}` };
+        }
+        if (args.action === "test_trigger") {
+          if (!args.id) throw new Error("test_trigger requires 'id'.");
+          if (!ctx.autonomy) throw new Error("Autonomy engine not attached.");
+          const res = ctx.autonomy.testTrigger(
+            args.id,
+            {
+              title: args.sampleTitle,
+              summary: args.sampleSummary,
+              source: args.source,
+            },
+            { force: true },
+          );
+          return { data: res, summary: res.note };
+        }
+        if (args.action === "list_webhooks") {
+          const webhooks = ctx.store.listWebhookEndpoints();
+          return { data: { webhooks }, summary: `Loaded ${webhooks.length} inbound webhook(s)` };
+        }
+        if (args.action === "create_webhook") {
+          if (!args.name) throw new Error("create_webhook requires 'name'.");
+          const webhook = ctx.store.upsertWebhookEndpoint({
+            id: args.id,
+            name: args.name,
+            description: args.description,
+            source: args.source ?? args.name.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+            authMode: args.authMode ?? "bearer",
+            secret: args.secret,
+            eventKindPath: args.eventKindPath ?? null,
+            titlePath: args.titlePath ?? null,
+            summaryPath: args.summaryPath ?? null,
+            dedupeKeyPath: args.dedupeKeyPath ?? null,
+            enabled: args.enabled ?? true,
+          });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          const baseUrl = ctx.getListenUrl?.() ?? "http://127.0.0.1:4747";
+          return {
+            data: { webhook, endpointUrl: `${baseUrl}/api/webhooks/in/${webhook.id}` },
+            summary: `Created inbound webhook "${webhook.name}" → POST /api/webhooks/in/${webhook.id}`,
+          };
+        }
+        if (args.action === "delete_webhook") {
+          if (!args.id) throw new Error("delete_webhook requires 'id'.");
+          const deleted = ctx.store.deleteWebhookEndpoint(args.id);
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return { data: { deleted, id: args.id }, summary: `Deleted webhook ${args.id}` };
+        }
+        if (args.action === "list_mcp_watchers") {
+          const mcpWatchers = ctx.store.listMcpWatchers();
+          return { data: { mcpWatchers }, summary: `Loaded ${mcpWatchers.length} MCP watcher(s)` };
+        }
+        if (args.action === "create_mcp_watcher") {
+          if (!args.name || !args.serverId || !args.toolName) {
+            throw new Error("create_mcp_watcher requires 'name', 'serverId', and 'toolName'.");
+          }
+          const watcher = ctx.store.upsertMcpWatcher({
+            id: args.id,
+            name: args.name,
+            description: args.description,
+            serverId: args.serverId,
+            toolName: args.toolName,
+            toolArgs: args.toolArgs ?? {},
+            source: args.source ?? `mcp:${args.serverId}`,
+            eventKind: args.eventKind ?? `${args.serverId}.${args.toolName}.new`,
+            itemsPath: args.itemsPath ?? null,
+            idField: args.idField ?? "id",
+            titleField: args.titleField ?? "title",
+            summaryField: args.summaryField ?? null,
+            intervalMinutes: args.intervalMinutes ?? 5,
+            enabled: args.enabled ?? true,
+          });
+          ctx.broker.publish({ type: "autonomy_changed" });
+          return {
+            data: { watcher },
+            summary: `Created $0 MCP watcher "${watcher.name}" (${watcher.serverId}.${watcher.toolName} every ${watcher.intervalMinutes}m)`,
+          };
+        }
+        // delete_mcp_watcher
+        if (!args.id) throw new Error("delete_mcp_watcher requires 'id'.");
+        const deleted = ctx.store.deleteMcpWatcher(args.id);
+        ctx.broker.publish({ type: "autonomy_changed" });
+        return { data: { deleted, id: args.id }, summary: `Deleted MCP watcher ${args.id}` };
+      },
+    });
+
+    // Legacy trigger aliases (hidden from LLM in favor of `trigger_manage`, kept callable for compatibility)
     this.register({
       name: "trigger_create",
       description:
         "Create a real-time event trigger (IF live gmail/github/calendar/mcp event matches keywords THEN run Kiran autonomously).",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({
         id: z.string().optional(),
         name: z.string().min(2).max(80),
         description: z.string().max(180).optional(),
-        source: z.enum(["gmail", "github", "calendar", "mcp", "any"]).default("any"),
+        source: z.string().default("any"),
         matchQuery: z.string().max(200).optional(),
         promptTemplate: z.string().min(5).max(2000),
-        cooldownMinutes: z.number().int().min(1).max(1440).optional(),
+        cooldownMinutes: z.number().int().min(0).max(1440).optional(),
         enabled: z.boolean().optional(),
       }),
       jsonSchema: {
@@ -2420,7 +2840,7 @@ export class ToolRegistry {
           id: { type: "string" },
           name: { type: "string" },
           description: { type: "string" },
-          source: { type: "string", enum: ["gmail", "github", "calendar", "mcp", "any"] },
+          source: { type: "string" },
           matchQuery: { type: "string" },
           promptTemplate: { type: "string" },
           cooldownMinutes: { type: "number" },
@@ -2442,6 +2862,7 @@ export class ToolRegistry {
       name: "trigger_toggle",
       description: "Enable or disable a real-time event trigger by ID.",
       actionKind: "write",
+      hiddenFromLlm: true,
       schema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
       jsonSchema: { type: "object", required: ["id", "enabled"], properties: { id: { type: "string" }, enabled: { type: "boolean" } } },
       summarize: (a) => `${a.enabled ? "Enable" : "Disable"} event trigger ${a.id}`,

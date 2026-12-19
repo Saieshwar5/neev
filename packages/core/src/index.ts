@@ -222,6 +222,8 @@ export interface NeevConfig {
   decisionModelEnabled?: boolean;
   /** Hard token budget for curated injected memory (USER.md + MEMORY.md + LESSONS.md + active short notes; default 8000). */
   memoryBudgetTokens?: number;
+  /** Optional public base URL (e.g. Tailscale Funnel / Cloudflare Tunnel) shown on inbound webhook URLs. */
+  publicWebhookBaseUrl?: string;
   /** Whether the user has completed the first-run setup wizard (CLI or Web UI). */
   setupCompleted?: boolean;
 }
@@ -765,12 +767,103 @@ export interface HomePanel {
 
 export type NeedsMeCategory = "money_commitment" | "blocked_job" | "ops_exception" | "proactive_move";
 
+export type NeedsMeKind =
+  | "draft_review"
+  | "content_review"
+  | "decision_choice"
+  | "input_needed"
+  | "money_approval"
+  | "action_approval"
+  | "human_handoff"
+  | "alert_escalation";
+
+export type NeedsMeUrgency = "urgent" | "high" | "normal" | "low";
+
+export interface NeedsMeDraftPayload {
+  channel: string;
+  recipient?: string;
+  subject?: string;
+  body: string;
+  draftId?: string;
+  editable?: boolean;
+  sourceContext?: string;
+}
+
+export interface NeedsMeContentPayload {
+  platform?: string;
+  title?: string;
+  body: string;
+  mediaPath?: string;
+  scheduledFor?: string;
+}
+
+export interface NeedsMeChoiceOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface NeedsMeInputField {
+  id: string;
+  label: string;
+  type: "text" | "number" | "select" | "boolean";
+  placeholder?: string;
+  options?: string[];
+  required?: boolean;
+  defaultValue?: string | number | boolean;
+}
+
+export interface NeedsMeMoneyPayload {
+  amount: number;
+  currency: string;
+  payee: string;
+  reason?: string;
+  recurring?: boolean;
+  reversible?: boolean;
+}
+
+export interface NeedsMePayload {
+  draft?: NeedsMeDraftPayload;
+  content?: NeedsMeContentPayload;
+  choices?: NeedsMeChoiceOption[];
+  fields?: NeedsMeInputField[];
+  money?: NeedsMeMoneyPayload;
+  handoff?: {
+    wall?: string;
+    url?: string;
+    instructions?: string;
+  };
+  toolArgsPreview?: Record<string, unknown>;
+}
+
+export type NeedsMeCallbackSpec =
+  | { mode: "resume_task"; taskId: string }
+  | { mode: "spawn_followup"; title: string; promptTemplate: string }
+  | { mode: "invoke_tool"; toolName: string; args: Record<string, unknown>; editedBodyArgKey?: string }
+  | { mode: "notify_only" };
+
+export interface NeedsMeResponsePayload {
+  action: "approve" | "decline" | "snooze" | "choose" | "submit_input" | "request_changes" | "handoff_done" | "resolve";
+  choiceId?: string;
+  choiceLabel?: string;
+  editedBody?: string;
+  answers?: Record<string, unknown>;
+  rememberDefault?: boolean;
+  note?: string;
+  snoozeMinutes?: number;
+  respondedAt?: number;
+}
+
 export interface NeedsMeItem {
   id: string;
   /** Either an ActionGate approval ID or a standalone needs_me item ID */
   source: "approval" | "custom";
   category: NeedsMeCategory;
   severity: "high" | "medium" | "low";
+  /** Rich v7 Request Type (8 structured interactive card archetypes) */
+  kind?: NeedsMeKind;
+  urgency?: NeedsMeUrgency;
   title: string;
   impact: string;
   recommendation: string;
@@ -785,6 +878,18 @@ export interface NeedsMeItem {
   snoozedUntil: number | null;
   approvalId?: string;
   toolName?: string;
+  /** Typed interactive payload (draft, content, choices, fields, money, handoff) */
+  payload?: NeedsMePayload | null;
+  /** Executable continuation callback fired when the user acts on this card */
+  onApprove?: NeedsMeCallbackSpec | null;
+  /** Recorded user response once decided */
+  response?: NeedsMeResponsePayload | null;
+  taskId?: string | null;
+  missionId?: string | null;
+  triggerId?: string | null;
+  triggerEventId?: string | null;
+  dedupeKey?: string | null;
+  expiresAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -872,23 +977,114 @@ export interface ScheduleRule {
   updatedAt: number;
 }
 
-export type TriggerSource = "gmail" | "github" | "calendar" | "mcp" | "any";
+export type TriggerSource =
+  | "gmail"
+  | "github"
+  | "calendar"
+  | "drive"
+  | "shopify"
+  | "stripe"
+  | "mcp"
+  | "webhook"
+  | "any"
+  | (string & {});
+
+export type TriggerActionMode = "draft_and_ask" | "auto_safe" | "notify_only";
+
+export interface TriggerCondition {
+  /** Dot-path into event payload or top-level field (e.g. "total_price", "customer.email", "rating") */
+  field: string;
+  op: "eq" | "neq" | "contains" | "not_contains" | "gt" | "gte" | "lt" | "lte" | "exists";
+  value?: string | number | boolean;
+}
+
+export interface TriggerRunRecord {
+  id: string;
+  triggerId: string;
+  eventId: string | null;
+  source: string;
+  eventTitle: string;
+  ranAt: number;
+  outcome: "fired" | "notify_only" | "skipped_cooldown" | "skipped_guardrail" | "no_action" | "error";
+  taskId: string | null;
+  note: string;
+}
 
 export interface EventTriggerRule {
   id: string;
   name: string;
   description: string;
   source: TriggerSource;
+  /** Optional event kind match (e.g. "gmail.message.received", "order.refund", or pipe-separated) */
+  eventKind?: string | null;
   /** Optional pipe-separated keywords matched case-insensitively against event title+summary (e.g. "quote|invoice|rfq") */
   matchQuery: string;
-  /** Prompt template supporting {{title}}, {{summary}}, {{source}} */
+  /** Optional structured JSON payload predicates evaluated at $0 before firing */
+  conditions?: TriggerCondition[];
+  /** Playbook safety policy: draft_and_ask (default), auto_safe, or notify_only ($0 Needs Me alert) */
+  actionMode?: TriggerActionMode;
+  /** Prompt template supporting {{title}}, {{summary}}, {{source}}, {{kind}}, {{payload}} (wrapped in untrusted_data) */
   promptTemplate: string;
   cooldownMinutes: number;
   enabled: boolean;
   fireCount: number;
   lastFiredAt: number | null;
   lastJobId: string | null;
+  lastTaskId?: string | null;
   lastNote: string;
+  recentRuns?: TriggerRunRecord[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WebhookAuthMode = "bearer" | "shopify_hmac" | "stripe_hmac" | "github_hmac" | "none";
+
+export interface WebhookEndpointRule {
+  id: string;
+  name: string;
+  description: string;
+  /** Source tag assigned to emitted events (e.g. "shopify", "stripe", "custom:warehouse") */
+  source: string;
+  authMode: WebhookAuthMode;
+  /** Shared secret used to verify Bearer token or HMAC-SHA256 signature */
+  secret: string;
+  /** Optional dot-paths to map arbitrary incoming JSON into normalized event fields */
+  eventKindPath?: string | null;
+  titlePath?: string | null;
+  summaryPath?: string | null;
+  dedupeKeyPath?: string | null;
+  enabled: boolean;
+  hitCount: number;
+  lastHitAt: number | null;
+  lastEventTitle?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface McpWatcherRule {
+  id: string;
+  name: string;
+  description: string;
+  /** Connected upstream MCP server ID (or built-in server key) */
+  serverId: string;
+  /** Read-only tool name on that MCP server (e.g. "list_orders", "list_tickets") */
+  toolName: string;
+  /** Static JSON args passed to the read-only MCP tool */
+  toolArgs: Record<string, unknown>;
+  /** Source tag assigned to emitted events (e.g. "shopify", "linear", "mcp:stripe") */
+  source: string;
+  eventKind: string;
+  /** Dot-path to array of items inside tool response (blank = auto-detect top array / items / data) */
+  itemsPath?: string | null;
+  idField: string;
+  titleField: string;
+  summaryField?: string | null;
+  intervalMinutes: number;
+  enabled: boolean;
+  lastPolledAt: number | null;
+  lastEmittedCount: number;
+  lastError?: string | null;
+  seenIdsCount?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -912,6 +1108,9 @@ export interface HeartbeatConfig {
 export interface AutonomySnapshot {
   schedules: ScheduleRule[];
   triggers: EventTriggerRule[];
+  webhooks?: WebhookEndpointRule[];
+  mcpWatchers?: McpWatcherRule[];
+  publicWebhookBaseUrl?: string | null;
   heartbeat: HeartbeatConfig;
   inQuietHours: boolean;
 }

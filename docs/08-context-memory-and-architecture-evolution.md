@@ -173,3 +173,26 @@ Upgrades basic forever-cron schedules into **Living Autonomous Missions** with l
 - **Visual Schedule & Mission Builder UI (`AgentOsModal.tsx` → Automations) & REST APIs:**
   - Dual creator (`🎛 Visual Builder` | `✨ Quick English`), interactive interval & weekday pickers, lifespan/stop-condition/delivery controls, filter pills (`Active` · `Paused / Snoozed` · `Resolved / History`), 1-click `Run now` / `Snooze 24h` / `✓ Resolve` / `Pause` / `✕ Delete`, and expandable **State & Run Ledger**.
   - Endpoints: `POST /api/autonomy/schedules/parse`, `POST /api/autonomy/schedules`, `PATCH /api/autonomy/schedules/:id`, `DELETE /api/autonomy/schedules/:id`, `POST /api/autonomy/schedules/:id/run`, `POST /api/autonomy/schedules/:id/snooze`, `POST /api/autonomy/schedules/:id/resolve`, `GET /api/autonomy/schedules/:id/runs`.
+
+---
+
+## 5. Neev v7: Universal Event Triggers, Inbound Webhooks, \$0 MCP Watchers & 8-Type Interactive `Needs Me`
+
+Turns Neev into an event-driven company operating center where **any external app, connected MCP server, or custom user system** can safely wake your agent, and every human-in-the-loop ask is an interactive card with live resume/execution callbacks:
+
+- **3 Universal Ingestion Pathways → One Event Bus:**
+  1. **Native Built-In Connectors:** Gmail (`historyId` delta), Calendar, Drive, GitHub (`If-Modified-Since`).
+  2. **Universal Inbound Webhooks (`POST /api/webhooks/in/:hookId`, `packages/daemon/src/autonomy/webhooks.ts`):** Constant-time verification for `bearer`, `shopify_hmac` (`X-Shopify-Hmac-Sha256`), `stripe_hmac` (`Stripe-Signature`), `github_hmac` (`X-Hub-Signature-256`), and local `none`, plus custom dot-path JSON field mapping (`eventKindPath`, `titlePath`, `summaryPath`, `dedupeKeyPath`) and optional `publicWebhookBaseUrl` for Tailscale Funnel / Cloudflare Tunnel.
+  3. **\$0 MCP Delta Watchers (`packages/daemon/src/autonomy/mcp-watchers.ts`):** Polls read-only tools on any connected upstream MCP server on a timer, diffs item IDs in SQLite (`mcp_watchers`) at **\$0 LLM cost**, seeds baseline IDs on initial poll to prevent spam, and emits normalized `LiveConnectorEvent`s ONLY for brand-new items.
+- **Upgraded Trigger Engine on `TaskEngine`:**
+  - Open `source` string (`gmail`, `shopify`, `stripe`, `mcp:<id>`, `webhook:<id>`, custom tags, `any`), `eventKind` filtering, `matchQuery`, and **\$0 JSON payload `conditions`** (`eq`, `neq`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`).
+  - **Prompt Injection Defense:** Every interpolated `{{title}}`, `{{summary}}`, and `{{payload}}` is wrapped inside `<untrusted_data>`.
+  - **3 Playbook Modes:** `draft_and_ask` (default safe draft + `Needs Me`), `auto_safe`, and `notify_only` (raises a `Needs Me` card immediately at \$0 LLM cost). Every match/skip is logged in `trigger_runs`.
+  - Unified **`trigger_manage`** LLM tool (`create_trigger | list_triggers | update_trigger | test_trigger | pause_trigger | resume_trigger | delete_trigger | create_webhook | list_webhooks | delete_webhook | create_mcp_watcher | list_mcp_watchers | delete_mcp_watcher`).
+- **8-Type Interactive `Needs Me` Request & Live Resume Engine (`packages/daemon/src/autonomy/needs-me-engine.ts` + `NeedsMeCard.tsx`):**
+  - 8 first-class card types (`draft_review`, `content_review`, `decision_choice`, `input_needed`, `money_approval`, `action_approval`, `human_handoff`, `alert_escalation`), `dedupeKey` update-in-place, time-sensitive `expiresAt` auto-expiry, and full rich `needs_me_raise` tool.
+  - Real executable `onApprove` callbacks on `POST /api/needs-me/:id/respond`: `resume_task` (`tasks.deliverNote`), `spawn_followup` (template interpolation), `invoke_tool` (runs bound tool with user's `editedBody` + ActionGate approval), plus automatic linked **Living Mission resolution** (`missionId`) and **Decline / Revision / Choice / Default-to-Memory learning** into v5 Memory.
+- **UI & REST APIs:**
+  - **Home → Needs You:** Category filter pills (`All` · `Drafts & Content` · `Decisions & Inputs` · `Approvals & Handoffs`) + interactive `<NeedsMeCard />`.
+  - **Automations → ⚡ Triggers, Webhooks & MCP Watchers:** Starter recipes strip, Visual Trigger Builder + Run Ledger, Inbound Webhooks manager (Copy URL / Copy `curl` / Send Test), and \$0 MCP Delta Watchers panel.
+  - Endpoints: `POST /api/webhooks/in/:hookId`, `GET/POST /api/autonomy/webhooks`, `PATCH/DELETE /api/autonomy/webhooks/:id`, `POST /api/autonomy/webhooks/:id/test`, `GET/POST /api/autonomy/mcp-watchers`, `PATCH/DELETE /api/autonomy/mcp-watchers/:id`, `POST /api/autonomy/mcp-watchers/:id/poll`, `GET /api/autonomy/triggers/:id/runs`, `POST /api/needs-me/:id/respond`.

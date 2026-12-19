@@ -25,12 +25,18 @@ import {
   type HomePanelAccent,
   type HomePanelKind,
   type LiveConnectorEvent,
+  type McpWatcherRule,
   type MemoryEpisode,
   type MemoryEpisodeKind,
   type MemoryFact,
   type MemoryPermanence,
+  type NeedsMeCallbackSpec,
   type NeedsMeCategory,
   type NeedsMeItem,
+  type NeedsMeKind,
+  type NeedsMePayload,
+  type NeedsMeResponsePayload,
+  type NeedsMeUrgency,
   type ProspectiveMemory,
   type ProspectiveMemoryStatus,
   type RunnerId,
@@ -46,8 +52,13 @@ import {
   type TimelineEvent,
   type TopicChapter,
   type TopicKind,
+  type TriggerActionMode,
+  type TriggerCondition,
+  type TriggerRunRecord,
   type TriggerSource,
   type UndoSnapshot,
+  type WebhookAuthMode,
+  type WebhookEndpointRule,
 } from "@neev/core";
 
 export interface AppendEventInput {
@@ -673,6 +684,108 @@ export class NeevStore {
         next_wake_reason TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched ON schedule_runs(schedule_id, ran_at DESC);
+    `);
+    // v7 Universal Event Triggers, Inbound Webhooks, $0 MCP Watchers & Rich 8-Type Needs Me
+    if (!this.hasColumn("event_triggers", "event_kind")) {
+      this.db.exec("ALTER TABLE event_triggers ADD COLUMN event_kind TEXT");
+    }
+    if (!this.hasColumn("event_triggers", "conditions_json")) {
+      this.db.exec("ALTER TABLE event_triggers ADD COLUMN conditions_json TEXT");
+    }
+    if (!this.hasColumn("event_triggers", "action_mode")) {
+      this.db.exec("ALTER TABLE event_triggers ADD COLUMN action_mode TEXT NOT NULL DEFAULT 'draft_and_ask'");
+    }
+    if (!this.hasColumn("event_triggers", "last_task_id")) {
+      this.db.exec("ALTER TABLE event_triggers ADD COLUMN last_task_id TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "kind")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN kind TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "urgency")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN urgency TEXT NOT NULL DEFAULT 'normal'");
+    }
+    if (!this.hasColumn("needs_me_items", "payload_json")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN payload_json TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "on_approve_json")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN on_approve_json TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "response_json")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN response_json TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "task_id")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN task_id TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "mission_id")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN mission_id TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "trigger_id")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN trigger_id TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "trigger_event_id")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN trigger_event_id TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "dedupe_key")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN dedupe_key TEXT");
+    }
+    if (!this.hasColumn("needs_me_items", "expires_at")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN expires_at INTEGER");
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS trigger_runs (
+        id TEXT PRIMARY KEY,
+        trigger_id TEXT NOT NULL REFERENCES event_triggers(id) ON DELETE CASCADE,
+        event_id TEXT,
+        source TEXT NOT NULL DEFAULT '',
+        event_title TEXT NOT NULL DEFAULT '',
+        ran_at INTEGER NOT NULL,
+        outcome TEXT NOT NULL DEFAULT 'fired',
+        task_id TEXT,
+        note TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_trigger_runs_trig ON trigger_runs(trigger_id, ran_at DESC);
+
+      CREATE TABLE IF NOT EXISTS webhook_endpoints (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL,
+        auth_mode TEXT NOT NULL DEFAULT 'bearer',
+        secret TEXT NOT NULL,
+        event_kind_path TEXT,
+        title_path TEXT,
+        summary_path TEXT,
+        dedupe_key_path TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        last_hit_at INTEGER,
+        last_event_title TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_watchers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        server_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        tool_args_json TEXT NOT NULL DEFAULT '{}',
+        source TEXT NOT NULL,
+        event_kind TEXT NOT NULL DEFAULT 'mcp.item.new',
+        items_path TEXT,
+        id_field TEXT NOT NULL DEFAULT 'id',
+        title_field TEXT NOT NULL DEFAULT 'title',
+        summary_field TEXT,
+        interval_minutes INTEGER NOT NULL DEFAULT 5,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        seen_ids_json TEXT NOT NULL DEFAULT '[]',
+        last_polled_at INTEGER,
+        last_emitted_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     if (!this.hasColumn("topics", "kind")) {
       this.db.exec("ALTER TABLE topics ADD COLUMN kind TEXT NOT NULL DEFAULT 'topic'");
@@ -2963,52 +3076,220 @@ export class NeevStore {
     return this.listHomePanels();
   }
 
-  // ─── Pass 4B: Unified "Needs Me" Founder Decision Queue ──────────────────
+  // ─── Pass 4B / v7: Unified 8-Type Interactive "Needs Me" Decision Queue ──
+  private mapNeedsMeRow(r: Record<string, unknown>): NeedsMeItem {
+    const parseJson = <T>(raw: unknown): T | null => {
+      if (!raw) return null;
+      try {
+        return JSON.parse(String(raw)) as T;
+      } catch {
+        return null;
+      }
+    };
+    const category = String(r.category ?? "blocked_job") as NeedsMeCategory;
+    const severity = (r.severity === "high" || r.severity === "low" ? r.severity : "medium") as NeedsMeItem["severity"];
+    const kindRaw = r.kind ? String(r.kind) : null;
+    const validKinds = new Set<NeedsMeKind>([
+      "draft_review",
+      "content_review",
+      "decision_choice",
+      "input_needed",
+      "money_approval",
+      "action_approval",
+      "human_handoff",
+      "alert_escalation",
+    ]);
+    const inferredKind: NeedsMeKind =
+      kindRaw && validKinds.has(kindRaw as NeedsMeKind)
+        ? (kindRaw as NeedsMeKind)
+        : category === "money_commitment"
+          ? "money_approval"
+          : category === "ops_exception" || category === "proactive_move"
+            ? "alert_escalation"
+            : "human_handoff";
+    const urgencyRaw = String(r.urgency ?? (severity === "high" ? "high" : severity === "low" ? "low" : "normal"));
+    const urgency: NeedsMeUrgency =
+      urgencyRaw === "urgent" || urgencyRaw === "high" || urgencyRaw === "low" ? urgencyRaw : "normal";
+
+    return {
+      id: String(r.id),
+      source: "custom",
+      category,
+      severity,
+      kind: inferredKind,
+      urgency,
+      title: String(r.title),
+      impact: String(r.impact ?? ""),
+      recommendation: String(r.recommendation ?? ""),
+      primaryLabel: String(r.primary_label ?? "Approve"),
+      secondaryLabel: String(r.secondary_label ?? "Decline"),
+      rightTarget: parseJson<NeedsMeItem["rightTarget"]>(r.right_target_json) ?? undefined,
+      status: String(r.status) as NeedsMeItem["status"],
+      snoozedUntil: r.snoozed_until ? Number(r.snoozed_until) : null,
+      payload: parseJson<NeedsMePayload>(r.payload_json),
+      onApprove: parseJson<NeedsMeCallbackSpec>(r.on_approve_json),
+      response: parseJson<NeedsMeResponsePayload>(r.response_json),
+      taskId: r.task_id ? String(r.task_id) : null,
+      missionId: r.mission_id ? String(r.mission_id) : null,
+      triggerId: r.trigger_id ? String(r.trigger_id) : null,
+      triggerEventId: r.trigger_event_id ? String(r.trigger_event_id) : null,
+      dedupeKey: r.dedupe_key ? String(r.dedupe_key) : null,
+      expiresAt: r.expires_at ? Number(r.expires_at) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  getNeedsMeItem(id: string): NeedsMeItem | null {
+    const r = this.db.prepare("SELECT * FROM needs_me_items WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapNeedsMeRow(r) : null;
+  }
+
   createNeedsMeItem(input: {
     category?: NeedsMeCategory;
     severity?: "high" | "medium" | "low";
+    kind?: NeedsMeKind;
+    urgency?: NeedsMeUrgency;
     title: string;
     impact?: string;
     recommendation?: string;
     primaryLabel?: string;
     secondaryLabel?: string;
     rightTarget?: NeedsMeItem["rightTarget"];
+    payload?: NeedsMePayload | null;
+    onApprove?: NeedsMeCallbackSpec | null;
+    taskId?: string | null;
+    missionId?: string | null;
+    triggerId?: string | null;
+    triggerEventId?: string | null;
+    dedupeKey?: string | null;
+    expiresAt?: number | null;
   }): NeedsMeItem {
-    const id = `need_${randomBytes(5).toString("hex")}`;
     const now = Date.now();
+    const kind: NeedsMeKind =
+      input.kind ??
+      (input.payload?.draft
+        ? "draft_review"
+        : input.payload?.content
+          ? "content_review"
+          : input.payload?.choices?.length
+            ? "decision_choice"
+            : input.payload?.fields?.length
+              ? "input_needed"
+              : input.payload?.money
+                ? "money_approval"
+                : input.payload?.handoff
+                  ? "human_handoff"
+                  : input.category === "money_commitment"
+                    ? "money_approval"
+                    : input.category === "ops_exception" || input.category === "proactive_move"
+                      ? "alert_escalation"
+                      : "human_handoff");
+    const category: NeedsMeCategory =
+      input.category ??
+      (kind === "money_approval"
+        ? "money_commitment"
+        : kind === "alert_escalation"
+          ? "ops_exception"
+          : kind === "draft_review" || kind === "content_review"
+            ? "proactive_move"
+            : "blocked_job");
+    const urgency: NeedsMeUrgency =
+      input.urgency ?? (input.severity === "high" ? "high" : input.severity === "low" ? "low" : "normal");
+    const severity: "high" | "medium" | "low" =
+      input.severity ?? (urgency === "urgent" || urgency === "high" ? "high" : urgency === "low" ? "low" : "medium");
+    const defaultPrimary =
+      kind === "draft_review"
+        ? "Approve & Send"
+        : kind === "content_review"
+          ? "Approve & Publish"
+          : kind === "decision_choice"
+            ? "Confirm Choice"
+            : kind === "input_needed"
+              ? "Submit Answer"
+              : kind === "money_approval"
+                ? "Approve Payment"
+                : kind === "human_handoff"
+                  ? "Done — Resume"
+                  : kind === "alert_escalation"
+                    ? "Let Agent Handle"
+                    : "Approve";
+
+    const dedupeKey = input.dedupeKey?.trim() || null;
+    if (dedupeKey) {
+      const existing = this.db
+        .prepare("SELECT id FROM needs_me_items WHERE dedupe_key = ? AND status IN ('open', 'snoozed') ORDER BY created_at DESC LIMIT 1")
+        .get(dedupeKey) as { id?: string } | undefined;
+      if (existing?.id) {
+        this.db
+          .prepare(
+            `UPDATE needs_me_items SET
+               category = ?, severity = ?, kind = ?, urgency = ?, title = ?, impact = ?, recommendation = ?,
+               primary_label = ?, secondary_label = ?, right_target_json = ?, payload_json = ?, on_approve_json = ?,
+               task_id = COALESCE(?, task_id), mission_id = COALESCE(?, mission_id),
+               trigger_id = COALESCE(?, trigger_id), trigger_event_id = COALESCE(?, trigger_event_id),
+               expires_at = ?, status = 'open', snoozed_until = NULL, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            category,
+            severity,
+            kind,
+            urgency,
+            input.title,
+            input.impact ?? "",
+            input.recommendation ?? "",
+            input.primaryLabel ?? defaultPrimary,
+            input.secondaryLabel ?? "Decline",
+            input.rightTarget ? JSON.stringify(input.rightTarget) : null,
+            input.payload ? JSON.stringify(input.payload) : null,
+            input.onApprove ? JSON.stringify(input.onApprove) : null,
+            input.taskId ?? null,
+            input.missionId ?? null,
+            input.triggerId ?? null,
+            input.triggerEventId ?? null,
+            input.expiresAt ?? null,
+            now,
+            existing.id,
+          );
+        return this.getNeedsMeItem(existing.id)!;
+      }
+    }
+
+    const id = `need_${randomBytes(5).toString("hex")}`;
     this.db
       .prepare(
-        "INSERT INTO needs_me_items (id, category, severity, title, impact, recommendation, primary_label, secondary_label, right_target_json, status, snoozed_until, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?)",
+        `INSERT INTO needs_me_items (
+           id, category, severity, kind, urgency, title, impact, recommendation,
+           primary_label, secondary_label, right_target_json, payload_json, on_approve_json,
+           task_id, mission_id, trigger_id, trigger_event_id, dedupe_key, expires_at,
+           status, snoozed_until, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?)`,
       )
       .run(
         id,
-        input.category ?? "blocked_job",
-        input.severity ?? "medium",
+        category,
+        severity,
+        kind,
+        urgency,
         input.title,
         input.impact ?? "",
         input.recommendation ?? "",
-        input.primaryLabel ?? "Approve",
+        input.primaryLabel ?? defaultPrimary,
         input.secondaryLabel ?? "Decline",
         input.rightTarget ? JSON.stringify(input.rightTarget) : null,
+        input.payload ? JSON.stringify(input.payload) : null,
+        input.onApprove ? JSON.stringify(input.onApprove) : null,
+        input.taskId ?? null,
+        input.missionId ?? null,
+        input.triggerId ?? null,
+        input.triggerEventId ?? null,
+        dedupeKey,
+        input.expiresAt ?? null,
         now,
         now,
       );
-    return {
-      id,
-      source: "custom",
-      category: input.category ?? "blocked_job",
-      severity: input.severity ?? "medium",
-      title: input.title,
-      impact: input.impact ?? "",
-      recommendation: input.recommendation ?? "",
-      primaryLabel: input.primaryLabel ?? "Approve",
-      secondaryLabel: input.secondaryLabel ?? "Decline",
-      rightTarget: input.rightTarget,
-      status: "open",
-      snoozedUntil: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+    return this.getNeedsMeItem(id)!;
   }
 
   listNeedsMeItems(): NeedsMeItem[] {
@@ -3017,47 +3298,57 @@ export class NeevStore {
     this.db
       .prepare("UPDATE needs_me_items SET status = 'open', snoozed_until = NULL, updated_at = ? WHERE status = 'snoozed' AND snoozed_until IS NOT NULL AND snoozed_until <= ?")
       .run(now, now);
+    // Auto-resolve expired time-sensitive items
+    this.db
+      .prepare("UPDATE needs_me_items SET status = 'resolved', updated_at = ? WHERE status IN ('open', 'snoozed') AND expires_at IS NOT NULL AND expires_at <= ?")
+      .run(now, now);
 
     const customRows = this.db
-      .prepare("SELECT * FROM needs_me_items WHERE status = 'open' ORDER BY CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at DESC LIMIT 30")
+      .prepare(
+        `SELECT * FROM needs_me_items WHERE status = 'open'
+         ORDER BY CASE urgency WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+                  CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                  created_at DESC
+         LIMIT 40`,
+      )
       .all() as Record<string, unknown>[];
 
-    const customItems: NeedsMeItem[] = customRows.map((r) => ({
-      id: String(r.id),
-      source: "custom",
-      category: String(r.category) as NeedsMeCategory,
-      severity: String(r.severity) as NeedsMeItem["severity"],
-      title: String(r.title),
-      impact: String(r.impact ?? ""),
-      recommendation: String(r.recommendation ?? ""),
-      primaryLabel: String(r.primary_label ?? "Approve"),
-      secondaryLabel: String(r.secondary_label ?? "Decline"),
-      rightTarget: r.right_target_json ? (JSON.parse(String(r.right_target_json)) as NeedsMeItem["rightTarget"]) : undefined,
-      status: String(r.status) as NeedsMeItem["status"],
-      snoozedUntil: r.snoozed_until ? Number(r.snoozed_until) : null,
-      createdAt: Number(r.created_at),
-      updatedAt: Number(r.updated_at),
-    }));
+    const customItems: NeedsMeItem[] = customRows.map((r) => this.mapNeedsMeRow(r));
 
     // Merge live waiting ActionGate approvals as top-priority Needs Me items!
     const waitingApprovals = this.listApprovals({ status: "waiting", limit: 25 });
-    const approvalItems: NeedsMeItem[] = waitingApprovals.map((a) => ({
-      id: a.id,
-      source: "approval",
-      category: "money_commitment",
-      severity: "high",
-      title: a.summary,
-      impact: `${a.toolName} (${a.actionKind}) · Origin: ${a.origin} · Gated by ActionGate`,
-      recommendation: `Kiran paused waiting for founder sign-off before executing ${a.toolName}.`,
-      primaryLabel: "Approve & Execute",
-      secondaryLabel: "Decline",
-      status: "open",
-      snoozedUntil: null,
-      approvalId: a.id,
-      toolName: a.toolName,
-      createdAt: a.createdAt,
-      updatedAt: a.createdAt,
-    }));
+    const approvalItems: NeedsMeItem[] = waitingApprovals.map((a) => {
+      let argsPreview: Record<string, unknown> | undefined;
+      try {
+        const parsed = JSON.parse(a.payloadJson) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          argsPreview = parsed as Record<string, unknown>;
+        }
+      } catch {
+        argsPreview = undefined;
+      }
+      const isMoney = a.actionKind === "money" || /pay|refund|charge|invoice|transfer|purchase|stripe/i.test(a.toolName);
+      return {
+        id: a.id,
+        source: "approval",
+        category: "money_commitment",
+        severity: "high",
+        kind: isMoney ? "money_approval" : "action_approval",
+        urgency: isMoney ? "urgent" : "high",
+        title: a.summary,
+        impact: `${a.toolName} (${a.actionKind}) · Origin: ${a.origin} · Gated by ActionGate`,
+        recommendation: `Paused waiting for your sign-off before executing ${a.toolName}.`,
+        primaryLabel: "Approve & Execute",
+        secondaryLabel: "Decline",
+        status: "open",
+        snoozedUntil: null,
+        approvalId: a.id,
+        toolName: a.toolName,
+        payload: argsPreview ? { toolArgsPreview: argsPreview } : null,
+        createdAt: a.createdAt,
+        updatedAt: a.createdAt,
+      };
+    });
 
     return [...approvalItems, ...customItems];
   }
@@ -3079,15 +3370,18 @@ export class NeevStore {
     id: string,
     outcome: "approved" | "declined" | "resolved" | "snoozed",
     snoozeMs = 2 * 60 * 60 * 1000,
-  ): { ok: boolean; title?: string } {
-    const existing = this.db.prepare("SELECT title FROM needs_me_items WHERE id = ?").get(id) as { title?: string } | undefined;
+    response?: NeedsMeResponsePayload | null,
+  ): { ok: boolean; title?: string; item?: NeedsMeItem } {
+    const existing = this.getNeedsMeItem(id);
     if (!existing) return { ok: false };
     const now = Date.now();
     const snoozedUntil = outcome === "snoozed" ? now + snoozeMs : null;
+    const responseJson = response ? JSON.stringify({ ...response, respondedAt: now }) : existing.response ? JSON.stringify(existing.response) : null;
     this.db
-      .prepare("UPDATE needs_me_items SET status = ?, snoozed_until = ?, updated_at = ? WHERE id = ?")
-      .run(outcome, snoozedUntil, now, id);
-    return { ok: true, title: existing.title };
+      .prepare("UPDATE needs_me_items SET status = ?, snoozed_until = ?, response_json = ?, updated_at = ? WHERE id = ?")
+      .run(outcome, snoozedUntil, responseJson, now, id);
+    const updated = this.getNeedsMeItem(id) ?? existing;
+    return { ok: true, title: existing.title, item: updated };
   }
 
   // ─── Pass 6 / v6: Living Autonomous Missions & Self-Scheduling ───────────
@@ -3742,33 +4036,51 @@ export class NeevStore {
     return Number(info.changes ?? 0);
   }
 
-  private mapTriggerRow(r: Record<string, unknown>): EventTriggerRule {
+  private mapTriggerRow(r: Record<string, unknown>, includeRuns = false): EventTriggerRule {
+    let conditions: TriggerCondition[] = [];
+    if (r.conditions_json) {
+      try {
+        const parsed = JSON.parse(String(r.conditions_json));
+        if (Array.isArray(parsed)) conditions = parsed as TriggerCondition[];
+      } catch {
+        conditions = [];
+      }
+    }
+    const modeRaw = String(r.action_mode ?? "draft_and_ask");
+    const actionMode: TriggerActionMode =
+      modeRaw === "auto_safe" || modeRaw === "notify_only" ? modeRaw : "draft_and_ask";
+    const id = String(r.id);
     return {
-      id: String(r.id),
+      id,
       name: String(r.name),
       description: String(r.description ?? ""),
       source: String(r.source ?? "any") as TriggerSource,
+      eventKind: r.event_kind ? String(r.event_kind) : null,
       matchQuery: String(r.match_query ?? ""),
+      conditions,
+      actionMode,
       promptTemplate: String(r.prompt_template ?? ""),
       cooldownMinutes: Number(r.cooldown_minutes ?? 15),
       enabled: Number(r.enabled) === 1,
       fireCount: Number(r.fire_count ?? 0),
       lastFiredAt: r.last_fired_at ? Number(r.last_fired_at) : null,
       lastJobId: r.last_job_id ? String(r.last_job_id) : null,
+      lastTaskId: r.last_task_id ? String(r.last_task_id) : null,
       lastNote: String(r.last_note ?? ""),
+      ...(includeRuns ? { recentRuns: this.listTriggerRuns(id, 6) } : {}),
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
     };
   }
 
-  listTriggers(): EventTriggerRule[] {
+  listTriggers(opts: { includeRuns?: boolean } = {}): EventTriggerRule[] {
     const rows = this.db.prepare("SELECT * FROM event_triggers ORDER BY created_at ASC").all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapTriggerRow(r));
+    return rows.map((r) => this.mapTriggerRow(r, opts.includeRuns === true));
   }
 
-  getTrigger(id: string): EventTriggerRule | null {
+  getTrigger(id: string, includeRuns = false): EventTriggerRule | null {
     const r = this.db.prepare("SELECT * FROM event_triggers WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-    return r ? this.mapTriggerRow(r) : null;
+    return r ? this.mapTriggerRow(r, includeRuns) : null;
   }
 
   upsertTrigger(input: {
@@ -3776,7 +4088,10 @@ export class NeevStore {
     name: string;
     description?: string;
     source: TriggerSource;
+    eventKind?: string | null;
     matchQuery?: string;
+    conditions?: TriggerCondition[];
+    actionMode?: TriggerActionMode;
     promptTemplate: string;
     cooldownMinutes?: number;
     enabled?: boolean;
@@ -3788,42 +4103,65 @@ export class NeevStore {
         .replace(/[^a-z0-9-_]/g, "_") || `trig_${randomBytes(4).toString("hex")}`;
     const existing = this.getTrigger(id);
     const now = Date.now();
+    const condJson =
+      input.conditions !== undefined
+        ? input.conditions.length > 0
+          ? JSON.stringify(input.conditions)
+          : null
+        : existing?.conditions?.length
+          ? JSON.stringify(existing.conditions)
+          : null;
+    const actionMode: TriggerActionMode = input.actionMode ?? existing?.actionMode ?? "draft_and_ask";
     if (existing) {
       this.db
         .prepare(
-          "UPDATE event_triggers SET name = ?, description = ?, source = ?, match_query = ?, prompt_template = ?, cooldown_minutes = ?, enabled = ?, updated_at = ? WHERE id = ?",
+          `UPDATE event_triggers SET
+             name = ?, description = ?, source = ?, event_kind = ?, match_query = ?,
+             conditions_json = ?, action_mode = ?, prompt_template = ?, cooldown_minutes = ?,
+             enabled = ?, updated_at = ?
+           WHERE id = ?`,
         )
         .run(
           input.name,
           input.description ?? existing.description,
           input.source,
+          input.eventKind !== undefined ? input.eventKind : existing.eventKind ?? null,
           input.matchQuery ?? existing.matchQuery,
+          condJson,
+          actionMode,
           input.promptTemplate,
           input.cooldownMinutes ?? existing.cooldownMinutes,
           input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
           now,
           id,
         );
-      return this.getTrigger(id)!;
+      return this.getTrigger(id, true)!;
     }
 
     this.db
       .prepare(
-        "INSERT INTO event_triggers (id, name, description, source, match_query, prompt_template, cooldown_minutes, enabled, fire_count, last_fired_at, last_job_id, last_note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, '', ?, ?)",
+        `INSERT INTO event_triggers (
+           id, name, description, source, event_kind, match_query, conditions_json, action_mode,
+           prompt_template, cooldown_minutes, enabled, fire_count, last_fired_at, last_job_id,
+           last_task_id, last_note, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, '', ?, ?)`,
       )
       .run(
         id,
         input.name,
         input.description ?? "",
         input.source,
+        input.eventKind ?? null,
         input.matchQuery ?? "",
+        condJson,
+        actionMode,
         input.promptTemplate,
-        Math.max(1, input.cooldownMinutes ?? 15),
+        Math.max(0, input.cooldownMinutes ?? 5),
         input.enabled !== false ? 1 : 0,
         now,
         now,
       );
-    return this.getTrigger(id)!;
+    return this.getTrigger(id, true)!;
   }
 
   updateTrigger(
@@ -3832,43 +4170,416 @@ export class NeevStore {
       name: string;
       description: string;
       source: TriggerSource;
+      eventKind: string | null;
       matchQuery: string;
+      conditions: TriggerCondition[];
+      actionMode: TriggerActionMode;
       promptTemplate: string;
       cooldownMinutes: number;
       enabled: boolean;
       fireCount: number;
       lastFiredAt: number | null;
       lastJobId: string | null;
+      lastTaskId: string | null;
       lastNote: string;
     }>,
   ): EventTriggerRule | null {
     const existing = this.getTrigger(id);
     if (!existing) return null;
     const now = Date.now();
+    const condJson =
+      patch.conditions !== undefined
+        ? patch.conditions.length > 0
+          ? JSON.stringify(patch.conditions)
+          : null
+        : existing.conditions?.length
+          ? JSON.stringify(existing.conditions)
+          : null;
     this.db
       .prepare(
-        "UPDATE event_triggers SET name = ?, description = ?, source = ?, match_query = ?, prompt_template = ?, cooldown_minutes = ?, enabled = ?, fire_count = ?, last_fired_at = ?, last_job_id = ?, last_note = ?, updated_at = ? WHERE id = ?",
+        `UPDATE event_triggers SET
+           name = ?, description = ?, source = ?, event_kind = ?, match_query = ?,
+           conditions_json = ?, action_mode = ?, prompt_template = ?, cooldown_minutes = ?,
+           enabled = ?, fire_count = ?, last_fired_at = ?, last_job_id = ?, last_task_id = ?,
+           last_note = ?, updated_at = ?
+         WHERE id = ?`,
       )
       .run(
         patch.name ?? existing.name,
         patch.description !== undefined ? patch.description : existing.description,
         patch.source ?? existing.source,
+        patch.eventKind !== undefined ? patch.eventKind : existing.eventKind ?? null,
         patch.matchQuery !== undefined ? patch.matchQuery : existing.matchQuery,
+        condJson,
+        patch.actionMode ?? existing.actionMode ?? "draft_and_ask",
         patch.promptTemplate ?? existing.promptTemplate,
         patch.cooldownMinutes ?? existing.cooldownMinutes,
         patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
         patch.fireCount !== undefined ? patch.fireCount : existing.fireCount,
         patch.lastFiredAt !== undefined ? patch.lastFiredAt : existing.lastFiredAt,
         patch.lastJobId !== undefined ? patch.lastJobId : existing.lastJobId,
+        patch.lastTaskId !== undefined ? patch.lastTaskId : existing.lastTaskId ?? null,
         patch.lastNote !== undefined ? patch.lastNote : existing.lastNote,
         now,
         id,
       );
-    return this.getTrigger(id);
+    return this.getTrigger(id, true);
   }
 
   deleteTrigger(id: string): boolean {
     const info = this.db.prepare("DELETE FROM event_triggers WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  recordTriggerRun(input: {
+    triggerId: string;
+    eventId?: string | null;
+    source: string;
+    eventTitle: string;
+    outcome: TriggerRunRecord["outcome"];
+    taskId?: string | null;
+    note: string;
+    ranAt?: number;
+  }): TriggerRunRecord {
+    const id = `trun_${randomBytes(5).toString("hex")}`;
+    const ranAt = input.ranAt ?? Date.now();
+    const note = redactSecrets(input.note.trim().slice(0, 400));
+    const eventTitle = redactSecrets(input.eventTitle.trim().slice(0, 180));
+    this.db
+      .prepare(
+        `INSERT INTO trigger_runs (id, trigger_id, event_id, source, event_title, ran_at, outcome, task_id, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.triggerId, input.eventId ?? null, input.source, eventTitle, ranAt, input.outcome, input.taskId ?? null, note);
+    return {
+      id,
+      triggerId: input.triggerId,
+      eventId: input.eventId ?? null,
+      source: input.source,
+      eventTitle,
+      ranAt,
+      outcome: input.outcome,
+      taskId: input.taskId ?? null,
+      note,
+    };
+  }
+
+  listTriggerRuns(triggerId: string, limit = 15): TriggerRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM trigger_runs WHERE trigger_id = ? ORDER BY ran_at DESC LIMIT ?")
+      .all(triggerId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      triggerId: String(r.trigger_id),
+      eventId: r.event_id ? String(r.event_id) : null,
+      source: String(r.source ?? ""),
+      eventTitle: String(r.event_title ?? ""),
+      ranAt: Number(r.ran_at),
+      outcome: String(r.outcome ?? "fired") as TriggerRunRecord["outcome"],
+      taskId: r.task_id ? String(r.task_id) : null,
+      note: String(r.note ?? ""),
+    }));
+  }
+
+  // ─── v7 Universal Inbound Webhooks (`POST /api/webhooks/in/:hookId`) ────
+  private mapWebhookRow(r: Record<string, unknown>): WebhookEndpointRule {
+    const authRaw = String(r.auth_mode ?? "bearer");
+    const authMode: WebhookAuthMode =
+      authRaw === "shopify_hmac" || authRaw === "stripe_hmac" || authRaw === "github_hmac" || authRaw === "none"
+        ? authRaw
+        : "bearer";
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ""),
+      source: String(r.source),
+      authMode,
+      secret: String(r.secret),
+      eventKindPath: r.event_kind_path ? String(r.event_kind_path) : null,
+      titlePath: r.title_path ? String(r.title_path) : null,
+      summaryPath: r.summary_path ? String(r.summary_path) : null,
+      dedupeKeyPath: r.dedupe_key_path ? String(r.dedupe_key_path) : null,
+      enabled: Number(r.enabled) === 1,
+      hitCount: Number(r.hit_count ?? 0),
+      lastHitAt: r.last_hit_at ? Number(r.last_hit_at) : null,
+      lastEventTitle: r.last_event_title ? String(r.last_event_title) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listWebhookEndpoints(): WebhookEndpointRule[] {
+    const rows = this.db.prepare("SELECT * FROM webhook_endpoints ORDER BY created_at DESC").all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapWebhookRow(r));
+  }
+
+  getWebhookEndpoint(id: string): WebhookEndpointRule | null {
+    const r = this.db.prepare("SELECT * FROM webhook_endpoints WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapWebhookRow(r) : null;
+  }
+
+  upsertWebhookEndpoint(input: {
+    id?: string;
+    name: string;
+    description?: string;
+    source: string;
+    authMode?: WebhookAuthMode;
+    secret?: string;
+    eventKindPath?: string | null;
+    titlePath?: string | null;
+    summaryPath?: string | null;
+    dedupeKeyPath?: string | null;
+    enabled?: boolean;
+  }): WebhookEndpointRule {
+    const id =
+      (input.id ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, "_") || `wh_${randomBytes(5).toString("hex")}`;
+    const existing = this.getWebhookEndpoint(id);
+    const now = Date.now();
+    const secret = input.secret?.trim() || existing?.secret || `neev_wh_${randomBytes(16).toString("hex")}`;
+    const source = input.source.trim().toLowerCase() || `webhook:${id}`;
+    const authMode: WebhookAuthMode = input.authMode ?? existing?.authMode ?? "bearer";
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE webhook_endpoints SET
+             name = ?, description = ?, source = ?, auth_mode = ?, secret = ?,
+             event_kind_path = ?, title_path = ?, summary_path = ?, dedupe_key_path = ?,
+             enabled = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.name,
+          input.description ?? existing.description,
+          source,
+          authMode,
+          secret,
+          input.eventKindPath !== undefined ? input.eventKindPath : existing.eventKindPath ?? null,
+          input.titlePath !== undefined ? input.titlePath : existing.titlePath ?? null,
+          input.summaryPath !== undefined ? input.summaryPath : existing.summaryPath ?? null,
+          input.dedupeKeyPath !== undefined ? input.dedupeKeyPath : existing.dedupeKeyPath ?? null,
+          input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+          now,
+          id,
+        );
+      return this.getWebhookEndpoint(id)!;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO webhook_endpoints (
+           id, name, description, source, auth_mode, secret,
+           event_kind_path, title_path, summary_path, dedupe_key_path,
+           enabled, hit_count, last_hit_at, last_event_title, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.description ?? "",
+        source,
+        authMode,
+        secret,
+        input.eventKindPath ?? null,
+        input.titlePath ?? null,
+        input.summaryPath ?? null,
+        input.dedupeKeyPath ?? null,
+        input.enabled !== false ? 1 : 0,
+        now,
+        now,
+      );
+    return this.getWebhookEndpoint(id)!;
+  }
+
+  touchWebhookEndpoint(id: string, eventTitle: string): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        "UPDATE webhook_endpoints SET hit_count = hit_count + 1, last_hit_at = ?, last_event_title = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(now, eventTitle.slice(0, 160), now, id);
+  }
+
+  deleteWebhookEndpoint(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM webhook_endpoints WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // ─── v7 $0 MCP Delta Watchers ────────────────────────────────────────────
+  private mapMcpWatcherRow(r: Record<string, unknown>): McpWatcherRule & { seenIds: string[] } {
+    let toolArgs: Record<string, unknown> = {};
+    try {
+      const p = JSON.parse(String(r.tool_args_json ?? "{}"));
+      if (p && typeof p === "object" && !Array.isArray(p)) toolArgs = p as Record<string, unknown>;
+    } catch {
+      toolArgs = {};
+    }
+    let seenIds: string[] = [];
+    try {
+      const p = JSON.parse(String(r.seen_ids_json ?? "[]"));
+      if (Array.isArray(p)) seenIds = p.map(String);
+    } catch {
+      seenIds = [];
+    }
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description ?? ""),
+      serverId: String(r.server_id),
+      toolName: String(r.tool_name),
+      toolArgs,
+      source: String(r.source),
+      eventKind: String(r.event_kind ?? "mcp.item.new"),
+      itemsPath: r.items_path ? String(r.items_path) : null,
+      idField: String(r.id_field ?? "id"),
+      titleField: String(r.title_field ?? "title"),
+      summaryField: r.summary_field ? String(r.summary_field) : null,
+      intervalMinutes: Math.max(1, Number(r.interval_minutes ?? 5)),
+      enabled: Number(r.enabled) === 1,
+      lastPolledAt: r.last_polled_at ? Number(r.last_polled_at) : null,
+      lastEmittedCount: Number(r.last_emitted_count ?? 0),
+      lastError: r.last_error ? String(r.last_error) : null,
+      seenIdsCount: seenIds.length,
+      seenIds,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  listMcpWatchers(): McpWatcherRule[] {
+    const rows = this.db.prepare("SELECT * FROM mcp_watchers ORDER BY created_at DESC").all() as Record<string, unknown>[];
+    return rows.map((r) => {
+      const { seenIds: _seen, ...pub } = this.mapMcpWatcherRow(r);
+      void _seen;
+      return pub;
+    });
+  }
+
+  getMcpWatcherWithCursor(id: string): (McpWatcherRule & { seenIds: string[] }) | null {
+    const r = this.db.prepare("SELECT * FROM mcp_watchers WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.mapMcpWatcherRow(r) : null;
+  }
+
+  listMcpWatchersWithCursor(): (McpWatcherRule & { seenIds: string[] })[] {
+    const rows = this.db.prepare("SELECT * FROM mcp_watchers ORDER BY created_at DESC").all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapMcpWatcherRow(r));
+  }
+
+  upsertMcpWatcher(input: {
+    id?: string;
+    name: string;
+    description?: string;
+    serverId: string;
+    toolName: string;
+    toolArgs?: Record<string, unknown>;
+    source?: string;
+    eventKind?: string;
+    itemsPath?: string | null;
+    idField?: string;
+    titleField?: string;
+    summaryField?: string | null;
+    intervalMinutes?: number;
+    enabled?: boolean;
+  }): McpWatcherRule {
+    const id =
+      (input.id ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, "_") || `mcpw_${randomBytes(4).toString("hex")}`;
+    const existing = this.getMcpWatcherWithCursor(id);
+    const now = Date.now();
+    const source = (input.source ?? existing?.source ?? `mcp:${input.serverId}`).trim().toLowerCase();
+    const toolArgsJson = JSON.stringify(input.toolArgs ?? existing?.toolArgs ?? {});
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE mcp_watchers SET
+             name = ?, description = ?, server_id = ?, tool_name = ?, tool_args_json = ?,
+             source = ?, event_kind = ?, items_path = ?, id_field = ?, title_field = ?,
+             summary_field = ?, interval_minutes = ?, enabled = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.name,
+          input.description ?? existing.description,
+          input.serverId,
+          input.toolName,
+          toolArgsJson,
+          source,
+          input.eventKind ?? existing.eventKind,
+          input.itemsPath !== undefined ? input.itemsPath : existing.itemsPath ?? null,
+          input.idField ?? existing.idField,
+          input.titleField ?? existing.titleField,
+          input.summaryField !== undefined ? input.summaryField : existing.summaryField ?? null,
+          Math.max(1, input.intervalMinutes ?? existing.intervalMinutes),
+          input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+          now,
+          id,
+        );
+      const { seenIds: _seen, ...pub } = this.getMcpWatcherWithCursor(id)!;
+      void _seen;
+      return pub;
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO mcp_watchers (
+           id, name, description, server_id, tool_name, tool_args_json,
+           source, event_kind, items_path, id_field, title_field, summary_field,
+           interval_minutes, enabled, seen_ids_json, last_polled_at, last_emitted_count, last_error, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, 0, NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.description ?? "",
+        input.serverId,
+        input.toolName,
+        toolArgsJson,
+        source,
+        input.eventKind ?? "mcp.item.new",
+        input.itemsPath ?? null,
+        input.idField ?? "id",
+        input.titleField ?? "title",
+        input.summaryField ?? null,
+        Math.max(1, input.intervalMinutes ?? 5),
+        input.enabled !== false ? 1 : 0,
+        now,
+        now,
+      );
+    const { seenIds: _seen, ...pub } = this.getMcpWatcherWithCursor(id)!;
+    void _seen;
+    return pub;
+  }
+
+  updateMcpWatcherCursor(
+    id: string,
+    patch: { seenIds?: string[]; lastPolledAt?: number; lastEmittedCount?: number; lastError?: string | null },
+  ): void {
+    const existing = this.getMcpWatcherWithCursor(id);
+    if (!existing) return;
+    const now = Date.now();
+    const seen = patch.seenIds ? patch.seenIds.slice(-400) : existing.seenIds;
+    this.db
+      .prepare(
+        `UPDATE mcp_watchers SET seen_ids_json = ?, last_polled_at = ?, last_emitted_count = ?, last_error = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        JSON.stringify(seen),
+        patch.lastPolledAt ?? now,
+        patch.lastEmittedCount ?? existing.lastEmittedCount,
+        patch.lastError !== undefined ? patch.lastError : existing.lastError ?? null,
+        now,
+        id,
+      );
+  }
+
+  deleteMcpWatcher(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM mcp_watchers WHERE id = ?").run(id);
     return Number(info.changes ?? 0) > 0;
   }
 

@@ -216,7 +216,18 @@ export interface GitHubWorkflowRun {
 
 export interface LiveConnectorEvent {
   id: string;
-  source: "gmail" | "calendar" | "drive" | "github" | "tasks" | "system";
+  source:
+    | "gmail"
+    | "calendar"
+    | "drive"
+    | "github"
+    | "tasks"
+    | "system"
+    | "shopify"
+    | "stripe"
+    | "mcp"
+    | "webhook"
+    | (string & {});
   kind: string;
   resourceUri: string;
   title: string;

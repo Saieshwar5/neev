@@ -39,6 +39,8 @@ import { AgentAvatar3D, warmAllAvatarSnapshots, type AgentPresenceState } from "
 import { AutonomyPanel } from "./AutonomyPanel.tsx";
 import { FileDrawer } from "./FileDrawer.tsx";
 import { IntegrationsStudio } from "./IntegrationsStudio.tsx";
+import { NeedsMeCard } from "./NeedsMeCard.tsx";
+import { TriggersHubPanel } from "./TriggersHubPanel.tsx";
 
 export type AgentStudioView = "home" | "files" | "memory" | "automations" | "integrations" | "preferences";
 /** Accepts both new Studio view names and legacy tab names for seamless routing. */
@@ -205,6 +207,10 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
   // Home state
   const [taskMenuId, setTaskMenuId] = useState<string | null>(null);
+  const [needsFilter, setNeedsFilter] = useState<"all" | "drafts" | "decisions" | "approvals">("all");
+
+  // Automations sub-tab
+  const [autoSubTab, setAutoSubTab] = useState<"missions" | "triggers">("missions");
 
   // Files view state
   const [filesFilter, setFilesFilter] = useState<FilesFilter>("all");
@@ -838,80 +844,86 @@ export function AgentOsModal(props: AgentOsModalProps) {
               {/* ═══ 1. HOME ═══ */}
               {view === "home" && (
                 <>
-                  {props.needsMe.length > 0 && (
-                    <section className="os-section">
-                      <h3 className="os-section-title">Needs you</h3>
-                      {props.needsMe.map((item) => {
-                        const c = classifyNeed(item);
-                        return (
-                          <div key={item.id} className="os-card studio-needs-card">
-                            <div style={{ minWidth: 0, flex: 1 }}>
-                              <div className="studio-hot-tag">
-                                {c.icon} {c.label}
-                              </div>
-                              <div style={{ fontSize: 14, fontWeight: 680, marginTop: 4 }}>{item.title}</div>
-                              <div className="tabular" style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
-                                {item.impact || item.recommendation || "Waiting on your call"} · {formatPastShort(item.createdAt)}
-                              </div>
+                  {props.needsMe.length > 0 && (() => {
+                    const isDraft = (i: NeedsMeItem) => i.kind === "draft_review" || i.kind === "content_review";
+                    const isDecision = (i: NeedsMeItem) => i.kind === "decision_choice" || i.kind === "input_needed";
+                    const isApproval = (i: NeedsMeItem) =>
+                      i.kind === "money_approval" || i.kind === "action_approval" || i.kind === "human_handoff" || i.source === "approval";
+                    const filteredNeeds =
+                      needsFilter === "drafts"
+                        ? props.needsMe.filter(isDraft)
+                        : needsFilter === "decisions"
+                          ? props.needsMe.filter(isDecision)
+                          : needsFilter === "approvals"
+                            ? props.needsMe.filter(isApproval)
+                            : props.needsMe;
+                    return (
+                      <section className="os-section">
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                          <h3 className="os-section-title" style={{ marginBottom: 0 }}>Needs you ({props.needsMe.length})</h3>
+                          {props.needsMe.length > 1 && (
+                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                              {(
+                                [
+                                  { id: "all", label: "All" },
+                                  { id: "drafts", label: "Drafts & Content" },
+                                  { id: "decisions", label: "Decisions & Inputs" },
+                                  { id: "approvals", label: "Approvals & Handoffs" },
+                                ] as const
+                              ).map((f) => (
+                                <button
+                                  key={f.id}
+                                  type="button"
+                                  className={`studio-pill ${needsFilter === f.id ? "is-active" : ""}`}
+                                  style={{ padding: "3px 8px", fontSize: 11 }}
+                                  onClick={() => setNeedsFilter(f.id)}
+                                >
+                                  {f.label}
+                                </button>
+                              ))}
                             </div>
-                            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                              <button
-                                type="button"
-                                className="neev-btn neev-btn-accent"
-                                style={{ padding: "6px 13px", fontSize: 12 }}
-                                onClick={async () => {
-                                  if (item.rightTarget?.pathOrUrl?.startsWith("neev://reconnect/")) {
-                                    const rid = item.rightTarget.pathOrUrl.slice("neev://reconnect/".length) as Exclude<RunnerId, "replay">;
-                                    setView("preferences");
-                                    setPrefTab("brain");
-                                    if (rid === "pi") {
-                                      setBrainMode("api");
-                                    } else {
-                                      setBrainMode("subscription");
-                                      void startBrainAuthAction("login", rid);
-                                    }
-                                    return;
-                                  }
-                                  if (/schedule|automation/i.test(`${item.primaryLabel ?? ""} ${item.rightTarget?.label ?? ""}`)) {
-                                    await api.needsMeDecide(item.id, "approve");
-                                    setSchedInput(item.title.replace(/^Automate recurring\s+/i, "").replace(/\s+workflow$/i, ""));
-                                    setView("automations");
-                                    props.onRefresh();
-                                    return;
-                                  }
-                                  if (item.rightTarget && /sign in|login|stage|inspect|review/i.test(item.primaryLabel || item.title)) {
-                                    props.onClose();
-                                    props.onOpenRightTarget(item.rightTarget);
-                                    return;
-                                  }
-                                  await api.needsMeDecide(item.id, "approve");
-                                  await flash(`Approved "${item.title}".`);
-                                }}
-                              >
-                                {item.primaryLabel || "Approve"}
-                              </button>
-                              <button
-                                type="button"
-                                className="neev-btn"
-                                style={{ padding: "6px 11px", fontSize: 12 }}
-                                onClick={async () => {
-                                  const isDismiss = item.source === "custom" && (item.category === "proactive_move" || /dismiss/i.test(item.secondaryLabel || ""));
-                                  await api.needsMeDecide(item.id, isDismiss ? "decline" : item.source === "custom" ? "snooze" : "decline");
-                                  props.onRefresh();
-                                }}
-                              >
-                                {item.source === "custom" && (item.category === "proactive_move" || /dismiss/i.test(item.secondaryLabel || ""))
-                                  ? "Dismiss"
-                                  : item.source === "custom"
-                                    ? "Snooze"
-                                    : item.secondaryLabel || "Decline"}
-                              </button>
-                            </div>
+                          )}
+                        </div>
+                        {filteredNeeds.length === 0 ? (
+                          <div className="os-card studio-calm-empty" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                            No items in this category.
                           </div>
-                        );
-                      })}
-                    </section>
-                  )}
+                        ) : (
+                          filteredNeeds.map((item) => (
+                            <NeedsMeCard
+                              key={item.id}
+                              item={item}
+                              agentName={props.identity.name}
+                              onResponded={async (summary) => {
+                                await flash(summary);
+                              }}
+                              onReconnectProvider={(rid) => {
+                                setView("preferences");
+                                setPrefTab("brain");
+                                if (rid === "pi") {
+                                  setBrainMode("api");
+                                } else {
+                                  setBrainMode("subscription");
+                                  void startBrainAuthAction("login", rid);
+                                }
+                              }}
+                              onOpenScheduleDraft={(title) => {
+                                setSchedMode("english");
+                                setSchedInput(title);
+                                setView("automations");
+                                setAutoSubTab("missions");
+                              }}
+                              onOpenRightTarget={(target) => {
+                                props.onClose();
+                                props.onOpenRightTarget(target);
+                              }}
+                              onRefresh={props.onRefresh}
+                            />
+                          ))
+                        )}
+                      </section>
+                    );
+                  })()}
 
                   <section className="os-section">
                     <h3 className="os-section-title">Working on now</h3>
@@ -1979,6 +1991,33 @@ export function AgentOsModal(props: AgentOsModalProps) {
               {/* ═══ 4. AUTOMATIONS ═══ */}
               {view === "automations" && (
                 <>
+                  <div className="studio-pill-bar">
+                    <button
+                      type="button"
+                      className={`studio-pill ${autoSubTab === "missions" ? "is-active" : ""}`}
+                      onClick={() => setAutoSubTab("missions")}
+                    >
+                      ⏰ Missions &amp; Routines ({props.autonomy.schedules.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`studio-pill ${autoSubTab === "triggers" ? "is-active" : ""}`}
+                      onClick={() => setAutoSubTab("triggers")}
+                    >
+                      ⚡ Triggers, Webhooks &amp; MCP Watchers ({props.autonomy.triggers.length + (props.autonomy.webhooks?.length ?? 0) + (props.autonomy.mcpWatchers?.length ?? 0)})
+                    </button>
+                  </div>
+
+                  {autoSubTab === "triggers" ? (
+                    <TriggersHubPanel
+                      agentName={props.identity.name}
+                      autonomy={props.autonomy}
+                      mcp={props.mcp}
+                      onFlash={flash}
+                      onRefresh={props.onRefresh}
+                    />
+                  ) : (
+                    <>
                   {/* PROACTIVE WAKE-UP TRIAGE (DRAFT & ASK) */}
                   {(() => {
                     const hb = props.autonomy.heartbeat;
@@ -2679,7 +2718,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                   })()}
 
                   <details className="studio-disclosure">
-                    <summary>Event triggers &amp; quiet hours</summary>
+                    <summary>Quiet hours &amp; advanced autonomy panel</summary>
                     <div style={{ marginTop: 12 }}>
                       <AutonomyPanel
                         autonomy={props.autonomy}
@@ -2692,6 +2731,8 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       />
                     </div>
                   </details>
+                    </>
+                  )}
                 </>
               )}
 

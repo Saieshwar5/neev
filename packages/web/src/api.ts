@@ -22,6 +22,7 @@ import type {
   EntityDossier,
   EntityEdge,
   EventOrigin,
+  EventTriggerRule,
   FolderMount,
   GitHubData,
   HomePanel,
@@ -35,12 +36,14 @@ import type {
   MailFolder,
   McpRegistryEntry,
   McpStatusSnapshot,
+  McpWatcherRule,
   MemoryEpisode,
   MemoryFact,
   MemoryOverviewSnapshot,
   MemoryPermanence,
   NeedsMeCategory,
   NeedsMeItem,
+  NeedsMeResponsePayload,
   NeevConfig,
   NodeDescriptor,
   ProspectiveMemory,
@@ -63,6 +66,11 @@ import type {
   TaskItem,
   TimelineEvent,
   TopicChapter,
+  TriggerActionMode,
+  TriggerCondition,
+  TriggerRunRecord,
+  WebhookAuthMode,
+  WebhookEndpointRule,
   TopicOrganizationSummary,
   TvashterStatus,
   UiFeedbackChip,
@@ -986,10 +994,106 @@ export const api = {
     action: "approve" | "decline" | "snooze" | "resolve",
     opts?: { reason?: string; snoozeMinutes?: number },
   ) =>
-    req<{ ok: boolean; items: NeedsMeItem[] }>(`/api/needs-me/${encodeURIComponent(id)}/decide`, {
+    req<{ ok: boolean; items: NeedsMeItem[]; summary?: string }>(`/api/needs-me/${encodeURIComponent(id)}/decide`, {
       method: "POST",
       body: JSON.stringify({ action, ...(opts ?? {}) }),
     }),
+  needsMeRespond: (id: string, payload: NeedsMeResponsePayload) =>
+    req<{
+      ok: boolean;
+      outcome?: string;
+      summary: string;
+      resumedTaskId?: string;
+      spawnedTaskId?: string;
+      resolvedMissionId?: string;
+      learnedMemory?: boolean;
+      items: NeedsMeItem[];
+    }>(`/api/needs-me/${encodeURIComponent(id)}/respond`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  // v7 Universal Triggers, Inbound Webhooks & $0 MCP Delta Watchers
+  createTrigger: (payload: {
+    name: string;
+    description?: string;
+    source: string;
+    eventKind?: string;
+    matchQuery?: string;
+    conditions?: TriggerCondition[];
+    actionMode?: TriggerActionMode;
+    promptTemplate: string;
+    cooldownMinutes?: number;
+    enabled?: boolean;
+  }) => req<{ ok: boolean; trigger: EventTriggerRule; autonomy: AutonomySnapshot }>("/api/autonomy/triggers", { method: "POST", body: JSON.stringify(payload) }),
+  updateTrigger: (id: string, patch: Partial<EventTriggerRule>) =>
+    req<{ ok: boolean; trigger: EventTriggerRule; autonomy: AutonomySnapshot }>(`/api/autonomy/triggers/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  deleteTrigger: (id: string) =>
+    req<{ ok: boolean; autonomy: AutonomySnapshot }>(`/api/autonomy/triggers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testTrigger: (id: string, sample?: { title?: string; summary?: string; source?: string; kind?: string }) =>
+    req<{ ok: boolean; note: string; autonomy: AutonomySnapshot }>(`/api/autonomy/triggers/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      body: JSON.stringify({ ...sample, force: true }),
+    }),
+  triggerRuns: (id: string, limit = 15) =>
+    req<{ ok: boolean; runs: TriggerRunRecord[] }>(`/api/autonomy/triggers/${encodeURIComponent(id)}/runs?limit=${limit}`),
+  createWebhook: (payload: {
+    name: string;
+    description?: string;
+    source: string;
+    authMode?: WebhookAuthMode;
+    secret?: string;
+    eventKindPath?: string;
+    titlePath?: string;
+    summaryPath?: string;
+    enabled?: boolean;
+  }) =>
+    req<{ ok: boolean; webhook: WebhookEndpointRule; endpointUrl: string; autonomy: AutonomySnapshot }>("/api/autonomy/webhooks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateWebhook: (id: string, patch: Partial<WebhookEndpointRule>) =>
+    req<{ ok: boolean; webhook: WebhookEndpointRule; autonomy: AutonomySnapshot }>(`/api/autonomy/webhooks/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteWebhook: (id: string) =>
+    req<{ ok: boolean; autonomy: AutonomySnapshot }>(`/api/autonomy/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testWebhook: (id: string, payload?: Record<string, unknown>) =>
+    req<{ ok: boolean; event: LiveConnectorEvent; autonomy: AutonomySnapshot }>(`/api/autonomy/webhooks/${encodeURIComponent(id)}/test`, {
+      method: "POST",
+      body: JSON.stringify(payload ? { payload } : {}),
+    }),
+  createMcpWatcher: (payload: {
+    name: string;
+    description?: string;
+    serverId: string;
+    toolName: string;
+    toolArgs?: Record<string, unknown>;
+    source?: string;
+    eventKind?: string;
+    itemsPath?: string;
+    idField?: string;
+    titleField?: string;
+    summaryField?: string;
+    intervalMinutes?: number;
+    enabled?: boolean;
+  }) =>
+    req<{ ok: boolean; watcher: McpWatcherRule; autonomy: AutonomySnapshot }>("/api/autonomy/mcp-watchers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateMcpWatcher: (id: string, patch: Partial<McpWatcherRule>) =>
+    req<{ ok: boolean; watcher: McpWatcherRule; autonomy: AutonomySnapshot }>(`/api/autonomy/mcp-watchers/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteMcpWatcher: (id: string) =>
+    req<{ ok: boolean; autonomy: AutonomySnapshot }>(`/api/autonomy/mcp-watchers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  pollMcpWatcher: (id: string, emitOnFirstPoll = false) =>
+    req<{ ok: boolean; scanned: number; emitted: LiveConnectorEvent[]; seededBaseline?: boolean; error?: string; autonomy: AutonomySnapshot }>(
+      `/api/autonomy/mcp-watchers/${encodeURIComponent(id)}/poll`,
+      { method: "POST", body: JSON.stringify({ emitOnFirstPoll }) },
+    ),
 
   // Pass 3C: Living Custom Apps Runtime (`~/neev/apps/`)
   appsList: () => req<{ ok: boolean; apps: CustomAppManifestPayload[] }>("/api/apps"),

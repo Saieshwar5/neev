@@ -25,6 +25,11 @@ import {
   type EventOrigin,
   type LockedUiElement,
   type MemoryOverviewSnapshot,
+  type NeedsMeCallbackSpec,
+  type NeedsMeKind,
+  type NeedsMePayload,
+  type NeedsMeResponsePayload,
+  type NeedsMeUrgency,
   type NeevConfig,
   type NodeCapability,
   type RightWingContext,
@@ -34,10 +39,13 @@ import {
   type ScheduleIntervalSpec,
   type ScheduleKind,
   type ScheduleRule,
+  type TriggerActionMode,
+  type TriggerCondition,
   type TriggerSource,
   type UiFeedbackChip,
   type VoiceClipMeta,
   type VoiceModelId,
+  type WebhookAuthMode,
 } from "@neev/core";
 import { NeevVoiceEngine } from "./voice.ts";
 import {
@@ -56,6 +64,9 @@ import {
   validateCronExpr,
 } from "./autonomy/cron.ts";
 import { AutonomyEngine } from "./autonomy/engine.ts";
+import { McpWatcherEngine } from "./autonomy/mcp-watchers.ts";
+import { NeedsMeEngine } from "./autonomy/needs-me-engine.ts";
+import { normalizeWebhookPayload, verifyWebhookAuth } from "./autonomy/webhooks.ts";
 import { ConnectorHub } from "./connectors/hub.ts";
 import { LiveConnectorEngine } from "./connectors/live-engine.ts";
 import { CredentialStore } from "./credentials.ts";
@@ -192,10 +203,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
-async function readJsonBody(
-  req: IncomingMessage,
-  maxBytes = 2 * 1024 * 1024,
-): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -204,8 +212,14 @@ async function readJsonBody(
     if (size > maxBytes) throw new HttpError(413, "Request body too large");
     chunks.push(b);
   }
-  if (chunks.length === 0) return {};
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+  return chunks.length === 0 ? "" : Buffer.concat(chunks).toString("utf8");
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = 2 * 1024 * 1024,
+): Promise<Record<string, unknown>> {
+  const text = (await readRawBody(req, maxBytes)).trim();
   if (!text) return {};
   let parsed: unknown;
   try {
@@ -231,6 +245,8 @@ export class NeevDaemon {
   readonly mcp: NeevMcpGateway;
   readonly jobs: JobManager;
   readonly autonomy: AutonomyEngine;
+  readonly mcpWatchers: McpWatcherEngine;
+  readonly needsMe: NeedsMeEngine;
   readonly runners: RunnerRegistry;
   readonly nodeTransport: InProcessNodeTransport;
   readonly browser: BrowserDevice;
@@ -543,6 +559,41 @@ export class NeevDaemon {
         origin: "autonomous",
         announce: false,
       });
+    });
+    this.autonomy.setTriggerTaskSink(({ title, prompt }) => {
+      return this.tasks.create({
+        prompt,
+        title,
+        origin: "autonomous",
+        announce: false,
+      });
+    });
+    this.mcpWatchers = new McpWatcherEngine({
+      store: this.store,
+      invokeMcpTool: async (serverId, toolName, args) => {
+        if (serverId === "builtin") {
+          const out = await this.tools.invoke(toolName, args, { origin: "autonomous", waitForApproval: false });
+          return { ok: out.ok, data: out.data, error: out.error };
+        }
+        const out = await this.upstreamMcp.invokeQualifiedTool(`${serverId}__${toolName}`, args, {
+          origin: "autonomous",
+          waitForApproval: false,
+        });
+        return { ok: out.ok, data: out.data, error: out.error };
+      },
+      onEvent: (ev) => this.liveEngine.emitEvent(ev),
+      onChanged: () => this.broker.publish({ type: "autonomy_changed" }),
+    });
+    this.autonomy.setMcpWatchers(this.mcpWatchers);
+    this.needsMe = new NeedsMeEngine({
+      paths: this.paths,
+      store: this.store,
+      broker: this.broker,
+      tools: this.tools,
+      tasks: this.tasks,
+      autonomy: this.autonomy,
+      embeddings: this.embeddings,
+      decisionClient: this.decisionModel,
     });
   }
 
@@ -1910,6 +1961,9 @@ export class NeevDaemon {
           ...(typeof body.memoryBudgetTokens === "number" && body.memoryBudgetTokens >= 4_000 && body.memoryBudgetTokens <= 16_000
             ? { memoryBudgetTokens: Math.floor(body.memoryBudgetTokens) }
             : {}),
+          ...(typeof body.publicWebhookBaseUrl === "string"
+            ? { publicWebhookBaseUrl: body.publicWebhookBaseUrl.trim().replace(/\/+$/, "") || undefined }
+            : {}),
         };
         if (typeof body.warmSessions === "boolean") this.sessions.invalidateDetection();
         if (
@@ -3135,6 +3189,53 @@ export class NeevDaemon {
         return;
       }
 
+      // Universal Inbound Webhooks (`POST /api/webhooks/in/:hookId`) — Shopify, Stripe, GitHub & Custom User Systems
+      const universalWebhookMatch = /^\/api\/webhooks\/in\/([^/]+)$/.exec(p);
+      if (universalWebhookMatch && method === "POST") {
+        const hookId = decodeURIComponent(universalWebhookMatch[1]!);
+        const hook = this.store.getWebhookEndpoint(hookId);
+        if (!hook) {
+          sendJson(res, 404, { ok: false, error: `Webhook "${hookId}" not found.` });
+          return;
+        }
+        if (!hook.enabled) {
+          sendJson(res, 403, { ok: false, error: `Webhook "${hook.name}" is currently paused.` });
+          return;
+        }
+        const rawBody = await readRawBody(req);
+        const authCheck = verifyWebhookAuth(hook, rawBody, req.headers);
+        if (!authCheck.ok) {
+          sendJson(res, 401, { ok: false, error: authCheck.reason ?? "Webhook authentication failed." });
+          return;
+        }
+        let bodyObj: Record<string, unknown> = {};
+        if (rawBody.trim()) {
+          try {
+            const parsed = JSON.parse(rawBody) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              bodyObj = parsed as Record<string, unknown>;
+            } else {
+              bodyObj = { value: parsed };
+            }
+          } catch {
+            bodyObj = { text: rawBody.slice(0, 2000) };
+          }
+        }
+        const normalized = normalizeWebhookPayload(hook, bodyObj, req.headers);
+        const ev = this.liveEngine.emitEvent({
+          source: normalized.source,
+          kind: normalized.kind,
+          resourceUri: normalized.resourceUri,
+          title: normalized.title,
+          summary: normalized.summary,
+          payload: normalized.payload,
+        });
+        this.store.touchWebhookEndpoint(hook.id, ev.title);
+        this.broker.publish({ type: "autonomy_changed" });
+        sendJson(res, 202, { ok: true, event: ev, webhookId: hook.id });
+        return;
+      }
+
       const webhookMatch = /^\/api\/webhooks\/(github|google)$/.exec(p);
       if (webhookMatch && method === "POST") {
         const source = webhookMatch[1] as "github" | "google";
@@ -3923,82 +4024,61 @@ export class NeevDaemon {
           return;
         }
         const item = this.store.createNeedsMeItem({
-          category: typeof body.category === "string" ? (body.category as never) : "blocked_job",
-          severity: body.severity === "high" || body.severity === "low" ? body.severity : "medium",
+          category: typeof body.category === "string" ? (body.category as never) : undefined,
+          severity: body.severity === "high" || body.severity === "low" ? body.severity : undefined,
+          kind: typeof body.kind === "string" ? (body.kind as NeedsMeKind) : undefined,
+          urgency: typeof body.urgency === "string" ? (body.urgency as NeedsMeUrgency) : undefined,
           title,
           impact: typeof body.impact === "string" ? body.impact : "",
           recommendation: typeof body.recommendation === "string" ? body.recommendation : "",
-          primaryLabel: typeof body.primaryLabel === "string" ? body.primaryLabel : "Approve",
-          secondaryLabel: typeof body.secondaryLabel === "string" ? body.secondaryLabel : "Decline",
+          primaryLabel: typeof body.primaryLabel === "string" ? body.primaryLabel : undefined,
+          secondaryLabel: typeof body.secondaryLabel === "string" ? body.secondaryLabel : undefined,
           rightTarget: body.rightTarget && typeof body.rightTarget === "object" ? (body.rightTarget as never) : undefined,
+          payload: body.payload && typeof body.payload === "object" ? (body.payload as NeedsMePayload) : null,
+          onApprove: body.onApprove && typeof body.onApprove === "object" ? (body.onApprove as NeedsMeCallbackSpec) : null,
+          taskId: typeof body.taskId === "string" ? body.taskId : null,
+          missionId: typeof body.missionId === "string" ? body.missionId : null,
+          triggerId: typeof body.triggerId === "string" ? body.triggerId : null,
+          triggerEventId: typeof body.triggerEventId === "string" ? body.triggerEventId : null,
+          dedupeKey: typeof body.dedupeKey === "string" ? body.dedupeKey : null,
+          expiresAt: typeof body.expiresAt === "number" ? body.expiresAt : null,
         });
         this.broker.publish({ type: "needs_me_changed", itemId: item.id });
         sendJson(res, 201, { ok: true, item, items: this.store.listNeedsMeItems() });
         return;
       }
 
-      const needDecideMatch = /^\/api\/needs-me\/([^/]+)\/decide$/.exec(p);
-      if (needDecideMatch && method === "POST") {
-        const itemId = decodeURIComponent(needDecideMatch[1]!);
+      const needRespondMatch = /^\/api\/needs-me\/([^/]+)\/(respond|decide)$/.exec(p);
+      if (needRespondMatch && method === "POST") {
+        const itemId = decodeURIComponent(needRespondMatch[1]!);
         const body = await readJsonBody(req);
-        const action = String(body.action ?? "approve");
-        const reason = typeof body.reason === "string" ? body.reason.trim() : "";
-
-        // If this is an ActionGate approval card, route through decideApproval!
-        const approval = this.store.getApproval(itemId);
-        if (approval) {
-          const approve = action === "approve";
-          const out = await this.tools.decideApproval(itemId, approve);
-          if (!approve && reason) {
-            this.store.addMemory({
-              content: `Founder boundary: declined "${approval.summary}" — ${reason}`,
-              category: "preference",
-              permanence: "long",
-              sourceQuote: reason,
-            });
-            syncMemoryMarkdown(this.paths, this.store);
-            this.broker.publish({ type: "memory_changed" });
-          }
-          this.broker.publish({ type: "needs_me_changed", itemId });
-          sendJson(res, 200, { ok: true, ...out, items: this.store.listNeedsMeItems() });
+        const rawAction = String(body.action ?? "approve");
+        const validActions = new Set([
+          "approve",
+          "decline",
+          "snooze",
+          "choose",
+          "submit_input",
+          "request_changes",
+          "handoff_done",
+          "resolve",
+        ]);
+        const action = (validActions.has(rawAction) ? rawAction : "approve") as NeedsMeResponsePayload["action"];
+        const out = await this.needsMe.respond(itemId, {
+          action,
+          choiceId: typeof body.choiceId === "string" ? body.choiceId : undefined,
+          choiceLabel: typeof body.choiceLabel === "string" ? body.choiceLabel : undefined,
+          editedBody: typeof body.editedBody === "string" ? body.editedBody : undefined,
+          answers: body.answers && typeof body.answers === "object" && !Array.isArray(body.answers) ? (body.answers as Record<string, unknown>) : undefined,
+          rememberDefault: body.rememberDefault === true,
+          note: typeof body.note === "string" ? body.note : typeof body.reason === "string" ? body.reason : undefined,
+          snoozeMinutes: typeof body.snoozeMinutes === "number" ? body.snoozeMinutes : undefined,
+        });
+        if (!out.ok) {
+          sendJson(res, 404, { ok: false, error: out.error ?? "Needs Me item not found" });
           return;
         }
-
-        const outcome =
-          action === "approve"
-            ? "approved"
-            : action === "decline"
-              ? "declined"
-              : action === "snooze"
-                ? "snoozed"
-                : "resolved";
-        const snoozeMs = Number(body.snoozeMinutes ?? 120) * 60_000;
-        const resDecide = this.store.decideNeedsMeItem(itemId, outcome, snoozeMs);
-        if (!resDecide.ok) {
-          sendJson(res, 404, { error: "Needs Me item not found" });
-          return;
-        }
-        if (outcome === "declined" && reason && resDecide.title) {
-          this.store.addMemory({
-            content: `Founder boundary: declined "${resDecide.title}" — ${reason}`,
-            category: "preference",
-            permanence: "long",
-            sourceQuote: reason,
-          });
-          syncMemoryMarkdown(this.paths, this.store);
-          this.broker.publish({ type: "memory_changed" });
-        }
-        // Record decision in autonomous activity log so it appears in HOME Live Activity!
-        if (resDecide.title && outcome !== "snoozed") {
-          this.store.appendEvent({
-            origin: "autonomous",
-            role: "system",
-            content: `${outcome.toUpperCase()} via Needs Me: ${resDecide.title}${reason ? ` (${reason})` : ""}`,
-          });
-          this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
-        }
-        this.broker.publish({ type: "needs_me_changed", itemId });
-        sendJson(res, 200, { ok: true, items: this.store.listNeedsMeItems() });
+        sendJson(res, 200, { ...out, items: this.store.listNeedsMeItems() });
         return;
       }
 
@@ -4356,22 +4436,33 @@ export class NeevDaemon {
           sendJson(res, 400, { error: "name and promptTemplate are required" });
           return;
         }
-        const source =
-          body.source === "gmail" || body.source === "github" || body.source === "calendar" || body.source === "mcp"
-            ? body.source
-            : "any";
+        const source = (typeof body.source === "string" && body.source.trim() ? body.source.trim().toLowerCase() : "any") as TriggerSource;
+        const actionMode: TriggerActionMode =
+          body.actionMode === "auto_safe" || body.actionMode === "notify_only" ? body.actionMode : "draft_and_ask";
+        const conditions = Array.isArray(body.conditions) ? (body.conditions as TriggerCondition[]) : undefined;
         const trigger = this.store.upsertTrigger({
           id: typeof body.id === "string" ? body.id : undefined,
           name,
           description: typeof body.description === "string" ? body.description : "",
           source,
+          eventKind: typeof body.eventKind === "string" && body.eventKind.trim() ? body.eventKind.trim() : null,
           matchQuery: typeof body.matchQuery === "string" ? body.matchQuery : "",
+          conditions,
+          actionMode,
           promptTemplate,
-          cooldownMinutes: Number(body.cooldownMinutes ?? 15),
+          cooldownMinutes: Number(body.cooldownMinutes ?? 5),
           enabled: body.enabled !== false,
         });
         this.broker.publish({ type: "autonomy_changed" });
         sendJson(res, 201, { ok: true, trigger, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const trigRunsMatch = /^\/api\/autonomy\/triggers\/([^/]+)\/runs$/.exec(p);
+      if (trigRunsMatch && method === "GET") {
+        const id = decodeURIComponent(trigRunsMatch[1]!);
+        const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") ?? 20) || 20));
+        sendJson(res, 200, { ok: true, runs: this.store.listTriggerRuns(id, limit) });
         return;
       }
 
@@ -4384,7 +4475,9 @@ export class NeevDaemon {
           {
             title: typeof body.title === "string" ? body.title : undefined,
             summary: typeof body.summary === "string" ? body.summary : undefined,
-            source: typeof body.source === "string" ? (body.source as never) : undefined,
+            source: typeof body.source === "string" ? (body.source as TriggerSource) : undefined,
+            kind: typeof body.kind === "string" ? body.kind : undefined,
+            payload: body.payload && typeof body.payload === "object" ? (body.payload as Record<string, unknown>) : undefined,
           },
           { force: body.force !== false },
         );
@@ -4400,7 +4493,13 @@ export class NeevDaemon {
           const trigger = this.store.updateTrigger(id, {
             ...(typeof body.name === "string" ? { name: body.name } : {}),
             ...(typeof body.description === "string" ? { description: body.description } : {}),
+            ...(typeof body.source === "string" && body.source.trim() ? { source: body.source.trim().toLowerCase() } : {}),
+            ...(body.eventKind !== undefined ? { eventKind: body.eventKind ? String(body.eventKind).trim() : null } : {}),
             ...(typeof body.matchQuery === "string" ? { matchQuery: body.matchQuery } : {}),
+            ...(Array.isArray(body.conditions) ? { conditions: body.conditions as TriggerCondition[] } : {}),
+            ...(body.actionMode === "draft_and_ask" || body.actionMode === "auto_safe" || body.actionMode === "notify_only"
+              ? { actionMode: body.actionMode }
+              : {}),
             ...(typeof body.promptTemplate === "string" ? { promptTemplate: body.promptTemplate } : {}),
             ...(typeof body.cooldownMinutes === "number" ? { cooldownMinutes: body.cooldownMinutes } : {}),
             ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
@@ -4415,6 +4514,202 @@ export class NeevDaemon {
         }
         if (method === "DELETE") {
           const ok = this.store.deleteTrigger(id);
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, ok ? 200 : 404, { ok, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+      }
+
+      // ─── v7 Universal Inbound Webhooks Management ────────────────────────
+      if (p === "/api/autonomy/webhooks" && method === "GET") {
+        sendJson(res, 200, { ok: true, webhooks: this.store.listWebhookEndpoints(), baseUrl: this.config.publicWebhookBaseUrl || this.listenUrl });
+        return;
+      }
+
+      if (p === "/api/autonomy/webhooks" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = String(body.name ?? "").trim();
+        if (!name) {
+          sendJson(res, 400, { error: "name is required" });
+          return;
+        }
+        const authMode: WebhookAuthMode =
+          body.authMode === "shopify_hmac" || body.authMode === "stripe_hmac" || body.authMode === "github_hmac" || body.authMode === "none"
+            ? body.authMode
+            : "bearer";
+        const source =
+          typeof body.source === "string" && body.source.trim()
+            ? body.source.trim().toLowerCase()
+            : name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+        const webhook = this.store.upsertWebhookEndpoint({
+          id: typeof body.id === "string" ? body.id : undefined,
+          name,
+          description: typeof body.description === "string" ? body.description : "",
+          source,
+          authMode,
+          secret: typeof body.secret === "string" ? body.secret : undefined,
+          eventKindPath: typeof body.eventKindPath === "string" && body.eventKindPath.trim() ? body.eventKindPath.trim() : null,
+          titlePath: typeof body.titlePath === "string" && body.titlePath.trim() ? body.titlePath.trim() : null,
+          summaryPath: typeof body.summaryPath === "string" && body.summaryPath.trim() ? body.summaryPath.trim() : null,
+          dedupeKeyPath: typeof body.dedupeKeyPath === "string" && body.dedupeKeyPath.trim() ? body.dedupeKeyPath.trim() : null,
+          enabled: body.enabled !== false,
+        });
+        this.broker.publish({ type: "autonomy_changed" });
+        const base = this.config.publicWebhookBaseUrl || this.listenUrl;
+        sendJson(res, 201, { ok: true, webhook, endpointUrl: `${base}/api/webhooks/in/${webhook.id}`, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const whTestMatch = /^\/api\/autonomy\/webhooks\/([^/]+)\/test$/.exec(p);
+      if (whTestMatch && method === "POST") {
+        const id = decodeURIComponent(whTestMatch[1]!);
+        const hook = this.store.getWebhookEndpoint(id);
+        if (!hook) {
+          sendJson(res, 404, { ok: false, error: "Webhook not found" });
+          return;
+        }
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
+        const sampleBody =
+          body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)
+            ? (body.payload as Record<string, unknown>)
+            : {
+                event: `${hook.source}.test`,
+                title: `Test event from ${hook.name}`,
+                summary: `Simulated inbound webhook payload to verify triggers connected to "${hook.source}".`,
+              };
+        const normalized = normalizeWebhookPayload(hook, sampleBody, {});
+        const ev = this.liveEngine.emitEvent({
+          source: normalized.source,
+          kind: normalized.kind,
+          resourceUri: normalized.resourceUri,
+          title: normalized.title,
+          summary: normalized.summary,
+          payload: normalized.payload,
+        });
+        this.store.touchWebhookEndpoint(hook.id, ev.title);
+        this.broker.publish({ type: "autonomy_changed" });
+        sendJson(res, 200, { ok: true, event: ev, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const whMatch = /^\/api\/autonomy\/webhooks\/([^/]+)$/.exec(p);
+      if (whMatch) {
+        const id = decodeURIComponent(whMatch[1]!);
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const existing = this.store.getWebhookEndpoint(id);
+          if (!existing) {
+            sendJson(res, 404, { error: "Webhook not found" });
+            return;
+          }
+          const webhook = this.store.upsertWebhookEndpoint({
+            id,
+            name: typeof body.name === "string" ? body.name : existing.name,
+            description: typeof body.description === "string" ? body.description : existing.description,
+            source: typeof body.source === "string" ? body.source : existing.source,
+            authMode:
+              body.authMode === "bearer" || body.authMode === "shopify_hmac" || body.authMode === "stripe_hmac" || body.authMode === "github_hmac" || body.authMode === "none"
+                ? body.authMode
+                : existing.authMode,
+            secret: typeof body.secret === "string" ? body.secret : existing.secret,
+            eventKindPath: body.eventKindPath !== undefined ? (body.eventKindPath ? String(body.eventKindPath) : null) : existing.eventKindPath,
+            titlePath: body.titlePath !== undefined ? (body.titlePath ? String(body.titlePath) : null) : existing.titlePath,
+            summaryPath: body.summaryPath !== undefined ? (body.summaryPath ? String(body.summaryPath) : null) : existing.summaryPath,
+            dedupeKeyPath: body.dedupeKeyPath !== undefined ? (body.dedupeKeyPath ? String(body.dedupeKeyPath) : null) : existing.dedupeKeyPath,
+            enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled,
+          });
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, 200, { ok: true, webhook, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+        if (method === "DELETE") {
+          const ok = this.store.deleteWebhookEndpoint(id);
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, ok ? 200 : 404, { ok, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+      }
+
+      // ─── v7 $0 MCP Delta Watchers Management ─────────────────────────────
+      if (p === "/api/autonomy/mcp-watchers" && method === "GET") {
+        sendJson(res, 200, { ok: true, watchers: this.store.listMcpWatchers() });
+        return;
+      }
+
+      if (p === "/api/autonomy/mcp-watchers" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = String(body.name ?? "").trim();
+        const serverId = String(body.serverId ?? "").trim();
+        const toolName = String(body.toolName ?? "").trim();
+        if (!name || !serverId || !toolName) {
+          sendJson(res, 400, { error: "name, serverId, and toolName are required" });
+          return;
+        }
+        const watcher = this.store.upsertMcpWatcher({
+          id: typeof body.id === "string" ? body.id : undefined,
+          name,
+          description: typeof body.description === "string" ? body.description : "",
+          serverId,
+          toolName,
+          toolArgs: body.toolArgs && typeof body.toolArgs === "object" && !Array.isArray(body.toolArgs) ? (body.toolArgs as Record<string, unknown>) : {},
+          source: typeof body.source === "string" && body.source.trim() ? body.source.trim().toLowerCase() : `mcp:${serverId}`,
+          eventKind: typeof body.eventKind === "string" && body.eventKind.trim() ? body.eventKind.trim() : `${serverId}.${toolName}.new`,
+          itemsPath: typeof body.itemsPath === "string" && body.itemsPath.trim() ? body.itemsPath.trim() : null,
+          idField: typeof body.idField === "string" && body.idField.trim() ? body.idField.trim() : "id",
+          titleField: typeof body.titleField === "string" && body.titleField.trim() ? body.titleField.trim() : "title",
+          summaryField: typeof body.summaryField === "string" && body.summaryField.trim() ? body.summaryField.trim() : null,
+          intervalMinutes: typeof body.intervalMinutes === "number" ? body.intervalMinutes : 5,
+          enabled: body.enabled !== false,
+        });
+        this.broker.publish({ type: "autonomy_changed" });
+        sendJson(res, 201, { ok: true, watcher, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const mcpwPollMatch = /^\/api\/autonomy\/mcp-watchers\/([^/]+)\/poll$/.exec(p);
+      if (mcpwPollMatch && method === "POST") {
+        const id = decodeURIComponent(mcpwPollMatch[1]!);
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
+        const out = await this.mcpWatchers.pollWatcher(id, {
+          force: true,
+          emitOnFirstPoll: body.emitOnFirstPoll === true,
+        });
+        sendJson(res, out.ok ? 200 : 400, { ...out, autonomy: this.autonomy.getSnapshot() });
+        return;
+      }
+
+      const mcpwMatch = /^\/api\/autonomy\/mcp-watchers\/([^/]+)$/.exec(p);
+      if (mcpwMatch) {
+        const id = decodeURIComponent(mcpwMatch[1]!);
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const existing = this.store.getMcpWatcherWithCursor(id);
+          if (!existing) {
+            sendJson(res, 404, { error: "MCP watcher not found" });
+            return;
+          }
+          const watcher = this.store.upsertMcpWatcher({
+            id,
+            name: typeof body.name === "string" ? body.name : existing.name,
+            description: typeof body.description === "string" ? body.description : existing.description,
+            serverId: typeof body.serverId === "string" ? body.serverId : existing.serverId,
+            toolName: typeof body.toolName === "string" ? body.toolName : existing.toolName,
+            toolArgs: body.toolArgs && typeof body.toolArgs === "object" ? (body.toolArgs as Record<string, unknown>) : existing.toolArgs,
+            source: typeof body.source === "string" ? body.source : existing.source,
+            eventKind: typeof body.eventKind === "string" ? body.eventKind : existing.eventKind,
+            itemsPath: body.itemsPath !== undefined ? (body.itemsPath ? String(body.itemsPath) : null) : existing.itemsPath,
+            idField: typeof body.idField === "string" ? body.idField : existing.idField,
+            titleField: typeof body.titleField === "string" ? body.titleField : existing.titleField,
+            summaryField: body.summaryField !== undefined ? (body.summaryField ? String(body.summaryField) : null) : existing.summaryField,
+            intervalMinutes: typeof body.intervalMinutes === "number" ? body.intervalMinutes : existing.intervalMinutes,
+            enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled,
+          });
+          this.broker.publish({ type: "autonomy_changed" });
+          sendJson(res, 200, { ok: true, watcher, autonomy: this.autonomy.getSnapshot() });
+          return;
+        }
+        if (method === "DELETE") {
+          const ok = this.store.deleteMcpWatcher(id);
           this.broker.publish({ type: "autonomy_changed" });
           sendJson(res, ok ? 200 : 404, { ok, autonomy: this.autonomy.getSnapshot() });
           return;
@@ -4527,6 +4822,7 @@ export class NeevDaemon {
     // Async Agent Engine: resume crash-interrupted tasks, then warm the Front Desk + 1 worker session.
     // Nightly smart sleep runs on a single unified schedule via AutonomyEngine (`sched_nightly_sleep`).
     this.tasks.start();
+    this.autonomy.startEventListener();
     if (!this.replayMode && this.config.warmSessions !== false) {
       setTimeout(() => {
         if (this.stopping) return;
