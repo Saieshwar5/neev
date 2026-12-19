@@ -130,22 +130,47 @@ export class ClaudeRunner implements RunnerAdapter {
       };
     }
 
+    const noTools = req.env?.NEEV_NO_TOOLS === "1";
+    const apiBase = (req.env?.NEEV_API_URL ?? "").replace(/\/+$/, "");
     const args = [
       "-p",
       "--output-format",
       "stream-json",
       "--verbose",
       "--include-partial-messages",
-      "--allowedTools",
-      "Bash(neev-browser:*)",
-      "Bash(neev-view:*)",
-      "Bash(neev-studio:*)",
-      "Bash(neev-tool:*)",
-      "Bash(tvashter:*)",
       "--append-system-prompt",
       req.prompt.systemPrefix,
     ];
-    if (req.cwd) args.push("--add-dir", req.cwd);
+    if (noTools) {
+      args.push(
+        "--restricted",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--effort",
+        "low",
+        "--no-session-persistence",
+      );
+    } else {
+      args.push(
+        "--allowedTools",
+        "mcp__neev__*",
+        "Bash(neev-browser:*)",
+        "Bash(neev-view:*)",
+        "Bash(neev-studio:*)",
+        "Bash(neev-tool:*)",
+        "Bash(tvashter:*)",
+      );
+      if (apiBase) {
+        args.push(
+          "--mcp-config",
+          JSON.stringify({ mcpServers: { neev: { type: "http", url: `${apiBase}/mcp` } } }),
+          "--strict-mcp-config",
+        );
+      }
+      if (req.cwd) args.push("--add-dir", req.cwd);
+    }
     if (req.model) args.push("--model", req.model);
 
     const lastUser = req.prompt.messages[req.prompt.messages.length - 1]?.content ?? req.prompt.cliPrompt;

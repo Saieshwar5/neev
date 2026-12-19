@@ -25,6 +25,8 @@ import {
   type AcpPermissionRequest,
   type AcpSessionUpdate,
 } from "./acp.ts";
+import { ClaudeStreamSession } from "./claude-stream.ts";
+import { CodexAppServerConnection, CodexAppServerSession } from "./codex-app-server.ts";
 
 export interface TurnInput {
   /** Incremental text for persistent sessions (after the first turn). */
@@ -476,6 +478,10 @@ export interface SessionManagerDeps {
   env: (origin: "interactive" | "autonomous") => Record<string, string>;
   warmEnabled: () => boolean;
   permissionMode?: "allowlist" | "auto";
+  /** Local Neev HTTP API origin (e.g. http://127.0.0.1:4747) used to inject native Neev MCP into workers. */
+  getApiBaseUrl?: () => string | null;
+  /** Path to packages/daemon/src/mcp/neev-mcp-stdio.ts for ACP stdio MCP bridge injection. */
+  mcpStdioScript?: string | null;
   piSessionFactory?: (opts: { origin: "interactive" | "autonomous"; model: string; noTools?: boolean }) => AgentSession;
   log?: (line: string) => void;
 }
@@ -488,6 +494,15 @@ interface AcpHost {
   lastUsedAt: number;
   activeSessions: Set<AcpAgentSession>;
   idle: AcpAgentSession[];
+}
+
+interface CodexHost {
+  conn: CodexAppServerConnection | null;
+  starting: Promise<CodexAppServerConnection> | null;
+  restarts: number;
+  lastFailureAt: number;
+  lastUsedAt: number;
+  activeSessions: Set<CodexAppServerSession>;
 }
 
 const IDLE_ACP_SLEEP_MS = 30 * 60_000;
@@ -506,6 +521,7 @@ export class SessionManager {
   private deps: SessionManagerDeps;
   private transportCache = new Map<RunnerId, { transport: SessionTransport; bin?: string; args?: string[] }>();
   private hosts = new Map<string, AcpHost>();
+  private codexHosts = new Map<string, CodexHost>();
   private noToolsSessions = new Set<string>();
   private prewarming = new Set<string>();
   private stopped = false;
@@ -525,16 +541,40 @@ export class SessionManager {
     }
     let found: { transport: SessionTransport; bin?: string; args?: string[] } = { transport: "spawn" };
     if (this.deps.warmEnabled() && providerId !== "replay" && providerId !== "pi") {
-      for (const cand of ACP_COMMANDS[providerId] ?? []) {
-        const bin = cand.bin === "agy" ? resolveWorkingBinary("agy")?.path ?? null : onPath(cand.bin);
-        if (!bin) continue;
-        if (cand.bin === "agy") {
-          const probe = spawnSync(bin, ["acp", "--help"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
-          const combined = `${probe.stdout ?? ""}\n${probe.stderr ?? ""}`;
-          if (!/Agent Client Protocol/i.test(combined)) continue;
+      // 1) Codex official persistent JSON-RPC app-server (`codex app-server --listen stdio://`)
+      if (providerId === "codex") {
+        const bin = resolveWorkingBinary("codex")?.path;
+        if (bin) {
+          const probe = spawnSync(bin, ["app-server", "--help"], {
+            encoding: "utf8",
+            timeout: 4_000,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          if (probe.status === 0 && /app server/i.test(`${probe.stdout ?? ""}\n${probe.stderr ?? ""}`)) {
+            found = { transport: "codex-app-server", bin };
+          }
         }
-        found = { transport: "acp", bin, args: cand.args };
-        break;
+      }
+      // 2) Claude Code official bidirectional stream-json transport
+      if (found.transport === "spawn" && providerId === "claude") {
+        const bin = resolveWorkingBinary("claude")?.path;
+        if (bin) {
+          found = { transport: "stream-json", bin };
+        }
+      }
+      // 3) ACP servers (`agy acp`, or optional community `codex-acp` / `claude-code-acp`)
+      if (found.transport === "spawn") {
+        for (const cand of ACP_COMMANDS[providerId] ?? []) {
+          const bin = cand.bin === "agy" ? resolveWorkingBinary("agy")?.path ?? null : onPath(cand.bin);
+          if (!bin) continue;
+          if (cand.bin === "agy") {
+            const probe = spawnSync(bin, ["acp", "--help"], { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
+            const combined = `${probe.stdout ?? ""}\n${probe.stderr ?? ""}`;
+            if (!/Agent Client Protocol/i.test(combined)) continue;
+          }
+          found = { transport: "acp", bin, args: cand.args };
+          break;
+        }
       }
       if (found.transport === "spawn" && providerId === "agy") {
         const bin = resolveWorkingBinary("agy")?.path;
@@ -566,6 +606,19 @@ export class SessionManager {
       host.conn = null;
       host.starting = null;
       host.lastFailureAt = 0;
+    }
+    if (providerId === "codex") {
+      for (const [, ch] of this.codexHosts) {
+        ch.activeSessions.clear();
+        try {
+          ch.conn?.dispose();
+        } catch {
+          // ignore
+        }
+        ch.conn = null;
+        ch.starting = null;
+        ch.lastFailureAt = 0;
+      }
     }
   }
 
@@ -637,12 +690,85 @@ export class SessionManager {
     return startPromise;
   }
 
-  private async newAcpSession(providerId: RunnerId, origin: "interactive" | "autonomous", systemPromptAppend?: string, model?: string): Promise<AcpAgentSession> {
+  private buildAcpMcpServers(noTools?: boolean): Record<string, unknown>[] {
+    if (noTools) return [];
+    const baseUrl = this.deps.getApiBaseUrl?.()?.replace(/\/+$/, "");
+    const stdioScript = this.deps.mcpStdioScript;
+    if (!baseUrl || !stdioScript) return [];
+    return [
+      {
+        name: "neev",
+        command: process.execPath,
+        args: ["--experimental-strip-types", stdioScript],
+        env: [{ name: "NEEV_API_URL", value: baseUrl }],
+      },
+    ];
+  }
+
+  private async ensureCodexHost(origin: "interactive" | "autonomous"): Promise<CodexAppServerConnection> {
+    const key = this.hostKey("codex", origin);
+    let host = this.codexHosts.get(key);
+    if (!host) {
+      host = { conn: null, starting: null, restarts: 0, lastFailureAt: 0, lastUsedAt: Date.now(), activeSessions: new Set() };
+      this.codexHosts.set(key, host);
+    }
+    host.lastUsedAt = Date.now();
+    if (host.conn?.alive) return host.conn;
+    if (host.starting) return host.starting;
+    const det = this.detectTransport("codex");
+    if (det.transport !== "codex-app-server" || !det.bin) throw new Error("codex app-server transport unavailable");
+    if (host.conn && !host.conn.alive) host.restarts += 1;
+
+    const h = host;
+    const startPromise = (async (): Promise<CodexAppServerConnection> => {
+      const sinceFail = Date.now() - h.lastFailureAt;
+      if (h.lastFailureAt && sinceFail < 2_000) {
+        await new Promise((r) => setTimeout(r, 2_000 - sinceFail));
+      }
+      if (this.stopped) throw new Error("SessionManager stopped");
+      const conn = new CodexAppServerConnection({
+        binPath: det.bin!,
+        cwd: this.deps.cwd,
+        env: this.deps.env(origin),
+        onExit: (code) => {
+          this.deps.log?.(`[codex-app-server] ${key} exited code=${code}`);
+          h.lastFailureAt = Date.now();
+        },
+      });
+      try {
+        await conn.start();
+        if (this.stopped) {
+          conn.dispose();
+          throw new Error("SessionManager stopped");
+        }
+        h.conn = conn;
+        this.deps.log?.(`[codex-app-server] ${key} ready pid=${conn.pid}`);
+        return conn;
+      } catch (e) {
+        h.lastFailureAt = Date.now();
+        conn.dispose();
+        throw e;
+      }
+    })().finally(() => {
+      if (h.starting === startPromise) h.starting = null;
+    });
+    h.starting = startPromise;
+    return startPromise;
+  }
+
+  private async newAcpSession(
+    providerId: RunnerId,
+    origin: "interactive" | "autonomous",
+    systemPromptAppend?: string,
+    model?: string,
+    noTools?: boolean,
+  ): Promise<AcpAgentSession> {
     const conn = await this.ensureHost(providerId, origin);
     const additionalDirectories = this.deps.addDirs();
+    const mcpServers = this.buildAcpMcpServers(noTools);
     const res = await conn.newSession({
       cwd: this.deps.cwd,
-      mcpServers: [],
+      mcpServers,
       ...(systemPromptAppend ? { systemPromptAppend } : {}),
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
     });
@@ -675,6 +801,43 @@ export class SessionManager {
     }
     const det = this.detectTransport(providerId);
     const env = this.deps.env(opts.origin);
+    if (det.transport === "codex-app-server" && providerId === "codex") {
+      try {
+        const conn = await this.ensureCodexHost(opts.origin);
+        const baseUrl = this.deps.getApiBaseUrl?.()?.replace(/\/+$/, "");
+        const s = new CodexAppServerSession({
+          conn,
+          cwd: this.deps.cwd,
+          model: opts.model,
+          noTools: opts.noTools,
+          mcpUrl: !opts.noTools && baseUrl ? `${baseUrl}/mcp` : null,
+          systemPromptAppend: opts.systemPromptAppend,
+          resumeThreadId: opts.resumeSessionId ?? null,
+        });
+        const hostRef = this.codexHosts.get(this.hostKey("codex", opts.origin));
+        hostRef?.activeSessions.add(s);
+        if (hostRef) hostRef.lastUsedAt = Date.now();
+        s.setOnClose(() => {
+          hostRef?.activeSessions.delete(s);
+        });
+        return s;
+      } catch (e) {
+        this.deps.log?.(`[codex-app-server] unavailable, falling back: ${(e as Error).message}`);
+      }
+    }
+    if (det.transport === "stream-json" && providerId === "claude" && det.bin) {
+      const baseUrl = this.deps.getApiBaseUrl?.()?.replace(/\/+$/, "");
+      return new ClaudeStreamSession({
+        binPath: det.bin,
+        cwd: this.deps.cwd,
+        env,
+        model: opts.model,
+        noTools: opts.noTools,
+        mcpUrl: !opts.noTools && baseUrl ? `${baseUrl}/mcp` : null,
+        systemPromptAppend: opts.systemPromptAppend,
+        resumeSessionId: opts.resumeSessionId ?? null,
+      });
+    }
     if (det.transport === "acp") {
       try {
         const host = this.hosts.get(this.hostKey(providerId, opts.origin));
@@ -687,7 +850,7 @@ export class SessionManager {
             }
           }
         }
-        const s = await this.newAcpSession(providerId, opts.origin, opts.systemPromptAppend, opts.model);
+        const s = await this.newAcpSession(providerId, opts.origin, opts.systemPromptAppend, opts.model, opts.noTools);
         if (opts.noTools) this.noToolsSessions.add(s.sessionId);
         void this.prewarm(providerId, opts.origin, 1);
         return s;
@@ -707,7 +870,12 @@ export class SessionManager {
         return s;
       }
     }
-    return new SpawnSession(providerId, this.deps.runners, this.deps.cwd, env);
+    const spawnEnv: Record<string, string> = {
+      ...env,
+      ...(opts.noTools ? { NEEV_NO_TOOLS: "1" } : {}),
+      ...(providerId === "codex" && opts.resumeSessionId ? { NEEV_CODEX_RESUME_ID: opts.resumeSessionId } : {}),
+    };
+    return new SpawnSession(providerId, this.deps.runners, this.deps.cwd, spawnEnv);
   }
 
   /** Keep `count` idle pre-created ACP sessions ready (instant task start). */
@@ -765,6 +933,19 @@ export class SessionManager {
         await this.prewarm(providerId, origin, 1);
       }
     }
+    for (const [key, ch] of this.codexHosts) {
+      if (ch.conn?.alive) {
+        const hasBusy = [...ch.activeSessions].some((s) => s.busy);
+        if (hasBusy) {
+          ch.lastUsedAt = now;
+        } else if (now - ch.lastUsedAt >= IDLE_ACP_SLEEP_MS) {
+          this.deps.log?.(`[codex-app-server] sleeping idle ${key} host after 30m inactivity`);
+          ch.activeSessions.clear();
+          ch.conn.dispose();
+          ch.conn = null;
+        }
+      }
+    }
   }
 
   status(): SessionStatus[] {
@@ -781,6 +962,18 @@ export class SessionManager {
         restarts: host.restarts,
       });
     }
+    for (const [key, ch] of this.codexHosts) {
+      const [providerId, origin] = key.split(":") as [RunnerId, string];
+      out.push({
+        providerId,
+        origin,
+        transport: "codex-app-server",
+        alive: Boolean(ch.conn?.alive),
+        ...(ch.conn?.pid ? { pid: ch.conn.pid } : {}),
+        idleWarm: ch.activeSessions.size,
+        restarts: ch.restarts,
+      });
+    }
     return out;
   }
 
@@ -791,6 +984,11 @@ export class SessionManager {
       host.conn?.dispose();
     }
     this.hosts.clear();
+    for (const ch of this.codexHosts.values()) {
+      ch.activeSessions.clear();
+      ch.conn?.dispose();
+    }
+    this.codexHosts.clear();
     this.noToolsSessions.clear();
     this.prewarming.clear();
   }

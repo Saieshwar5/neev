@@ -544,7 +544,10 @@ export class TaskEngine {
         run.session = await this.deps.sessions.acquire(task.providerId, {
           origin: task.origin === "interactive" ? "interactive" : "autonomous",
           model: task.model,
-          resumeSessionId: task.transport === "stream-json" ? task.sessionId : null,
+          resumeSessionId:
+            task.transport === "stream-json" || task.transport === "codex-app-server"
+              ? task.sessionId
+              : null,
         });
       }
       if (this.stopped) return;

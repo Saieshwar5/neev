@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import type { RunnerHealth } from "@neev/core";
 import { killProcessGroup } from "../sandbox.ts";
@@ -165,10 +165,43 @@ export class CodexRunner implements RunnerAdapter {
       };
     }
 
-    const args = ["exec", "--json", "--skip-git-repo-check"];
-    const approvalFlag = detectCodexApprovalFlag(bin.path);
-    if (approvalFlag) args.push(approvalFlag);
-    if (req.cwd) args.push("--add-dir", req.cwd);
+    const noTools = req.env?.NEEV_NO_TOOLS === "1";
+    const resumeId = req.env?.NEEV_CODEX_RESUME_ID?.trim();
+    const apiBase = (req.env?.NEEV_API_URL ?? "").replace(/\/+$/, "");
+
+    const args = resumeId
+      ? ["exec", "resume", resumeId, "--json", "--skip-git-repo-check"]
+      : ["exec", "--json", "--skip-git-repo-check"];
+
+    if (noTools) {
+      args.push("--sandbox", "read-only");
+    } else {
+      const approvalFlag = detectCodexApprovalFlag(bin.path);
+      if (approvalFlag) args.push(approvalFlag);
+      if (req.cwd && !resumeId) args.push("--add-dir", req.cwd);
+      if (apiBase) {
+        args.push("-c", `mcp_servers.neev.url="${apiBase}/mcp"`);
+      }
+    }
+
+    // Attach dropped/referenced raster images natively via `-i <file>`
+    const imgMatches = [...req.prompt.cliPrompt.matchAll(/\[Attached Files:\s*([^\]]+)\]/gi)];
+    const attachedImgs = new Set<string>();
+    const neevHome = req.env?.NEEV_HOME ?? join(homedir(), "neev");
+    for (const m of imgMatches) {
+      for (const rawRef of (m[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
+        if (!/\.(png|jpe?g|webp|gif)$/i.test(rawRef)) continue;
+        const candidates = isAbsolute(rawRef)
+          ? [rawRef]
+          : [resolve(req.cwd, rawRef), resolve(neevHome, rawRef), resolve(neevHome, "workspace", rawRef)];
+        const found = candidates.find((p) => existsSync(p));
+        if (found && !attachedImgs.has(found)) {
+          attachedImgs.add(found);
+          args.push("-i", found);
+        }
+      }
+    }
+
     const liveModels = discoverCodexModels();
     const chosenModel =
       req.model && (liveModels.some((m) => m.id === req.model) || !req.model.startsWith("gpt-5.4"))

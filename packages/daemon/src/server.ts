@@ -399,6 +399,8 @@ export class NeevDaemon {
       env: (origin) => this.runnerEnv(origin, null, null),
       permissionMode: "auto",
       warmEnabled: () => this.config.warmSessions !== false && !this.replayMode,
+      getApiBaseUrl: () => this.listenUrl,
+      mcpStdioScript: mcpStdioPath,
       piSessionFactory: (opts) =>
         new PiAgentSession({
           creds: this.creds,

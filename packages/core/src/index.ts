@@ -391,7 +391,7 @@ export type AgentTaskStatus = z.infer<typeof AgentTaskStatusSchema>;
 export type AgentTaskOrigin = "interactive" | "schedule" | "autonomous";
 
 /** Transport used to drive a provider CLI or direct pi-ai API session. */
-export type SessionTransport = "acp" | "stream-json" | "spawn" | "pi-api";
+export type SessionTransport = "acp" | "codex-app-server" | "stream-json" | "spawn" | "pi-api";
 
 export interface DecisionModelStatus {
   model: string;

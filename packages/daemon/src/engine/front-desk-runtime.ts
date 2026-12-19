@@ -412,7 +412,7 @@ export class FrontDeskRuntime {
               .getEventsSinceSeq(latestCompaction?.toSeq ?? 0, {
                 origin: msg.origin,
                 includeOffRecord: msg.offRecord,
-                limit: 400,
+                limit: 16,
               })
               .filter((e) => e.role !== "steer" && e.id !== msg.userEvent.id);
             return assembleContext({
@@ -426,7 +426,7 @@ export class FrontDeskRuntime {
               memories: this.deps.getMemories(),
               recalled,
               compaction: latestCompaction,
-              maxRawTokens: getTargetRawBudget(model),
+              maxRawTokens: Math.min(3_200, getTargetRawBudget(model)),
               turnNote: `${protocol}\n\n${tasksBlock}`,
               rightWingContext: this.deps.getRightWingContext(),
               lockedUiElements: this.deps.getLockedUi(),
