@@ -4,6 +4,7 @@ import type {
   AgentIdentity,
   AgentTask,
   AutonomySnapshot,
+  BrowserAutoOpenMode,
   DailySpendSummary,
   DecisionModelStatus,
   DriveFileEntry,
@@ -30,8 +31,12 @@ import { FileDrawer } from "./FileDrawer.tsx";
 import { McpHubApp } from "./apps/McpHubApp.tsx";
 import { VaultDrawer } from "./VaultDrawer.tsx";
 
-/** Decluttered 4-tab Agent page matching the approved prototype. */
-export type AgentOsTab = "now" | "schedules" | "connections" | "tony";
+export type AgentStudioView = "home" | "files" | "memory" | "automations" | "integrations" | "preferences";
+/** Accepts both new Studio view names and legacy tab names for seamless routing. */
+export type AgentOsTab = AgentStudioView | "now" | "schedules" | "connections" | "tony";
+
+type PrefSubTab = "persona" | "brain" | "voice" | "safety";
+type FilesFilter = "all" | "inbox" | "docs" | "products" | "downloads";
 
 export interface AgentOsModalProps {
   open: boolean;
@@ -80,19 +85,32 @@ const PERSONA_OPTIONS = [
   {
     id: "warm",
     label: "Warm & concise",
+    tagline: "Calm, direct, zero fluff",
     text: "Calm, warm, and direct personal AI companion. Keep answers concise, surface only what matters, and ask before any irreversible external action.",
   },
   {
     id: "tech",
-    label: "Direct technical",
+    label: "Technical",
+    tagline: "Systems & clean trade-offs",
     text: "Senior systems & AI engineering partner. Prioritize exact verification, clean architecture, minimal fluff, and crisp trade-offs.",
   },
   {
     id: "cofounder",
-    label: "Proactive co-founder",
+    label: "Co-founder",
+    tagline: "Proactive & strategic",
     text: "Proactive executive partner. Monitor routines quietly, flag high-leverage opportunities in Needs Me, and prepare drafts ready for 1-click approval.",
   },
 ];
+
+function normalizeTab(raw: AgentOsTab): { view: AgentStudioView; pref?: PrefSubTab } {
+  if (raw === "now" || raw === "home") return { view: "home" };
+  if (raw === "files") return { view: "files" };
+  if (raw === "memory") return { view: "memory" };
+  if (raw === "schedules" || raw === "automations") return { view: "automations" };
+  if (raw === "connections" || raw === "integrations") return { view: "integrations" };
+  if (raw === "tony") return { view: "preferences", pref: "brain" };
+  return { view: "preferences" };
+}
 
 function formatNextRun(ts: number | null): string {
   if (!ts) return "Not scheduled";
@@ -123,13 +141,32 @@ function formatPastShort(ts: number | null): string {
   return new Date(ts).toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function iconForFile(ext: string, kind: "file" | "dir", relPath: string): string {
+  if (kind === "dir") return relPath.startsWith("products") ? "🧊" : "📁";
+  const e = ext.toLowerCase();
+  if (e === ".pdf") return "📕";
+  if (e === ".xlsx" || e === ".xls" || e === ".csv" || e === ".tsv") return "📊";
+  if (e === ".docx") return "📝";
+  if (e === ".pptx") return "📽️";
+  if ([".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"].includes(e)) return "🖼️";
+  if ([".stl", ".obj", ".step", ".glb", ".fcstd"].includes(e)) return "🧊";
+  return "📄";
+}
+
 function classifyNeed(item: NeedsMeItem): { icon: string; label: string } {
   const s = `${item.title} ${item.impact ?? ""}`.toLowerCase();
   if (/sign in|login|cookie|captcha|session|oauth|auth/.test(s)) return { icon: "🔑", label: "Sign in" };
   if (/question|\?|clarif|travel|prefer/.test(s)) return { icon: "💬", label: "Question" };
   if (item.category === "money_commitment") return { icon: "💳", label: "Confirm" };
   if (item.category === "proactive_move") return { icon: "✨", label: "Review" };
-  return { icon: "✉️", label: "Approve" };
+  return { icon: "✉️", label: "Approval" };
 }
 
 async function scheduleApi(path: string, method: "POST" | "PATCH", body: Record<string, unknown>) {
@@ -151,24 +188,34 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [companionBooted, setCompanionBooted] = useState(false);
   const mountedRef = useRef(props.open);
 
-  const [tab, setTab] = useState<AgentOsTab>(props.initialTab);
+  const initial = normalizeTab(props.initialTab);
+  const [view, setView] = useState<AgentStudioView>(initial.view);
+  const [prefTab, setPrefTab] = useState<PrefSubTab>(initial.pref ?? "persona");
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Schedules tab state
+  // Home state
+  const [taskMenuId, setTaskMenuId] = useState<string | null>(null);
+
+  // Files view state
+  const [filesFilter, setFilesFilter] = useState<FilesFilter>("all");
+  const [filesSearch, setFilesSearch] = useState("");
+  const [driveEntries, setDriveEntries] = useState<DriveFileEntry[]>([]);
+  const [contentHits, setContentHits] = useState<
+    { rootId: string; relPath: string; name: string; ext: string; snippet: string; sizeBytes: number; mtimeMs: number }[]
+  >([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [showFullFileManager, setShowFullFileManager] = useState(false);
+
+  // Automations state
   const [schedInput, setSchedInput] = useState("");
   const [schedPreview, setSchedPreview] = useState<{ cronExpr: string; description: string; nextRunAt: number | null } | null>(null);
   const [schedBusy, setSchedBusy] = useState(false);
-  const [showAdvancedAuto, setShowAdvancedAuto] = useState(false);
 
-  // Connections tab disclosures
+  // Integrations state
   const [showAllApps, setShowAllApps] = useState(false);
-  const [showFolders, setShowFolders] = useState(false);
   const [showVault, setShowVault] = useState(false);
 
-  // Tony tab state
-  const [nameDraft, setNameDraft] = useState(props.identity.name);
-  const [personaDraft, setPersonaDraft] = useState(props.identity.personaMarkdown);
-  const [savingId, setSavingId] = useState(false);
+  // Memory state
   const [memInput, setMemInput] = useState("");
   const [memCategory, setMemCategory] = useState<"preference" | "constraint" | "project" | "fact">("preference");
   const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes">("all");
@@ -177,13 +224,18 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [compacting, setCompacting] = useState(false);
   const [showCheckpoint, setShowCheckpoint] = useState(false);
   const [enablingVectors, setEnablingVectors] = useState(false);
+
+  // Preferences state
+  const [nameDraft, setNameDraft] = useState(props.identity.name);
+  const [personaDraft, setPersonaDraft] = useState(props.identity.personaMarkdown);
+  const [savingId, setSavingId] = useState(false);
+  const [brainMode, setBrainMode] = useState<"subscription" | "api">(props.config.activeRunner === "pi" ? "api" : "subscription");
   const [testingDecision, setTestingDecision] = useState(false);
   const [apiKeyDraftName, setApiKeyDraftName] = useState("GEMINI_API_KEY");
   const [apiKeyDraftVal, setApiKeyDraftVal] = useState("");
-  const [showAdvancedBrain, setShowAdvancedBrain] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
 
-  // Predictable 3-phase GPU lifecycle (420ms open / 360ms close, zero WebGL teardown mid-flight)
+  // Predictable 3-phase GPU lifecycle (420ms open / 360ms close)
   useEffect(() => {
     if (props.open) {
       const wasMounted = mountedRef.current;
@@ -201,7 +253,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
         raf1 = requestAnimationFrame(() => setPhase("open"));
       }
 
-      const bootTimer = window.setTimeout(() => setCompanionBooted(true), 450);
+      const bootTimer = window.setTimeout(() => setCompanionBooted(true), 440);
       return () => {
         cancelAnimationFrame(raf1);
         cancelAnimationFrame(raf2);
@@ -215,29 +267,78 @@ export function AgentOsModal(props: AgentOsModalProps) {
       mountedRef.current = false;
       setMounted(false);
       setCompanionBooted(false);
-    }, 410);
+    }, 400);
     return () => window.clearTimeout(unmountTimer);
   }, [props.open]);
 
   useEffect(() => {
     if (props.open) {
-      setTab(props.initialTab);
+      const next = normalizeTab(props.initialTab);
+      setView(next.view);
+      if (next.pref) setPrefTab(next.pref);
       setNameDraft(props.identity.name);
       setPersonaDraft(props.identity.personaMarkdown);
+      setBrainMode(props.config.activeRunner === "pi" ? "api" : "subscription");
       setNotice(null);
+      setTaskMenuId(null);
     }
-  }, [props.open, props.initialTab, props.identity.name, props.identity.personaMarkdown]);
+  }, [props.open, props.initialTab, props.identity.name, props.identity.personaMarkdown, props.config.activeRunner]);
 
   useEffect(() => {
-    if (mounted && tab === "tony") {
+    if (mounted && view === "preferences" && prefTab === "persona") {
       void warmAllAvatarSnapshots();
     }
-  }, [mounted, tab]);
+  }, [mounted, view, prefTab]);
 
-  // Debounced natural-language schedule parser preview
+  // Load files & content search cleanly when the Files view is open
+  useEffect(() => {
+    if (!props.open || view !== "files" || showFullFileManager) return;
+    let cancelled = false;
+    const q = filesSearch.trim();
+    const timer = window.setTimeout(async () => {
+      setFilesLoading(true);
+      try {
+        if (q) {
+          const [listRes, contentRes] = await Promise.all([
+            api.driveList({ root: "all", q }).catch(() => ({ ok: true, entries: [] })),
+            api.driveSearchContent(q, { limit: 12 }).catch(() => ({ ok: true, query: q, results: [] })),
+          ]);
+          if (!cancelled) {
+            setDriveEntries(listRes.entries.filter((e) => e.kind === "file").slice(0, 24));
+            setContentHits(contentRes.results);
+          }
+        } else {
+          setContentHits([]);
+          if (filesFilter === "all") {
+            const [docs, inbox, prods, dl] = await Promise.all([
+              api.driveList({ root: "workspace", path: "docs" }).catch(() => ({ entries: [] })),
+              api.driveList({ root: "workspace", path: "inbox" }).catch(() => ({ entries: [] })),
+              api.driveList({ root: "workspace", path: "products" }).catch(() => ({ entries: [] })),
+              api.driveList({ root: "workspace", path: "downloads" }).catch(() => ({ entries: [] })),
+            ]);
+            const merged = [...inbox.entries, ...docs.entries, ...prods.entries, ...dl.entries].sort(
+              (a, b) => b.mtimeMs - a.mtimeMs,
+            );
+            if (!cancelled) setDriveEntries(merged.slice(0, 30));
+          } else {
+            const res = await api.driveList({ root: "workspace", path: filesFilter }).catch(() => ({ entries: [] }));
+            if (!cancelled) setDriveEntries(res.entries.slice(0, 40));
+          }
+        }
+      } finally {
+        if (!cancelled) setFilesLoading(false);
+      }
+    }, q ? 160 : 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [props.open, view, filesFilter, filesSearch, props.filesRefreshSeq, showFullFileManager]);
+
+  // Debounced natural-language schedule preview
   useEffect(() => {
     const raw = schedInput.trim();
-    if (!props.open || tab !== "schedules" || raw.length < 4) {
+    if (!props.open || view !== "automations" || raw.length < 4) {
       setSchedPreview(null);
       return;
     }
@@ -250,40 +351,58 @@ export function AgentOsModal(props: AgentOsModalProps) {
         .catch(() => setSchedPreview(null));
     }, 260);
     return () => window.clearTimeout(t);
-  }, [props.open, tab, schedInput]);
+  }, [props.open, view, schedInput]);
 
   if (!mounted) return null;
 
   const runningTasks = props.agentTasks.filter((t) => t.status === "running");
   const queuedTasks = props.agentTasks.filter((t) => t.status === "queued");
-  const doneTasks = props.agentTasks.filter((t) => t.status === "done" || t.status === "failed").slice(0, 8);
-  const maxParallel = props.engine?.maxParallel ?? props.config.maxParallelTasks ?? 3;
-  const openCount = props.needsMe.length + runningTasks.length + queuedTasks.length;
+  const doneTasks = props.agentTasks.filter((t) => t.status === "done" || t.status === "failed").slice(0, 6);
+  const homeAlertCount = props.needsMe.length + runningTasks.length + queuedTasks.length;
   const enabledSchedules = props.autonomy.schedules.filter((s) => s.enabled).length;
   const connectedApps = props.mcp.upstreamServers.filter((u) => u.connected).length;
   const vaultUnlocked = Boolean(props.vaultStatus?.unlocked);
 
-  // Ordered subscription CLI providers (fall back order 1 -> 2 -> 3)
   const defaultOrder: RunnerId[] = ["agy", "claude", "codex"];
-  const rawOrder = props.config.providerFallbackOrder?.length
-    ? props.config.providerFallbackOrder
-    : defaultOrder;
+  const rawOrder = props.config.providerFallbackOrder?.length ? props.config.providerFallbackOrder : defaultOrder;
   const orderedProviderIds: RunnerId[] = [
     ...rawOrder.filter((id) => defaultOrder.includes(id)),
     ...defaultOrder.filter((id) => !rawOrder.includes(id)),
   ];
-
   const runnerMap = new Map<RunnerId, RunnerHealth>(props.runners.map((r) => [r.id, r]));
-  const installedProviders = orderedProviderIds
+  const installedSubProviders = orderedProviderIds
     .map((id) => runnerMap.get(id))
     .filter((r): r is RunnerHealth => Boolean(r && r.installed));
 
-  const tabs: { id: AgentOsTab; label: string; meta?: string | number; hot?: boolean }[] = [
-    { id: "now", label: "Now", meta: openCount > 0 ? openCount : undefined, hot: props.needsMe.length > 0 },
-    { id: "schedules", label: "Schedules", meta: enabledSchedules },
-    { id: "connections", label: "Connections", meta: connectedApps },
-    { id: "tony", label: props.identity.name },
+  const heroStatusText =
+    props.needsMe.length > 0
+      ? `${props.needsMe.length} needs you${runningTasks.length > 0 ? ` · ${runningTasks.length} running` : ""}`
+      : runningTasks.length > 0
+        ? `${runningTasks.length} working now`
+        : "All clear";
+
+  const heroStatusTone =
+    props.needsMe.length > 0 ? "is-hot" : runningTasks.length > 0 ? "is-accent" : "is-calm";
+
+  const selectedPersonaId =
+    PERSONA_OPTIONS.find((p) => p.text.trim() === personaDraft.trim())?.id ?? "custom";
+
+  const navItems: { id: AgentStudioView; icon: string; label: string; count?: number; hot?: boolean }[] = [
+    { id: "home", icon: "✦", label: "Home", count: homeAlertCount > 0 ? homeAlertCount : undefined, hot: props.needsMe.length > 0 },
+    { id: "files", icon: "📁", label: "Files", count: props.mounts.length > 0 ? props.mounts.length + 1 : undefined },
+    { id: "memory", icon: "🧠", label: "Memory", count: props.memories.length > 0 ? props.memories.length : undefined },
+    { id: "automations", icon: "⏰", label: "Automations", count: enabledSchedules > 0 ? enabledSchedules : undefined },
+    { id: "integrations", icon: "🔌", label: "Integrations", count: connectedApps > 0 ? connectedApps : undefined },
   ];
+
+  const STAGE_META: Record<AgentStudioView, { title: string; sub: string }> = {
+    home: { title: "Home", sub: `What needs your attention and what ${props.identity.name} is handling right now` },
+    files: { title: "Files", sub: `Everything ${props.identity.name} created, downloaded, or mounted from your laptop` },
+    memory: { title: "Memory", sub: `What ${props.identity.name} remembers about you, your rules, and active projects` },
+    automations: { title: "Automations", sub: `Routines ${props.identity.name} runs automatically on your schedule` },
+    integrations: { title: "Integrations", sub: `Apps ${props.identity.name} can read or act on, plus your encrypted login vault` },
+    preferences: { title: "Preferences", sub: "Companion identity, AI brain, voice engine, and safety guardrails" },
+  };
 
   async function flash(msg: string) {
     setNotice(msg);
@@ -305,7 +424,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
       });
       setSchedInput("");
       setSchedPreview(null);
-      await flash(`Created schedule "${title}".`);
+      await flash(`Created routine "${title}".`);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -324,14 +443,14 @@ export function AgentOsModal(props: AgentOsModalProps) {
     props.onRefresh();
   }
 
-  async function handleSaveIdentity() {
+  async function handleSaveIdentity(overridePersona?: string) {
     if (!nameDraft.trim() || savingId) return;
     setSavingId(true);
     try {
       await api.updateIdentity({
         ...props.identity,
         name: nameDraft.trim(),
-        personaMarkdown: personaDraft,
+        personaMarkdown: overridePersona ?? personaDraft,
       });
       await flash("Saved companion settings.");
     } finally {
@@ -339,1029 +458,612 @@ export function AgentOsModal(props: AgentOsModalProps) {
     }
   }
 
-  const headerStatusText =
-    props.needsMe.length > 0
-      ? `${props.needsMe.length} needs you`
-      : runningTasks.length > 0
-        ? `${runningTasks.length} task${runningTasks.length > 1 ? "s" : ""} running`
-        : "All clear";
-
-  const headerStatusColor =
-    props.needsMe.length > 0
-      ? "var(--pigment-vermilion)"
-      : runningTasks.length > 0
-        ? "var(--agent-accent)"
-        : "var(--pigment-emerald)";
-
-  const selectedPersonaId =
-    PERSONA_OPTIONS.find((p) => p.text.trim() === personaDraft.trim())?.id ?? "custom";
+  const piRunner = props.runners.find((x) => x.id === "pi");
+  const isPiDefault = props.config.activeRunner === "pi";
+  const piReady = Boolean(piRunner?.authenticated);
+  const dm = props.decisionModel;
+  const configuredApiKeys = props.credentials.filter(
+    (c) => ["GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"].includes(c.key) && c.configured,
+  );
+  const activeSubRunner =
+    runnerMap.get(isPiDefault ? (installedSubProviders[0]?.id ?? "agy") : props.config.activeRunner) ??
+    installedSubProviders[0] ??
+    runnerMap.get("agy");
 
   return (
     <div
       className={`agent-os-layer ${phase === "open" ? "is-open" : ""} ${phase === "closing" ? "is-closing" : ""}`}
       role="dialog"
       aria-modal="true"
-      aria-label={`${props.identity.name} Agent Page`}
+      aria-label={`${props.identity.name} Studio`}
     >
       <div className="agent-os-scrim" onClick={props.onClose} />
       <div className={`agent-os-iris-wave ${phase === "open" ? "is-running" : ""}`} aria-hidden="true" />
 
-      <div className="agent-os-sheet" style={{ maxWidth: 920 }} onClick={(e) => e.stopPropagation()}>
-        {/* ─── HEADER ─── */}
-        <div className="agent-os-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <div className="agent-os-sheet studio-sheet" onClick={(e) => e.stopPropagation()}>
+        {/* ═══ LEFT PERSISTENT COMPANION RAIL ═══ */}
+        <aside className="studio-rail">
+          <div className="studio-hero-card">
             <AgentAvatar3D
               avatarId={props.avatarId}
               state={props.presenceState}
-              size={36}
-              live3d={companionBooted && tab !== "tony"}
-              paused={phase !== "open" || tab === "tony"}
+              size={76}
+              shape="circle"
+              live3d={companionBooted}
+              paused={phase !== "open"}
+              interactiveOrbit
             />
-            <div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontWeight: 700, fontSize: 15.5, letterSpacing: "-0.015em" }}>
-                  {props.identity.name}
-                </span>
-                <span className="neev-badge tabular" style={{ color: headerStatusColor }}>
-                  {headerStatusText}
-                </span>
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 1 }}>
-                Esc or click outside to return to chat
-              </div>
-            </div>
+            <div className="studio-hero-name">{props.identity.name}</div>
+            <div className={`studio-hero-status tabular ${heroStatusTone}`}>{heroStatusText}</div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <nav className="studio-nav" aria-label="Agent Studio Navigation">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`studio-nav-item ${view === item.id ? "is-active" : ""}`}
+                onClick={() => {
+                  setView(item.id);
+                  setNotice(null);
+                }}
+              >
+                <span className="studio-nav-left">
+                  <span className="studio-nav-icon" aria-hidden="true">{item.icon}</span>
+                  <span>{item.label}</span>
+                </span>
+                {item.count !== undefined && (
+                  <span className={`studio-nav-pill tabular ${item.hot ? "is-hot" : ""}`}>
+                    {item.count}
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
+
+          <div className="studio-rail-footer">
             <button
               type="button"
-              className="neev-btn"
-              style={{ padding: "5px 10px", fontSize: 11.5 }}
-              disabled={props.tvashterStarting}
+              className={`studio-footer-btn ${view === "preferences" ? "is-active" : ""}`}
               onClick={() => {
-                props.onClose();
-                props.onOpenTvashter();
+                setView("preferences");
+                setNotice(null);
               }}
             >
-              🧊 {props.tvashterStarting ? "Starting…" : "3D Studio"}
+              <span>⚙</span>
+              <span>Preferences</span>
             </button>
             <button
               type="button"
-              className="neev-btn"
-              style={{ padding: "5px 10px", fontSize: 11.5 }}
+              className="studio-footer-btn is-icon"
               onClick={props.onToggleTheme}
+              title={props.config.theme === "limestone" ? "Switch to Basalt dark theme" : "Switch to Limestone light theme"}
             >
-              {props.config.theme === "limestone" ? "☾ Basalt" : "☀ Limestone"}
-            </button>
-            <button
-              type="button"
-              className="neev-btn"
-              style={{ padding: "5px 12px", fontSize: 11.5 }}
-              onClick={props.onClose}
-            >
-              ✕ Close
+              {props.config.theme === "limestone" ? "☾" : "☀"}
             </button>
           </div>
-        </div>
+        </aside>
 
-        {/* ─── 4 CLEAN TOP TABS ─── */}
-        <nav className="agent-os-top-tabs" aria-label="Agent Page Sections">
-          {tabs.map((t) => (
+        {/* ═══ RIGHT CLEAN CONTENT STAGE ═══ */}
+        <main className="studio-stage">
+          <header className="studio-stage-head">
+            <div style={{ minWidth: 0 }}>
+              <h2 className="studio-stage-title">{STAGE_META[view].title}</h2>
+              <div className="studio-stage-sub">{STAGE_META[view].sub}</div>
+            </div>
             <button
-              key={t.id}
               type="button"
-              className={`agent-os-top-tab ${tab === t.id ? "is-active" : ""}`}
-              onClick={() => setTab(t.id)}
+              className="studio-close-btn"
+              onClick={props.onClose}
+              title="Close (Esc)"
+              aria-label="Close"
             >
-              <span>{t.label}</span>
-              {t.meta !== undefined && (
-                <span className={`agent-os-top-tab-meta tabular ${t.hot ? "is-hot" : ""}`}>
-                  {t.meta}
-                </span>
-              )}
+              ✕
             </button>
-          ))}
-        </nav>
+          </header>
 
-        {/* ─── BODY ─── */}
-        <div className="agent-os-content-wide">
-          <div key={tab} className="agent-os-tab-pane os-col">
-            {notice && (
-              <div className="neev-card-quiet" style={{ padding: "9px 13px", fontSize: 12, fontWeight: 600, color: "var(--agent-accent)" }}>
-                {notice}
-              </div>
-            )}
+          <div className="studio-stage-body">
+            <div key={view} className="agent-os-tab-pane studio-pane">
+              {notice && (
+                <div className="studio-toast-bar">
+                  <span>{notice}</span>
+                  <button type="button" className="micro-action-btn" onClick={() => setNotice(null)}>
+                    ✕
+                  </button>
+                </div>
+              )}
 
-            {/* ═══ 1. NOW ═══ */}
-            {tab === "now" && (
-              <>
-                {props.needsMe.length > 0 && (
-                  <section className="os-section">
-                    <h3 className="os-section-title">Needs you</h3>
-                    {props.needsMe.map((item) => {
-                      const c = classifyNeed(item);
-                      return (
-                        <div key={item.id} className="os-card" style={{ borderLeft: "3px solid var(--pigment-vermilion)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--pigment-vermilion)" }}>
-                              {c.icon} {c.label}
-                            </div>
-                            <div style={{ fontSize: 13.5, fontWeight: 600, marginTop: 2 }}>{item.title}</div>
-                            <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                              {item.impact || item.recommendation || "Waiting on your call"} · {formatPastShort(item.createdAt)}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              className="neev-btn neev-btn-accent"
-                              style={{ padding: "5px 11px", fontSize: 11.5 }}
-                              onClick={async () => {
-                                if (item.rightTarget && /sign in|login|stage|inspect|review/i.test(item.primaryLabel || item.title)) {
-                                  props.onClose();
-                                  props.onOpenRightTarget(item.rightTarget);
-                                  return;
-                                }
-                                await api.needsMeDecide(item.id, "approve");
-                                await flash(`Approved "${item.title}".`);
-                              }}
-                            >
-                              {item.primaryLabel || "Approve"}
-                            </button>
-                            <button
-                              type="button"
-                              className="neev-btn"
-                              style={{ padding: "5px 10px", fontSize: 11.5 }}
-                              onClick={async () => {
-                                await api.needsMeDecide(item.id, item.source === "custom" ? "snooze" : "decline");
-                                props.onRefresh();
-                              }}
-                            >
-                              {item.source === "custom" ? "Snooze" : item.secondaryLabel || "Decline"}
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </section>
-                )}
-
-                <section className="os-section">
-                  <h3 className="os-section-title">
-                    Running · {runningTasks.length} of {maxParallel} slots
-                  </h3>
-                  {runningTasks.length === 0 ? (
-                    <div className="neev-card-quiet" style={{ padding: "22px 16px", textAlign: "center", fontSize: 12.5, color: "var(--ink-muted)" }}>
-                      Nothing running. Send {props.identity.name} a message and long work becomes a task automatically.
-                    </div>
-                  ) : (
-                    runningTasks.map((t) => {
-                      const pct = typeof t.progressPct === "number" ? Math.max(8, Math.min(98, Math.round(t.progressPct))) : 42;
-                      return (
-                        <div key={t.id} className="os-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              {/* ═══ 1. HOME ═══ */}
+              {view === "home" && (
+                <>
+                  {props.needsMe.length > 0 && (
+                    <section className="os-section">
+                      <h3 className="os-section-title">Needs you</h3>
+                      {props.needsMe.map((item) => {
+                        const c = classifyNeed(item);
+                        return (
+                          <div key={item.id} className="os-card studio-needs-card">
                             <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                #{t.number} · {t.title}
+                              <div className="studio-hot-tag">
+                                {c.icon} {c.label}
                               </div>
-                              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                                {t.lastProgress || "Working…"}
-                                {t.pendingNotes > 0 ? ` · ${t.pendingNotes} note${t.pendingNotes > 1 ? "s" : ""} added` : ""}
+                              <div style={{ fontSize: 14, fontWeight: 680, marginTop: 4 }}>{item.title}</div>
+                              <div className="tabular" style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                                {item.impact || item.recommendation || "Waiting on your call"} · {formatPastShort(item.createdAt)}
                               </div>
                             </div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                              <select
-                                className="neev-select"
-                                style={{ width: "auto", padding: "3px 8px", fontSize: 11.5 }}
-                                value={t.providerId}
-                                onChange={async (e) => {
-                                  await api.updateAgentTask(t.id, { providerId: e.target.value as RunnerId });
-                                  await flash(`Task #${t.number} switched to ${e.target.value}.`);
+                            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="neev-btn neev-btn-accent"
+                                style={{ padding: "6px 13px", fontSize: 12 }}
+                                onClick={async () => {
+                                  if (item.rightTarget && /sign in|login|stage|inspect|review/i.test(item.primaryLabel || item.title)) {
+                                    props.onClose();
+                                    props.onOpenRightTarget(item.rightTarget);
+                                    return;
+                                  }
+                                  await api.needsMeDecide(item.id, "approve");
+                                  await flash(`Approved "${item.title}".`);
                                 }}
-                                title="Override provider for this task"
                               >
-                                {orderedProviderIds.map((pid) => {
-                                  const r = runnerMap.get(pid);
-                                  return (
-                                    <option key={pid} value={pid} disabled={!r?.installed && pid !== t.providerId}>
-                                      {pid}
-                                    </option>
-                                  );
-                                })}
-                              </select>
+                                {item.primaryLabel || "Approve"}
+                              </button>
                               <button
                                 type="button"
                                 className="neev-btn"
-                                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                                style={{ padding: "6px 11px", fontSize: 12 }}
                                 onClick={async () => {
-                                  await api.cancelAgentTask(t.id);
+                                  await api.needsMeDecide(item.id, item.source === "custom" ? "snooze" : "decline");
                                   props.onRefresh();
                                 }}
                               >
-                                Stop
+                                {item.source === "custom" ? "Snooze" : item.secondaryLabel || "Decline"}
                               </button>
                             </div>
                           </div>
-                          <div className="async-bar is-live">
-                            <i style={{ width: `${pct}%` }} />
-                          </div>
-                        </div>
-                      );
-                    })
+                        );
+                      })}
+                    </section>
                   )}
-                </section>
 
-                {queuedTasks.length > 0 && (
                   <section className="os-section">
-                    <h3 className="os-section-title">Queued · {queuedTasks.length}</h3>
-                    {queuedTasks.map((t) => (
-                      <div key={t.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            #{t.number} · {t.title}
-                          </div>
-                          <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                            Queued — starts automatically when a slot frees
-                          </div>
+                    <h3 className="os-section-title">Working on now</h3>
+                    {runningTasks.length === 0 && queuedTasks.length === 0 ? (
+                      <div className="os-card studio-calm-empty">
+                        <div style={{ fontSize: 14, fontWeight: 650, color: "var(--ink-primary)" }}>
+                          All clear — nothing in flight
                         </div>
-                        <button
-                          type="button"
-                          className="neev-btn"
-                          style={{ padding: "4px 10px", fontSize: 11.5 }}
-                          onClick={async () => {
-                            await api.cancelAgentTask(t.id);
-                            props.onRefresh();
-                          }}
-                        >
-                          Stop
-                        </button>
+                        <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginTop: 3 }}>
+                          Ask {props.identity.name} anything in chat; multi-step work runs quietly here while you keep talking.
+                        </div>
                       </div>
-                    ))}
-                  </section>
-                )}
-
-                {doneTasks.length > 0 && (
-                  <section className="os-section">
-                    <h3 className="os-section-title">Recently finished</h3>
-                    <div style={{ display: "flex", flexDirection: "column" }}>
-                      {doneTasks.map((t) => (
-                        <div
-                          key={t.id}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            padding: "8px 4px",
-                            borderBottom: "1px solid var(--border-subtle)",
-                            fontSize: 12.5,
-                          }}
-                        >
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            <span style={{ color: t.status === "done" ? "var(--pigment-emerald)" : "var(--pigment-vermilion)", marginRight: 6 }}>
-                              {t.status === "done" ? "✓" : "✕"}
-                            </span>
-                            #{t.number} · {t.title}
-                          </span>
-                          <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", flexShrink: 0 }}>
-                            {t.providerId} · {formatPastShort(t.finishedAt)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                <div style={{ textAlign: "center", fontSize: 12, color: "var(--ink-muted)", paddingTop: 6 }}>
-                  Looking for an old conversation?{" "}
-                  <button
-                    type="button"
-                    className="micro-action-btn tabular"
-                    style={{ border: "1px solid var(--border-subtle)", padding: "2px 8px", borderRadius: 999, fontWeight: 600 }}
-                    onClick={() => {
-                      props.onClose();
-                      props.onOpenSearch();
-                    }}
-                  >
-                    ⌘K Search everything
-                  </button>
-                </div>
-              </>
-            )}
-
-            {/* ═══ 2. SCHEDULES ═══ */}
-            {tab === "schedules" && (
-              <>
-                <form className="os-card" style={{ display: "flex", flexDirection: "column", gap: 8 }} onSubmit={(e) => void handleCreateSchedule(e)}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>New schedule — just describe it</div>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <input
-                      className="neev-input"
-                      style={{ flex: 1 }}
-                      placeholder='e.g. "check GitHub PRs every 4 hours" or "brief me every weekday at 8:30"'
-                      value={schedInput}
-                      onChange={(e) => setSchedInput(e.target.value)}
-                    />
-                    <button type="submit" className="neev-btn neev-btn-accent" disabled={schedBusy || !schedInput.trim()}>
-                      {schedBusy ? "Saving…" : "Create"}
-                    </button>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: schedPreview ? "var(--pigment-emerald)" : "var(--ink-muted)" }}>
-                    {schedPreview
-                      ? `${schedPreview.description} · Next: ${formatNextRun(schedPreview.nextRunAt)} (${schedPreview.cronExpr})`
-                      : `${props.identity.name} shows the next run time before saving. Each run becomes a task.`}
-                  </div>
-                </form>
-
-                <section className="os-section">
-                  <h3 className="os-section-title">All schedules</h3>
-                  {props.autonomy.schedules.length === 0 ? (
-                    <div className="neev-card-quiet" style={{ padding: "18px 16px", textAlign: "center", fontSize: 12.5, color: "var(--ink-muted)" }}>
-                      No schedules yet. Describe one above or ask {props.identity.name} in chat.
-                    </div>
-                  ) : (
-                    props.autonomy.schedules.map((s: ScheduleRule) => {
-                      const isAgent = s.createdBy === "agent";
-                      return (
-                        <div key={s.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                              <span style={{ fontSize: 13.5, fontWeight: 600 }}>{s.name}</span>
-                              <span
-                                className="neev-badge"
-                                style={isAgent ? { color: "var(--agent-accent)" } : { color: "var(--ink-muted)" }}
-                              >
-                                {isAgent ? `✦ by ${props.identity.name}` : "by you"}
-                              </span>
+                    ) : (
+                      <>
+                        {runningTasks.map((t) => {
+                          const pct = typeof t.progressPct === "number" ? Math.max(10, Math.min(98, Math.round(t.progressPct))) : 45;
+                          const menuOpen = taskMenuId === t.id;
+                          return (
+                            <div key={t.id} className="os-card" style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ fontSize: 14, fontWeight: 680, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {t.title}
+                                  </div>
+                                  <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                                    {t.lastProgress || "Working…"}
+                                    {t.pendingNotes > 0 ? ` · ${t.pendingNotes} follow-up note${t.pendingNotes > 1 ? "s" : ""}` : ""}
+                                  </div>
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                                  <button
+                                    type="button"
+                                    className="micro-action-btn"
+                                    style={{ padding: "4px 8px", border: "1px solid var(--border-subtle)" }}
+                                    onClick={() => setTaskMenuId(menuOpen ? null : t.id)}
+                                    title="Switch AI provider for this task"
+                                  >
+                                    ⋯
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="neev-btn"
+                                    style={{ padding: "5px 11px", fontSize: 12 }}
+                                    onClick={async () => {
+                                      await api.cancelAgentTask(t.id);
+                                      props.onRefresh();
+                                    }}
+                                  >
+                                    Stop
+                                  </button>
+                                </div>
+                              </div>
+                              {menuOpen && (
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--ink-muted)" }}>
+                                  <span>Provider:</span>
+                                  <select
+                                    className="neev-select"
+                                    style={{ width: "auto", padding: "3px 8px", fontSize: 11.5 }}
+                                    value={t.providerId}
+                                    onChange={async (e) => {
+                                      await api.updateAgentTask(t.id, { providerId: e.target.value as RunnerId });
+                                      setTaskMenuId(null);
+                                      await flash(`Switched "${t.title}" to ${e.target.value}.`);
+                                    }}
+                                  >
+                                    {[...orderedProviderIds, "pi" as RunnerId].map((pid) => {
+                                      const r = runnerMap.get(pid);
+                                      return (
+                                        <option key={pid} value={pid} disabled={!r?.installed && !r?.authenticated && pid !== t.providerId}>
+                                          {r?.label ?? pid}
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                </div>
+                              )}
+                              <div className="async-bar is-live">
+                                <i style={{ width: `${pct}%` }} />
+                              </div>
                             </div>
-                            <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
-                              {s.description || s.cronExpr}
+                          );
+                        })}
+                        {queuedTasks.map((t) => (
+                          <div key={t.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontSize: 13.5, fontWeight: 650, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {t.title}
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                                Queued — starts automatically next
+                              </div>
                             </div>
-                            <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                              {s.enabled && !props.config.autonomousPaused ? `Next: ${formatNextRun(s.nextRunAt)}` : "Paused"}
-                              {s.lastNote ? ` · ${s.lastNote}` : ""}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                             <button
                               type="button"
                               className="neev-btn"
-                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              style={{ padding: "5px 11px", fontSize: 12 }}
                               onClick={async () => {
-                                await scheduleApi(`/schedules/${encodeURIComponent(s.id)}/run`, "POST", { force: true });
-                                await flash(`Queued "${s.name}" to run as a task.`);
-                              }}
-                            >
-                              Run now
-                            </button>
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={s.enabled}
-                              className={`os-switch ${s.enabled ? "is-on" : ""}`}
-                              onClick={async () => {
-                                await scheduleApi(`/schedules/${encodeURIComponent(s.id)}`, "PATCH", { enabled: !s.enabled });
+                                await api.cancelAgentTask(t.id);
                                 props.onRefresh();
                               }}
-                              title={s.enabled ? "Pause schedule" : "Enable schedule"}
                             >
-                              <i />
+                              Cancel
                             </button>
                           </div>
-                        </div>
-                      );
-                    })
+                        ))}
+                      </>
+                    )}
+                  </section>
+
+                  {doneTasks.length > 0 && (
+                    <section className="os-section">
+                      <h3 className="os-section-title">Finished recently</h3>
+                      <div className="os-card" style={{ display: "flex", flexDirection: "column", padding: "6px 14px" }}>
+                        {doneTasks.map((t, idx) => (
+                          <div
+                            key={t.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              padding: "9px 0",
+                              borderTop: idx > 0 ? "1px solid var(--border-subtle)" : undefined,
+                              fontSize: 13,
+                            }}
+                          >
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              <span style={{ color: t.status === "done" ? "var(--pigment-emerald)" : "var(--pigment-vermilion)", marginRight: 8, fontWeight: 700 }}>
+                                {t.status === "done" ? "✓" : "✕"}
+                              </span>
+                              {t.title}
+                            </span>
+                            <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)", flexShrink: 0 }}>
+                              {formatPastShort(t.finishedAt)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
                   )}
-                </section>
 
-                <div style={{ textAlign: "center" }}>
-                  <button
-                    type="button"
-                    className="micro-action-btn"
-                    style={{ fontSize: 12, color: "var(--agent-accent)", fontWeight: 600 }}
-                    onClick={() => setShowAdvancedAuto((v) => !v)}
-                  >
-                    {showAdvancedAuto ? "Hide heartbeat & event triggers ↑" : "Heartbeat interval & event triggers →"}
-                  </button>
-                </div>
-
-                {showAdvancedAuto && (
-                  <AutonomyPanel
-                    autonomy={props.autonomy}
-                    autonomousPaused={props.config.autonomousPaused}
-                    onDraftToChat={(prompt) => {
-                      props.onDraftToChat(prompt);
-                      props.onClose();
-                    }}
-                    onRefresh={props.onRefresh}
-                  />
-                )}
-              </>
-            )}
-
-            {/* ═══ 3. CONNECTIONS ═══ */}
-            {tab === "connections" && (
-              <>
-                <section className="os-section">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <h3 className="os-section-title">Apps</h3>
+                  <div className="studio-quick-bar">
                     <button
                       type="button"
-                      className="micro-action-btn"
-                      style={{ fontSize: 11.5, color: "var(--agent-accent)", fontWeight: 600 }}
-                      onClick={() => setShowAllApps((v) => !v)}
+                      className="studio-quick-btn"
+                      onClick={() => {
+                        props.onClose();
+                        props.onOpenSearch();
+                      }}
                     >
-                      {showAllApps ? "Compact view" : "Manage all / custom MCP →"}
+                      ⌘K Search everything
+                    </button>
+                    <button type="button" className="studio-quick-btn" onClick={() => setView("files")}>
+                      📁 Browse files
+                    </button>
+                    <button type="button" className="studio-quick-btn" onClick={() => setView("automations")}>
+                      + New routine
                     </button>
                   </div>
+                </>
+              )}
 
-                  {showAllApps ? (
-                    <McpHubApp
-                      mcp={props.mcp}
-                      liveEvents={props.liveEvents}
-                      toolCount={props.toolCount}
-                      embedded
-                      onDraftToChat={(prompt) => {
-                        props.onDraftToChat(prompt);
-                        props.onClose();
-                      }}
-                      onRefresh={props.onRefresh}
-                    />
-                  ) : (
-                    <div className="agent-os-grid-2">
-                      {props.mcp.upstreamServers.length === 0 ? (
-                        <div className="neev-card-quiet" style={{ padding: 14, fontSize: 12.5, color: "var(--ink-muted)", gridColumn: "1 / -1" }}>
-                          No apps connected yet. Click &ldquo;Manage all / custom MCP →&rdquo; to connect Gmail, Calendar, GitHub, Notion, and more.
-                        </div>
-                      ) : (
-                        props.mcp.upstreamServers.map((u) => (
-                          <div key={u.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                {u.name}
-                              </div>
-                              <div style={{ fontSize: 11, color: u.connected ? "var(--pigment-emerald)" : "var(--ink-muted)", marginTop: 2 }}>
-                                {u.connected ? `Connected · ${u.toolCount} tools` : "Not connected"}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className={`neev-btn ${u.connected ? "" : "neev-btn-accent"}`}
-                              style={{ padding: "4px 10px", fontSize: 11.5 }}
-                              onClick={() => setShowAllApps(true)}
-                            >
-                              {u.connected ? "Manage" : "Connect"}
-                            </button>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  )}
-                </section>
-
-                <section className="os-section">
-                  <h3 className="os-section-title">Folders</h3>
-                  <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                    <span style={{ fontSize: 13 }}>
-                      📁 ~/neev/workspace{" "}
-                      <span style={{ color: "var(--ink-muted)", fontSize: 12 }}>
-                        · {props.mounts.length} mounted folder{props.mounts.length === 1 ? "" : "s"}
-                      </span>
-                    </span>
-                    <button type="button" className="neev-btn" style={{ padding: "4px 10px", fontSize: 11.5 }} onClick={() => setShowFolders((v) => !v)}>
-                      {showFolders ? "Done" : "+ Manage folders"}
-                    </button>
-                  </div>
-                  {showFolders && (
-                    <FileDrawer
-                      open
-                      embedded
-                      sidebarCollapsed={false}
-                      roots={props.driveRoots}
-                      mounts={props.mounts}
-                      refreshSeq={props.filesRefreshSeq}
-                      onClose={() => setShowFolders(false)}
-                      onOpenFileInBrowser={(rootId, relPath) => {
-                        props.onClose();
-                        props.onOpenFileInBrowser(rootId, relPath);
-                      }}
-                      onAttachFileToChat={(entry) => {
-                        props.onAttachFileToChat(entry);
-                        props.onClose();
-                      }}
-                      onRefreshBootstrap={props.onRefresh}
-                    />
-                  )}
-                </section>
-
-                <section className="os-section">
-                  <h3 className="os-section-title">Saved logins</h3>
-                  <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                    <span style={{ fontSize: 13 }}>
-                      🔐 {vaultUnlocked ? "Vault unlocked" : "Vault locked"}{" "}
-                      <span style={{ color: "var(--ink-muted)", fontSize: 12 }}>
-                        · {props.identity.name} never sees passwords
-                      </span>
-                    </span>
-                    <button type="button" className="neev-btn" style={{ padding: "4px 10px", fontSize: 11.5 }} onClick={() => setShowVault((v) => !v)}>
-                      {showVault ? "Done" : "Manage"}
-                    </button>
-                  </div>
-                  {showVault && (
-                    <VaultDrawer
-                      open
-                      embedded
-                      sidebarCollapsed={false}
-                      vaultStatus={props.vaultStatus}
-                      refreshSeq={props.vaultRefreshSeq}
-                      onClose={() => setShowVault(false)}
-                      onRefreshBootstrap={props.onRefresh}
-                    />
-                  )}
-                </section>
-              </>
-            )}
-
-            {/* ═══ 4. TONY (AVATAR · BRAIN · MEMORY · SAFETY) ═══ */}
-            {tab === "tony" && (
-              <>
-                <div className="os-card" style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
-                  <AgentAvatar3D
-                    avatarId={props.avatarId}
-                    state={props.presenceState}
-                    size={88}
-                    shape="stage"
-                    bust
-                    live3d={companionBooted}
-                    paused={phase !== "open"}
-                    interactiveOrbit
-                  />
-                  <div style={{ flex: 1, minWidth: 220, display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <input
-                        className="neev-input"
-                        style={{ flex: 1, fontWeight: 700, fontSize: 14 }}
-                        value={nameDraft}
-                        onChange={(e) => setNameDraft(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="neev-btn neev-btn-accent"
-                        style={{ padding: "5px 12px", fontSize: 11.5 }}
-                        disabled={savingId}
-                        onClick={() => void handleSaveIdentity()}
-                      >
-                        {savingId ? "Saving…" : "Save"}
-                      </button>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      {AGENT_AVATARS.map((av) => {
-                        const active = av.id === props.avatarId;
-                        return (
-                          <button
-                            key={av.id}
-                            type="button"
-                            className={`neev-badge ${active ? "is-active" : ""}`}
-                            style={{
-                              cursor: "pointer",
-                              color: active ? "var(--agent-accent)" : "var(--ink-secondary)",
-                              border: active ? "1px solid var(--agent-accent)" : "1px solid transparent",
-                            }}
-                            onClick={() => props.onSelectAvatar(av.id)}
-                          >
-                            {av.name}
-                          </button>
-                        );
-                      })}
-                      <select
-                        className="neev-select"
-                        style={{ width: "auto", padding: "3px 8px", fontSize: 11.5 }}
-                        value={selectedPersonaId}
-                        onChange={(e) => {
-                          const found = PERSONA_OPTIONS.find((p) => p.id === e.target.value);
-                          if (found) setPersonaDraft(found.text);
-                        }}
-                      >
-                        {PERSONA_OPTIONS.map((p) => (
-                          <option key={p.id} value={p.id}>{p.label}</option>
-                        ))}
-                        {selectedPersonaId === "custom" && <option value="custom">Custom</option>}
-                      </select>
-                    </div>
-                  </div>
-                </div>
-
-                {/* BRAIN — PROVIDER SWITCHING & FALLBACK */}
-                <section className="os-section">
-                  <h3 className="os-section-title">Brain — which AI does the work</h3>
-                  {orderedProviderIds.map((pid, idx) => {
-                    const r = runnerMap.get(pid);
-                    const installed = Boolean(r?.installed);
-                    const authed = Boolean(r?.authenticated);
-                    const isDefault = props.config.activeRunner === pid;
-                    const label = r?.label ?? (pid === "agy" ? "Antigravity" : pid === "claude" ? "Claude Code" : "Codex");
-                    const transport = props.engine?.transports?.[pid];
-                    return (
-                      <div
-                        key={pid}
-                        className="os-card"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          flexWrap: "wrap",
-                          borderColor: isDefault ? "var(--agent-accent)" : undefined,
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 1 }}>
-                            <button
-                              type="button"
-                              className="micro-action-btn"
-                              style={{ padding: "0 4px", fontSize: 10, opacity: idx === 0 ? 0.25 : 0.75 }}
-                              disabled={idx === 0}
-                              onClick={() => void moveFallback(pid, -1)}
-                              title="Move up in fallback order"
-                            >
-                              ▲
-                            </button>
-                            <span className="tabular" style={{ fontSize: 11, fontWeight: 700, color: "var(--ink-muted)" }}>
-                              {idx + 1}
-                            </span>
-                            <button
-                              type="button"
-                              className="micro-action-btn"
-                              style={{ padding: "0 4px", fontSize: 10, opacity: idx === orderedProviderIds.length - 1 ? 0.25 : 0.75 }}
-                              disabled={idx === orderedProviderIds.length - 1}
-                              onClick={() => void moveFallback(pid, 1)}
-                              title="Move down in fallback order"
-                            >
-                              ▼
-                            </button>
-                          </div>
-                          <div>
-                            <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                              {label}{" "}
-                              <span style={{ fontSize: 11.5, fontWeight: 400, color: "var(--ink-muted)" }}>· {pid}</span>
-                            </div>
-                            <div style={{ fontSize: 11.5, color: installed && authed ? "var(--pigment-emerald)" : "var(--ink-muted)", marginTop: 2 }}>
-                              {installed
-                                ? authed
-                                  ? `Signed in${transport ? ` · ${transport} warm` : ""}`
-                                  : `Installed · sign in via \`${pid} login\``
-                                : "Not installed"}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                          {installed && r && r.models.length > 0 && (
-                            <select
-                              className="neev-select"
-                              style={{ width: "auto", maxWidth: 210, padding: "4px 8px", fontSize: 11.5 }}
-                              value={isDefault ? props.config.activeModel : r.models[0]?.id ?? ""}
-                              onChange={async (e) => {
-                                await api.updateConfig({ activeRunner: pid, activeModel: e.target.value });
-                                props.onRefresh();
-                              }}
-                            >
-                              {r.models.slice(0, 14).map((m) => (
-                                <option key={m.id} value={m.id}>{m.label}</option>
-                              ))}
-                            </select>
-                          )}
-                          <button
-                            type="button"
-                            className={`neev-btn ${isDefault ? "neev-btn-accent" : ""}`}
-                            style={{ padding: "4px 11px", fontSize: 11.5, opacity: installed ? 1 : 0.55 }}
-                            disabled={!installed}
-                            onClick={async () => {
-                              const firstModel = r?.models[0]?.id ?? "";
-                              await api.updateConfig({ activeRunner: pid, activeModel: firstModel });
-                              await flash(`Default provider set to ${label}.`);
-                            }}
-                          >
-                            {isDefault ? "Default" : installed ? "Make default" : "Install & sign in"}
-                          </button>
-                        </div>
+              {/* ═══ 2. FILES (FIRST-CLASS NEEV DRIVE) ═══ */}
+              {view === "files" && (
+                <>
+                  {showFullFileManager ? (
+                    <>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          Manage folders, uploads, and read-only / read-write laptop mounts
+                        </span>
+                        <button type="button" className="neev-btn" style={{ padding: "5px 12px", fontSize: 12 }} onClick={() => setShowFullFileManager(false)}>
+                          ← Back to clean view
+                        </button>
                       </div>
-                    );
-                  })}
-                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)", padding: "0 2px" }}>
-                    If a provider hits its limit, tasks continue on the next one in this order (1 → 2 → 3) with the same memory and transcript. Each task can also override its provider in <b>Now</b>.
-                    {installedProviders.length === 1 ? " Only Antigravity is installed on this laptop right now." : ""}
-                  </div>
-
-                  {/* API MODE (pi-dev + gemini-decision-2) — Full Parity Without Subscriptions */}
-                  {(() => {
-                    const piRunner = props.runners.find((x) => x.id === "pi");
-                    const isPiDefault = props.config.activeRunner === "pi";
-                    const piReady = Boolean(piRunner?.authenticated);
-                    const dm = props.decisionModel;
-                    const configuredKeys = props.credentials.filter((c) =>
-                      ["GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"].includes(c.key) && c.configured,
-                    );
-                    return (
-                      <div className={`os-card ${isPiDefault ? "is-selected" : ""}`} style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4 }}>
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                          <div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                              <strong style={{ fontSize: 13 }}>API Mode · pi-dev + Decision Model</strong>
-                              <span className="os-voice-badge">No Subscription Needed</span>
-                            </div>
-                            <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                              {piReady
-                                ? `Active keys: ${configuredKeys.map((k) => k.key.replace("_API_KEY", "")).join(", ")} · Today: $${props.spend.apiSpendUsd.toFixed(3)} / $${props.config.dailyApiSpendCapUsd.toFixed(2)} cap`
-                                : "Run Neev purely on API keys (Gemini, Anthropic, OpenAI, or OpenRouter) with full tools & async tasks."}
-                            </div>
-                          </div>
-
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            {piReady && piRunner && piRunner.models.length > 0 && (
-                              <select
-                                className="neev-select"
-                                style={{ width: "auto", maxWidth: 215, padding: "4px 8px", fontSize: 11.5 }}
-                                value={isPiDefault ? props.config.activeModel : piRunner.models[0]?.id ?? ""}
-                                onChange={async (e) => {
-                                  await api.updateConfig({ activeRunner: "pi", activeModel: e.target.value });
-                                  props.onRefresh();
-                                }}
-                              >
-                                {piRunner.models.map((m) => (
-                                  <option key={m.id} value={m.id}>{m.label}</option>
-                                ))}
-                              </select>
-                            )}
-                            <button
-                              type="button"
-                              className={`neev-btn ${isPiDefault ? "neev-btn-accent" : ""}`}
-                              style={{ padding: "4px 11px", fontSize: 11.5, opacity: piReady ? 1 : 0.55 }}
-                              disabled={!piReady}
-                              onClick={async () => {
-                                const firstModel = piRunner?.models[0]?.id ?? "google:gemini-2.5-flash";
-                                await api.updateConfig({ activeRunner: "pi", activeModel: firstModel });
-                                await flash("Switched to API Mode (pi-dev).");
-                              }}
-                            >
-                              {isPiDefault ? "Default" : piReady ? "Use API Mode" : "Add API key below"}
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Quick Encrypted API Key Adder */}
-                        <form
-                          style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
-                          onSubmit={async (e) => {
-                            e.preventDefault();
-                            if (!apiKeyDraftVal.trim()) return;
-                            await api.setCredential(apiKeyDraftName, apiKeyDraftVal.trim());
-                            setApiKeyDraftVal("");
-                            await api.runDoctor();
-                            await flash(`Saved ${apiKeyDraftName} to Neev Vault.`);
-                          }}
+                      <FileDrawer
+                        open
+                        embedded
+                        sidebarCollapsed={false}
+                        roots={props.driveRoots}
+                        mounts={props.mounts}
+                        refreshSeq={props.filesRefreshSeq}
+                        onClose={() => setShowFullFileManager(false)}
+                        onOpenFileInBrowser={(rootId, relPath) => {
+                          props.onClose();
+                          props.onOpenFileInBrowser(rootId, relPath);
+                        }}
+                        onAttachFileToChat={(entry) => {
+                          props.onAttachFileToChat(entry);
+                          props.onClose();
+                        }}
+                        onRefreshBootstrap={props.onRefresh}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                        <input
+                          className="neev-input"
+                          style={{ flex: 1, minWidth: 200 }}
+                          placeholder="Search filenames or inside PDFs, Excel, Word & notes…"
+                          value={filesSearch}
+                          onChange={(e) => setFilesSearch(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="neev-btn"
+                          style={{ padding: "7px 12px", fontSize: 12 }}
+                          onClick={() => setShowFullFileManager(true)}
                         >
-                          <select
-                            className="neev-select"
-                            style={{ width: 162, padding: "5px 8px", fontSize: 11.5 }}
-                            value={apiKeyDraftName}
-                            onChange={(e) => setApiKeyDraftName(e.target.value)}
-                          >
-                            <option value="GEMINI_API_KEY">GEMINI_API_KEY</option>
-                            <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
-                            <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
-                            <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
-                          </select>
-                          <input
-                            className="neev-input"
-                            type="password"
-                            style={{ flex: 1, minWidth: 160, fontSize: 12, padding: "5px 9px" }}
-                            placeholder="Paste API key (stored encrypted locally)…"
-                            value={apiKeyDraftVal}
-                            onChange={(e) => setApiKeyDraftVal(e.target.value)}
-                          />
-                          <button type="submit" className="neev-btn" style={{ padding: "5px 11px", fontSize: 11.5 }} disabled={!apiKeyDraftVal.trim()}>
-                            Save key
-                          </button>
-                        </form>
+                          + Mount / Upload
+                        </button>
+                      </div>
 
-                        {/* Dedicated Gemini Decision Model (gemini-decision-2) Row */}
-                        {dm && (
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, borderTop: "1px solid var(--glass-border-outer)", paddingTop: 8, flexWrap: "wrap" }}>
-                            <div>
-                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                <strong style={{ fontSize: 12.5 }}>Decision Model · {dm.model}</strong>
-                                <span
-                                  className="tabular"
-                                  style={{
-                                    fontSize: 10.5,
-                                    fontWeight: 700,
-                                    padding: "1px 7px",
-                                    borderRadius: 999,
-                                    background: dm.configured && dm.enabled ? "var(--emerald-soft)" : "var(--glass-well)",
-                                    color: dm.configured && dm.enabled ? "var(--pigment-emerald)" : "var(--ink-muted)",
-                                  }}
-                                >
-                                  {dm.configured && dm.enabled ? "Ready · $0 output cost" : dm.configured ? "Paused" : "Needs GEMINI_API_KEY"}
-                                </span>
+                      <div className="studio-pill-bar">
+                        {(
+                          [
+                            { id: "all", label: "Recent" },
+                            { id: "inbox", label: "Inbox" },
+                            { id: "docs", label: "Docs" },
+                            { id: "products", label: "Products (3D)" },
+                            { id: "downloads", label: "Downloads" },
+                          ] as const
+                        ).map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            className={`studio-pill ${filesFilter === f.id && !filesSearch.trim() ? "is-active" : ""}`}
+                            onClick={() => {
+                              setFilesSearch("");
+                              setFilesFilter(f.id);
+                            }}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                        {filesFilter === "products" && (
+                          <button
+                            type="button"
+                            className="neev-btn neev-btn-accent"
+                            style={{ marginLeft: "auto", padding: "5px 12px", fontSize: 11.5 }}
+                            disabled={props.tvashterStarting}
+                            onClick={() => {
+                              props.onClose();
+                              props.onOpenTvashter();
+                            }}
+                          >
+                            🧊 {props.tvashterStarting ? "Starting 3D Studio…" : "Open 3D Studio"}
+                          </button>
+                        )}
+                      </div>
+
+                      {contentHits.length > 0 && (
+                        <section className="os-section">
+                          <h3 className="os-section-title">Matches inside files ({contentHits.length})</h3>
+                          {contentHits.map((hit) => (
+                            <div key={`${hit.rootId}:${hit.relPath}`} className="studio-file-row">
+                              <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
+                                <div className="studio-file-icon">{iconForFile(hit.ext, "file", hit.relPath)}</div>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontWeight: 660, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {hit.name}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", marginTop: 2 }}>
+                                    {hit.snippet}
+                                  </div>
+                                </div>
                               </div>
-                              <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 2 }}>
-                                Single forward-pass routing &amp; classification (0 output tokens).
-                                {dm.lastLatencyMs !== null ? ` Last: ${dm.lastLatencyMs} ms · ${dm.callsCount} calls` : ""}
-                              </div>
-                            </div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                              {dm.configured && dm.enabled && (
-                                <button
-                                  type="button"
-                                  className="neev-btn"
-                                  style={{ padding: "4px 10px", fontSize: 11 }}
-                                  disabled={testingDecision}
-                                  onClick={async () => {
-                                    setTestingDecision(true);
-                                    try {
-                                      const res = await api.testDecisionModel();
-                                      await flash(res.ok ? `Decision model responded in ${res.latencyMs} ms.` : (res.error ?? "Test failed."));
-                                    } finally {
-                                      setTestingDecision(false);
-                                    }
-                                  }}
-                                >
-                                  {testingDecision ? "Testing…" : "Test"}
-                                </button>
-                              )}
                               <button
                                 type="button"
-                                role="switch"
-                                aria-checked={props.config.decisionModelEnabled !== false}
-                                className={`os-switch ${props.config.decisionModelEnabled !== false ? "is-on" : ""}`}
-                                onClick={async () => {
-                                  await api.updateConfig({ decisionModelEnabled: props.config.decisionModelEnabled === false });
-                                  props.onRefresh();
+                                className="neev-btn"
+                                style={{ padding: "5px 11px", fontSize: 12, flexShrink: 0 }}
+                                onClick={() => {
+                                  props.onClose();
+                                  props.onOpenFileInBrowser(hit.rootId, hit.relPath);
                                 }}
                               >
-                                <i />
+                                Open
                               </button>
                             </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
-                </section>
-
-                {/* MEMORY */}
-                <section className="os-section">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <h3 className="os-section-title" style={{ margin: 0 }}>
-                      Memory · {props.memories.length} facts · {(props.episodes ?? []).length} episodes
-                    </h3>
-                    <button
-                      type="button"
-                      className="micro-action-btn"
-                      style={{ fontSize: 11.5, color: "var(--agent-accent)", fontWeight: 600 }}
-                      disabled={consolidating}
-                      onClick={async () => {
-                        setConsolidating(true);
-                        try {
-                          const res = await api.runSleep();
-                          await flash(res.run.notes);
-                        } finally {
-                          setConsolidating(false);
-                        }
-                      }}
-                    >
-                      {consolidating ? "Consolidating…" : "Consolidate now"}
-                    </button>
-                  </div>
-
-                  {/* Live Context-Length Meter + Local Semantic Vector Status */}
-                  {props.memoryOverview && (
-                    <div className="os-card os-ctx-card">
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                        <div className="tabular" style={{ fontSize: 12, color: "var(--ink-primary)", fontWeight: 600 }}>
-                          Raw context: {(props.memoryOverview.budget.usedTokens / 1000).toFixed(1)}k /{" "}
-                          {Math.round(props.memoryOverview.budget.targetBudgetTokens / 1000)}k tok ({props.memoryOverview.budget.pct}%)
-                          <span style={{ color: "var(--ink-muted)", fontWeight: 500 }}>
-                            {" "}· {props.memoryOverview.budget.rawTurnsCount} raw turns · auto-compacts at {props.memoryOverview.budget.compactThresholdPct}%
-                          </span>
-                        </div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          {props.memoryOverview.budget.latestCompaction && (
-                            <button
-                              type="button"
-                              className="micro-action-btn"
-                              style={{ fontSize: 11, color: "var(--ink-secondary)" }}
-                              onClick={() => setShowCheckpoint((v) => !v)}
-                            >
-                              {showCheckpoint ? "Hide checkpoint ↑" : `Checkpoint (${props.memoryOverview.budget.totalCompactions})`}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="neev-btn"
-                            style={{ padding: "3px 9px", fontSize: 11 }}
-                            disabled={compacting || props.memoryOverview.budget.rawTurnsCount < 4}
-                            onClick={async () => {
-                              setCompacting(true);
-                              try {
-                                const res = await api.compactContext();
-                                await flash(res.compacted ? "Compacted older raw turns into a structured checkpoint." : "Not enough raw turns to compact yet.");
-                              } finally {
-                                setCompacting(false);
-                              }
-                            }}
-                          >
-                            {compacting ? "Compacting…" : "Compact now"}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="os-ctx-bar">
-                        <div
-                          className={`os-ctx-fill ${props.memoryOverview.budget.pct >= props.memoryOverview.budget.compactThresholdPct ? "is-hot" : ""}`}
-                          style={{ width: `${Math.max(2, props.memoryOverview.budget.pct)}%` }}
-                        />
-                      </div>
-
-                      {showCheckpoint && props.memoryOverview.budget.latestCompaction && (
-                        <div className="os-ctx-checkpoint">
-                          <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)", marginBottom: 4 }}>
-                            Events #{props.memoryOverview.budget.latestCompaction.fromSeq}–#{props.memoryOverview.budget.latestCompaction.toSeq} ·{" "}
-                            {props.memoryOverview.budget.latestCompaction.turnsCompacted} turns compacted (raw history still searchable anytime)
-                          </div>
-                          <div style={{ fontSize: 12, lineHeight: 1.45, color: "var(--ink-primary)" }}>
-                            {props.memoryOverview.budget.latestCompaction.summary}
-                          </div>
-                        </div>
+                          ))}
+                        </section>
                       )}
 
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 11.5, color: "var(--ink-muted)" }}>
-                        <span className="tabular">
-                          Semantic recall:{" "}
-                          <strong style={{ color: props.memoryOverview.embeddings.ready ? "var(--pigment-emerald)" : "var(--ink-secondary)" }}>
-                            {props.memoryOverview.embeddings.ready
-                              ? "Local ONNX MiniLM + FTS5"
-                              : "Hybrid Lexical + FTS5"}
-                          </strong>{" "}
-                          ({props.memoryOverview.embeddings.indexedCount} indexed)
-                        </span>
-                        {!props.memoryOverview.embeddings.ready && (
-                          <button
-                            type="button"
-                            className="micro-action-btn"
-                            style={{ fontSize: 11, color: "var(--agent-accent)", fontWeight: 600 }}
-                            disabled={enablingVectors || props.memoryOverview.embeddings.downloading}
-                            onClick={async () => {
-                              setEnablingVectors(true);
-                              try {
-                                await api.setupEmbeddings();
-                                await flash("Downloading local ONNX embedding model (~23 MB)…");
-                              } finally {
-                                setEnablingVectors(false);
-                              }
-                            }}
-                          >
-                            {props.memoryOverview.embeddings.downloading ? "Downloading ONNX…" : "Enable ONNX vectors (~23 MB)"}
-                          </button>
+                      <section className="os-section">
+                        <h3 className="os-section-title">
+                          {filesSearch.trim() ? `Filename matches (${driveEntries.length})` : filesFilter === "all" ? "Workspace files" : `workspace/${filesFilter}`}
+                        </h3>
+                        {filesLoading ? (
+                          <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                            Loading files…
+                          </div>
+                        ) : driveEntries.length === 0 ? (
+                          <div className="os-card studio-calm-empty">
+                            <div style={{ fontSize: 13.5, fontWeight: 600 }}>No files here yet</div>
+                            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                              Drop any PDF, spreadsheet, image, or document into chat — or mount a local folder.
+                            </div>
+                          </div>
+                        ) : (
+                          driveEntries.map((entry) => {
+                            const isProductDir = entry.kind === "dir" && entry.relPath.startsWith("products");
+                            return (
+                              <div key={`${entry.rootId}:${entry.relPath}`} className="studio-file-row">
+                                <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
+                                  <div className="studio-file-icon">{iconForFile(entry.ext, entry.kind, entry.relPath)}</div>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontWeight: 660, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                      {entry.name}
+                                    </div>
+                                    <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 1 }}>
+                                      {entry.relPath}
+                                      {entry.kind === "file" && entry.sizeBytes > 0 ? ` · ${formatFileSize(entry.sizeBytes)}` : ""}
+                                      {` · ${formatPastShort(entry.mtimeMs)}`}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                                  {isProductDir ? (
+                                    <button
+                                      type="button"
+                                      className="neev-btn neev-btn-accent"
+                                      style={{ padding: "5px 11px", fontSize: 12 }}
+                                      onClick={() => {
+                                        props.onClose();
+                                        props.onOpenTvashter();
+                                      }}
+                                    >
+                                      Open 3D Studio
+                                    </button>
+                                  ) : entry.kind === "file" ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="neev-btn"
+                                        style={{ padding: "5px 11px", fontSize: 12 }}
+                                        onClick={() => {
+                                          props.onClose();
+                                          props.onOpenFileInBrowser(entry.rootId, entry.relPath);
+                                        }}
+                                      >
+                                        Open
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="micro-action-btn"
+                                        style={{ padding: "5px 9px" }}
+                                        onClick={() => {
+                                          props.onAttachFileToChat(entry);
+                                          props.onClose();
+                                        }}
+                                      >
+                                        Attach
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="neev-btn"
+                                      style={{ padding: "5px 11px", fontSize: 12 }}
+                                      onClick={() => setShowFullFileManager(true)}
+                                    >
+                                      Browse
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
                         )}
-                      </div>
+                      </section>
 
-                      {props.memoryOverview.lastSleepRun && !props.memoryOverview.lastSleepRun.undone && (
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5, color: "var(--ink-muted)", borderTop: "1px solid var(--glass-border-outer)", paddingTop: 6 }}>
+                      {props.mounts.length > 0 && (
+                        <div style={{ fontSize: 12, color: "var(--ink-muted)", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                           <span>
-                            Last daily consolidation: {props.memoryOverview.lastSleepRun.notes}
+                            Mounted folders: {props.mounts.map((m) => `${m.label} (${m.access.toUpperCase()})`).join(", ")}
                           </span>
-                          <button
-                            type="button"
-                            className="micro-action-btn"
-                            style={{ fontSize: 11, color: "var(--pigment-vermilion)" }}
-                            onClick={async () => {
-                              await api.undoSleepRun(props.memoryOverview!.lastSleepRun!.id);
-                              await flash("Undid last consolidation run.");
-                            }}
-                          >
-                            Undo
+                          <button type="button" className="micro-action-btn" style={{ color: "var(--agent-accent)" }} onClick={() => setShowFullFileManager(true)}>
+                            Manage mounts →
                           </button>
                         </div>
                       )}
-                    </div>
+                    </>
                   )}
+                </>
+              )}
 
-                  <div className="os-mem-toolbar">
-                    <div className="os-mem-pills">
+              {/* ═══ 3. MEMORY (CLEAN, HUMAN-READABLE) ═══ */}
+              {view === "memory" && (
+                <>
+                  <form
+                    style={{ display: "flex", gap: 8, alignItems: "center" }}
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!memInput.trim()) return;
+                      await api.addMemory(memInput.trim(), "immutable", memCategory);
+                      setMemInput("");
+                      await flash("Saved to permanent memory.");
+                    }}
+                  >
+                    <select
+                      className="neev-select"
+                      style={{ width: 118, padding: "8px 9px", fontSize: 12 }}
+                      value={memCategory}
+                      onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
+                      aria-label="Memory category"
+                    >
+                      <option value="preference">Preference</option>
+                      <option value="constraint">Rule</option>
+                      <option value="project">Project</option>
+                      <option value="fact">Fact</option>
+                    </select>
+                    <input
+                      className="neev-input"
+                      style={{ flex: 1 }}
+                      placeholder={`Teach ${props.identity.name} something to always remember…`}
+                      value={memInput}
+                      onChange={(e) => setMemInput(e.target.value)}
+                    />
+                    <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "8px 14px", fontSize: 12 }} disabled={!memInput.trim()}>
+                      Remember
+                    </button>
+                  </form>
+
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div className="studio-pill-bar">
                       {(
                         [
-                          { id: "all", label: "All" },
+                          { id: "all", label: `Everything (${props.memories.length})` },
                           { id: "rules", label: "Preferences & Rules" },
-                          { id: "projects", label: "Projects & Facts" },
-                          { id: "episodes", label: `Episodes (${(props.episodes ?? []).length})` },
+                          { id: "projects", label: "Projects" },
+                          { id: "episodes", label: `Past Work (${(props.episodes ?? []).length})` },
                         ] as const
                       ).map((p) => (
                         <button
                           key={p.id}
                           type="button"
-                          className={`os-mem-pill ${memFilter === p.id ? "is-active" : ""}`}
+                          className={`studio-pill ${memFilter === p.id ? "is-active" : ""}`}
                           onClick={() => setMemFilter(p.id)}
                         >
                           {p.label}
@@ -1369,7 +1071,8 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       ))}
                     </div>
                     <input
-                      className="neev-input os-mem-search"
+                      className="neev-input"
+                      style={{ width: 175, padding: "5px 10px", fontSize: 12 }}
                       placeholder="Filter memory…"
                       value={memSearch}
                       onChange={(e) => setMemSearch(e.target.value)}
@@ -1377,31 +1080,29 @@ export function AgentOsModal(props: AgentOsModalProps) {
                   </div>
 
                   {memFilter === "episodes" ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div className="os-section">
                       {(props.episodes ?? [])
                         .filter((ep) => {
                           const q = memSearch.trim().toLowerCase();
                           return !q || ep.title.toLowerCase().includes(q) || ep.summary.toLowerCase().includes(q);
                         })
-                        .slice(0, 14)
+                        .slice(0, 16)
                         .map((ep) => (
-                          <div key={ep.id} className="neev-card-quiet os-mem-row">
+                          <div key={ep.id} className="os-card os-mem-row">
                             <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 2 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 7, marginBottom: 3 }}>
                                 <span className="os-mem-cat">{ep.kind}</span>
-                                <strong style={{ fontSize: 12.5 }}>{ep.title}</strong>
-                                <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                                <strong style={{ fontSize: 13 }}>{ep.title}</strong>
+                                <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                                   {new Date(ep.createdAt).toLocaleDateString()}
                                 </span>
                               </div>
-                              <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
-                                {ep.summary}
-                              </div>
+                              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>{ep.summary}</div>
                             </div>
                             <button
                               type="button"
                               className="micro-action-btn"
-                              title="Delete episode"
+                              title="Forget"
                               onClick={async () => {
                                 await api.deleteEpisode(ep.id);
                                 props.onRefresh();
@@ -1412,38 +1113,34 @@ export function AgentOsModal(props: AgentOsModalProps) {
                           </div>
                         ))}
                       {(props.episodes ?? []).length === 0 && (
-                        <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: "8px 4px" }}>
-                          Completed work and key conversations will appear here automatically and be recalled when relevant.
+                        <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          Completed work and key conversations will appear here automatically.
                         </div>
                       )}
                     </div>
                   ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div className="os-section">
                       {props.memories
                         .filter((m) => {
-                          if (memFilter === "rules" && !["preference", "constraint", "boundary", "correction"].includes(m.category)) {
-                            return false;
-                          }
-                          if (memFilter === "projects" && !["project", "person", "fact", "founder_fact"].includes(m.category)) {
-                            return false;
-                          }
+                          if (memFilter === "rules" && !["preference", "constraint", "boundary", "correction"].includes(m.category)) return false;
+                          if (memFilter === "projects" && !["project", "person", "fact", "founder_fact"].includes(m.category)) return false;
                           const q = memSearch.trim().toLowerCase();
                           return !q || m.content.toLowerCase().includes(q) || m.category.toLowerCase().includes(q);
                         })
-                        .slice(0, 16)
+                        .slice(0, 24)
                         .map((m) => {
                           const pinned = m.permanence === "immutable";
                           return (
-                            <div key={m.id} className="neev-card-quiet os-mem-row">
-                              <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "flex-start", gap: 8 }}>
+                            <div key={m.id} className="os-card os-mem-row">
+                              <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "flex-start", gap: 9 }}>
                                 <span className={`os-mem-cat is-${m.category}`}>{m.category}</span>
-                                <span style={{ fontSize: 12.5, lineHeight: 1.45 }}>{m.content}</span>
+                                <span style={{ fontSize: 13, lineHeight: 1.5 }}>{m.content}</span>
                               </div>
                               <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                                 <button
                                   type="button"
                                   className={`micro-action-btn os-mem-pin ${pinned ? "is-pinned" : ""}`}
-                                  title={pinned ? "Pinned forever (click to unpin)" : "Pin forever (immutable)"}
+                                  title={pinned ? "Pinned forever (click to unpin)" : "Pin forever"}
                                   onClick={async () => {
                                     await api.updateMemory(m.id, { permanence: pinned ? "long" : "immutable" });
                                     props.onRefresh();
@@ -1466,117 +1163,730 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             </div>
                           );
                         })}
-                      <form
-                        className="os-mem-add-form"
-                        onSubmit={async (e) => {
-                          e.preventDefault();
-                          if (!memInput.trim()) return;
-                          await api.addMemory(memInput.trim(), "immutable", memCategory);
-                          setMemInput("");
-                          await flash("Saved to memory.");
-                        }}
-                      >
-                        <select
-                          className="neev-input os-mem-cat-select"
-                          value={memCategory}
-                          onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
-                          aria-label="Memory category"
-                        >
-                          <option value="preference">Preference</option>
-                          <option value="constraint">Rule</option>
-                          <option value="project">Project</option>
-                          <option value="fact">Fact</option>
-                        </select>
-                        <input
-                          className="neev-input"
-                          style={{ flex: 1 }}
-                          placeholder={`Teach ${props.identity.name} something to always remember… (Enter to save)`}
-                          value={memInput}
-                          onChange={(e) => setMemInput(e.target.value)}
-                        />
-                      </form>
+                      {props.memories.length === 0 && (
+                        <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          No memories saved yet. Teach {props.identity.name} a preference above or just chat normally.
+                        </div>
+                      )}
                     </div>
                   )}
-                </section>
 
-                {/* SAFETY */}
-                <section className="os-section">
-                  <h3 className="os-section-title">Safety</h3>
-                  <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                    <div>
-                      <div style={{ fontSize: 13, fontWeight: 600 }}>Pause all background work</div>
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                        Stops scheduled runs and heartbeats. Chat still works.
+                  {/* Collapsible Memory Health — keeps token math & vectors out of daily view */}
+                  {props.memoryOverview && (
+                    <details className="studio-disclosure">
+                      <summary>
+                        Memory health ·{" "}
+                        <span style={{ color: "var(--pigment-emerald)" }}>Healthy</span> ·{" "}
+                        {props.memoryOverview.budget.pct}% context used · auto-organizes nightly
+                      </summary>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <span className="tabular">
+                            Context: {(props.memoryOverview.budget.usedTokens / 1000).toFixed(1)}k /{" "}
+                            {Math.round(props.memoryOverview.budget.targetBudgetTokens / 1000)}k tok · {props.memoryOverview.budget.rawTurnsCount} raw turns
+                          </span>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            {props.memoryOverview.budget.latestCompaction && (
+                              <button type="button" className="neev-btn" style={{ padding: "4px 10px", fontSize: 11.5 }} onClick={() => setShowCheckpoint((v) => !v)}>
+                                {showCheckpoint ? "Hide checkpoint" : "View checkpoint"}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              disabled={compacting || props.memoryOverview.budget.rawTurnsCount < 4}
+                              onClick={async () => {
+                                setCompacting(true);
+                                try {
+                                  const res = await api.compactContext();
+                                  await flash(res.compacted ? "Compacted older raw turns." : "Not enough raw turns to compact yet.");
+                                } finally {
+                                  setCompacting(false);
+                                }
+                              }}
+                            >
+                              {compacting ? "Compacting…" : "Compact now"}
+                            </button>
+                            <button
+                              type="button"
+                              className="neev-btn neev-btn-accent"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              disabled={consolidating}
+                              onClick={async () => {
+                                setConsolidating(true);
+                                try {
+                                  const res = await api.runSleep();
+                                  await flash(res.run.notes);
+                                } finally {
+                                  setConsolidating(false);
+                                }
+                              }}
+                            >
+                              {consolidating ? "Organizing…" : "Organize now"}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="os-ctx-bar">
+                          <div
+                            className={`os-ctx-fill ${props.memoryOverview.budget.pct >= props.memoryOverview.budget.compactThresholdPct ? "is-hot" : ""}`}
+                            style={{ width: `${Math.max(2, props.memoryOverview.budget.pct)}%` }}
+                          />
+                        </div>
+
+                        {showCheckpoint && props.memoryOverview.budget.latestCompaction && (
+                          <div className="os-ctx-checkpoint">
+                            <div style={{ fontSize: 12, lineHeight: 1.5, color: "var(--ink-primary)" }}>
+                              {props.memoryOverview.budget.latestCompaction.summary}
+                            </div>
+                          </div>
+                        )}
+
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <span className="tabular">
+                            Semantic recall:{" "}
+                            <strong>{props.memoryOverview.embeddings.ready ? "Local ONNX MiniLM" : "Hybrid Lexical + FTS5"}</strong> (
+                            {props.memoryOverview.embeddings.indexedCount} indexed)
+                          </span>
+                          {!props.memoryOverview.embeddings.ready && (
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              disabled={enablingVectors || props.memoryOverview.embeddings.downloading}
+                              onClick={async () => {
+                                setEnablingVectors(true);
+                                try {
+                                  await api.setupEmbeddings();
+                                  await flash("Downloading local ONNX embedding model (~23 MB)…");
+                                } finally {
+                                  setEnablingVectors(false);
+                                }
+                              }}
+                            >
+                              {props.memoryOverview.embeddings.downloading ? "Downloading…" : "Enable ONNX vectors (~23 MB)"}
+                            </button>
+                          )}
+                        </div>
+
+                        {props.memoryOverview.lastSleepRun && !props.memoryOverview.lastSleepRun.undone && (
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                            <span>Last cleanup: {props.memoryOverview.lastSleepRun.notes}</span>
+                            <button
+                              type="button"
+                              className="micro-action-btn"
+                              style={{ color: "var(--pigment-vermilion)" }}
+                              onClick={async () => {
+                                await api.undoSleepRun(props.memoryOverview!.lastSleepRun!.id);
+                                await flash("Undid last cleanup.");
+                              }}
+                            >
+                              Undo
+                            </button>
+                          </div>
+                        )}
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={props.config.autonomousPaused}
-                      className={`os-switch ${props.config.autonomousPaused ? "is-on" : ""}`}
-                      onClick={async () => {
-                        await api.setKillSwitch(!props.config.autonomousPaused);
-                        props.onRefresh();
-                      }}
-                    >
-                      <i />
-                    </button>
-                  </div>
+                    </details>
+                  )}
+                </>
+              )}
 
-                  <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                    <div>
-                      <div style={{ fontSize: 13, fontWeight: 600 }}>Warm CLI sessions</div>
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                        Keep Front Desk and worker sessions running so replies don&apos;t cold-start.
+              {/* ═══ 4. AUTOMATIONS ═══ */}
+              {view === "automations" && (
+                <>
+                  <form className="os-card" style={{ display: "flex", flexDirection: "column", gap: 9 }} onSubmit={(e) => void handleCreateSchedule(e)}>
+                    <div style={{ fontSize: 13.5, fontWeight: 680 }}>Create a routine in plain English</div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="neev-input"
+                        style={{ flex: 1 }}
+                        placeholder='e.g. "Brief me on urgent emails every weekday at 8:30"'
+                        value={schedInput}
+                        onChange={(e) => setSchedInput(e.target.value)}
+                      />
+                      <button type="submit" className="neev-btn neev-btn-accent" disabled={schedBusy || !schedInput.trim()}>
+                        {schedBusy ? "Saving…" : "Create"}
+                      </button>
+                    </div>
+                    {schedPreview && (
+                      <div style={{ fontSize: 12, color: "var(--pigment-emerald)", fontWeight: 500 }}>
+                        {schedPreview.description} · Next run: {formatNextRun(schedPreview.nextRunAt)}
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={props.config.warmSessions !== false}
-                      className={`os-switch ${props.config.warmSessions !== false ? "is-on" : ""}`}
-                      onClick={async () => {
-                        await api.updateConfig({ warmSessions: props.config.warmSessions === false });
-                        props.onRefresh();
-                      }}
-                    >
-                      <i />
-                    </button>
-                  </div>
-                </section>
+                    )}
+                  </form>
 
-                {/* Built-in Neev Voice (Self-Contained Local Dictation Engine) */}
-                {props.voiceStatus && (
                   <section className="os-section">
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <h3 className="os-section-title" style={{ margin: 0 }}>
-                        Neev Voice — local dictation engine
-                      </h3>
-                      <span
-                        className="tabular"
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 700,
-                          padding: "2px 8px",
-                          borderRadius: 999,
-                          background: props.voiceStatus.ready ? "var(--emerald-soft)" : "var(--glass-well)",
-                          color: props.voiceStatus.ready ? "var(--pigment-emerald)" : "var(--ink-muted)",
+                    <h3 className="os-section-title">Your routines</h3>
+                    {props.autonomy.schedules.length === 0 ? (
+                      <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                        No routines yet. Describe one above or ask {props.identity.name} in chat.
+                      </div>
+                    ) : (
+                      props.autonomy.schedules.map((s: ScheduleRule) => {
+                        const isAgent = s.createdBy === "agent";
+                        return (
+                          <div key={s.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                                <span style={{ fontSize: 14, fontWeight: 660 }}>{s.name}</span>
+                                {isAgent && (
+                                  <span className="neev-badge" style={{ color: "var(--agent-accent)" }}>
+                                    ✦ by {props.identity.name}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="tabular" style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                                {s.enabled && !props.config.autonomousPaused ? `Next: ${formatNextRun(s.nextRunAt)}` : "Paused"}
+                                {s.description ? ` · ${s.description}` : ""}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 9, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="neev-btn"
+                                style={{ padding: "5px 11px", fontSize: 12 }}
+                                onClick={async () => {
+                                  await scheduleApi(`/schedules/${encodeURIComponent(s.id)}/run`, "POST", { force: true });
+                                  await flash(`Running "${s.name}" now.`);
+                                }}
+                              >
+                                Run now
+                              </button>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={s.enabled}
+                                className={`os-switch ${s.enabled ? "is-on" : ""}`}
+                                onClick={async () => {
+                                  await scheduleApi(`/schedules/${encodeURIComponent(s.id)}`, "PATCH", { enabled: !s.enabled });
+                                  props.onRefresh();
+                                }}
+                                title={s.enabled ? "Pause routine" : "Enable routine"}
+                              >
+                                <i />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </section>
+
+                  <details className="studio-disclosure">
+                    <summary>Event triggers &amp; quiet hours</summary>
+                    <div style={{ marginTop: 12 }}>
+                      <AutonomyPanel
+                        autonomy={props.autonomy}
+                        autonomousPaused={props.config.autonomousPaused}
+                        onDraftToChat={(prompt) => {
+                          props.onDraftToChat(prompt);
+                          props.onClose();
                         }}
+                        onRefresh={props.onRefresh}
+                      />
+                    </div>
+                  </details>
+                </>
+              )}
+
+              {/* ═══ 5. INTEGRATIONS ═══ */}
+              {view === "integrations" && (
+                <>
+                  <section className="os-section">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                      <h3 className="os-section-title">Connected apps</h3>
+                      <button
+                        type="button"
+                        className="micro-action-btn"
+                        style={{ fontSize: 12, color: "var(--agent-accent)", fontWeight: 600 }}
+                        onClick={() => setShowAllApps((v) => !v)}
                       >
-                        {props.voiceStatus.downloading
-                          ? `${props.voiceStatus.downloading.stage === "extracting" ? "Extracting" : "Downloading"} ${props.voiceStatus.downloading.percent}%`
-                          : props.voiceStatus.loaded
-                            ? "Ready · Warm"
-                            : props.voiceStatus.ready
-                              ? "Installed"
-                              : "Not downloaded"}
-                      </span>
+                        {showAllApps ? "← Compact grid" : "+ Add / Manage MCP apps"}
+                      </button>
                     </div>
 
-                    <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                      <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.5 }}>
-                        Self-contained ONNX speech engine inside Neev (zero external apps, 100% private &amp; offline).
-                        {props.voiceStatus.vadInstalled ? " Silero VAD silence filter active." : ""}
+                    {showAllApps ? (
+                      <McpHubApp
+                        mcp={props.mcp}
+                        liveEvents={props.liveEvents}
+                        toolCount={props.toolCount}
+                        embedded
+                        onDraftToChat={(prompt) => {
+                          props.onDraftToChat(prompt);
+                          props.onClose();
+                        }}
+                        onRefresh={props.onRefresh}
+                      />
+                    ) : (
+                      <div className="agent-os-grid-2">
+                        {props.mcp.upstreamServers.length === 0 ? (
+                          <div className="os-card studio-calm-empty" style={{ gridColumn: "1 / -1" }}>
+                            <div style={{ fontSize: 13.5, fontWeight: 600 }}>No apps connected yet</div>
+                            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                              Connect Gmail, Calendar, GitHub, Notion, or Linear with 1-click OAuth.
+                            </div>
+                          </div>
+                        ) : (
+                          props.mcp.upstreamServers.map((u) => (
+                            <div key={u.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 13.5, fontWeight: 660, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {u.name}
+                                </div>
+                                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2, display: "flex", alignItems: "center", gap: 5 }}>
+                                  <span className={`studio-dot ${u.connected ? "is-on" : ""}`} />
+                                  <span>{u.connected ? "Connected" : "Not connected"}</span>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className={`neev-btn ${u.connected ? "" : "neev-btn-accent"}`}
+                                style={{ padding: "5px 11px", fontSize: 12 }}
+                                onClick={() => setShowAllApps(true)}
+                              >
+                                {u.connected ? "Manage" : "Connect"}
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="os-section">
+                    <h3 className="os-section-title">Browser password vault</h3>
+                    <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                      <div>
+                        <div style={{ fontSize: 13.5, fontWeight: 660 }}>
+                          🔐 {vaultUnlocked ? "Vault unlocked" : "Encrypted local logins"}
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                          AES-256 encrypted · {props.identity.name} fills login forms blindly without ever seeing your passwords
+                        </div>
+                      </div>
+                      <button type="button" className="neev-btn" style={{ padding: "6px 12px", fontSize: 12 }} onClick={() => setShowVault((v) => !v)}>
+                        {showVault ? "Done" : vaultUnlocked ? "Manage" : "Unlock vault"}
+                      </button>
+                    </div>
+                    {showVault && (
+                      <VaultDrawer
+                        open
+                        embedded
+                        sidebarCollapsed={false}
+                        vaultStatus={props.vaultStatus}
+                        refreshSeq={props.vaultRefreshSeq}
+                        onClose={() => setShowVault(false)}
+                        onRefreshBootstrap={props.onRefresh}
+                      />
+                    )}
+                  </section>
+                </>
+              )}
+
+              {/* ═══ 6. PREFERENCES (4 CLEAN HORIZONTAL PILLS — ZERO MEGA-SCROLL!) ═══ */}
+              {view === "preferences" && (
+                <>
+                  <div className="studio-pill-bar">
+                    {(
+                      [
+                        { id: "persona", label: "Persona & Avatar" },
+                        { id: "brain", label: "AI Brain" },
+                        { id: "voice", label: "Voice" },
+                        { id: "safety", label: "Safety" },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`studio-pill ${prefTab === p.id ? "is-active" : ""}`}
+                        onClick={() => setPrefTab(p.id)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* PREF 1: PERSONA & AVATAR */}
+                  {prefTab === "persona" && (
+                    <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                        <input
+                          className="neev-input"
+                          style={{ maxWidth: 260, fontWeight: 700, fontSize: 14 }}
+                          value={nameDraft}
+                          onChange={(e) => setNameDraft(e.target.value)}
+                          placeholder="Companion name"
+                        />
+                        <button
+                          type="button"
+                          className="neev-btn neev-btn-accent"
+                          style={{ padding: "7px 14px", fontSize: 12 }}
+                          disabled={savingId}
+                          onClick={() => void handleSaveIdentity()}
+                        >
+                          {savingId ? "Saving…" : "Save"}
+                        </button>
+                      </div>
+
+                      <div>
+                        <div className="os-section-title" style={{ marginBottom: 8 }}>3D Avatar</div>
+                        <div className="studio-avatar-grid">
+                          {AGENT_AVATARS.map((av) => {
+                            const active = av.id === props.avatarId;
+                            return (
+                              <button
+                                key={av.id}
+                                type="button"
+                                className={`studio-avatar-tile ${active ? "is-selected" : ""}`}
+                                onClick={() => props.onSelectAvatar(av.id)}
+                                title={av.tagline}
+                              >
+                                <AgentAvatar3D
+                                  avatarId={av.id}
+                                  state="idle"
+                                  size={48}
+                                  live3d={false}
+                                />
+                                <span className="studio-avatar-tile-name">{av.name}</span>
+                                <span className="studio-avatar-tile-role">{av.archetype.split("·")[0]?.trim()}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="os-section-title" style={{ marginBottom: 8 }}>Tone &amp; Style</div>
+                        <div className="studio-grid-3">
+                          {PERSONA_OPTIONS.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              className={`studio-mode-card ${selectedPersonaId === p.id ? "is-selected" : ""}`}
+                              onClick={() => {
+                                setPersonaDraft(p.text);
+                                void handleSaveIdentity(p.text);
+                              }}
+                            >
+                              <div style={{ fontWeight: 680, fontSize: 13 }}>{p.label}</div>
+                              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 3 }}>{p.tagline}</div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <details className="studio-disclosure">
+                        <summary>Custom companion instructions</summary>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+                          <textarea
+                            className="neev-input"
+                            rows={3}
+                            style={{ resize: "vertical", fontSize: 12.5, lineHeight: 1.5 }}
+                            value={personaDraft}
+                            onChange={(e) => setPersonaDraft(e.target.value)}
+                            placeholder="Write custom style or behavior instructions for your companion…"
+                          />
+                          <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                            <button
+                              type="button"
+                              className="neev-btn neev-btn-accent"
+                              style={{ padding: "6px 13px", fontSize: 12 }}
+                              disabled={savingId}
+                              onClick={() => void handleSaveIdentity()}
+                            >
+                              {savingId ? "Saving…" : "Save instructions"}
+                            </button>
+                          </div>
+                        </div>
+                      </details>
+                    </div>
+                  )}
+
+                  {/* PREF 2: AI BRAIN */}
+                  {prefTab === "brain" && (
+                    <div className="os-section" style={{ gap: 12 }}>
+                      <div className="agent-os-grid-2">
+                        <button
+                          type="button"
+                          className={`studio-mode-card ${brainMode === "subscription" ? "is-selected" : ""}`}
+                          onClick={async () => {
+                            setBrainMode("subscription");
+                            if (isPiDefault && activeSubRunner?.installed) {
+                              await api.updateConfig({
+                                activeRunner: activeSubRunner.id,
+                                activeModel: activeSubRunner.models[0]?.id ?? "",
+                              });
+                              await flash(`Switched to ${activeSubRunner.label}.`);
+                            }
+                          }}
+                        >
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>Subscription CLI</div>
+                          <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4 }}>
+                            Uses your signed-in Antigravity, Claude, or Codex account ($0 API cost).
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className={`studio-mode-card ${brainMode === "api" ? "is-selected" : ""}`}
+                          onClick={async () => {
+                            setBrainMode("api");
+                            if (!isPiDefault && piReady) {
+                              await api.updateConfig({
+                                activeRunner: "pi",
+                                activeModel: piRunner?.models[0]?.id ?? "google:gemini-2.5-flash",
+                              });
+                              await flash("Switched to API Keys Mode.");
+                            }
+                          }}
+                        >
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>API Keys Mode</div>
+                          <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4 }}>
+                            Run purely on Gemini, Anthropic, OpenAI, or OpenRouter API keys.
+                          </div>
+                        </button>
+                      </div>
+
+                      {brainMode === "subscription" ? (
+                        <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                          {installedSubProviders.length === 0 ? (
+                            <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                              No subscription CLI detected on PATH. Install `agy`, `claude`, or `codex` — or switch to API Keys Mode.
+                            </div>
+                          ) : (
+                            installedSubProviders.map((r) => {
+                              const isDefault = props.config.activeRunner === r.id;
+                              return (
+                                <div key={r.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                                  <div>
+                                    <div style={{ fontSize: 13.5, fontWeight: 680 }}>{r.label}</div>
+                                    <div style={{ fontSize: 12, color: r.authenticated ? "var(--pigment-emerald)" : "var(--ink-muted)", marginTop: 2 }}>
+                                      {r.authenticated ? "Signed in & ready" : `Sign in via \`${r.id} login\``}
+                                    </div>
+                                  </div>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                                    {r.models.length > 0 && (
+                                      <select
+                                        className="neev-select"
+                                        style={{ width: "auto", maxWidth: 220, padding: "5px 9px", fontSize: 12 }}
+                                        value={isDefault ? props.config.activeModel : r.models[0]?.id ?? ""}
+                                        onChange={async (e) => {
+                                          await api.updateConfig({ activeRunner: r.id, activeModel: e.target.value });
+                                          props.onRefresh();
+                                        }}
+                                      >
+                                        {r.models.slice(0, 14).map((m) => (
+                                          <option key={m.id} value={m.id}>{m.label}</option>
+                                        ))}
+                                      </select>
+                                    )}
+                                    {!isDefault && (
+                                      <button
+                                        type="button"
+                                        className="neev-btn"
+                                        style={{ padding: "5px 11px", fontSize: 12 }}
+                                        onClick={async () => {
+                                          await api.updateConfig({ activeRunner: r.id, activeModel: r.models[0]?.id ?? "" });
+                                          await flash(`Active brain set to ${r.label}.`);
+                                        }}
+                                      >
+                                        Use
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      ) : (
+                        <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                            <div>
+                              <div style={{ fontSize: 13.5, fontWeight: 680 }}>API Model</div>
+                              <div className="tabular" style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                                {piReady
+                                  ? `Keys: ${configuredApiKeys.map((k) => k.key.replace("_API_KEY", "")).join(", ")} · Today: $${props.spend.apiSpendUsd.toFixed(3)} / $${props.config.dailyApiSpendCapUsd.toFixed(2)}`
+                                  : "Add any API key below to activate API Mode"}
+                              </div>
+                            </div>
+                            {piReady && piRunner && piRunner.models.length > 0 && (
+                              <select
+                                className="neev-select"
+                                style={{ width: "auto", maxWidth: 230, padding: "5px 9px", fontSize: 12 }}
+                                value={isPiDefault ? props.config.activeModel : piRunner.models[0]?.id ?? ""}
+                                onChange={async (e) => {
+                                  await api.updateConfig({ activeRunner: "pi", activeModel: e.target.value });
+                                  props.onRefresh();
+                                }}
+                              >
+                                {piRunner.models.map((m) => (
+                                  <option key={m.id} value={m.id}>{m.label}</option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+
+                          <form
+                            style={{ display: "flex", gap: 7, flexWrap: "wrap" }}
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (!apiKeyDraftVal.trim()) return;
+                              await api.setCredential(apiKeyDraftName, apiKeyDraftVal.trim());
+                              setApiKeyDraftVal("");
+                              await api.runDoctor();
+                              await flash(`Saved ${apiKeyDraftName}.`);
+                            }}
+                          >
+                            <select
+                              className="neev-select"
+                              style={{ width: 165, padding: "6px 9px", fontSize: 12 }}
+                              value={apiKeyDraftName}
+                              onChange={(e) => setApiKeyDraftName(e.target.value)}
+                            >
+                              <option value="GEMINI_API_KEY">GEMINI_API_KEY</option>
+                              <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
+                              <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
+                              <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
+                            </select>
+                            <input
+                              className="neev-input"
+                              type="password"
+                              style={{ flex: 1, minWidth: 160, fontSize: 12 }}
+                              placeholder="Paste API key (stored encrypted locally)…"
+                              value={apiKeyDraftVal}
+                              onChange={(e) => setApiKeyDraftVal(e.target.value)}
+                            />
+                            <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "6px 12px", fontSize: 12 }} disabled={!apiKeyDraftVal.trim()}>
+                              Save key
+                            </button>
+                          </form>
+
+                          {dm && (
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+                              <div>
+                                <div style={{ fontSize: 13, fontWeight: 650 }}>Fast Routing · {dm.model}</div>
+                                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                                  {dm.configured && dm.enabled ? "Active · $0 output cost" : dm.configured ? "Paused" : "Add GEMINI_API_KEY to enable"}
+                                </div>
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                {dm.configured && dm.enabled && (
+                                  <button
+                                    type="button"
+                                    className="neev-btn"
+                                    style={{ padding: "4px 10px", fontSize: 11.5 }}
+                                    disabled={testingDecision}
+                                    onClick={async () => {
+                                      setTestingDecision(true);
+                                      try {
+                                        const res = await api.testDecisionModel();
+                                        await flash(res.ok ? `Decision model responded in ${res.latencyMs} ms.` : (res.error ?? "Test failed."));
+                                      } finally {
+                                        setTestingDecision(false);
+                                      }
+                                    }}
+                                  >
+                                    {testingDecision ? "Testing…" : "Test"}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={props.config.decisionModelEnabled !== false}
+                                  className={`os-switch ${props.config.decisionModelEnabled !== false ? "is-on" : ""}`}
+                                  onClick={async () => {
+                                    await api.updateConfig({ decisionModelEnabled: props.config.decisionModelEnabled === false });
+                                    props.onRefresh();
+                                  }}
+                                >
+                                  <i />
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <details className="studio-disclosure">
+                        <summary>Advanced · Multi-provider failover, warm sessions &amp; diagnostics</summary>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 12 }}>
+                          {installedSubProviders.length >= 2 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              <div className="os-section-title">Automatic fallback order</div>
+                              {orderedProviderIds.map((pid, idx) => (
+                                <div key={pid} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12.5 }}>
+                                  <span>
+                                    {idx + 1}. {runnerMap.get(pid)?.label ?? pid}
+                                  </span>
+                                  <div style={{ display: "flex", gap: 4 }}>
+                                    <button type="button" className="micro-action-btn" disabled={idx === 0} onClick={() => void moveFallback(pid, -1)}>▲</button>
+                                    <button type="button" className="micro-action-btn" disabled={idx === orderedProviderIds.length - 1} onClick={() => void moveFallback(pid, 1)}>▼</button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                            <div>
+                              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink-primary)" }}>Warm CLI sessions</div>
+                              <div style={{ fontSize: 11.5 }}>Keep background sessions warm for instant replies</div>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={props.config.warmSessions !== false}
+                              className={`os-switch ${props.config.warmSessions !== false ? "is-on" : ""}`}
+                              onClick={async () => {
+                                await api.updateConfig({ warmSessions: props.config.warmSessions === false });
+                                props.onRefresh();
+                              }}
+                            >
+                              <i />
+                            </button>
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+                            <span className="tabular">
+                              {props.spend.cliTurns} CLI turns · API ${props.spend.apiSpendUsd.toFixed(4)}
+                            </span>
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 10px", fontSize: 11.5 }}
+                              disabled={doctorBusy}
+                              onClick={async () => {
+                                setDoctorBusy(true);
+                                try {
+                                  await api.runDoctor();
+                                  await flash("Provider diagnostics refreshed.");
+                                } finally {
+                                  setDoctorBusy(false);
+                                }
+                              }}
+                            >
+                              {doctorBusy ? "Checking…" : "Run Doctor"}
+                            </button>
+                          </div>
+                        </div>
+                      </details>
+                    </div>
+                  )}
+
+                  {/* PREF 3: VOICE */}
+                  {prefTab === "voice" && !props.voiceStatus && (
+                    <div className="os-card studio-calm-empty">
+                      <div style={{ fontSize: 13.5, fontWeight: 620 }}>Loading local voice engine…</div>
+                      <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                        100% private on-device dictation models will appear here once the daemon responds.
+                      </div>
+                    </div>
+                  )}
+                  {prefTab === "voice" && props.voiceStatus && (
+                    <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                      <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                        100% local private voice dictation inside Neev (zero external apps or cloud audio uploads).
                       </div>
 
                       {props.voiceStatus.downloading && (
@@ -1585,14 +1895,11 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             {props.voiceStatus.downloading.stage === "extracting"
                               ? "Extracting model archive…"
                               : props.voiceStatus.downloading.stage === "vad"
-                                ? "Installing Silero VAD…"
+                                ? "Installing silence filter…"
                                 : `Downloading ${props.voiceStatus.downloading.modelId}… ${props.voiceStatus.downloading.percent}%`}
                           </span>
                           <div className="voice-dl-bar">
-                            <div
-                              className="voice-dl-fill"
-                              style={{ width: `${Math.max(4, props.voiceStatus.downloading.percent)}%` }}
-                            />
+                            <div className="voice-dl-fill" style={{ width: `${Math.max(4, props.voiceStatus.downloading.percent)}%` }} />
                           </div>
                         </div>
                       )}
@@ -1608,19 +1915,14 @@ export function AgentOsModal(props: AgentOsModalProps) {
                           <div key={m.id} className={`os-voice-row ${m.active ? "is-active" : ""}`}>
                             <div style={{ minWidth: 0 }}>
                               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                <strong style={{ fontSize: 13 }}>{m.name}</strong>
-                                {m.recommended && (
-                                  <span className="os-voice-badge">Best</span>
-                                )}
-                                <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                <strong style={{ fontSize: 13.5 }}>{m.name}</strong>
+                                {m.recommended && <span className="os-voice-badge">Recommended</span>}
+                                <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
                                   {m.sizeLabel} · {m.languages}
                                 </span>
                               </div>
-                              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                                {m.tagline}
-                              </div>
+                              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>{m.tagline}</div>
                             </div>
-
                             <div style={{ flexShrink: 0 }}>
                               {m.installed ? (
                                 m.active ? (
@@ -1629,7 +1931,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                   <button
                                     type="button"
                                     className="neev-btn"
-                                    style={{ padding: "5px 11px", fontSize: 11.5 }}
+                                    style={{ padding: "5px 11px", fontSize: 12 }}
                                     onClick={async () => {
                                       await api.setVoiceModel(m.id);
                                       props.onRefresh();
@@ -1642,7 +1944,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                 <button
                                   type="button"
                                   className="neev-btn neev-btn-accent"
-                                  style={{ padding: "5px 11px", fontSize: 11.5 }}
+                                  style={{ padding: "5px 11px", fontSize: 12 }}
                                   disabled={Boolean(props.voiceStatus?.downloading)}
                                   onClick={async () => {
                                     await api.setupVoice(m.id);
@@ -1657,50 +1959,60 @@ export function AgentOsModal(props: AgentOsModalProps) {
                         ))}
                       </div>
                     </div>
-                  </section>
-                )}
+                  )}
 
-                <div style={{ textAlign: "center" }}>
-                  <button
-                    type="button"
-                    className="micro-action-btn"
-                    style={{ fontSize: 11.5, color: "var(--ink-muted)" }}
-                    onClick={() => setShowAdvancedBrain((v) => !v)}
-                  >
-                    {showAdvancedBrain ? "Hide advanced diagnostics ↑" : `Advanced · ${props.spend.cliTurns} CLI turns ($0.00) · Doctor & API keys`}
-                  </button>
-                </div>
+                  {/* PREF 4: SAFETY */}
+                  {prefTab === "safety" && (
+                    <div className="os-section" style={{ gap: 10 }}>
+                      <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                        <div>
+                          <div style={{ fontSize: 13.5, fontWeight: 680 }}>Pause all background work</div>
+                          <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                            Immediately stops scheduled routines and proactive triggers. Chat still works normally.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={props.config.autonomousPaused}
+                          className={`os-switch ${props.config.autonomousPaused ? "is-on" : ""}`}
+                          onClick={async () => {
+                            await api.setKillSwitch(!props.config.autonomousPaused);
+                            props.onRefresh();
+                          }}
+                        >
+                          <i />
+                        </button>
+                      </div>
 
-                {showAdvancedBrain && (
-                  <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
-                      <span className="tabular" style={{ color: "var(--ink-muted)" }}>
-                        Node: {props.node.label} · {props.safeMode ? "Safe Mode" : "Standard"} · API ${props.spend.apiSpendUsd.toFixed(4)}
-                      </span>
-                      <button
-                        type="button"
-                        className="neev-btn"
-                        style={{ padding: "4px 10px", fontSize: 11.5 }}
-                        disabled={doctorBusy}
-                        onClick={async () => {
-                          setDoctorBusy(true);
-                          try {
-                            await api.runDoctor();
-                            await flash("Runner diagnostics refreshed.");
-                          } finally {
-                            setDoctorBusy(false);
-                          }
-                        }}
-                      >
-                        {doctorBusy ? "Checking…" : "Run Doctor"}
-                      </button>
+                      <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <div style={{ fontSize: 13.5, fontWeight: 680 }}>Right Stage auto-open</div>
+                          <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                            When {props.identity.name} opens a file, app, or webpage for you
+                          </div>
+                        </div>
+                        <select
+                          className="neev-select"
+                          style={{ width: "auto", padding: "5px 10px", fontSize: 12 }}
+                          value={props.config.browserAutoOpen ?? "smart"}
+                          onChange={async (e) => {
+                            await api.updateConfig({ browserAutoOpen: e.target.value as BrowserAutoOpenMode });
+                            props.onRefresh();
+                          }}
+                        >
+                          <option value="smart">Smart (when visual)</option>
+                          <option value="always">Always open</option>
+                          <option value="manual">Manual only</option>
+                        </select>
+                      </div>
                     </div>
-                  </div>
-                )}
-              </>
-            )}
+                  )}
+                </>
+              )}
+            </div>
           </div>
-        </div>
+        </main>
       </div>
     </div>
   );

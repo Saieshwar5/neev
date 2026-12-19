@@ -88,7 +88,7 @@ export function App() {
 
   // Centered Blurred Liquid Glass Agent OS Modal (opens in the middle when clicking Kiran!)
   const [agentOsOpen, setAgentOsOpen] = useState(false);
-  const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("now");
+  const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("home");
   const [searchOpen, setSearchOpen] = useState(false);
   const [openArticleId, setOpenArticleId] = useState<string | null>(null);
 
@@ -162,7 +162,7 @@ export function App() {
   }, []);
 
   const openAgentOs = useCallback((tab?: AgentOsTab) => {
-    setAgentOsTab(tab ?? "now");
+    setAgentOsTab(tab ?? "home");
     setSearchOpen(false);
     setAgentOsOpen(true);
   }, []);
@@ -618,7 +618,11 @@ export function App() {
   const handleToggleTheme = useCallback(async () => {
     if (!data) return;
     const next = data.config.theme === "limestone" ? "basalt" : "limestone";
-    document.documentElement.setAttribute("data-theme", next);
+    const root = document.documentElement;
+    root.classList.add("theme-switching");
+    root.setAttribute("data-theme", next);
+    void root.offsetHeight;
+    requestAnimationFrame(() => root.classList.remove("theme-switching"));
     try {
       await api.updateConfig({ theme: next });
       void reload();
@@ -1073,7 +1077,7 @@ export function App() {
           setFocusComposerSignal((n) => n + 1);
           void reload(null);
         }}
-        onOpenNow={() => openAgentOs("now")}
+        onOpenNow={() => openAgentOs("home")}
         onClose={() => setSearchOpen(false)}
       />
 

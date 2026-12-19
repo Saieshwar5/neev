@@ -209,9 +209,9 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
 
   function handleCardClick() {
     if (cardState === "heartbeat") {
-      props.onOpenAgentOs("schedules");
+      props.onOpenAgentOs("automations");
     } else {
-      props.onOpenAgentOs("now");
+      props.onOpenAgentOs("home");
     }
   }
 
