@@ -65,11 +65,90 @@ export class GoogleWorkspaceConnector {
   private gwsPath: string | null | undefined;
   private pendingLoginProc: ChildProcess | null = null;
   private pendingLoginTimer: NodeJS.Timeout | null = null;
+  private authProbeInFlight: Promise<{
+    ok: boolean;
+    tokenValid: boolean;
+    account: string | null;
+    tokenError?: string;
+    scopes: string[];
+    error?: string;
+  }> | null = null;
+  private authProbeCache: {
+    at: number;
+    data: {
+      ok: boolean;
+      tokenValid: boolean;
+      account: string | null;
+      tokenError?: string;
+      scopes: string[];
+      error?: string;
+    };
+  } | null = null;
 
   private findGws(): string | null {
     if (this.gwsPath !== undefined) return this.gwsPath;
     this.gwsPath = resolveGwsBinary();
     return this.gwsPath;
+  }
+
+  /** Shared single-flight `gws auth status` probe (3s TTL) so Gmail, Calendar & Scopes never spawn 3× concurrently. */
+  async probeAuthStatus(): Promise<{
+    ok: boolean;
+    tokenValid: boolean;
+    account: string | null;
+    tokenError?: string;
+    scopes: string[];
+    error?: string;
+  }> {
+    const gws = this.findGws();
+    if (!gws) {
+      return { ok: false, tokenValid: false, account: null, scopes: [], error: "gws not installed" };
+    }
+    if (this.authProbeCache && Date.now() - this.authProbeCache.at < 3_000) {
+      return this.authProbeCache.data;
+    }
+    if (this.authProbeInFlight) return this.authProbeInFlight;
+
+    this.authProbeInFlight = (async () => {
+      try {
+        const { stdout } = await execFileAsync(gws, ["auth", "status"], {
+          encoding: "utf8",
+          timeout: 8_000,
+        });
+        const parsed = parseJsonFromGws(stdout) as {
+          token_valid?: boolean;
+          token_error?: string;
+          user_email?: string;
+          email?: string;
+          account?: string;
+          scopes?: string[];
+          scope?: string;
+        };
+        const account = parsed.user_email ?? parsed.email ?? parsed.account ?? (parsed.token_valid ? "Google Account" : null);
+        const scopes = Array.isArray(parsed.scopes)
+          ? parsed.scopes.map(String)
+          : typeof parsed.scope === "string"
+            ? parsed.scope.split(/\s+/).filter(Boolean)
+            : [];
+        const data = {
+          ok: true,
+          tokenValid: Boolean(parsed.token_valid),
+          account,
+          ...(parsed.token_error ? { tokenError: parsed.token_error } : {}),
+          scopes,
+        };
+        this.authProbeCache = { at: Date.now(), data };
+        return data;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const data = { ok: false, tokenValid: false, account: null, scopes: [], error: msg.slice(0, 160) };
+        this.authProbeCache = { at: Date.now(), data };
+        return data;
+      } finally {
+        this.authProbeInFlight = null;
+      }
+    })();
+    return this.authProbeInFlight;
   }
 
   async status(id: "gmail" | "calendar", lastSyncedAt: number | null): Promise<ConnectorStatus> {
@@ -89,47 +168,8 @@ export class GoogleWorkspaceConnector {
       };
     }
 
-    try {
-      const { stdout } = await execFileAsync(gws, ["auth", "status"], {
-        encoding: "utf8",
-        timeout: 8_000,
-      });
-      const parsed = parseJsonFromGws(stdout) as {
-        token_valid?: boolean;
-        token_error?: string;
-        user_email?: string;
-        email?: string;
-        account?: string;
-        has_refresh_token?: boolean;
-      };
-      const account = parsed.user_email ?? parsed.email ?? parsed.account ?? (parsed.token_valid ? "Google Account" : null);
-      if (parsed.token_valid) {
-        return {
-          id,
-          label,
-          connected: true,
-          needsReauth: false,
-          account,
-          authMethod: "gws-oauth",
-          binaryPath: gws,
-          lastSyncedAt,
-        };
-      }
-      return {
-        id,
-        label,
-        connected: false,
-        needsReauth: true,
-        account,
-        authMethod: "gws-oauth",
-        binaryPath: gws,
-        lastSyncedAt,
-        error: parsed.token_error
-          ? `Google OAuth token expired (${parsed.token_error}) — click Reconnect Google.`
-          : "Sign in to Google to connect Gmail & Calendar.",
-      };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+    const probe = await this.probeAuthStatus();
+    if (!probe.ok) {
       return {
         id,
         label,
@@ -139,9 +179,34 @@ export class GoogleWorkspaceConnector {
         authMethod: "gws-oauth",
         binaryPath: gws,
         lastSyncedAt,
-        error: msg.slice(0, 160),
+        error: probe.error ?? "Failed to check Google OAuth status.",
       };
     }
+    if (probe.tokenValid) {
+      return {
+        id,
+        label,
+        connected: true,
+        needsReauth: false,
+        account: probe.account,
+        authMethod: "gws-oauth",
+        binaryPath: gws,
+        lastSyncedAt,
+      };
+    }
+    return {
+      id,
+      label,
+      connected: false,
+      needsReauth: true,
+      account: probe.account,
+      authMethod: "gws-oauth",
+      binaryPath: gws,
+      lastSyncedAt,
+      error: probe.tokenError
+        ? `Google OAuth token expired (${probe.tokenError}) — click Reconnect Google.`
+        : "Sign in to Google to connect Gmail & Calendar.",
+    };
   }
 
   async triggerLogin(onComplete?: () => void): Promise<{

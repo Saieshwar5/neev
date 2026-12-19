@@ -1193,7 +1193,12 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       });
       return;
     }
-    void api.browserCloseTab(tab.id).then(() => props.onRefresh());
+    void api
+      .browserCloseTab(tab.id)
+      .then(() => props.onRefresh())
+      .catch(() => {
+        props.onRefresh();
+      });
   };
 
   const handleNewTab = () => {

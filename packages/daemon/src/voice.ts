@@ -104,15 +104,12 @@ export const VOICE_MODEL_CATALOG: VoiceModelSpec[] = [
 ];
 
 // Known phantom outputs Whisper/transducers emit on pure silence or mic clicks.
+// Intentionally excludes real short user replies like "Thank you" or "Bye".
 const PHANTOM_HALLUCINATIONS = new Set([
-  "thank you",
-  "thank you.",
   "thanks for watching",
   "thanks for watching.",
   "you",
   "you.",
-  "bye",
-  "bye.",
   "[blank_audio]",
   "(silence)",
 ]);
@@ -142,10 +139,13 @@ export class NeevVoiceEngine {
 
   private sherpa: SherpaOnnxModule | null = null;
   private recognizer: SherpaOfflineRecognizer | null = null;
+  private vad: SherpaVad | null = null;
+  private vadSampleRate = 0;
   private loadedModelId: VoiceModelId | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private downloading: VoiceDownloadProgress | null = null;
   private activeDownloadPromise: Promise<void> | null = null;
+  private activeDownloadModelId: VoiceModelId | null = null;
   private lastError: string | null = null;
 
   constructor(opts: {
@@ -255,6 +255,8 @@ export class NeevVoiceEngine {
       this.idleTimer = null;
     }
     this.recognizer = null;
+    this.vad = null;
+    this.vadSampleRate = 0;
     this.loadedModelId = null;
   }
 
@@ -320,11 +322,15 @@ export class NeevVoiceEngine {
       return this.status();
     }
     if (this.activeDownloadPromise) {
-      await this.activeDownloadPromise;
-      return this.status();
+      const sameModel = this.activeDownloadModelId === spec.id;
+      await this.activeDownloadPromise.catch(() => {});
+      if (sameModel || (this.isModelInstalled(spec.id) && this.isVadInstalled())) {
+        return this.status();
+      }
     }
 
     this.lastError = null;
+    this.activeDownloadModelId = spec.id;
     this.activeDownloadPromise = this.downloadAndInstall(spec)
       .catch((err) => {
         this.lastError = err instanceof Error ? err.message : String(err);
@@ -333,6 +339,7 @@ export class NeevVoiceEngine {
       .finally(() => {
         this.downloading = null;
         this.activeDownloadPromise = null;
+        this.activeDownloadModelId = null;
         this.emitStatus();
       });
 
@@ -345,7 +352,7 @@ export class NeevVoiceEngine {
     destPath: string,
     onProgress: (downloadedBytes: number, totalBytes: number) => void,
   ): Promise<void> {
-    const res = await fetch(url, { redirect: "follow" });
+    const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(10 * 60_000) });
     if (!res.ok || !res.body) {
       throw new Error(`Failed to download ${url} (HTTP ${res.status})`);
     }
@@ -363,7 +370,18 @@ export class NeevVoiceEngine {
         if (value) {
           downloaded += value.byteLength;
           if (!ws.write(value)) {
-            await new Promise<void>((resolve) => ws.once("drain", resolve));
+            await new Promise<void>((resolve, reject) => {
+              const onDrain = () => {
+                ws.off("error", onError);
+                resolve();
+              };
+              const onError = (err: Error) => {
+                ws.off("drain", onDrain);
+                reject(err);
+              };
+              ws.once("drain", onDrain);
+              ws.once("error", onError);
+            });
           }
           const now = Date.now();
           if (now - lastEmitAt >= 250) {
@@ -517,24 +535,30 @@ export class NeevVoiceEngine {
 
     try {
       const sherpa = this.loadSherpa();
-      const vad = new sherpa.Vad(
-        {
-          sileroVad: {
-            model: this.vadPath(),
-            threshold: 0.45,
-            minSilenceDuration: 0.45,
-            minSpeechDuration: 0.2,
-            maxSpeechDuration: 28,
-            windowSize: 512,
+      if (!this.vad || this.vadSampleRate !== sampleRate) {
+        this.vad = new sherpa.Vad(
+          {
+            sileroVad: {
+              model: this.vadPath(),
+              threshold: 0.45,
+              minSilenceDuration: 0.45,
+              minSpeechDuration: 0.2,
+              maxSpeechDuration: 28,
+              windowSize: 512,
+            },
+            sampleRate,
+            bufferSizeInSeconds: 120,
+            numThreads: 2,
+            provider: "cpu",
+            debug: 0,
           },
-          sampleRate,
-          bufferSizeInSeconds: 120,
-          numThreads: 2,
-          provider: "cpu",
-          debug: 0,
-        },
-        120,
-      );
+          120,
+        );
+        this.vadSampleRate = sampleRate;
+      } else {
+        this.vad.reset();
+      }
+      const vad = this.vad;
 
       const windowSize = 512;
       for (let i = 0; i < samples.length; i += windowSize) {

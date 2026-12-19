@@ -727,7 +727,7 @@ export class NeevStore {
     const now = Date.now();
     const offRecord = input.offRecord ? 1 : 0;
     const safeContent = redactSecrets(input.content);
-    const safeRaw = input.rawCli ? redactSecrets(input.rawCli) : null;
+    const safeRaw = input.rawCli ? redactSecrets(input.rawCli).slice(0, 32_768) : null;
 
     let topicId = input.topicId ?? null;
     if (!topicId && !offRecord && input.origin === "interactive" && input.role === "user") {
@@ -827,7 +827,7 @@ export class NeevStore {
     };
   }
 
-  listEvents(opts: { origin?: EventOrigin; topicId?: string; limit?: number } = {}): TimelineEvent[] {
+  listEvents(opts: { origin?: EventOrigin; topicId?: string; limit?: number; omitRawCli?: boolean } = {}): TimelineEvent[] {
     const limit = Math.min(Math.max(opts.limit ?? 120, 1), 500);
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -840,8 +840,11 @@ export class NeevStore {
       params.push(opts.topicId, opts.topicId);
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const cols = opts.omitRawCli
+      ? "seq, id, origin, role, content, topic_id, runner_id, model, off_record, cost_usd, input_tokens, output_tokens, duration_ms, NULL AS raw_cli, context_slices, meta, created_at"
+      : "*";
     const rows = this.db
-      .prepare(`SELECT * FROM (SELECT * FROM events ${where} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`)
+      .prepare(`SELECT ${cols} FROM (SELECT ${cols} FROM events ${where} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`)
       .all(...params, limit) as Record<string, unknown>[];
     return rows.map((r) => this.hydrateEvent(r));
   }

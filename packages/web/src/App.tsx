@@ -167,30 +167,51 @@ export function App() {
     setAgentOsOpen(true);
   }, []);
 
-  const reload = useCallback(
-    async (topicOverride?: string | null) => {
-      try {
-        const boot = await api.bootstrap();
-        const topic = topicOverride !== undefined ? topicOverride : selectedTopicId;
-        if (topic) {
-          const filtered = await api.events("interactive", topic);
-          boot.chatEvents = filtered.events;
-        }
-        setData(boot);
-        if (boot.lockedUiElements) {
-          setLockedElements(boot.lockedUiElements);
-        }
-        setLoadError(null);
-      } catch (e) {
+  const selectedTopicIdRef = useRef<string | null>(selectedTopicId);
+  selectedTopicIdRef.current = selectedTopicId;
+  const reloadSeqRef = useRef(0);
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const reload = useCallback(async (topicOverride?: string | null) => {
+    const seq = ++reloadSeqRef.current;
+    try {
+      const boot = await api.bootstrap();
+      const topic = topicOverride !== undefined ? topicOverride : selectedTopicIdRef.current;
+      if (topic) {
+        const filtered = await api.events("interactive", topic);
+        boot.chatEvents = filtered.events;
+      }
+      if (seq !== reloadSeqRef.current) return; // drop stale overlapping response
+      setData(boot);
+      if (boot.lockedUiElements) {
+        setLockedElements(boot.lockedUiElements);
+      }
+      setLoadError(null);
+    } catch (e) {
+      if (seq === reloadSeqRef.current) {
         setLoadError(e instanceof Error ? e.message : String(e));
       }
-    },
-    [selectedTopicId],
-  );
+    }
+  }, []);
+
+  // Coalesce burst SSE invalidations (e.g. turn_finished + timeline_changed + task_finished) into 1 fetch.
+  const scheduleReload = useCallback(() => {
+    if (reloadTimerRef.current) return;
+    reloadTimerRef.current = setTimeout(() => {
+      reloadTimerRef.current = null;
+      void reload();
+    }, 80);
+  }, [reload]);
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    void reload(selectedTopicId);
+  }, [reload, selectedTopicId]);
+
+  useEffect(() => {
+    return () => {
+      if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+    };
+  }, []);
 
   // Apply Soft Liquid Glass materiality + personal pigment to <html>
   useEffect(() => {
@@ -270,7 +291,7 @@ export function App() {
             url: notice.url,
           });
         }
-        void reload();
+        scheduleReload();
       } else if (notice.type === "ui_feedback_chip") {
         setFeedbackChips((prev) => {
           if (prev.some((c) => c.id === notice.chip.id)) return prev;
@@ -285,12 +306,12 @@ export function App() {
         });
       } else if (notice.type === "files_changed") {
         setFilesRefreshSeq((n) => n + 1);
-        void reload();
+        scheduleReload();
       } else if (notice.type === "vault_changed") {
         setVaultRefreshSeq((n) => n + 1);
-        void reload();
+        scheduleReload();
       } else if (notice.type === "tvashter_changed") {
-        void reload();
+        scheduleReload();
       } else if (notice.type === "connector_event") {
         setData((prev) =>
           prev
@@ -321,7 +342,7 @@ export function App() {
           return { ...prev, agentTasks: next };
         });
         if (notice.type === "task_created" || notice.type === "task_finished") {
-          void reload();
+          scheduleReload();
         }
       } else if (notice.type === "task_progress") {
         setData((prev) => {
@@ -340,7 +361,7 @@ export function App() {
           };
         });
       } else if (notice.type === "task_routed" || notice.type === "article_changed") {
-        void reload();
+        scheduleReload();
       } else if (
         notice.type === "turn_finished" ||
         notice.type === "timeline_changed" ||
@@ -359,10 +380,10 @@ export function App() {
         notice.type === "needs_me_changed" ||
         notice.type === "autonomy_changed"
       ) {
-        void reload();
+        scheduleReload();
       }
     });
-  }, [reload]);
+  }, [scheduleReload]);
 
   // Listen to Tvashter 3D Studio postMessage pin events
   useEffect(() => {

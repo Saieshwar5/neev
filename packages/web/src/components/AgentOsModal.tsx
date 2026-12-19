@@ -182,8 +182,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [apiKeyDraftVal, setApiKeyDraftVal] = useState("");
   const [showAdvancedBrain, setShowAdvancedBrain] = useState(false);
   const [doctorBusy, setDoctorBusy] = useState(false);
-  const [keyName, setKeyName] = useState("OPENROUTER_API_KEY");
-  const [keyInput, setKeyInput] = useState("");
 
   // Predictable 3-phase GPU lifecycle (420ms open / 360ms close, zero WebGL teardown mid-flight)
   useEffect(() => {
@@ -1695,33 +1693,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
                         }}
                       >
                         {doctorBusy ? "Checking…" : "Run Doctor"}
-                      </button>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <select className="neev-select" style={{ width: 185 }} value={keyName} onChange={(e) => setKeyName(e.target.value)}>
-                        <option value="OPENROUTER_API_KEY">OPENROUTER_API_KEY</option>
-                        <option value="ANTHROPIC_API_KEY">ANTHROPIC_API_KEY</option>
-                        <option value="OPENAI_API_KEY">OPENAI_API_KEY</option>
-                      </select>
-                      <input
-                        className="neev-input"
-                        style={{ flex: 1, minWidth: 150 }}
-                        type="password"
-                        placeholder="Optional API key (write-only 0600)…"
-                        value={keyInput}
-                        onChange={(e) => setKeyInput(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="neev-btn"
-                        onClick={async () => {
-                          if (!keyInput.trim()) return;
-                          await api.setCredential(keyName, keyInput.trim());
-                          setKeyInput("");
-                          await flash(`Saved ${keyName}.`);
-                        }}
-                      >
-                        Save
                       </button>
                     </div>
                   </div>

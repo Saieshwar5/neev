@@ -15,5 +15,13 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "vendor-three": ["three", "@pixiv/three-vrm"],
+          "vendor-markdown": ["react-markdown", "remark-gfm"],
+        },
+      },
+    },
   },
 });

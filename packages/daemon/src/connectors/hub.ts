@@ -112,6 +112,11 @@ export class ConnectorHub {
   }
 
   async refreshGoogleScopes(): Promise<string[]> {
+    const probe = await this.google.probeAuthStatus();
+    if (probe.ok) {
+      this.cachedGoogleScopes = probe.tokenValid ? probe.scopes : [];
+      return this.cachedGoogleScopes;
+    }
     const info = await this.googleSuite.getAuthScopes();
     this.cachedGoogleScopes = info.valid ? info.scopes : [];
     return this.cachedGoogleScopes;
@@ -183,8 +188,12 @@ export class ConnectorHub {
       this.refreshGoogleScopes(),
     ]);
     if (this.closed) return this.cachedStatuses;
-    this.cachedStatuses = [gh, gmail, cal];
-    this.broker.publish({ type: "connectors_changed" });
+    const nextStatuses = [gh, gmail, cal];
+    const changed = JSON.stringify(this.cachedStatuses) !== JSON.stringify(nextStatuses);
+    this.cachedStatuses = nextStatuses;
+    if (changed) {
+      this.broker.publish({ type: "connectors_changed" });
+    }
     return this.cachedStatuses;
   }
 

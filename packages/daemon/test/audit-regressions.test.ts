@@ -146,6 +146,27 @@ test("Audit regressions: HTTP security (400 malformed JSON, 403 cross-origin POS
       () => uploadFilesToInput({} as never, "s1", 1, [outsideFile], [allowedDir]),
       /blocked upload outside allowed/i,
     );
+
+    // 5. /api/bootstrap strips rawCli while /api/events/:id/raw serves it lazily (capped at 32 KB)
+    const bigEv = daemon.store.appendEvent({
+      origin: "interactive",
+      role: "assistant",
+      content: "Done.",
+      rawCli: "X".repeat(60_000),
+    });
+    const bootRes = await fetch(`${url}/api/bootstrap`);
+    assert.equal(bootRes.status, 200);
+    const boot = (await bootRes.json()) as { chatEvents: { id: string; rawCli?: string | null }[]; credentials: { key: string }[] };
+    const found = boot.chatEvents.find((e) => e.id === bigEv.id);
+    assert.ok(found);
+    assert.equal(found!.rawCli, null);
+    assert.ok(boot.credentials.some((c) => c.key === "GEMINI_API_KEY"));
+
+    const rawRes = await fetch(`${url}/api/events/${bigEv.id}/raw`);
+    assert.equal(rawRes.status, 200);
+    const rawJson = (await rawRes.json()) as { id: string; rawCli: string | null };
+    assert.equal(rawJson.id, bigEv.id);
+    assert.equal(rawJson.rawCli?.length, 32_768);
   } finally {
     await daemon.stop();
     rmSync(dir, { recursive: true, force: true });

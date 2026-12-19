@@ -381,7 +381,6 @@ export function LeftWing(props: Props) {
   const [focusedEventId, setFocusedEventId] = useState<string | null>(null);
   const [folioCopied, setFolioCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [elapsedSec, setElapsedSec] = useState(0);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [peekingJobId, setPeekingJobId] = useState<string | null>(null);
   const [undoneIds, setUndoneIds] = useState<Set<string>>(() => new Set());
@@ -494,20 +493,6 @@ export function LeftWing(props: Props) {
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
   }, [focusedEvent]);
-
-  // Live ticking elapsed timer while streaming/thinking
-  useEffect(() => {
-    if (!isRunning || !props.activeTurn) {
-      setElapsedSec(0);
-      return;
-    }
-    const tick = () => {
-      setElapsedSec(Math.max(0, (Date.now() - props.activeTurn!.startedAt) / 1000));
-    };
-    tick();
-    const id = setInterval(tick, 100);
-    return () => clearInterval(id);
-  }, [isRunning, props.activeTurn?.startedAt]);
 
   // Smart auto-scroll: only scroll to bottom if user hasn't scrolled up to read history
   useEffect(() => {

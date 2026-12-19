@@ -204,7 +204,6 @@ export class NeevDaemon {
   private server: Server | null = null;
   private socketServer: Server | null = null;
   private socketPath: string | null = null;
-  private connectorPollTimer: NodeJS.Timeout | null = null;
   private compactingInFlight = false;
   private stopping = false;
   private rightWingContext: RightWingContext = {
@@ -635,14 +634,6 @@ export class NeevDaemon {
       });
       this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
 
-      if (opts.offRecord && existsSync(clipPath)) {
-        try {
-          unlinkSync(clipPath);
-        } catch {
-          // ignore
-        }
-      }
-
       const outgoingText = opts.attachedPrefix ? `${opts.attachedPrefix}${transcript}` : transcript;
       if (opts.targetTaskId && opts.feedbackChips.length === 0 && !opts.offRecord) {
         const task = this.tasks.deliverNote(opts.targetTaskId, outgoingText, eventId);
@@ -676,6 +667,15 @@ export class NeevDaemon {
         },
       });
       this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+    } finally {
+      // Guarantee off-record voice audio is deleted on ALL paths (success, silence, or error).
+      if (opts.offRecord && existsSync(clipPath)) {
+        try {
+          unlinkSync(clipPath);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
@@ -1189,8 +1189,8 @@ export class NeevDaemon {
           spend: this.store.getDailySpend(this.config.dailyApiSpendCapUsd),
           credentials: this.creds.status(KNOWN_SECRET_KEYS),
           topics: this.store.listTopics(500),
-          chatEvents: this.store.listEvents({ origin: "interactive", limit: 120 }),
-          activityEvents: this.store.listEvents({ origin: "autonomous", limit: 80 }),
+          chatEvents: this.store.listEvents({ origin: "interactive", limit: 120, omitRawCli: true }),
+          activityEvents: this.store.listEvents({ origin: "autonomous", limit: 80, omitRawCli: true }),
           activeTurn: this.frontDesk.activeState,
           outboundAudit: this.store.listOutboundAudit(30),
           tasks: this.store.listTasks(),
@@ -1234,14 +1234,26 @@ export class NeevDaemon {
         const originParam = url.searchParams.get("origin");
         const topicId = url.searchParams.get("topicId") ?? undefined;
         const limit = Number(url.searchParams.get("limit") ?? 120);
+        const includeRaw = url.searchParams.get("includeRaw") === "1";
         const origin =
           originParam === "interactive" || originParam === "autonomous" ? originParam : undefined;
         sendJson(res, 200, {
-          events: this.store.listEvents({ origin, topicId, limit }),
+          events: this.store.listEvents({ origin, topicId, limit, omitRawCli: !includeRaw }),
           topics: this.store.listTopics(500),
           spend: this.store.getDailySpend(this.config.dailyApiSpendCapUsd),
           activeTurn: this.frontDesk.activeState,
         });
+        return;
+      }
+
+      const eventRawMatch = /^\/api\/events\/([^/]+)\/raw$/.exec(p);
+      if (eventRawMatch && method === "GET") {
+        const ev = this.store.getEvent(decodeURIComponent(eventRawMatch[1]!));
+        if (!ev) {
+          sendJson(res, 404, { error: "Event not found" });
+          return;
+        }
+        sendJson(res, 200, { id: ev.id, rawCli: ev.rawCli ?? null });
         return;
       }
 
@@ -3546,13 +3558,6 @@ export class NeevDaemon {
       this.liveEngine.start(45_000);
       this.autonomy.start();
       void this.upstreamMcp.syncAllEnabled();
-      this.connectorPollTimer = setInterval(() => {
-        if (this.stopping) return;
-        for (const c of this.connectors.lastStatuses) {
-          if (c.connected) void this.connectors.sync(c.id);
-        }
-      }, 5 * 60 * 1000);
-      this.connectorPollTimer.unref?.();
     }
 
     const addr = this.server.address();
@@ -3568,10 +3573,6 @@ export class NeevDaemon {
     this.upstreamMcp.close();
     this.connectors.close();
     this.mcp.close();
-    if (this.connectorPollTimer) {
-      clearInterval(this.connectorPollTimer);
-      this.connectorPollTimer = null;
-    }
     this.frontDesk.stop();
     this.tasks.stop();
     this.sessions.stop();
