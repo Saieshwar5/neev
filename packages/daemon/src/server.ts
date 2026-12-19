@@ -50,6 +50,7 @@ import { EventBroker } from "./events-bus.ts";
 import { NeevDrive } from "./files/drive.ts";
 import { NeevFileIndexer } from "./files/indexer.ts";
 import { handleDriveRoutes } from "./files/routes.ts";
+import { sendDesktopNotification } from "./notify.ts";
 import { ActionGate } from "./gate.ts";
 import { JobManager } from "./jobs.ts";
 import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
@@ -210,6 +211,9 @@ export class NeevDaemon {
   private socketServer: Server | null = null;
   private socketPath: string | null = null;
   private stopDriveWatcher: (() => void) | null = null;
+  private wakeMonitorTimer: ReturnType<typeof setInterval> | null = null;
+  private unsubNotifyBroker: (() => void) | null = null;
+  private startedAtMs = Date.now();
   private compactingInFlight = false;
   private stopping = false;
   private rightWingContext: RightWingContext = {
@@ -1170,9 +1174,18 @@ export class NeevDaemon {
 
     try {
       if (p === "/api/health" && method === "GET") {
+        const mem = process.memoryUsage();
         sendJson(res, 200, {
           ok: true,
           version: "0.1.0-m1",
+          pid: process.pid,
+          uptimeSec: Math.round((Date.now() - this.startedAtMs) / 1000),
+          rssMb: Math.round(mem.rss / (1024 * 1024)),
+          clients: this.broker.clientCount,
+          runningTasks: this.tasks.runningCount,
+          queuedTasks: this.store.listQueuedAgentTasks().length,
+          serviceManaged: Boolean(process.env.INVOCATION_ID),
+          url: this.listenUrl,
           safeMode: this.safeMode,
           replayMode: this.replayMode,
           autonomousPaused: this.config.autonomousPaused,
@@ -1181,6 +1194,22 @@ export class NeevDaemon {
           browser: this.browser.status(),
           tailscaleUser: req.headers["tailscale-user-login"] ?? null,
         });
+        return;
+      }
+
+      if (p === "/api/daemon/restart" && method === "POST") {
+        if (!process.env.INVOCATION_ID) {
+          sendJson(res, 200, {
+            ok: false,
+            restarting: false,
+            error: "Daemon is not managed by systemd — run `neev service install` or `neev restart` in your terminal.",
+          });
+          return;
+        }
+        sendJson(res, 200, { ok: true, restarting: true, message: "Restarting always-on neevd service…" });
+        setTimeout(() => {
+          void this.stop().finally(() => process.exit(0));
+        }, 200).unref?.();
         return;
       }
 
@@ -3684,8 +3713,61 @@ export class NeevDaemon {
           }
         }
       });
-      this.liveEngine.start(45_000);
+      // Adaptive polling: 45s while founder has Neev open, 3 min when away/idle to protect laptop battery!
+      this.liveEngine.start(45_000, () => (this.broker.clientCount > 0 ? 45_000 : 180_000));
       this.autonomy.start();
+
+      // Native desktop notifications ONLY when all Web/Desktop UI windows are closed
+      if (!this.unsubNotifyBroker) {
+        this.unsubNotifyBroker = this.broker.onNotice((notice) => {
+          if (this.stopping || this.broker.clientCount > 0) return;
+          if (notice.type === "approval_changed" && notice.status === "waiting") {
+            const card = this.store.getApproval(notice.approvalId);
+            sendDesktopNotification({
+              title: `${this.identity.name} needs your approval`,
+              body: card?.summary || "Open Neev to review and approve.",
+              urgency: "critical",
+              dedupeKey: `approval:${notice.approvalId}`,
+            });
+          } else if (notice.type === "task_finished") {
+            const t = notice.task;
+            if (t.status === "waiting_on_you") {
+              sendDesktopNotification({
+                title: `${this.identity.name} has a quick question`,
+                body: t.question || t.title,
+                urgency: "normal",
+                dedupeKey: `question:${t.id}`,
+              });
+            } else if (t.status === "done" && t.origin !== "interactive" && t.lastProgress !== "No action needed") {
+              sendDesktopNotification({
+                title: `${this.identity.name} · ${t.title.replace(/^\[(?:Proactive|Schedule)\]\s*/i, "")}`,
+                body: (t.resultSummary || "Ready for you in Neev.").slice(0, 180),
+                urgency: "normal",
+                dedupeKey: `done:${t.id}`,
+              });
+            }
+          }
+        });
+      }
+
+      // Laptop suspend / lid-close wake recovery (detects >60s wall-clock jump)
+      if (!this.wakeMonitorTimer) {
+        let lastClockMs = Date.now();
+        this.wakeMonitorTimer = setInterval(() => {
+          const now = Date.now();
+          const driftMs = now - lastClockMs;
+          lastClockMs = now;
+          if (driftMs > 60_000 && !this.stopping) {
+            console.log(`[neevd] system wake detected (+${Math.round(driftMs / 1000)}s sleep) — syncing signals & health`);
+            void this.liveEngine.pollOnce().catch(() => {});
+            void this.sessions.healthCheck().catch(() => {});
+            if (this.autonomy.proactiveTriage.pendingCount > 0) {
+              void this.autonomy.proactiveTriage.flushNow().catch(() => {});
+            }
+          }
+        }, 15_000);
+        this.wakeMonitorTimer.unref?.();
+      }
       void this.upstreamMcp.syncAllEnabled();
       void this.fileIndex.syncAll().catch(() => {});
       this.stopDriveWatcher = this.drive.startWatcher((rootId, relPath) => {
@@ -3705,6 +3787,14 @@ export class NeevDaemon {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.wakeMonitorTimer) {
+      clearInterval(this.wakeMonitorTimer);
+      this.wakeMonitorTimer = null;
+    }
+    if (this.unsubNotifyBroker) {
+      this.unsubNotifyBroker();
+      this.unsubNotifyBroker = null;
+    }
     this.autonomy.stop();
     this.liveEngine.stop();
     this.upstreamMcp.close();

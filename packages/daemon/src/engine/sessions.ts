@@ -478,8 +478,12 @@ interface AcpHost {
   starting: Promise<AcpConnection> | null;
   restarts: number;
   lastFailureAt: number;
+  lastUsedAt: number;
+  activeSessions: Set<AcpAgentSession>;
   idle: AcpAgentSession[];
 }
+
+const IDLE_ACP_SLEEP_MS = 30 * 60_000;
 
 export interface SessionStatus {
   providerId: RunnerId;
@@ -546,9 +550,10 @@ export class SessionManager {
     const key = this.hostKey(providerId, origin);
     let host = this.hosts.get(key);
     if (!host) {
-      host = { conn: null, starting: null, restarts: 0, lastFailureAt: 0, idle: [] };
+      host = { conn: null, starting: null, restarts: 0, lastFailureAt: 0, lastUsedAt: Date.now(), activeSessions: new Set(), idle: [] };
       this.hosts.set(key, host);
     }
+    host.lastUsedAt = Date.now();
     if (host.conn?.alive) return host.conn;
     if (host.starting) return host.starting;
     const det = this.detectTransport(providerId);
@@ -615,8 +620,12 @@ export class SessionManager {
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
     });
     const s = new AcpAgentSession(providerId, conn, res.sessionId, res.models?.currentModelId ?? null);
+    const hostRef = this.hosts.get(this.hostKey(providerId, origin));
+    hostRef?.activeSessions.add(s);
+    if (hostRef) hostRef.lastUsedAt = Date.now();
     s.setOnClose(() => {
       this.noToolsSessions.delete(s.sessionId);
+      hostRef?.activeSessions.delete(s);
     });
     if (model) {
       try {
@@ -706,10 +715,24 @@ export class SessionManager {
     return this.acquire(providerId, { origin: "interactive", model, systemPromptAppend });
   }
 
-  /** Health check: restart dead ACP hosts that still have demand. */
+  /** Health check: sleep idle ACP hosts after 30 min of inactivity, or restart dead hosts that had recent demand. */
   async healthCheck(): Promise<void> {
+    const now = Date.now();
     for (const [key, host] of this.hosts) {
-      if (host.conn && !host.conn.alive && !host.starting) {
+      if (host.conn?.alive) {
+        const hasBusy = [...host.activeSessions].some((s) => s.busy);
+        if (hasBusy) {
+          host.lastUsedAt = now;
+        } else if (now - host.lastUsedAt >= IDLE_ACP_SLEEP_MS) {
+          this.deps.log?.(`[acp] sleeping idle ${key} host after 30m inactivity to save RAM/battery`);
+          host.idle = [];
+          host.activeSessions.clear();
+          host.conn.dispose();
+          host.conn = null;
+        }
+        continue;
+      }
+      if (host.conn && !host.conn.alive && !host.starting && now - host.lastUsedAt < IDLE_ACP_SLEEP_MS) {
         const [providerId, origin] = key.split(":") as [RunnerId, "interactive" | "autonomous"];
         this.deps.log?.(`[acp] health: restarting ${key}`);
         await this.prewarm(providerId, origin, 1);

@@ -264,6 +264,23 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   bootstrap: () => req<BootstrapPayload>("/api/bootstrap"),
+  daemonHealth: () =>
+    req<{
+      ok: boolean;
+      pid: number;
+      uptimeSec: number;
+      rssMb: number;
+      clients: number;
+      runningTasks: number;
+      queuedTasks: number;
+      serviceManaged: boolean;
+      url?: string;
+    }>("/api/health"),
+  daemonRestart: () =>
+    req<{ ok: boolean; restarting?: boolean; message?: string; error?: string }>("/api/daemon/restart", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   events: (origin: "interactive" | "autonomous", topicId?: string | null) => {
     const qs = new URLSearchParams({ origin });
     if (topicId) qs.set("topicId", topicId);

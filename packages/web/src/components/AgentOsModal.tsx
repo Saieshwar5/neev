@@ -229,6 +229,29 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [apiKeyDraftName, setApiKeyDraftName] = useState("GEMINI_API_KEY");
   const [apiKeyDraftVal, setApiKeyDraftVal] = useState("");
   const [doctorBusy, setDoctorBusy] = useState(false);
+  const [daemonHealth, setDaemonHealth] = useState<{
+    pid: number;
+    uptimeSec: number;
+    rssMb: number;
+    clients: number;
+    runningTasks: number;
+    serviceManaged: boolean;
+  } | null>(null);
+  const [restartingDaemon, setRestartingDaemon] = useState(false);
+
+  useEffect(() => {
+    if (!props.open || view !== "preferences" || prefTab !== "safety") return;
+    let alive = true;
+    void api
+      .daemonHealth()
+      .then((h) => {
+        if (alive && h?.ok) setDaemonHealth(h);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [props.open, view, prefTab]);
 
   // Predictable 3-phase GPU lifecycle (420ms open / 360ms close)
   useEffect(() => {
@@ -2014,6 +2037,54 @@ export function AgentOsModal(props: AgentOsModalProps) {
                   {/* PREF 4: SAFETY */}
                   {prefTab === "safety" && (
                     <div className="os-section" style={{ gap: 10 }}>
+                      <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 13.5, fontWeight: 680 }}>Always-On Daemon (neevd)</span>
+                            <span
+                              className="neev-badge"
+                              style={{ color: daemonHealth?.serviceManaged ? "var(--pigment-emerald)" : "var(--ink-muted)" }}
+                            >
+                              {daemonHealth?.serviceManaged ? "● 24/7 systemd service" : "● Running"}
+                            </span>
+                          </div>
+                          <div className="tabular" style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                            {daemonHealth
+                              ? `PID ${daemonHealth.pid} · Uptime ${
+                                  daemonHealth.uptimeSec >= 3600
+                                    ? `${Math.floor(daemonHealth.uptimeSec / 3600)}h ${Math.floor((daemonHealth.uptimeSec % 3600) / 60)}m`
+                                    : `${Math.max(1, Math.floor(daemonHealth.uptimeSec / 60))}m`
+                                } · ${daemonHealth.rssMb} MB RAM · ${daemonHealth.clients} open window${daemonHealth.clients === 1 ? "" : "s"}`
+                              : "Checking live daemon status…"}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="neev-btn"
+                          style={{ padding: "5px 11px", fontSize: 12 }}
+                          disabled={restartingDaemon}
+                          onClick={async () => {
+                            setRestartingDaemon(true);
+                            try {
+                              const res = await api.daemonRestart();
+                              await flash(res.ok ? "Restarting neevd service… reconnecting in 2s." : res.error || "Run `neev restart`.");
+                              if (res.ok) {
+                                setTimeout(() => {
+                                  props.onRefresh();
+                                  void api.daemonHealth().then((h) => h?.ok && setDaemonHealth(h)).catch(() => {});
+                                }, 2600);
+                              }
+                            } catch {
+                              await flash("Could not trigger daemon restart.");
+                            } finally {
+                              setRestartingDaemon(false);
+                            }
+                          }}
+                        >
+                          {restartingDaemon ? "Restarting…" : "Restart daemon"}
+                        </button>
+                      </div>
+
                       <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                         <div>
                           <div style={{ fontSize: 13.5, fontWeight: 680 }}>Pause all background work</div>

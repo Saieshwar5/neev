@@ -1,14 +1,29 @@
 import { app, BrowserWindow, ipcMain, shell } from "electron";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { ElectronBrowserStage, type StageBounds } from "./browser-stage.ts";
 
 const PORT = Number(process.env.NEEV_PORT ?? 4747);
 const CDP_PORT = Number(process.env.NEEV_CDP_PORT ?? 9222);
 const ORIGIN = `http://127.0.0.1:${PORT}`;
-let daemonProc: ChildProcess | null = null;
+let mainWindow: BrowserWindow | null = null;
 let browserStage: ElectronBrowserStage | null = null;
 let stageIpcRegistered = false;
+
+// Single-instance desktop lock: clicking the Neev icon again focuses the existing window
+// instead of spawning a duplicate 500 MB Electron app.
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
 
 // Enable Electron's single Chromium CDP port BEFORE app.whenReady() so neevd /
 // ocean-v1 can connect directly to the shared browser engine.
@@ -100,23 +115,47 @@ async function isDaemonUp(): Promise<boolean> {
   }
 }
 
+/**
+ * Attach to the always-on `neevd` OS daemon.
+ * Never binds `neevd` lifecycle to this Electron window — closing Desktop leaves Tony running 24/7!
+ */
 async function ensureDaemon(): Promise<void> {
   if (await isDaemonUp()) return;
+
+  // 1. Prefer starting the installed systemd user service if available on Linux
+  if (process.platform === "linux") {
+    try {
+      execFileSync("systemctl", ["--user", "start", "neevd.service"], {
+        stdio: "ignore",
+        timeout: 4_000,
+      });
+      for (let i = 0; i < 35; i++) {
+        if (await isDaemonUp()) return;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    } catch {
+      // systemd service not installed yet — fall back to detached background neevd
+    }
+  }
+
+  // 2. Fallback: spawn `neevd` completely detached so closing Electron never kills the daemon!
   const repoRoot = join(dirname(__dirname), "..", "..");
   const cliEntry = join(repoRoot, "packages", "daemon", "src", "cli.ts");
-  daemonProc = spawn(process.execPath.includes("electron") ? "node" : process.execPath, [
+  const detachedChild = spawn(process.execPath.includes("electron") ? "node" : process.execPath, [
     "--experimental-strip-types",
     cliEntry,
     `--port=${PORT}`,
   ], {
     cwd: repoRoot,
-    stdio: "inherit",
+    detached: true,
+    stdio: "ignore",
     env: {
       ...process.env,
       NEEV_PORT: String(PORT),
       NEEV_ELECTRON_CDP_PORT: String(CDP_PORT),
     },
   });
+  detachedChild.unref();
 
   for (let i = 0; i < 60; i++) {
     if (await isDaemonUp()) return;
@@ -146,12 +185,14 @@ async function createMainWindow(): Promise<void> {
     },
   });
 
+  mainWindow = win;
   browserStage?.destroy();
   browserStage = new ElectronBrowserStage(win, { daemonPort: PORT });
 
   win.on("closed", () => {
     browserStage?.destroy();
     browserStage = null;
+    if (mainWindow === win) mainWindow = null;
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -191,10 +232,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  // Only tear down the UI window's stage — ALWAYS keep the background `neevd` OS daemon alive!
   browserStage?.destroy();
   browserStage = null;
-  if (daemonProc) {
-    daemonProc.kill("SIGTERM");
-    daemonProc = null;
-  }
 });

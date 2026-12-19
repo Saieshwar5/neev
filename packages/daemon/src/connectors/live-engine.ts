@@ -22,6 +22,7 @@ export class LiveConnectorEngine {
   private broker: EventBroker;
   private hub: ConnectorHub;
   private timer: NodeJS.Timeout | null = null;
+  private getIntervalMs: (() => number) | null = null;
   private running = false;
   private polling = false;
   private tickCount = 0;
@@ -44,31 +45,39 @@ export class LiveConnectorEngine {
     return this.lastPolledBySource[source] ?? null;
   }
 
-  start(intervalMs = 45_000): void {
+  start(intervalMs = 45_000, getIntervalMs?: () => number): void {
     if (this.running) return;
     this.running = true;
+    this.getIntervalMs = getIntervalMs ?? (() => intervalMs);
 
     // Seed known GitHub notification IDs from cache so we don't spam old ones on boot
     for (const n of this.hub.getGitHubData().notifications) {
       this.seenGithubNotifIds.add(n.id);
     }
 
-    // First lightweight delta pass 8 seconds after boot
-    const bootTimer = setTimeout(() => {
-      if (this.running) void this.pollOnce();
-    }, 8_000);
-    bootTimer.unref?.();
+    const scheduleNext = (delayMs: number) => {
+      if (!this.running) return;
+      this.timer = setTimeout(async () => {
+        this.timer = null;
+        if (!this.running) return;
+        try {
+          await this.pollOnce();
+        } finally {
+          const nextMs = Math.max(15_000, this.getIntervalMs?.() ?? intervalMs);
+          scheduleNext(nextMs);
+        }
+      }, delayMs);
+      this.timer.unref?.();
+    };
 
-    this.timer = setInterval(() => {
-      if (this.running) void this.pollOnce();
-    }, intervalMs);
-    this.timer.unref?.();
+    // First lightweight delta pass 8 seconds after boot, then adaptively paced (45s active, 3m away)
+    scheduleNext(8_000);
   }
 
   stop(): void {
     this.running = false;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
   }

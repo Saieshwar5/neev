@@ -1,0 +1,386 @@
+#!/usr/bin/env node
+/**
+ * `neev` — Always-On Personal AI Co-Founder Daemon Control CLI
+ *
+ * Commands:
+ *   neev status                   Show live daemon status, PID, uptime, RAM & tasks
+ *   neev start | stop | restart   Control the always-on `neevd` daemon (systemd or local)
+ *   neev logs [-f]                View or follow daemon logs
+ *   neev open [--web|--desktop]   Attach to the running daemon via Desktop app or Web browser
+ *   neev service install|uninstall Install/remove `systemd --user` auto-start service & app icon
+ */
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SELF_PATH = realpathSync(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(dirname(SELF_PATH), "../../..");
+const DAEMON_ENTRY = join(REPO_ROOT, "packages/daemon/src/cli.ts");
+const DESKTOP_MAIN = join(REPO_ROOT, "packages/desktop/dist/main.cjs");
+const ELECTRON_BIN = join(REPO_ROOT, "node_modules/.bin/electron");
+const NEEV_HOME = process.env.NEEV_HOME ? resolve(process.env.NEEV_HOME) : join(homedir(), "neev");
+const PORT = Number(process.env.NEEV_PORT ?? 4747);
+const ORIGIN = `http://127.0.0.1:${PORT}`;
+const UNIT_NAME = "neevd.service";
+const SYSTEMD_USER_DIR = join(homedir(), ".config", "systemd", "user");
+const UNIT_PATH = join(SYSTEMD_USER_DIR, UNIT_NAME);
+const DESKTOP_ENTRY_DIR = join(homedir(), ".local", "share", "applications");
+const DESKTOP_ENTRY_PATH = join(DESKTOP_ENTRY_DIR, "neev.desktop");
+const PID_PATH = join(NEEV_HOME, "neevd.pid");
+const LOG_PATH = join(NEEV_HOME, "logs", "neevd.log");
+
+function hasSystemd() {
+  if (process.platform !== "linux") return false;
+  try {
+    execFileSync("systemctl", ["--user", "show-environment"], { stdio: "ignore", timeout: 2_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isServiceInstalled() {
+  return hasSystemd() && existsSync(UNIT_PATH);
+}
+
+function systemdState() {
+  if (!isServiceInstalled()) return { active: "not-installed", enabled: "not-installed" };
+  const read = (sub) => {
+    try {
+      return execFileSync("systemctl", ["--user", sub, UNIT_NAME], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000 }).trim();
+    } catch (e) {
+      return (e?.stdout ? String(e.stdout) : "").trim() || "inactive";
+    }
+  };
+  return { active: read("is-active"), enabled: read("is-enabled") };
+}
+
+async function fetchHealth() {
+  try {
+    const res = await fetch(`${ORIGIN}/api/health`, { signal: AbortSignal.timeout(1200) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function waitUntilHealthy(maxMs = 9000) {
+  const until = Date.now() + maxMs;
+  while (Date.now() < until) {
+    const h = await fetchHealth();
+    if (h?.ok) return h;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return null;
+}
+
+function formatUptime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
+function buildCleanServicePath() {
+  const home = homedir();
+  const nodeDir = dirname(process.execPath);
+  const preferred = [
+    join(REPO_ROOT, "packages/daemon/bin"),
+    join(home, ".local/bin"),
+    nodeDir,
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ];
+  const extras = (process.env.PATH ?? "")
+    .split(":")
+    .filter(
+      (p) =>
+        p &&
+        !p.includes("agent-accounts/bin") &&
+        !p.includes("mise/shims") &&
+        !p.includes("plugin_cli_shims")
+    );
+  const seen = new Set();
+  const out = [];
+  for (const dir of [...preferred, ...extras]) {
+    if (!seen.has(dir) && existsSync(dir)) {
+      seen.add(dir);
+      out.push(dir);
+    }
+  }
+  return out.join(":");
+}
+
+async function cmdStatus() {
+  const h = await fetchHealth();
+  const svc = systemdState();
+  if (!h?.ok) {
+    console.log(`○ neevd is STOPPED (${ORIGIN})`);
+    console.log(`  Service: ${svc.active} (autostart: ${svc.enabled})`);
+    console.log(`  Tip: run \`neev start\` or \`neev service install\``);
+    process.exit(1);
+  }
+  const mode = h.serviceManaged ? "systemd 24/7" : "background process";
+  console.log(`● neevd is RUNNING (${mode})`);
+  console.log(`  URL:       ${ORIGIN}`);
+  console.log(`  PID:       ${h.pid ?? "?"} · Uptime: ${formatUptime(h.uptimeSec)} · RAM: ${h.rssMb ?? "?"} MB`);
+  console.log(`  Clients:   ${h.clients ?? 0} open window(s) · Tasks: ${h.runningTasks ?? 0} running, ${h.queuedTasks ?? 0} queued`);
+  console.log(`  Browser:   ${h.browser?.running ? `running (${h.browser.tabs?.length ?? 0} tab(s))` : "sleeping (0% CPU)"}`);
+  console.log(`  Service:   ${svc.active} (autostart on login: ${svc.enabled})`);
+  console.log(`  Home:      ${h.neevHome ?? NEEV_HOME}`);
+}
+
+async function cmdStart() {
+  const existing = await fetchHealth();
+  if (existing?.ok) {
+    console.log(`● neevd is already running on ${ORIGIN} (pid=${existing.pid})`);
+    return;
+  }
+  if (isServiceInstalled()) {
+    execFileSync("systemctl", ["--user", "start", UNIT_NAME], { stdio: "inherit" });
+  } else {
+    const child = spawn(process.execPath, ["--experimental-strip-types", DAEMON_ENTRY, `--port=${PORT}`], {
+      cwd: REPO_ROOT,
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env, NEEV_PORT: String(PORT), NEEV_HOME },
+    });
+    child.unref();
+  }
+  const h = await waitUntilHealthy();
+  if (!h) {
+    console.error(`✗ neevd did not come up on ${ORIGIN}. Check \`neev logs\`.`);
+    process.exit(1);
+  }
+  console.log(`● neevd started on ${ORIGIN} (pid=${h.pid})`);
+}
+
+async function cmdStop() {
+  if (isServiceInstalled()) {
+    execFileSync("systemctl", ["--user", "stop", UNIT_NAME], { stdio: "inherit" });
+    console.log("○ neevd service stopped.");
+    return;
+  }
+  const h = await fetchHealth();
+  let pid = h?.pid;
+  if (!pid && existsSync(PID_PATH)) {
+    pid = Number(readFileSync(PID_PATH, "utf8").trim());
+  }
+  if (pid && Number.isFinite(pid)) {
+    try {
+      process.kill(pid, "SIGTERM");
+      console.log(`○ Sent SIGTERM to neevd (pid=${pid}).`);
+      return;
+    } catch {
+      // already gone
+    }
+  }
+  console.log("○ neevd is not running.");
+}
+
+async function cmdRestart() {
+  if (isServiceInstalled()) {
+    execFileSync("systemctl", ["--user", "restart", UNIT_NAME], { stdio: "inherit" });
+    const h = await waitUntilHealthy();
+    if (!h) {
+      console.error(`✗ neevd failed to come back up on ${ORIGIN}. Check \`neev logs\`.`);
+      process.exit(1);
+    }
+    console.log(`● neevd restarted on ${ORIGIN} (pid=${h.pid})`);
+    return;
+  }
+  await cmdStop();
+  await new Promise((r) => setTimeout(r, 400));
+  await cmdStart();
+}
+
+function cmdLogs(follow) {
+  if (isServiceInstalled()) {
+    const args = ["--user", "-u", UNIT_NAME, "-n", "80", "--no-pager"];
+    if (follow) args.push("-f");
+    const child = spawn("journalctl", args, { stdio: "inherit" });
+    child.on("exit", (code) => process.exit(code ?? 0));
+    return;
+  }
+  if (!existsSync(LOG_PATH)) {
+    console.log(`No log file yet at ${LOG_PATH}`);
+    return;
+  }
+  const child = spawn("tail", [follow ? "-f" : "-n", follow ? LOG_PATH : "80", ...(follow ? [] : [LOG_PATH])], {
+    stdio: "inherit",
+  });
+  child.on("exit", (code) => process.exit(code ?? 0));
+}
+
+async function cmdOpen(mode) {
+  await cmdStart();
+  const useDesktop = mode === "desktop" || (mode === "auto" && existsSync(DESKTOP_MAIN) && existsSync(ELECTRON_BIN));
+  if (useDesktop) {
+    if (!existsSync(DESKTOP_MAIN) || !existsSync(ELECTRON_BIN)) {
+      console.error("Desktop bundle not built. Run `pnpm --filter @neev/desktop build` or use `neev open --web`.");
+      process.exit(1);
+    }
+    const child = spawn(ELECTRON_BIN, [DESKTOP_MAIN], {
+      cwd: join(REPO_ROOT, "packages/desktop"),
+      detached: true,
+      stdio: "ignore",
+      env: { ...process.env, NEEV_PORT: String(PORT) },
+    });
+    child.unref();
+    console.log(`Opened Neev Desktop attached to ${ORIGIN}`);
+    return;
+  }
+  const opener = process.platform === "darwin" ? "open" : "xdg-open";
+  const child = spawn(opener, [ORIGIN], { detached: true, stdio: "ignore" });
+  child.unref();
+  console.log(`Opened Neev Web at ${ORIGIN}`);
+}
+
+async function cmdServiceInstall() {
+  if (!hasSystemd()) {
+    console.error("✗ systemd --user is not available on this machine.");
+    process.exit(1);
+  }
+  mkdirSync(SYSTEMD_USER_DIR, { recursive: true });
+  mkdirSync(DESKTOP_ENTRY_DIR, { recursive: true });
+
+  const servicePath = buildCleanServicePath();
+  const unitContent = [
+    "[Unit]",
+    "Description=Neev (नींव) — Always-On Personal AI Co-Founder Daemon",
+    "After=network-online.target graphical-session.target",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    `WorkingDirectory=${REPO_ROOT}`,
+    `ExecStart=${process.execPath} --experimental-strip-types ${DAEMON_ENTRY} --port=${PORT}`,
+    "Restart=always",
+    "RestartSec=2",
+    "TimeoutStopSec=15",
+    "MemoryHigh=1536M",
+    `Environment=HOME=${homedir()}`,
+    `Environment=NEEV_HOME=${NEEV_HOME}`,
+    `Environment=NEEV_PORT=${PORT}`,
+    `Environment=PATH=${servicePath}`,
+    "StandardOutput=journal",
+    "StandardError=journal",
+    "",
+    "[Install]",
+    "WantedBy=default.target",
+    "",
+  ].join("\n");
+
+  writeFileSync(UNIT_PATH, unitContent, "utf8");
+
+  const neevBin = existsSync(join(homedir(), ".local/bin/neev"))
+    ? join(homedir(), ".local/bin/neev")
+    : SELF_PATH;
+  const desktopContent = [
+    "[Desktop Entry]",
+    "Type=Application",
+    "Version=1.0",
+    "Name=Neev",
+    "GenericName=Personal AI Co-Founder",
+    "Comment=Attach to your always-on autonomous AI co-founder",
+    `Exec=${neevBin} open --desktop`,
+    "Terminal=false",
+    "Categories=Utility;Office;Development;",
+    "StartupNotify=true",
+    "StartupWMClass=electron",
+    "",
+  ].join("\n");
+  writeFileSync(DESKTOP_ENTRY_PATH, desktopContent, "utf8");
+  try {
+    chmodSync(DESKTOP_ENTRY_PATH, 0o644);
+  } catch {
+    // ignore
+  }
+
+  execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "inherit" });
+  execFileSync("systemctl", ["--user", "enable", UNIT_NAME], { stdio: "inherit" });
+  execFileSync("systemctl", ["--user", "restart", UNIT_NAME], { stdio: "inherit" });
+  const h = await waitUntilHealthy();
+  if (!h) {
+    console.error("✗ Service enabled, but neevd did not respond yet. Run `neev logs` to inspect.");
+    process.exit(1);
+  }
+  console.log(`✓ Installed & started ${UNIT_NAME} (autostart on login enabled!)`);
+  console.log(`✓ Installed app launcher entry at ${DESKTOP_ENTRY_PATH}`);
+  console.log(`● neevd live at ${ORIGIN} (pid=${h.pid}, systemd)`);
+}
+
+function cmdServiceUninstall() {
+  if (hasSystemd()) {
+    try {
+      execFileSync("systemctl", ["--user", "disable", "--now", UNIT_NAME], { stdio: "inherit" });
+    } catch {
+      // ignore if already disabled
+    }
+  }
+  if (existsSync(UNIT_PATH)) unlinkSync(UNIT_PATH);
+  if (existsSync(DESKTOP_ENTRY_PATH)) unlinkSync(DESKTOP_ENTRY_PATH);
+  if (hasSystemd()) {
+    try {
+      execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "inherit" });
+    } catch {
+      // ignore
+    }
+  }
+  console.log(`✓ Removed ${UNIT_NAME} and desktop launcher entry.`);
+}
+
+function printHelp() {
+  console.log(
+    [
+      "Neev (नींव) — Always-On Autonomous AI Agent Daemon CLI",
+      "",
+      "Usage:",
+      "  neev status                   Show daemon health, PID, uptime, RAM & tasks",
+      "  neev start | stop | restart   Control the background neevd daemon",
+      "  neev logs [-f]                Show or follow daemon logs",
+      "  neev open [--web|--desktop]   Open Neev UI attached to the running daemon",
+      "  neev service install          Install systemd --user auto-start service & launcher icon",
+      "  neev service uninstall        Remove systemd --user service & launcher icon",
+    ].join("\n"),
+  );
+}
+
+const [cmd, sub, ...rest] = process.argv.slice(2);
+const flags = new Set([sub, ...rest].filter(Boolean));
+
+switch (cmd) {
+  case "status":
+    await cmdStatus();
+    break;
+  case "start":
+    await cmdStart();
+    break;
+  case "stop":
+    await cmdStop();
+    break;
+  case "restart":
+    await cmdRestart();
+    break;
+  case "logs":
+    cmdLogs(flags.has("-f") || flags.has("--follow"));
+    break;
+  case "open":
+    await cmdOpen(flags.has("--web") ? "web" : flags.has("--desktop") ? "desktop" : "auto");
+    break;
+  case "service":
+    if (sub === "install") await cmdServiceInstall();
+    else if (sub === "uninstall") cmdServiceUninstall();
+    else printHelp();
+    break;
+  default:
+    printHelp();
+}
