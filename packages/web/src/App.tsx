@@ -16,6 +16,7 @@ import { api, subscribeStream, type BootstrapPayload } from "./api.ts";
 import { getStoredAvatarId, setStoredAvatarId, type AgentAvatarId } from "./avatars/catalog.ts";
 import { AgentAvatar3D, type AgentPresenceState } from "./components/AgentAvatar3D.tsx";
 import { AgentOsModal, type AgentOsTab } from "./components/AgentOsModal.tsx";
+import { FirstRunWizard } from "./components/FirstRunWizard.tsx";
 import { ArticleReaderModal } from "./components/ArticleReaderModal.tsx";
 import { CommandSearchModal } from "./components/CommandSearchModal.tsx";
 import { CompanionPresenceCard } from "./components/CompanionPresenceCard.tsx";
@@ -125,6 +126,8 @@ export function App() {
   // Centered Blurred Liquid Glass Agent OS Modal (opens in the middle when clicking Kiran!)
   const [agentOsOpen, setAgentOsOpen] = useState(false);
   const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("home");
+  const [setupWizardOpen, setSetupWizardOpen] = useState(false);
+  const [setupDismissed, setSetupDismissed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [openArticleId, setOpenArticleId] = useState<string | null>(null);
 
@@ -1335,8 +1338,31 @@ export function App() {
         tvashterStarting={tvashterStarting}
         onDraftToChat={handleDraftToChat}
         onToggleTheme={() => void handleToggleTheme()}
+        onOpenSetupWizard={() => {
+          setAgentOsOpen(false);
+          setSetupWizardOpen(true);
+        }}
         onClose={() => setAgentOsOpen(false)}
         onRefresh={() => void reload()}
+      />
+
+      {/* 6b. UI-SECOND FIRST-RUN & RE-SETUP WIZARD */}
+      <FirstRunWizard
+        open={setupWizardOpen || (!setupDismissed && Boolean(data.setup?.needsSetup))}
+        canDismiss={setupWizardOpen || Boolean(data.setup?.readyBrainCount && data.setup.readyBrainCount > 0)}
+        config={data.config}
+        identity={data.identity}
+        avatarId={avatarId}
+        onSelectAvatar={handleSelectAvatar}
+        onComplete={() => {
+          setSetupWizardOpen(false);
+          setSetupDismissed(true);
+          void reload();
+        }}
+        onClose={() => {
+          setSetupWizardOpen(false);
+          setSetupDismissed(true);
+        }}
       />
 
       {/* 7. ⌘K QUICK SEARCH MODAL (Past conversations & tasks) */}

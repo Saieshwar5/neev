@@ -38,11 +38,13 @@ import type {
   NeedsMeItem,
   NeevConfig,
   NodeDescriptor,
+  ProviderTestResult,
   RightWingContext,
   RunnerHealth,
   RunnerId,
   ScheduleRule,
   ServerNotice,
+  SetupReadinessReport,
   TaskRouteDecision,
   SessionTransport,
   ShellExecResult,
@@ -184,6 +186,11 @@ export interface BootstrapPayload {
   config: NeevConfig;
   identity: AgentIdentity;
   runners: RunnerHealth[];
+  setup?: {
+    setupCompleted: boolean;
+    needsSetup: boolean;
+    readyBrainCount: number;
+  };
   node: NodeDescriptor;
   browser: BrowserStatusPayload;
   spend: DailySpendSummary;
@@ -280,6 +287,58 @@ export const api = {
     req<{ ok: boolean; restarting?: boolean; message?: string; error?: string }>("/api/daemon/restart", {
       method: "POST",
       body: JSON.stringify({}),
+    }),
+  setupStatus: () => req<SetupReadinessReport>("/api/setup/status"),
+  setupTestProvider: (runnerId: RunnerId, model?: string) =>
+    req<ProviderTestResult>("/api/setup/provider/test", {
+      method: "POST",
+      body: JSON.stringify({ runnerId, ...(model ? { model } : {}) }),
+    }),
+  setupStartAction: (kind: "install" | "login", runnerId: Exclude<RunnerId, "replay">) =>
+    req<{
+      ok: boolean;
+      job: {
+        id: string;
+        kind: "install" | "login";
+        runnerId: Exclude<RunnerId, "replay">;
+        status: "running" | "done" | "error";
+        logs: string[];
+        urls: string[];
+        error?: string;
+        startedAt: number;
+      };
+    }>("/api/setup/action", {
+      method: "POST",
+      body: JSON.stringify({ kind, runnerId }),
+    }),
+  setupGetAction: (id: string) =>
+    req<{
+      ok: boolean;
+      job: {
+        id: string;
+        kind: "install" | "login";
+        runnerId: Exclude<RunnerId, "replay">;
+        status: "running" | "done" | "error";
+        logs: string[];
+        urls: string[];
+        error?: string;
+        startedAt: number;
+      };
+    }>(`/api/setup/action/${encodeURIComponent(id)}`),
+  setupComplete: (payload: {
+    activeRunner: Exclude<RunnerId, "replay">;
+    activeModel?: string;
+    failoverChain?: RunnerId[];
+    autoFailover?: boolean;
+    dailyApiSpendCapUsd?: number;
+    founderName?: string;
+    companyFocus?: string;
+    agentName?: string;
+    agentAvatar?: string;
+  }) =>
+    req<{ ok: boolean; config: NeevConfig; identity: AgentIdentity }>("/api/setup/complete", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   events: (origin: "interactive" | "autonomous", topicId?: string | null) => {
     const qs = new URLSearchParams({ origin });

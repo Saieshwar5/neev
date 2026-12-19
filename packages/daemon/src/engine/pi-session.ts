@@ -61,7 +61,7 @@ export const PI_CURATED_MODELS: PiCatalogModel[] = [
 
 export function listConfiguredPiModels(creds: CredentialStore): PiCatalogModel[] {
   const configured = PI_CURATED_MODELS.filter((m) => Boolean(creds.getSecret(PROVIDER_SECRET_KEY[m.provider])));
-  return configured.length > 0 ? configured : PI_CURATED_MODELS.slice(0, 4);
+  return configured.length > 0 ? configured : PI_CURATED_MODELS;
 }
 
 export function hasAnyPiApiKey(creds: CredentialStore): boolean {

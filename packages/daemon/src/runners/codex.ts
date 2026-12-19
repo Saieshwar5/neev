@@ -1,17 +1,79 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import type { RunnerHealth } from "@neev/core";
 import { killProcessGroup } from "../sandbox.ts";
 import { resolveWorkingBinary } from "./resolve-bin.ts";
 import { looksRateLimited, type RunnerAdapter, type RunnerCallbacks, type RunnerRunRequest, type RunnerRunResult } from "./types.ts";
 
-const CODEX_MODELS = [
-  { id: "gpt-5.4", label: "GPT-5.4 (Codex Default)" },
-  { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
+const FALLBACK_CODEX_MODELS = [
+  { id: "gpt-5.6-luna", label: "GPT-5.6 Luna (Codex)" },
+  { id: "gpt-6-luna", label: "GPT-6 Luna (Codex)" },
   { id: "o4-mini", label: "o4-mini (Fast)" },
 ];
+
+interface CodexCacheEntry {
+  slug?: string;
+  display_name?: string;
+  visibility?: string;
+  priority?: number;
+}
+
+export function discoverCodexModels(): { id: string; label: string }[] {
+  const candidates = [
+    join(homedir(), ".codex", "models_cache.json"),
+    join(homedir(), ".config", "codex", "models_cache.json"),
+  ];
+  for (const cachePath of candidates) {
+    if (!existsSync(cachePath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as { models?: CodexCacheEntry[] } | CodexCacheEntry[];
+      const rawList = Array.isArray(parsed) ? parsed : Array.isArray(parsed.models) ? parsed.models : [];
+      const listed = rawList
+        .filter((m) => typeof m.slug === "string" && m.slug.length > 0 && m.visibility === "list")
+        .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
+      const usable =
+        listed.length > 0
+          ? listed
+          : rawList
+              .filter(
+                (m) =>
+                  typeof m.slug === "string" &&
+                  m.slug.length > 0 &&
+                  !m.slug.includes("auto-review"),
+              )
+              .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
+      if (usable.length > 0) {
+        return usable.map((m) => ({
+          id: m.slug!,
+          label: m.display_name ? `${m.display_name} (${m.slug})` : m.slug!,
+        }));
+      }
+    } catch {
+      // fall through to default models
+    }
+  }
+  return FALLBACK_CODEX_MODELS;
+}
+
+let cachedApprovalFlag: "--approve-for-me" | "--full-auto" | null | undefined;
+function detectCodexApprovalFlag(binPath: string): "--approve-for-me" | "--full-auto" | null {
+  if (cachedApprovalFlag !== undefined) return cachedApprovalFlag;
+  try {
+    const out = execFileSync(binPath, ["exec", "--help"], {
+      encoding: "utf8",
+      timeout: 4_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (out.includes("--approve-for-me")) cachedApprovalFlag = "--approve-for-me";
+    else if (out.includes("--full-auto")) cachedApprovalFlag = "--full-auto";
+    else cachedApprovalFlag = null;
+  } catch {
+    cachedApprovalFlag = null;
+  }
+  return cachedApprovalFlag;
+}
 
 export class CodexRunner implements RunnerAdapter {
   readonly id = "codex" as const;
@@ -21,6 +83,7 @@ export class CodexRunner implements RunnerAdapter {
   async probe(cooldownUntil: number | null): Promise<RunnerHealth> {
     const started = Date.now();
     const bin = resolveWorkingBinary("codex");
+    const models = discoverCodexModels();
     if (!bin) {
       return {
         id: this.id,
@@ -31,7 +94,7 @@ export class CodexRunner implements RunnerAdapter {
         binaryPath: null,
         version: null,
         latencyMs: Date.now() - started,
-        models: CODEX_MODELS,
+        models,
         cooldownUntil,
         error: "codex CLI not found",
       };
@@ -51,7 +114,7 @@ export class CodexRunner implements RunnerAdapter {
       binaryPath: bin.path,
       version: bin.version,
       latencyMs: Date.now() - started,
-      models: CODEX_MODELS,
+      models,
       cooldownUntil,
       ...(hasAuth ? {} : { error: "Sign in with `codex login` or set OPENAI_API_KEY" }),
     };
@@ -73,7 +136,15 @@ export class CodexRunner implements RunnerAdapter {
     }
 
     const args = ["exec", "--json", "--skip-git-repo-check"];
-    if (req.model) args.push("--model", req.model);
+    const approvalFlag = detectCodexApprovalFlag(bin.path);
+    if (approvalFlag) args.push(approvalFlag);
+    if (req.cwd) args.push("--add-dir", req.cwd);
+    const liveModels = discoverCodexModels();
+    const chosenModel =
+      req.model && (liveModels.some((m) => m.id === req.model) || !req.model.startsWith("gpt-5.4"))
+        ? req.model
+        : liveModels[0]?.id;
+    if (chosenModel) args.push("--model", chosenModel);
     args.push("-");
 
     return new Promise((resolve) => {

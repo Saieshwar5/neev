@@ -3,13 +3,16 @@
  * `neev` — Always-On Personal AI Co-Founder Daemon Control CLI
  *
  * Commands:
- *   neev status                   Show live daemon status, PID, uptime, RAM & tasks
- *   neev start | stop | restart   Control the always-on `neevd` daemon (systemd or local)
- *   neev logs [-f]                View or follow daemon logs
- *   neev open [--web|--desktop]   Attach to the running daemon via Desktop app or Web browser
+ *   neev start [--skip-setup]      First-run setup (if needed) + start the always-on `neevd` daemon
+ *   neev setup [section]           Run interactive setup wizard (`brain`, `profile`, `service`, `connectors`)
+ *   neev doctor [--fix] [--json]   Check AI brains, auth status, browser hands & daemon health
+ *   neev status                    Show live daemon status, PID, uptime, RAM & tasks
+ *   neev stop | restart            Control the always-on `neevd` daemon (systemd or local)
+ *   neev logs [-f]                 View or follow daemon logs
+ *   neev open [--web|--desktop]    Attach to the running daemon via Desktop app or Web browser
  *   neev service install|uninstall Install/remove `systemd --user` auto-start service & app icon
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -18,6 +21,7 @@ import { fileURLToPath } from "node:url";
 const SELF_PATH = realpathSync(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(dirname(SELF_PATH), "../../..");
 const DAEMON_ENTRY = join(REPO_ROOT, "packages/daemon/src/cli.ts");
+const WIZARD_ENTRY = join(REPO_ROOT, "packages/daemon/src/setup/cli-wizard.ts");
 const DESKTOP_MAIN = join(REPO_ROOT, "packages/desktop/dist/main.cjs");
 const ELECTRON_BIN = join(REPO_ROOT, "node_modules/.bin/electron");
 const NEEV_HOME = process.env.NEEV_HOME ? resolve(process.env.NEEV_HOME) : join(homedir(), "neev");
@@ -138,7 +142,25 @@ async function cmdStatus() {
   console.log(`  Home:      ${h.neevHome ?? NEEV_HOME}`);
 }
 
-async function cmdStart() {
+function runWizardScript(extraArgs) {
+  const res = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", WIZARD_ENTRY, ...extraArgs],
+    {
+      cwd: REPO_ROOT,
+      stdio: "inherit",
+      env: { ...process.env, NEEV_PORT: String(PORT), NEEV_HOME },
+    },
+  );
+  return res.status ?? 0;
+}
+
+async function cmdStart(opts = {}) {
+  if (!opts.skipSetup) {
+    const code = runWizardScript(["--mode=check"]);
+    if (code === 10) return; // First-run wizard already started/configured daemon
+    if (code !== 0) process.exit(code);
+  }
   const existing = await fetchHealth();
   if (existing?.ok) {
     console.log(`● neevd is already running on ${ORIGIN} (pid=${existing.pid})`);
@@ -199,7 +221,7 @@ async function cmdRestart() {
   }
   await cmdStop();
   await new Promise((r) => setTimeout(r, 400));
-  await cmdStart();
+  await cmdStart({ skipSetup: true });
 }
 
 function cmdLogs(follow) {
@@ -221,7 +243,7 @@ function cmdLogs(follow) {
 }
 
 async function cmdOpen(mode) {
-  await cmdStart();
+  await cmdStart({ skipSetup: true });
   const useDesktop = mode === "desktop" || (mode === "auto" && existsSync(DESKTOP_MAIN) && existsSync(ELECTRON_BIN));
   if (useDesktop) {
     if (!existsSync(DESKTOP_MAIN) || !existsSync(ELECTRON_BIN)) {
@@ -344,12 +366,15 @@ function printHelp() {
       "Neev (नींव) — Always-On Autonomous AI Agent Daemon CLI",
       "",
       "Usage:",
-      "  neev status                   Show daemon health, PID, uptime, RAM & tasks",
-      "  neev start | stop | restart   Control the background neevd daemon",
-      "  neev logs [-f]                Show or follow daemon logs",
-      "  neev open [--web|--desktop]   Open Neev UI attached to the running daemon",
-      "  neev service install          Install systemd --user auto-start service & launcher icon",
-      "  neev service uninstall        Remove systemd --user service & launcher icon",
+      "  neev start [--skip-setup]      First-run setup (if needed) & start background neevd daemon",
+      "  neev setup [section]           Run setup wizard (optional: brain | profile | service | connectors)",
+      "  neev doctor [--fix] [--json]   Inspect AI brains, auth status, browser & daemon health",
+      "  neev status                    Show daemon health, PID, uptime, RAM & tasks",
+      "  neev stop | restart            Stop or restart the background neevd daemon",
+      "  neev logs [-f]                 Show or follow daemon logs",
+      "  neev open [--web|--desktop]    Open Neev UI attached to the running daemon",
+      "  neev service install           Install systemd --user auto-start service & launcher icon",
+      "  neev service uninstall         Remove systemd --user service & launcher icon",
     ].join("\n"),
   );
 }
@@ -362,8 +387,24 @@ switch (cmd) {
     await cmdStatus();
     break;
   case "start":
-    await cmdStart();
+    await cmdStart({ skipSetup: flags.has("--skip-setup") });
     break;
+  case "setup": {
+    const validSections = new Set(["brain", "profile", "service", "connectors"]);
+    const args = ["--mode=setup"];
+    if (sub && validSections.has(sub)) args.push(`--section=${sub}`);
+    const code = runWizardScript(args);
+    if (code !== 0 && code !== 10) process.exit(code);
+    break;
+  }
+  case "doctor": {
+    const args = ["--mode=doctor"];
+    if (flags.has("--fix")) args.push("--fix");
+    if (flags.has("--json")) args.push("--json");
+    const code = runWizardScript(args);
+    if (code !== 0) process.exit(code);
+    break;
+  }
   case "stop":
     await cmdStop();
     break;

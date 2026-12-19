@@ -76,6 +76,7 @@ export interface AgentOsModalProps {
   tvashterStarting: boolean;
   onDraftToChat: (prompt: string) => void;
   onToggleTheme: () => void;
+  onOpenSetupWizard?: () => void;
   onClose: () => void;
   onRefresh: () => void;
 }
@@ -229,6 +230,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [apiKeyDraftName, setApiKeyDraftName] = useState("GEMINI_API_KEY");
   const [apiKeyDraftVal, setApiKeyDraftVal] = useState("");
   const [doctorBusy, setDoctorBusy] = useState(false);
+  const [testingRunnerId, setTestingRunnerId] = useState<RunnerId | null>(null);
   const [daemonHealth, setDaemonHealth] = useState<{
     pid: number;
     uptimeSec: number;
@@ -1734,7 +1736,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                   <div>
                                     <div style={{ fontSize: 13.5, fontWeight: 680 }}>{r.label}</div>
                                     <div style={{ fontSize: 12, color: r.authenticated ? "var(--pigment-emerald)" : "var(--ink-muted)", marginTop: 2 }}>
-                                      {r.authenticated ? "Signed in & ready" : `Sign in via \`${r.id} login\``}
+                                      {r.authenticated ? "Signed in & ready" : (r.error ?? `Sign in via \`${r.id} login\``)}
                                     </div>
                                   </div>
                                   <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
@@ -1752,6 +1754,30 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                           <option key={m.id} value={m.id}>{m.label}</option>
                                         ))}
                                       </select>
+                                    )}
+                                    {r.authenticated && (
+                                      <button
+                                        type="button"
+                                        className="neev-btn"
+                                        disabled={testingRunnerId === r.id}
+                                        style={{ padding: "5px 10px", fontSize: 12 }}
+                                        onClick={async () => {
+                                          setTestingRunnerId(r.id);
+                                          try {
+                                            const model = isDefault ? props.config.activeModel : r.models[0]?.id;
+                                            const res = await api.setupTestProvider(r.id, model);
+                                            await flash(
+                                              res.ok
+                                                ? `✓ ${r.label} responded in ${(res.latencyMs / 1000).toFixed(1)}s.`
+                                                : `✗ ${r.label} failed: ${res.error ?? "no reply"}`,
+                                            );
+                                          } finally {
+                                            setTestingRunnerId(null);
+                                          }
+                                        }}
+                                      >
+                                        {testingRunnerId === r.id ? "Testing…" : "Test"}
+                                      </button>
                                     )}
                                     {!isDefault && (
                                       <button
@@ -1924,23 +1950,35 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             <span className="tabular">
                               {props.spend.cliTurns} CLI turns · API ${props.spend.apiSpendUsd.toFixed(4)}
                             </span>
-                            <button
-                              type="button"
-                              className="neev-btn"
-                              style={{ padding: "4px 10px", fontSize: 11.5 }}
-                              disabled={doctorBusy}
-                              onClick={async () => {
-                                setDoctorBusy(true);
-                                try {
-                                  await api.runDoctor();
-                                  await flash("Provider diagnostics refreshed.");
-                                } finally {
-                                  setDoctorBusy(false);
-                                }
-                              }}
-                            >
-                              {doctorBusy ? "Checking…" : "Run Doctor"}
-                            </button>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              {props.onOpenSetupWizard && (
+                                <button
+                                  type="button"
+                                  className="neev-btn"
+                                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                                  onClick={() => props.onOpenSetupWizard?.()}
+                                >
+                                  Setup Wizard
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="neev-btn"
+                                style={{ padding: "4px 10px", fontSize: 11.5 }}
+                                disabled={doctorBusy}
+                                onClick={async () => {
+                                  setDoctorBusy(true);
+                                  try {
+                                    await api.runDoctor();
+                                    await flash("Provider diagnostics refreshed.");
+                                  } finally {
+                                    setDoctorBusy(false);
+                                  }
+                                }}
+                              >
+                                {doctorBusy ? "Checking…" : "Run Doctor"}
+                              </button>
+                            </div>
                           </div>
                         </div>
                       </details>

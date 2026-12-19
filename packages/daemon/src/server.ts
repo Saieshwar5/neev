@@ -51,6 +51,16 @@ import { NeevDrive } from "./files/drive.ts";
 import { NeevFileIndexer } from "./files/indexer.ts";
 import { handleDriveRoutes } from "./files/routes.ts";
 import { sendDesktopNotification } from "./notify.ts";
+import { applySetupCompletion, type CompleteSetupPayload } from "./setup/apply.ts";
+import {
+  PROVIDER_CATALOG,
+  runProviderInstall,
+  runProviderLogin,
+  testProviderLive,
+  type SetupBrainId,
+} from "./setup/catalog.ts";
+import { scanSystemReadiness } from "./setup/readiness.ts";
+import { resolveWorkingBinary } from "./runners/resolve-bin.ts";
 import { ActionGate } from "./gate.ts";
 import { JobManager } from "./jobs.ts";
 import { NeevMcpGateway, type JsonRpcRequest } from "./mcp/mcp-protocol.ts";
@@ -213,6 +223,19 @@ export class NeevDaemon {
   private stopDriveWatcher: (() => void) | null = null;
   private wakeMonitorTimer: ReturnType<typeof setInterval> | null = null;
   private unsubNotifyBroker: (() => void) | null = null;
+  private setupJobs = new Map<
+    string,
+    {
+      id: string;
+      kind: "install" | "login";
+      runnerId: SetupBrainId;
+      status: "running" | "done" | "error";
+      logs: string[];
+      urls: string[];
+      error?: string;
+      startedAt: number;
+    }
+  >();
   private startedAtMs = Date.now();
   private compactingInFlight = false;
   private stopping = false;
@@ -1197,6 +1220,144 @@ export class NeevDaemon {
         return;
       }
 
+      if (p === "/api/setup/status" && method === "GET") {
+        const hasHistory = this.store.listEvents({ origin: "interactive", limit: 20, omitRawCli: true }).some((e) => e.role === "user");
+        const report = await scanSystemReadiness({
+          paths: this.paths,
+          config: this.config,
+          creds: this.creds,
+          inDaemon: true,
+          hasExistingHistory: hasHistory,
+        });
+        void this.runners.runDoctor().then((r) => this.broker.publish({ type: "doctor_updated", runners: r }));
+        sendJson(res, 200, report);
+        return;
+      }
+
+      if (p === "/api/setup/provider/test" && method === "POST") {
+        const body = (await readJsonBody(req)) as { runnerId?: RunnerId; model?: string };
+        const runnerId = (body.runnerId ?? this.config.activeRunner) as RunnerId;
+        if (!["agy", "codex", "claude", "pi"].includes(runnerId)) {
+          sendJson(res, 400, { error: `Unsupported runner: ${runnerId}` });
+          return;
+        }
+        const adapter = this.runners.get(runnerId);
+        const health = await adapter.probe(null);
+        const chosenModel =
+          (typeof body.model === "string" ? body.model.trim() : "") ||
+          (runnerId === this.config.activeRunner ? this.config.activeModel : "") ||
+          health.models[0]?.id ||
+          PROVIDER_CATALOG[runnerId as SetupBrainId].defaultModel();
+        const result = await testProviderLive(adapter, chosenModel, this.paths.workspaceDir);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (p === "/api/setup/action" && method === "POST") {
+        const body = (await readJsonBody(req)) as { kind?: "install" | "login"; runnerId?: SetupBrainId };
+        const kind = body.kind;
+        const runnerId = body.runnerId;
+        if ((kind !== "install" && kind !== "login") || typeof runnerId !== "string" || !(runnerId in PROVIDER_CATALOG)) {
+          sendJson(res, 400, { error: "Invalid setup action parameters" });
+          return;
+        }
+        const cat = PROVIDER_CATALOG[runnerId];
+        let binPath: string | null = null;
+        if (kind === "login") {
+          if (!cat.binaryName || !cat.loginArgs) {
+            sendJson(res, 400, { error: `${cat.label} does not use CLI login` });
+            return;
+          }
+          const resolved = resolveWorkingBinary(cat.binaryName);
+          if (!resolved) {
+            sendJson(res, 400, { error: `${cat.binaryName} CLI is not installed yet` });
+            return;
+          }
+          binPath = resolved.path;
+        } else if (!cat.installCommand) {
+          sendJson(res, 400, { error: cat.installNote });
+          return;
+        }
+
+        const jobId = `setup_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+        const job: {
+          id: string;
+          kind: "install" | "login";
+          runnerId: SetupBrainId;
+          status: "running" | "done" | "error";
+          logs: string[];
+          urls: string[];
+          error?: string;
+          startedAt: number;
+        } = {
+          id: jobId,
+          kind,
+          runnerId,
+          status: "running",
+          logs: [kind === "install" ? `$ ${cat.installCommand}` : `$ ${cat.loginCommand}`],
+          urls: [],
+          startedAt: Date.now(),
+        };
+        this.setupJobs.set(jobId, job);
+
+        const pushLine = (line: string) => {
+          job.logs.push(line);
+          if (job.logs.length > 80) job.logs.splice(0, job.logs.length - 80);
+        };
+        const pushUrl = (u: string) => {
+          if (!job.urls.includes(u)) job.urls.push(u);
+        };
+
+        const runPromise =
+          kind === "install"
+            ? runProviderInstall(runnerId, { interactive: false, onLine: pushLine, onUrl: pushUrl })
+            : runProviderLogin(runnerId, binPath!, { interactive: false, onLine: pushLine, onUrl: pushUrl });
+
+        void runPromise.then(async (outcome) => {
+          job.status = outcome.ok ? "done" : "error";
+          if (outcome.error) job.error = outcome.error;
+          const freshDoctor = await this.runners.runDoctor();
+          this.broker.publish({ type: "doctor_updated", runners: freshDoctor });
+        });
+
+        // Give fast commands / OAuth URL emission ~1.2s so the first response often already contains the login link
+        await Promise.race([
+          runPromise.catch(() => {}),
+          new Promise((r) => setTimeout(r, 1_200)),
+        ]);
+
+        sendJson(res, 200, { ok: true, job });
+        return;
+      }
+
+      const setupActionMatch = /^\/api\/setup\/action\/([^/]+)$/.exec(p);
+      if (setupActionMatch && method === "GET") {
+        const job = this.setupJobs.get(decodeURIComponent(setupActionMatch[1]!));
+        if (!job) {
+          sendJson(res, 404, { error: "Setup job not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, job });
+        return;
+      }
+
+      if (p === "/api/setup/complete" && method === "POST") {
+        const body = (await readJsonBody(req)) as unknown as CompleteSetupPayload;
+        if (typeof body.activeRunner !== "string" || !(body.activeRunner in PROVIDER_CATALOG)) {
+          sendJson(res, 400, { error: "Please select a valid activeRunner" });
+          return;
+        }
+        const applied = applySetupCompletion(this.paths, body);
+        this.config = applied.config;
+        this.identity = applied.identity;
+        this.broker.publish({ type: "config_changed" });
+        this.broker.publish({ type: "identity_changed" });
+        const freshDoctor = await this.runners.runDoctor();
+        this.broker.publish({ type: "doctor_updated", runners: freshDoctor });
+        sendJson(res, 200, { ok: true, config: applied.config, identity: applied.identity });
+        return;
+      }
+
       if (p === "/api/daemon/restart" && method === "POST") {
         if (!process.env.INVOCATION_ID) {
           sendJson(res, 200, {
@@ -1228,6 +1389,15 @@ export class NeevDaemon {
         const doctor = this.runners.cachedDoctor.length
           ? this.runners.cachedDoctor
           : await this.runners.runDoctor();
+        const chatEvents = this.store.listEvents({ origin: "interactive", limit: 120, omitRawCli: true });
+        const hasHistory = chatEvents.some((e) => e.role === "user");
+        const readyBrainCount = doctor.filter((r) => r.id !== "replay" && r.installed && r.authenticated).length;
+        const setupCompleted =
+          this.config.setupCompleted === true
+            ? true
+            : this.config.setupCompleted === false
+              ? false
+              : hasHistory;
         sendJson(res, 200, {
           version: "0.1.0-m2",
           safeMode: this.safeMode,
@@ -1236,12 +1406,17 @@ export class NeevDaemon {
           config: this.config,
           identity: this.identity,
           runners: doctor,
+          setup: {
+            setupCompleted,
+            needsSetup: !setupCompleted || readyBrainCount === 0,
+            readyBrainCount,
+          },
           node: this.nodeTransport.describe(),
           browser: this.browser.status(),
           spend: this.store.getDailySpend(this.config.dailyApiSpendCapUsd),
           credentials: this.creds.status(KNOWN_SECRET_KEYS),
           topics: this.store.listTopics(500),
-          chatEvents: this.store.listEvents({ origin: "interactive", limit: 120, omitRawCli: true }),
+          chatEvents,
           activityEvents: this.store.listEvents({ origin: "autonomous", limit: 80, omitRawCli: true }),
           activeTurn: this.frontDesk.activeState,
           outboundAudit: this.store.listOutboundAudit(30),

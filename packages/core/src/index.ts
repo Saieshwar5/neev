@@ -196,6 +196,65 @@ export interface NeevConfig {
   voiceModel?: VoiceModelId;
   /** Enable Google gemini-decision-2 ($0 output cost) for closed-ended routing & classification when GEMINI_API_KEY is set. */
   decisionModelEnabled?: boolean;
+  /** Whether the user has completed the first-run setup wizard (CLI or Web UI). */
+  setupCompleted?: boolean;
+}
+
+// ─── First-Run Setup & Readiness Engine ───────────────────────────────────
+
+export interface SetupProviderStatus {
+  id: Exclude<RunnerId, "replay">;
+  label: string;
+  tagline: string;
+  billingKind: "subscription" | "api";
+  installed: boolean;
+  authenticated: boolean;
+  authDetail: string;
+  binaryPath: string | null;
+  version: string | null;
+  models: { id: string; label: string }[];
+  defaultModel: string;
+  installCommand: string | null;
+  installNote: string;
+  loginCommand: string | null;
+  apiKeyProviders?: {
+    id: "google" | "anthropic" | "openai" | "openrouter";
+    label: string;
+    envKey: string;
+    configured: boolean;
+  }[];
+}
+
+export interface SetupCapabilityStatus {
+  id: "node" | "browser" | "systemd" | "github" | "gws" | "voice" | "embeddings";
+  label: string;
+  status: "ready" | "optional" | "attention";
+  detail: string;
+  optional: boolean;
+}
+
+export interface SetupReadinessReport {
+  checkedAt: number;
+  setupCompleted: boolean;
+  needsSetup: boolean;
+  neevHome: string;
+  activeRunner: RunnerId;
+  activeModel: string;
+  readyBrainCount: number;
+  recommendedRunner: Exclude<RunnerId, "replay"> | null;
+  daemonRunning: boolean;
+  daemonServiceManaged: boolean;
+  providers: SetupProviderStatus[];
+  capabilities: SetupCapabilityStatus[];
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  runnerId: RunnerId;
+  model: string;
+  latencyMs: number;
+  reply: string;
+  error?: string;
 }
 
 // ─── Native Local Voice Engine (Neev Voice / sherpa-onnx) ──────────────────

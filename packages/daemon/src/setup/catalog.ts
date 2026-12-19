@@ -1,0 +1,312 @@
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import type { ProviderTestResult, RunnerId } from "@neev/core";
+import type { RunnerAdapter } from "../runners/types.ts";
+import { discoverCodexModels } from "../runners/codex.ts";
+
+export type SetupBrainId = Exclude<RunnerId, "replay">;
+
+export interface ProviderCatalogEntry {
+  id: SetupBrainId;
+  label: string;
+  tagline: string;
+  billingKind: "subscription" | "api";
+  binaryName: string | null;
+  installCommand: string | null;
+  installNote: string;
+  loginArgs: string[] | null;
+  loginCommand: string | null;
+  defaultModel: () => string;
+}
+
+export const API_KEY_PROVIDERS = [
+  { id: "google" as const, label: "Google Gemini API", envKey: "GEMINI_API_KEY", defaultModel: "google:gemini-2.5-flash" },
+  { id: "anthropic" as const, label: "Anthropic Claude API", envKey: "ANTHROPIC_API_KEY", defaultModel: "anthropic:claude-sonnet-4-5" },
+  { id: "openai" as const, label: "OpenAI API", envKey: "OPENAI_API_KEY", defaultModel: "openai:gpt-4.1-mini" },
+  { id: "openrouter" as const, label: "OpenRouter API", envKey: "OPENROUTER_API_KEY", defaultModel: "openrouter:google/gemini-2.5-flash" },
+] as const;
+
+export const PROVIDER_CATALOG: Record<SetupBrainId, ProviderCatalogEntry> = {
+  agy: {
+    id: "agy",
+    label: "Antigravity CLI (agy)",
+    tagline: "Multi-model Google + Claude subscription CLI ($0 extra API cost)",
+    billingKind: "subscription",
+    binaryName: "agy",
+    installCommand: null,
+    installNote: "Install Antigravity IDE/CLI from antigravity.google, then run `agy login`.",
+    loginArgs: ["login"],
+    loginCommand: "agy login",
+    defaultModel: () => "gemini-4-carbon-medium",
+  },
+  codex: {
+    id: "codex",
+    label: "OpenAI Codex CLI (codex)",
+    tagline: "Use your ChatGPT Plus / Pro subscription ($0 extra API cost)",
+    billingKind: "subscription",
+    binaryName: "codex",
+    installCommand: "npm install -g @openai/codex",
+    installNote: "Installs the official @openai/codex CLI globally via npm.",
+    loginArgs: ["login"],
+    loginCommand: "codex login",
+    defaultModel: () => discoverCodexModels()[0]?.id ?? "gpt-5.6-luna",
+  },
+  claude: {
+    id: "claude",
+    label: "Claude Code CLI (claude)",
+    tagline: "Use your Claude Pro / Max subscription ($0 extra API cost)",
+    billingKind: "subscription",
+    binaryName: "claude",
+    installCommand: "curl -fsSL https://claude.ai/install.sh | bash",
+    installNote: "Runs Anthropic's official Claude Code installer (or `npm install -g @anthropic-ai/claude-code`).",
+    loginArgs: ["auth", "login"],
+    loginCommand: "claude auth login",
+    defaultModel: () => "sonnet",
+  },
+  pi: {
+    id: "pi",
+    label: "Direct API Keys (pi-dev)",
+    tagline: "No subscription needed — Gemini, Anthropic, OpenAI, or OpenRouter keys",
+    billingKind: "api",
+    binaryName: null,
+    installCommand: null,
+    installNote: "Built into Neev — just paste an API key.",
+    loginArgs: null,
+    loginCommand: null,
+    defaultModel: () => "google:gemini-2.5-flash",
+  },
+};
+
+export const PROVIDER_ORDER: SetupBrainId[] = ["agy", "codex", "claude", "pi"];
+
+/**
+ * Refresh process.env.PATH to include common user-level and npm global bin directories
+ * so newly installed CLIs (`codex`, `claude`, `agy`) are discovered immediately in the same session.
+ */
+export function refreshProcessPath(): string {
+  const home = homedir();
+  const extraDirs: string[] = [
+    join(home, ".local", "bin"),
+    join(home, ".npm-global", "bin"),
+    join(home, ".claude", "local", "bin"),
+    join(home, ".gemini", "antigravity", "bin"),
+    "/usr/local/bin",
+    "/usr/bin",
+  ];
+
+  try {
+    const npmPrefix = execFileSync("npm", ["prefix", "-g"], {
+      encoding: "utf8",
+      timeout: 3_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (npmPrefix) extraDirs.unshift(join(npmPrefix, "bin"));
+  } catch {
+    // npm not installed or unavailable
+  }
+
+  const current = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+  const seen = new Set(current);
+  const merged = [...current];
+  for (const dir of extraDirs) {
+    if (!seen.has(dir) && existsSync(dir)) {
+      seen.add(dir);
+      merged.push(dir);
+    }
+  }
+  const next = merged.join(delimiter);
+  process.env.PATH = next;
+  return next;
+}
+
+export interface StreamExecOptions {
+  interactive?: boolean;
+  timeoutMs?: number;
+  onLine?: (line: string) => void;
+  onUrl?: (url: string) => void;
+}
+
+const URL_RE = /https?:\/\/[^\s"'<>()]+/g;
+
+function extractAndEmitUrls(chunk: string, seen: Set<string>, onUrl?: (url: string) => void): void {
+  if (!onUrl) return;
+  for (const match of chunk.matchAll(URL_RE)) {
+    const clean = match[0].replace(/[.,;:!?]+$/, "");
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      onUrl(clean);
+    }
+  }
+}
+
+/**
+ * Run an official provider CLI installer (explicitly confirmed by the user).
+ */
+export async function runProviderInstall(
+  id: SetupBrainId,
+  opts: StreamExecOptions = {},
+): Promise<{ ok: boolean; error?: string }> {
+  const entry = PROVIDER_CATALOG[id];
+  if (!entry.installCommand) {
+    return { ok: false, error: entry.installNote };
+  }
+
+  const timeoutMs = opts.timeoutMs ?? 180_000;
+  return new Promise((resolve) => {
+    const child = spawn("bash", ["-lc", entry.installCommand!], {
+      stdio: opts.interactive ? "inherit" : ["ignore", "pipe", "pipe"],
+      env: { ...process.env },
+    });
+
+    const seenUrls = new Set<string>();
+    let errTail = "";
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+
+    if (!opts.interactive) {
+      const handleChunk = (buf: Buffer, isErr: boolean) => {
+        const text = buf.toString("utf8");
+        if (isErr) errTail = (errTail + text).slice(-1200);
+        extractAndEmitUrls(text, seenUrls, opts.onUrl);
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) opts.onLine?.(trimmed);
+        }
+      };
+      child.stdout?.on("data", (b: Buffer) => handleChunk(b, false));
+      child.stderr?.on("data", (b: Buffer) => handleChunk(b, true));
+    }
+
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: err.message });
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      refreshProcessPath();
+      if (code === 0) resolve({ ok: true });
+      else resolve({ ok: false, error: errTail.trim() || `Installer exited with code ${code}` });
+    });
+  });
+}
+
+/**
+ * Run a provider's native interactive OAuth login CLI (`agy login`, `codex login`, `claude auth login`).
+ */
+export async function runProviderLogin(
+  id: SetupBrainId,
+  binaryPath: string,
+  opts: StreamExecOptions = {},
+): Promise<{ ok: boolean; error?: string }> {
+  const entry = PROVIDER_CATALOG[id];
+  if (!entry.loginArgs) {
+    return { ok: false, error: `${entry.label} uses API keys rather than CLI login.` };
+  }
+
+  const timeoutMs = opts.timeoutMs ?? 240_000;
+  return new Promise((resolve) => {
+    const child = spawn(binaryPath, entry.loginArgs!, {
+      stdio: opts.interactive ? "inherit" : ["ignore", "pipe", "pipe"],
+      env: { ...process.env },
+    });
+
+    const seenUrls = new Set<string>();
+    let errTail = "";
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+
+    if (!opts.interactive) {
+      const handleChunk = (buf: Buffer, isErr: boolean) => {
+        const text = buf.toString("utf8");
+        if (isErr) errTail = (errTail + text).slice(-1200);
+        extractAndEmitUrls(text, seenUrls, opts.onUrl);
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) opts.onLine?.(trimmed);
+        }
+      };
+      child.stdout?.on("data", (b: Buffer) => handleChunk(b, false));
+      child.stderr?.on("data", (b: Buffer) => handleChunk(b, true));
+    }
+
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: err.message });
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ ok: true });
+      else resolve({ ok: false, error: errTail.trim() || `Login exited with code ${code}` });
+    });
+  });
+}
+
+/**
+ * Send a tiny real 1-sentence ping to prove a provider + model actually answers.
+ */
+export async function testProviderLive(
+  runner: RunnerAdapter,
+  model: string,
+  cwd: string,
+  timeoutMs = 30_000,
+): Promise<ProviderTestResult> {
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const systemPrefix = "You are running a quick connectivity health check. Reply with exactly: READY";
+  const userText = "Ping — reply with READY.";
+
+  try {
+    const res = await runner.run(
+      {
+        model,
+        cwd,
+        prompt: {
+          systemPrefix,
+          dynamicContext: "",
+          messages: [{ role: "user", content: userText }],
+          cliPrompt: `${systemPrefix}\n\nUser: ${userText}`,
+          slices: [],
+        },
+        signal: controller.signal,
+      },
+      {
+        onDelta: () => {},
+      },
+    );
+    clearTimeout(timer);
+    const reply = (res.text ?? "").trim();
+    const ok = !res.error && reply.length > 0;
+    return {
+      ok,
+      runnerId: runner.id,
+      model,
+      latencyMs: Date.now() - started,
+      reply: reply.slice(0, 160),
+      ...(res.error ? { error: res.error } : ok ? {} : { error: "Provider returned an empty response." }),
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    return {
+      ok: false,
+      runnerId: runner.id,
+      model,
+      latencyMs: Date.now() - started,
+      reply: "",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

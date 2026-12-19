@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import type { RunnerHealth } from "@neev/core";
 import { killProcessGroup } from "../sandbox.ts";
 import { resolveWorkingBinary } from "./resolve-bin.ts";
@@ -37,10 +37,49 @@ export class ClaudeRunner implements RunnerAdapter {
       };
     }
 
-    const hasAuth =
-      Boolean(process.env.ANTHROPIC_API_KEY) ||
-      existsSync(join(homedir(), ".claude", ".credentials.json")) ||
-      existsSync(join(homedir(), ".claude.json"));
+    let hasAuth = Boolean(process.env.ANTHROPIC_API_KEY);
+    let authError: string | undefined;
+
+    if (!hasAuth) {
+      // Query real CLI auth status first (avoids false positives when ~/.claude.json exists with an expired session)
+      try {
+        const raw = execFileSync(bin.path, ["auth", "status"], {
+          encoding: "utf8",
+          timeout: 4_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const firstBrace = raw.indexOf("{");
+        const lastBrace = raw.lastIndexOf("}");
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          const parsed = JSON.parse(raw.slice(firstBrace, lastBrace + 1)) as {
+            loggedIn?: boolean;
+            authMethod?: string;
+          };
+          hasAuth = Boolean(parsed.loggedIn);
+          if (!hasAuth) {
+            authError = "Sign in with `claude auth login` (or set ANTHROPIC_API_KEY)";
+          }
+        }
+      } catch (err) {
+        // Some older claude builds print JSON to stdout even on non-zero exit
+        const stdout = (err as { stdout?: unknown })?.stdout;
+        const text = typeof stdout === "string" ? stdout : Buffer.isBuffer(stdout) ? stdout.toString("utf8") : "";
+        const firstBrace = text.indexOf("{");
+        const lastBrace = text.lastIndexOf("}");
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+          try {
+            const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1)) as { loggedIn?: boolean };
+            hasAuth = Boolean(parsed.loggedIn);
+            if (!hasAuth) authError = "Sign in with `claude auth login` (or set ANTHROPIC_API_KEY)";
+          } catch {
+            hasAuth = existsSync(join(homedir(), ".claude", ".credentials.json"));
+          }
+        } else {
+          hasAuth = existsSync(join(homedir(), ".claude", ".credentials.json"));
+          if (!hasAuth) authError = "Sign in with `claude auth login` (or set ANTHROPIC_API_KEY)";
+        }
+      }
+    }
 
     return {
       id: this.id,
@@ -53,7 +92,7 @@ export class ClaudeRunner implements RunnerAdapter {
       latencyMs: Date.now() - started,
       models: CLAUDE_MODELS,
       cooldownUntil,
-      ...(hasAuth ? {} : { error: "Sign in with `claude` or set ANTHROPIC_API_KEY" }),
+      ...(hasAuth ? {} : { error: authError ?? "Sign in with `claude auth login` or set ANTHROPIC_API_KEY" }),
     };
   }
 
