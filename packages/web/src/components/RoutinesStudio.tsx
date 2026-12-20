@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   AutonomySnapshot,
+  EventTriggerRule,
+  McpWatcherRule,
   ScheduleDeliveryMode,
   ScheduleEscalationPolicy,
   ScheduleIntervalSpec,
@@ -384,17 +386,14 @@ export interface RoutinesStudioProps {
   autonomousPaused: boolean;
   initialDraftTitle?: string | null;
   onConsumedDraftTitle?: () => void;
-  onOpenSettingsTab: () => void;
+  onOpenWebhooks: () => void;
   onFlash: (msg: string) => Promise<void> | void;
   onRefresh: () => void;
 }
 
 export function RoutinesStudio(props: RoutinesStudioProps) {
   const [filter, setFilter] = useState<"active" | "paused" | "history">("active");
-  const [builderOpen, setBuilderOpen] = useState<boolean>(() => {
-    const customCount = props.autonomy.schedules.filter((s) => !s.builtinAction).length;
-    return customCount === 0;
-  });
+  const [builderOpen, setBuilderOpen] = useState<boolean>(false);
   const [draft, setDraft] = useState<BuilderDraft>(() => createEmptyDraft());
   const [saving, setSaving] = useState(false);
   const [stopExpanded, setStopExpanded] = useState(false);
@@ -427,10 +426,37 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
   const nextRuns = useMemo(() => computeNextPreviewRuns(draft, 3), [draft]);
 
   const hb = props.autonomy.heartbeat;
-  const triageOn = hb.proactiveTriageEnabled !== false && !props.autonomousPaused;
-  const activeSources = (hb.proactiveSources ?? ["gmail", "calendar", "github"])
-    .map((s) => (s === "github" ? "GitHub" : s[0]!.toUpperCase() + s.slice(1)))
-    .join(" · ");
+  const triageOn = hb.proactiveTriageEnabled !== false;
+  const activeSources = new Set(hb.proactiveSources ?? ["gmail", "calendar", "github"]);
+  const triggers = props.autonomy.triggers ?? [];
+  const watchers = props.autonomy.mcpWatchers ?? [];
+
+  async function toggleProactiveSource(src: "gmail" | "calendar" | "github") {
+    const next = new Set(activeSources);
+    if (!triageOn) {
+      await autonomyApi("/heartbeat", "PATCH", {
+        proactiveTriageEnabled: true,
+        proactiveSources: [src],
+      });
+      props.onRefresh();
+      return;
+    }
+    if (next.has(src)) {
+      next.delete(src);
+      if (next.size === 0) {
+        await autonomyApi("/heartbeat", "PATCH", { proactiveTriageEnabled: false });
+      } else {
+        await autonomyApi("/heartbeat", "PATCH", { proactiveSources: Array.from(next) });
+      }
+    } else {
+      next.add(src);
+      await autonomyApi("/heartbeat", "PATCH", {
+        proactiveTriageEnabled: true,
+        proactiveSources: Array.from(next),
+      });
+    }
+    props.onRefresh();
+  }
 
   function openNewBuilder() {
     setDraft(createEmptyDraft());
@@ -499,27 +525,30 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
             : "Runs forever";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* COMPACT HEADER BAR: Proactive Inbox Status Pill + Primary "+ New Routine" Button */}
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      {/* COMPACT HEADER BAR: Quiet Hours Pill + Primary "+ New Routine" Button */}
       <div className="rt-top-bar">
-        <div className="rt-live-pill">
-          <span className={`rt-dot ${triageOn ? "is-on" : ""}`} />
-          <span>
-            <strong>Proactive Inbox:</strong>{" "}
-            {props.autonomousPaused
-              ? "Paused globally"
-              : triageOn
-                ? `${activeSources} · Draft-only`
-                : "Off"}
-          </span>
-          <button
-            type="button"
-            className="rt-link-btn"
-            onClick={props.onOpenSettingsTab}
+        <label className="rt-quiet-pill" title="Stays awake while you're using Neev; holds overnight pings until morning">
+          <span>🌙</span>
+          <span style={{ color: "var(--ink-muted)" }}>Quiet hours:</span>
+          <select
+            className="rt-quiet-select"
+            value={hb.quietStartHour === hb.quietEndHour ? "off" : `${hb.quietStartHour}-${hb.quietEndHour}`}
+            onChange={async (e) => {
+              const v = e.target.value;
+              const [start, end] = v === "off" ? [0, 0] : v.split("-").map(Number);
+              await autonomyApi("/heartbeat", "PATCH", { quietStartHour: start, quietEndHour: end });
+              props.onRefresh();
+              await props.onFlash(v === "off" ? "Quiet hours turned off (24/7)." : "Updated quiet hours.");
+            }}
           >
-            Tune
-          </button>
-        </div>
+            <option value="22-7">22:00 – 07:00</option>
+            <option value="23-7">23:00 – 07:00</option>
+            <option value="0-7">00:00 – 07:00</option>
+            <option value="1-8">01:00 – 08:00</option>
+            <option value="off">Off (24/7)</option>
+          </select>
+        </label>
 
         <button
           type="button"
@@ -527,9 +556,30 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
           style={{ padding: "6px 13px", fontSize: 12.5, fontWeight: 650 }}
           onClick={() => (builderOpen && !draft.editingId ? setBuilderOpen(false) : openNewBuilder())}
         >
-          {builderOpen && !draft.editingId ? "Close Builder" : "+ New Routine"}
+          {builderOpen && !draft.editingId ? "Close" : "+ New Routine"}
         </button>
       </div>
+
+      {/* Subtle pause banner — only shown when global Kill Switch is paused */}
+      {props.autonomousPaused && (
+        <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "10px 14px" }}>
+          <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+            ⏸ All scheduled routines and live watching are currently paused.
+          </span>
+          <button
+            type="button"
+            className="neev-btn neev-btn-accent"
+            style={{ padding: "4px 11px", fontSize: 12 }}
+            onClick={async () => {
+              await api.setKillSwitch(false);
+              props.onRefresh();
+              await props.onFlash("Resumed all automations.");
+            }}
+          >
+            Resume
+          </button>
+        </div>
+      )}
 
       {/* FOCUSED VISUAL ROUTINE BUILDER (New or Edit) */}
       {builderOpen && (
@@ -1021,10 +1071,10 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
         </form>
       )}
 
-      {/* ROUTINES LIST (Clean, Scannable, List-First) */}
+      {/* SECTION 1: ROUTINES · ON A SCHEDULE (Clean, Scannable, List-First) */}
       <section className="os-section">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
-          <h3 className="os-section-title" style={{ marginBottom: 0 }}>Your routines</h3>
+          <h3 className="os-section-title" style={{ marginBottom: 0 }}>Routines · On a Schedule</h3>
           <div style={{ display: "flex", gap: 5 }}>
             {(
               [
@@ -1274,277 +1324,195 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
           })
         )}
       </section>
-    </div>
-  );
-}
 
-export interface QuietHoursAndLogPanelProps {
-  agentName: string;
-  autonomy: AutonomySnapshot;
-  autonomousPaused: boolean;
-  onFlash: (msg: string) => Promise<void> | void;
-  onRefresh: () => void;
-}
-
-export function QuietHoursAndLogPanel(props: QuietHoursAndLogPanelProps) {
-  const hb = props.autonomy.heartbeat;
-  const triageOn = hb.proactiveTriageEnabled !== false;
-  const activeSources = new Set(hb.proactiveSources ?? ["gmail", "calendar", "github"]);
-  const sourceDefs: { id: "gmail" | "calendar" | "github"; label: string }[] = [
-    { id: "gmail", label: "Gmail" },
-    { id: "calendar", label: "Calendar" },
-    { id: "github", label: "GitHub" },
-  ];
-
-  const recentActivity = useMemo(() => {
-    const items: {
-      id: string;
-      scheduleName: string;
-      ranAt: number;
-      outcome: string;
-      summary: string;
-    }[] = [];
-    for (const s of props.autonomy.schedules) {
-      for (const r of s.recentRuns ?? []) {
-        items.push({
-          id: r.id,
-          scheduleName: s.name,
-          ranAt: r.ranAt,
-          outcome: r.outcome,
-          summary: r.summary,
-        });
-      }
-    }
-    return items.sort((a, b) => b.ranAt - a.ranAt).slice(0, 15);
-  }, [props.autonomy.schedules]);
-
-  const toggleSource = async (src: "gmail" | "calendar" | "github") => {
-    const next = new Set(activeSources);
-    if (next.has(src)) {
-      if (next.size <= 1) return;
-      next.delete(src);
-    } else {
-      next.add(src);
-    }
-    await autonomyApi("/heartbeat", "PATCH", { proactiveSources: Array.from(next) });
-    props.onRefresh();
-  };
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Global Master Autonomy Switch */}
-      <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ fontSize: 14, fontWeight: 700 }}>
-            {props.autonomousPaused ? "⏸ All Automations Paused" : "🟢 24/7 Autonomy Active"}
-          </div>
-          <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-            {props.autonomousPaused
-              ? "Scheduled routines, triggers, and proactive inbox checks are paused until you resume."
-              : `${props.agentName} runs your routines and watches triggers quietly in the background while keeping sends behind ActionGate.`}
+      {/* SECTION 2: LIVE WATCHING · WHEN EVENTS HAPPEN (READ / TOGGLE ONLY — CREATED VIA CHAT!) */}
+      <section className="os-section rt-watching-section">
+        <div style={{ marginBottom: 8 }}>
+          <h3 className="os-section-title" style={{ marginBottom: 2 }}>Live Watching · When Events Happen</h3>
+          <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+            {props.agentName} filters out newsletters &amp; promos automatically and drafts replies. Tell {props.agentName} in chat to watch anything new.
           </div>
         </div>
-        <button
-          type="button"
-          className={`neev-btn ${props.autonomousPaused ? "neev-btn-accent" : ""}`}
-          style={{ padding: "6px 13px", fontSize: 12, flexShrink: 0 }}
-          onClick={async () => {
-            await api.setKillSwitch(!props.autonomousPaused);
-            props.onRefresh();
-            await props.onFlash(props.autonomousPaused ? "Resumed all automations." : "Paused all automations.");
-          }}
-        >
-          {props.autonomousPaused ? "Resume All" : "Pause All"}
-        </button>
-      </div>
 
-      {/* Proactive Wake-Up Triage */}
-      <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-              <span style={{ fontSize: 14, fontWeight: 700 }}>⚡ Proactive Wake-Up (Draft &amp; Ask)</span>
-              <span className="neev-badge" style={{ color: triageOn ? "var(--pigment-emerald)" : "var(--ink-muted)" }}>
-                {triageOn ? "Draft-only · Safe" : "Off"}
-              </span>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45, marginTop: 3 }}>
-              Filters out newsletters &amp; promos automatically, wakes up on actionable messages, saves drafts or preps options, and asks you before sending anything.
+        {/* Connected Apps One-Row Toggles */}
+        <div className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 13.5, fontWeight: 650 }}>Inbox &amp; Connected Apps</div>
+            <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+              Draft-only · asks before sending anything
             </div>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={triageOn}
-            className={`os-switch ${triageOn ? "is-on" : ""}`}
-            onClick={async () => {
-              await autonomyApi("/heartbeat", "PATCH", { proactiveTriageEnabled: !triageOn });
-              props.onRefresh();
-              await props.onFlash(!triageOn ? "Proactive Wake-Up enabled." : "Proactive Wake-Up paused.");
-            }}
-          >
-            <i />
-          </button>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {sourceDefs.map((s) => {
-              const on = activeSources.has(s.id);
+            {(
+              [
+                { id: "gmail", label: "Gmail" },
+                { id: "calendar", label: "Calendar" },
+                { id: "github", label: "GitHub" },
+              ] as const
+            ).map((app) => {
+              const on = triageOn && activeSources.has(app.id);
               return (
                 <button
-                  key={s.id}
+                  key={app.id}
                   type="button"
-                  className={`studio-pill ${on && triageOn ? "is-active" : ""}`}
-                  style={{ padding: "4px 10px", fontSize: 11.5, opacity: triageOn ? 1 : 0.55 }}
-                  disabled={!triageOn}
-                  onClick={() => void toggleSource(s.id)}
+                  className={`studio-pill ${on ? "is-active" : ""}`}
+                  style={{ padding: "5px 11px", fontSize: 12 }}
+                  onClick={() => void toggleProactiveSource(app.id)}
                 >
-                  {on ? "✓ " : ""}
-                  {s.label}
+                  {on ? "✓ " : ""}{app.label}
                 </button>
               );
             })}
           </div>
-          <button
-            type="button"
-            className="neev-btn"
-            style={{ padding: "4px 10px", fontSize: 11.5 }}
-            disabled={!triageOn}
-            onClick={async () => {
-              const res = await autonomyApi<{ woken?: boolean; note?: string }>("/proactive/check-now", "POST", {});
-              props.onRefresh();
-              await props.onFlash(res.woken ? `${props.agentName} woke up on new signals!` : res.note || "All clear right now.");
-            }}
-          >
-            Check now
-          </button>
         </div>
 
-        {hb.proactiveLastSummary && (
-          <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-            Last check: {hb.proactiveLastSummary}
-          </div>
-        )}
-      </div>
+        {/* Custom Watch Rules (Event Triggers created via chat — read / test / toggle / delete only) */}
+        {triggers.map((t: EventTriggerRule) => {
+          const runs = t.recentRuns ?? [];
+          const modeLabel =
+            t.actionMode === "notify_only"
+              ? "🔔 Notify"
+              : t.actionMode === "auto_safe"
+                ? "⚡ Auto-safe"
+                : "✉️ Draft & ask";
+          return (
+            <div key={t.id} className="os-card" style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 650 }}>{t.name}</span>
+                    <span className="neev-badge" style={{ fontSize: 10.5 }}>{t.source}</span>
+                    <span className="neev-badge" style={{ fontSize: 10.5 }}>{modeLabel}</span>
+                    {t.fireCount > 0 && (
+                      <span className="neev-badge tabular" style={{ fontSize: 10.5 }}>{t.fireCount}× triggered</span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                    {t.matchQuery ? `Watches for: "${t.matchQuery}"` : `Watches all ${t.source} events`}
+                    {t.lastNote ? ` · ${t.lastNote}` : ""}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="neev-btn"
+                    style={{ padding: "4px 9px", fontSize: 11.5 }}
+                    onClick={async () => {
+                      const res = await api.testTrigger(t.id);
+                      await props.onFlash(res.note || `Tested "${t.name}".`);
+                    }}
+                  >
+                    Test
+                  </button>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={t.enabled}
+                    className={`os-switch ${t.enabled ? "is-on" : ""}`}
+                    onClick={async () => {
+                      await api.updateTrigger(t.id, { enabled: !t.enabled });
+                      props.onRefresh();
+                    }}
+                    title={t.enabled ? "Pause rule" : "Resume rule"}
+                  >
+                    <i />
+                  </button>
+                  <button
+                    type="button"
+                    className="micro-action-btn"
+                    title="Remove rule"
+                    onClick={async () => {
+                      await api.deleteTrigger(t.id);
+                      await props.onFlash(`Removed watch rule "${t.name}".`);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+              {runs.length > 0 && (
+                <details style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  <summary style={{ cursor: "pointer" }}>Recent triggers ({runs.length})</summary>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+                    {runs.slice(0, 5).map((r) => (
+                      <div key={r.id} className="tabular" style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+                        <span style={{ opacity: 0.7 }}>{new Date(r.ranAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                        <span className="neev-badge" style={{ fontSize: 10 }}>{r.outcome}</span>
+                        <span>{r.note}</span>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </div>
+          );
+        })}
 
-      {/* Quiet Hours & Heartbeat Grid */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10 }}>
-        <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ fontSize: 13.5, fontWeight: 700 }}>🌙 Quiet Hours (when away)</div>
-          <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.45 }}>
-            Stays awake while you&apos;re actively using Neev; queues overnight background pings for morning.
-          </div>
-          <select
-            className="neev-input"
-            style={{ width: "auto", padding: "5px 10px", fontSize: 12 }}
-            value={hb.quietStartHour === hb.quietEndHour ? "off" : `${hb.quietStartHour}-${hb.quietEndHour}`}
-            onChange={async (e) => {
-              const v = e.target.value;
-              const [start, end] = v === "off" ? [0, 0] : v.split("-").map(Number);
-              await autonomyApi("/heartbeat", "PATCH", { quietStartHour: start, quietEndHour: end });
-              props.onRefresh();
-              await props.onFlash("Updated quiet hours.");
-            }}
-          >
-            <option value="22-7">22:00 – 07:00</option>
-            <option value="23-7">23:00 – 07:00</option>
-            <option value="0-7">00:00 – 07:00</option>
-            <option value="1-8">01:00 – 08:00</option>
-            <option value="off">Off (24/7)</option>
-          </select>
-        </div>
-
-        <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <div style={{ fontSize: 13.5, fontWeight: 700 }}>💓 Smart Heartbeat</div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={hb.enabled}
-              className={`os-switch ${hb.enabled ? "is-on" : ""}`}
-              onClick={async () => {
-                await autonomyApi("/heartbeat", "PATCH", { enabled: !hb.enabled });
-                props.onRefresh();
-              }}
-            >
-              <i />
-            </button>
-          </div>
-          <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.45 }}>
-            Zero-token periodic scan for overdue commitments and workspace health every {hb.intervalMinutes} min.
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <select
-              className="neev-input"
-              style={{ width: "auto", padding: "4px 8px", fontSize: 12 }}
-              value={hb.intervalMinutes}
-              onChange={async (e) => {
-                await autonomyApi("/heartbeat", "PATCH", { intervalMinutes: Number(e.target.value) });
-                props.onRefresh();
-              }}
-            >
-              <option value={30}>Every 30m</option>
-              <option value={60}>Every 60m</option>
-              <option value={120}>Every 2h</option>
-            </select>
-            <button
-              type="button"
-              className="neev-btn"
-              style={{ padding: "4px 10px", fontSize: 11.5 }}
-              onClick={async () => {
-                const res = await autonomyApi<{ summary?: string; note?: string }>("/heartbeat/run", "POST", { force: true });
-                props.onRefresh();
-                await props.onFlash(res.summary || res.note || "Heartbeat scan finished.");
-              }}
-            >
-              Scan now
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Recent Autonomous Wake-Up Log */}
-      <section className="os-section">
-        <h3 className="os-section-title">Recent wake-up activity</h3>
-        {recentActivity.length === 0 ? (
-          <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-            No routine wake-ups logged yet. When your routines run, their outcomes appear here.
-          </div>
-        ) : (
-          <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {recentActivity.map((item) => (
-              <div
-                key={item.id}
-                className="tabular"
-                style={{
-                  display: "flex",
-                  alignItems: "baseline",
-                  gap: 8,
-                  fontSize: 12,
-                  paddingBottom: 7,
-                  borderBottom: "1px solid var(--border-subtle)",
+        {/* Active MCP Delta Watchers (created via chat — poll / toggle / delete only) */}
+        {watchers.map((mw: McpWatcherRule) => (
+          <div key={mw.id} className="os-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 13.5, fontWeight: 650 }}>{mw.name}</span>
+                <span className="neev-badge" style={{ fontSize: 10.5 }}>{mw.serverId}</span>
+                <span className="neev-badge tabular" style={{ fontSize: 10.5 }}>every {mw.intervalMinutes}m</span>
+              </div>
+              {mw.lastError && (
+                <div style={{ fontSize: 11.5, color: "var(--pigment-crimson)", marginTop: 2 }}>{mw.lastError}</div>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="neev-btn"
+                style={{ padding: "4px 9px", fontSize: 11.5 }}
+                onClick={async () => {
+                  const res = await api.pollMcpWatcher(mw.id);
+                  await props.onFlash(
+                    res.ok
+                      ? res.seededBaseline
+                        ? `Seeded baseline for "${mw.name}".`
+                        : `Checked "${mw.name}": ${res.emitted.length} new item(s).`
+                      : res.error || "Check failed.",
+                  );
                 }}
               >
-                <span style={{ color: "var(--ink-muted)", fontSize: 11, flexShrink: 0 }}>
-                  {new Date(item.ranAt).toLocaleString([], {
-                    month: "short",
-                    day: "numeric",
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}
-                </span>
-                <strong style={{ flexShrink: 0 }}>{item.scheduleName}</strong>
-                <span className="neev-badge" style={{ fontSize: 10, flexShrink: 0 }}>
-                  {item.outcome}
-                </span>
-                <span style={{ color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {item.summary}
-                </span>
-              </div>
-            ))}
+                Check
+              </button>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={mw.enabled}
+                className={`os-switch ${mw.enabled ? "is-on" : ""}`}
+                onClick={async () => {
+                  await api.updateMcpWatcher(mw.id, { enabled: !mw.enabled });
+                  props.onRefresh();
+                }}
+              >
+                <i />
+              </button>
+              <button
+                type="button"
+                className="micro-action-btn"
+                title="Remove watcher"
+                onClick={async () => {
+                  await api.deleteMcpWatcher(mw.id);
+                  await props.onFlash(`Removed watcher "${mw.name}".`);
+                }}
+              >
+                ✕
+              </button>
+            </div>
           </div>
-        )}
+        ))}
+
+        {/* Clean Chat Hint + Webhook Link to Integrations */}
+        <div className="rt-chat-hint">
+          <span>💬 Want {props.agentName} to react to a new email topic, Shopify ticket, or app event? Just ask in chat.</span>
+          <button type="button" className="rt-link-btn" onClick={props.onOpenWebhooks}>
+            Need a Webhook URL? → Integrations
+          </button>
+        </div>
       </section>
     </div>
   );

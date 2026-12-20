@@ -33,8 +33,7 @@ import { AgentAvatar3D, warmAllAvatarSnapshots, type AgentPresenceState } from "
 import { FileDrawer } from "./FileDrawer.tsx";
 import { IntegrationsStudio } from "./IntegrationsStudio.tsx";
 import { NeedsMeCard } from "./NeedsMeCard.tsx";
-import { QuietHoursAndLogPanel, RoutinesStudio } from "./RoutinesStudio.tsx";
-import { TriggersHubPanel } from "./TriggersHubPanel.tsx";
+import { RoutinesStudio } from "./RoutinesStudio.tsx";
 
 export type AgentStudioView = "home" | "files" | "memory" | "automations" | "integrations" | "preferences";
 /** Accepts both new Studio view names and legacy tab names for seamless routing. */
@@ -161,9 +160,9 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [taskMenuId, setTaskMenuId] = useState<string | null>(null);
   const [needsFilter, setNeedsFilter] = useState<"all" | "drafts" | "decisions" | "approvals">("all");
 
-  // Automations sub-tab (3 clean tabs: Routines · Event Triggers · Quiet Hours & Log)
-  const [autoSubTab, setAutoSubTab] = useState<"missions" | "triggers" | "settings">("missions");
+  // Automations / Integrations cross-navigation state
   const [pendingRoutineDraft, setPendingRoutineDraft] = useState<string | null>(null);
+  const [expandWebhooks, setExpandWebhooks] = useState(false);
 
   // Files view state
   const [filesFilter, setFilesFilter] = useState<FilesFilter>("all");
@@ -470,7 +469,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
     home: { title: "Home", sub: `What needs your attention and what ${props.identity.name} is handling right now` },
     files: { title: "Files", sub: `Everything ${props.identity.name} created, downloaded, or mounted from your laptop` },
     memory: { title: "Memory", sub: `What ${props.identity.name} remembers about you, your rules, and active projects` },
-    automations: { title: "Automations", sub: `Routines ${props.identity.name} runs automatically on your schedule` },
+    automations: { title: "Automations", sub: `Schedules you manage here, plus live apps & rules ${props.identity.name} is watching for you` },
     integrations: { title: "Integrations", sub: `Apps ${props.identity.name} can read or act on, plus your encrypted login vault` },
     preferences: { title: "Preferences", sub: "Companion identity, AI brain, voice engine, and safety guardrails" },
   };
@@ -690,7 +689,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
                               onOpenScheduleDraft={(title) => {
                                 setPendingRoutineDraft(title);
                                 setView("automations");
-                                setAutoSubTab("missions");
                               }}
                               onOpenRightTarget={(target) => {
                                 props.onClose();
@@ -1767,73 +1765,35 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 </>
               )}
 
-              {/* ═══ 4. AUTOMATIONS (CLEAN 3-TAB STUDIO) ═══ */}
+              {/* ═══ 4. AUTOMATIONS (ZERO SUB-TABS: MANUAL ROUTINES + LIVE WATCHING) ═══ */}
               {view === "automations" && (
-                <>
-                  <div className="studio-pill-bar">
-                    <button
-                      type="button"
-                      className={`studio-pill ${autoSubTab === "missions" ? "is-active" : ""}`}
-                      onClick={() => setAutoSubTab("missions")}
-                    >
-                      ⏰ Routines ({props.autonomy.schedules.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`studio-pill ${autoSubTab === "triggers" ? "is-active" : ""}`}
-                      onClick={() => setAutoSubTab("triggers")}
-                    >
-                      ⚡ Event Triggers ({props.autonomy.triggers.length + (props.autonomy.webhooks?.length ?? 0) + (props.autonomy.mcpWatchers?.length ?? 0)})
-                    </button>
-                    <button
-                      type="button"
-                      className={`studio-pill ${autoSubTab === "settings" ? "is-active" : ""}`}
-                      onClick={() => setAutoSubTab("settings")}
-                    >
-                      🌙 Quiet Hours &amp; Log
-                    </button>
-                  </div>
-
-                  {autoSubTab === "triggers" ? (
-                    <TriggersHubPanel
-                      agentName={props.identity.name}
-                      autonomy={props.autonomy}
-                      mcp={props.mcp}
-                      onFlash={flash}
-                      onRefresh={props.onRefresh}
-                    />
-                  ) : autoSubTab === "settings" ? (
-                    <QuietHoursAndLogPanel
-                      agentName={props.identity.name}
-                      autonomy={props.autonomy}
-                      autonomousPaused={props.config.autonomousPaused}
-                      onFlash={flash}
-                      onRefresh={props.onRefresh}
-                    />
-                  ) : (
-                    <RoutinesStudio
-                      agentName={props.identity.name}
-                      autonomy={props.autonomy}
-                      autonomousPaused={props.config.autonomousPaused}
-                      initialDraftTitle={pendingRoutineDraft}
-                      onConsumedDraftTitle={() => setPendingRoutineDraft(null)}
-                      onOpenSettingsTab={() => setAutoSubTab("settings")}
-                      onFlash={flash}
-                      onRefresh={props.onRefresh}
-                    />
-                  )}
-                </>
+                <RoutinesStudio
+                  agentName={props.identity.name}
+                  autonomy={props.autonomy}
+                  autonomousPaused={props.config.autonomousPaused}
+                  initialDraftTitle={pendingRoutineDraft}
+                  onConsumedDraftTitle={() => setPendingRoutineDraft(null)}
+                  onOpenWebhooks={() => {
+                    setExpandWebhooks(true);
+                    setView("integrations");
+                  }}
+                  onFlash={flash}
+                  onRefresh={props.onRefresh}
+                />
               )}
 
-              {/* ═══ 5. INTEGRATIONS (UNIFIED CLEAN APP STORE + VAULT) ═══ */}
+              {/* ═══ 5. INTEGRATIONS (UNIFIED CLEAN APP STORE + VAULT + WEBHOOKS) ═══ */}
               {view === "integrations" && (
                 <IntegrationsStudio
                   agentName={props.identity.name}
                   mcp={props.mcp}
+                  autonomy={props.autonomy}
                   liveEvents={props.liveEvents}
                   toolCount={props.toolCount}
                   vaultStatus={props.vaultStatus}
                   vaultRefreshSeq={props.vaultRefreshSeq}
+                  initialExpandWebhooks={expandWebhooks}
+                  onConsumedExpandWebhooks={() => setExpandWebhooks(false)}
                   onDraftToChat={(prompt) => {
                     props.onDraftToChat(prompt);
                     props.onClose();

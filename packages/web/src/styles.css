@@ -7043,16 +7043,27 @@ html.theme-switching *::after {
   flex-wrap: wrap;
 }
 
-.rt-live-pill {
+.rt-quiet-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 6px;
+  padding: 5px 12px;
   border-radius: 999px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
-  color: var(--ink-secondary);
+  color: var(--ink-primary);
+}
+
+.rt-quiet-select {
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
 }
 
 .rt-dot {
@@ -7080,6 +7091,24 @@ html.theme-switching *::after {
 
 .rt-link-btn:hover {
   text-decoration: underline;
+}
+
+.rt-watching-section {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.rt-chat-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-subtle);
+  font-size: 12px;
+  color: var(--ink-muted);
 }
 
 .rt-builder-card {

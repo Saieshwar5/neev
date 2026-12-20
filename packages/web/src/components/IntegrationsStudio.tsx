@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type {
+  AutonomySnapshot,
   ConnectorPackId,
   LiveConnectorEvent,
   McpRegistryEntry,
@@ -10,6 +11,8 @@ import type {
   UpstreamMcpServerStatus,
   UpstreamMcpTransport,
   VaultStatus,
+  WebhookAuthMode,
+  WebhookEndpointRule,
 } from "@neev/core";
 import { api } from "../api.ts";
 import { VaultDrawer } from "./VaultDrawer.tsx";
@@ -17,10 +20,13 @@ import { VaultDrawer } from "./VaultDrawer.tsx";
 export interface IntegrationsStudioProps {
   agentName: string;
   mcp: McpStatusSnapshot;
+  autonomy?: AutonomySnapshot;
   liveEvents: LiveConnectorEvent[];
   toolCount: number;
   vaultStatus?: VaultStatus;
   vaultRefreshSeq: number;
+  initialExpandWebhooks?: boolean;
+  onConsumedExpandWebhooks?: () => void;
   onDraftToChat: (prompt: string) => void;
   onRefresh: () => void;
 }
@@ -246,12 +252,48 @@ export function IntegrationsStudio(props: IntegrationsStudioProps) {
   const [customVaultKey, setCustomVaultKey] = useState("");
   const [customPolicy, setCustomPolicy] = useState<UpstreamMcpPolicy>("gated");
 
-  // Developer disclosure state
+  // Developer disclosure & Custom Inbound Webhooks state
   const [polling, setPolling] = useState(false);
   const [expandingAuth, setExpandingAuth] = useState(false);
   const [selectedResourceUri, setSelectedResourceUri] = useState<string | null>(null);
   const [resourceText, setResourceText] = useState<string | null>(null);
   const [loadingResource, setLoadingResource] = useState(false);
+  const [webhooksOpen, setWebhooksOpen] = useState(Boolean(props.initialExpandWebhooks));
+  const [whName, setWhName] = useState("");
+  const [whAuth, setWhAuth] = useState<WebhookAuthMode>("bearer");
+  const [whBusy, setWhBusy] = useState(false);
+  const [publicBaseDraft, setPublicBaseDraft] = useState(props.autonomy?.publicWebhookBaseUrl ?? "");
+
+  useEffect(() => {
+    if (!props.initialExpandWebhooks) return;
+    setSubTab("connected");
+    setWebhooksOpen(true);
+    props.onConsumedExpandWebhooks?.();
+  }, [props.initialExpandWebhooks]);
+
+  const webhooks = props.autonomy?.webhooks ?? [];
+  const defaultWebhookBase = props.autonomy?.publicWebhookBaseUrl || window.location.origin;
+
+  async function handleCreateWebhook(e: React.FormEvent) {
+    e.preventDefault();
+    if (!whName.trim() || whBusy) return;
+    setWhBusy(true);
+    try {
+      const slug = whName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "custom_app";
+      const res = await api.createWebhook({
+        name: whName.trim(),
+        source: slug,
+        authMode: whAuth,
+      });
+      setWhName("");
+      setNotice(`Generated webhook "${res.webhook.name}" → /api/webhooks/in/${res.webhook.id}`);
+      props.onRefresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Could not create webhook.");
+    } finally {
+      setWhBusy(false);
+    }
+  }
 
   const upstreamServers = props.mcp.upstreamServers ?? [];
   const officialPresets = props.mcp.officialPresets ?? [];
@@ -1025,6 +1067,148 @@ export function IntegrationsStudio(props: IntegrationsStudioProps) {
               </div>
             )}
           </section>
+
+          {/* Custom Inbound Webhooks (For Shopify, Stripe, or custom user systems) */}
+          {props.autonomy && (
+            <details
+              className="studio-disclosure"
+              open={webhooksOpen}
+              onToggle={(e) => setWebhooksOpen((e.currentTarget as HTMLDetailsElement).open)}
+            >
+              <summary>
+                🔗 Custom Inbound Webhooks ({webhooks.length}) · Shopify, Stripe &amp; custom apps
+              </summary>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 12 }}>
+                <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.45 }}>
+                  Generate a webhook URL + secret here to connect an external app. Once connected, just tell {props.agentName} in chat how you want those events handled.
+                </div>
+
+                <form
+                  style={{ display: "flex", gap: 7, flexWrap: "wrap", alignItems: "center" }}
+                  onSubmit={(e) => void handleCreateWebhook(e)}
+                >
+                  <input
+                    className="neev-input"
+                    style={{ flex: "2 1 180px", fontSize: 12 }}
+                    placeholder='App name (e.g. "Shopify Store" or "My Order System")'
+                    value={whName}
+                    onChange={(e) => setWhName(e.target.value)}
+                  />
+                  <select
+                    className="neev-input"
+                    style={{ width: "auto", fontSize: 12, padding: "6px 9px" }}
+                    value={whAuth}
+                    onChange={(e) => setWhAuth(e.target.value as WebhookAuthMode)}
+                  >
+                    <option value="bearer">Bearer Secret</option>
+                    <option value="shopify_hmac">Shopify HMAC</option>
+                    <option value="stripe_hmac">Stripe HMAC</option>
+                    <option value="github_hmac">GitHub HMAC</option>
+                    <option value="none">Local Open</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="neev-btn neev-btn-accent"
+                    style={{ fontSize: 12, padding: "6px 12px" }}
+                    disabled={whBusy || !whName.trim()}
+                  >
+                    {whBusy ? "Creating…" : "+ Generate URL"}
+                  </button>
+                </form>
+
+                {webhooks.map((w: WebhookEndpointRule) => {
+                  const endpointUrl = `${defaultWebhookBase}/api/webhooks/in/${w.id}`;
+                  const curlCmd =
+                    w.authMode === "bearer"
+                      ? `curl -X POST "${endpointUrl}" -H "Authorization: Bearer ${w.secret}" -H "Content-Type: application/json" -d '{"event":"order.issue","title":"Customer request","summary":"Details here"}'`
+                      : `curl -X POST "${endpointUrl}" -H "Content-Type: application/json" -d '{"event":"test","title":"Hello from ${w.source}"}'`;
+                  return (
+                    <div
+                      key={w.id}
+                      className="os-card"
+                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", padding: "10px 12px" }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13 }}>{w.name}</strong>
+                          <span className="neev-badge" style={{ fontSize: 10.5 }}>{w.authMode}</span>
+                          <span className="neev-badge tabular" style={{ fontSize: 10.5 }}>{w.hitCount} hits</span>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2, wordBreak: "break-all" }}>
+                          <code>POST {endpointUrl}</code>
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="neev-btn"
+                          style={{ padding: "4px 9px", fontSize: 11.5 }}
+                          onClick={() => copyText(`wh-url-${w.id}`, endpointUrl, `Copied ${w.name} URL.`)}
+                        >
+                          {copiedId === `wh-url-${w.id}` ? "Copied ✓" : "Copy URL"}
+                        </button>
+                        <button
+                          type="button"
+                          className="neev-btn"
+                          style={{ padding: "4px 9px", fontSize: 11.5 }}
+                          onClick={() => copyText(`wh-curl-${w.id}`, curlCmd, "Copied curl command.")}
+                        >
+                          {copiedId === `wh-curl-${w.id}` ? "Copied ✓" : "Copy curl"}
+                        </button>
+                        <button
+                          type="button"
+                          className="neev-btn"
+                          style={{ padding: "4px 9px", fontSize: 11.5 }}
+                          onClick={async () => {
+                            await api.testWebhook(w.id);
+                            setNotice(`Sent test event to "${w.name}".`);
+                            props.onRefresh();
+                          }}
+                        >
+                          Test
+                        </button>
+                        <button
+                          type="button"
+                          className="micro-action-btn"
+                          title="Delete webhook"
+                          onClick={async () => {
+                            await api.deleteWebhook(w.id);
+                            setNotice(`Deleted webhook "${w.name}".`);
+                            props.onRefresh();
+                          }}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", paddingTop: 4 }}>
+                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Public tunnel URL (optional):</span>
+                  <input
+                    className="neev-input"
+                    style={{ width: 220, padding: "4px 8px", fontSize: 11.5 }}
+                    placeholder="https://neev.ts.net"
+                    value={publicBaseDraft}
+                    onChange={(e) => setPublicBaseDraft(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="neev-btn"
+                    style={{ padding: "4px 9px", fontSize: 11.5 }}
+                    onClick={async () => {
+                      await api.updateConfig({ publicWebhookBaseUrl: publicBaseDraft.trim() });
+                      setNotice("Saved webhook base URL.");
+                      props.onRefresh();
+                    }}
+                  >
+                    Save URL
+                  </button>
+                </div>
+              </div>
+            </details>
+          )}
 
           {/* Quiet Developer Disclosure — preserves MCP Gateway JSON, live stream & resources without clutter */}
           <details className="studio-disclosure">
