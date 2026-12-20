@@ -492,12 +492,16 @@ export class NeevDaemon {
           const item = this.store.createNeedsMeItem({
             category: "blocked_job",
             severity: "high",
+            kind: "alert_escalation",
             title: input.title,
             impact: input.impact,
             recommendation: input.recommendation,
             primaryLabel: "Answer in chat",
             secondaryLabel: "Dismiss",
             rightTarget: { app: "home", label: "Open chat" },
+            taskId: input.taskId,
+            dedupeKey: `chat_catchup:${input.taskId}`,
+            expiresAt: Date.now() + 6 * 3_600_000,
           });
           this.broker.publish({ type: "needs_me_changed", itemId: item.id });
           return item.id;
@@ -808,6 +812,9 @@ export class NeevDaemon {
     writeFileSync(clipPath, rawBytes);
 
     this.lastInteractiveAt = Date.now();
+    if (this.store.resolveChatCatchupNeedsMe(this.lastInteractiveAt) > 0) {
+      this.broker.publish({ type: "needs_me_changed" });
+    }
     const modelReady = this.voice.isModelInstalled();
     const voiceMeta: VoiceClipMeta = {
       id: voiceId,
@@ -964,7 +971,12 @@ export class NeevDaemon {
       sendJson(res, 423, { error: "Autonomous execution is paused (Kill Switch / Safe Mode active)." });
       return;
     }
-    if (origin === "interactive") this.lastInteractiveAt = Date.now();
+    if (origin === "interactive") {
+      this.lastInteractiveAt = Date.now();
+      if (this.store.resolveChatCatchupNeedsMe(this.lastInteractiveAt) > 0) {
+        this.broker.publish({ type: "needs_me_changed" });
+      }
+    }
 
     // Explicit mid-turn steering of the running Front Desk answer.
     if (body.steer === true) {
