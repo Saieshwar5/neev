@@ -6,9 +6,10 @@
  * never breaks Gmail or Calendar access.
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { accessSync, constants, existsSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, extname, join } from "node:path";
 import { promisify } from "node:util";
 import type {
   CalendarAttendee,
@@ -510,20 +511,52 @@ export class GoogleWorkspaceConnector {
     to: string,
     subject: string,
     body: string,
-    opts?: { cc?: string; threadId?: string; inReplyTo?: string; references?: string },
-  ): Promise<{ ok: boolean }> {
+    opts?: {
+      cc?: string;
+      threadId?: string;
+      inReplyTo?: string;
+      references?: string;
+      attachments?: GmailAttachmentInput[];
+    },
+  ): Promise<{ ok: boolean; attachmentCount?: number }> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");
-    const headers: string[] = [
-      `To: ${to}`,
-      ...(opts?.cc ? [`Cc: ${opts.cc}`] : []),
-      `Subject: ${encodeMimeSubject(subject)}`,
-      ...(opts?.inReplyTo ? [`In-Reply-To: ${opts.inReplyTo}`] : []),
-      ...(opts?.references ? [`References: ${opts.references}`] : []),
-      "MIME-Version: 1.0",
-      "Content-Type: text/plain; charset=UTF-8",
-    ];
-    const rfc2822 = `${headers.join("\r\n")}\r\n\r\n${body}`;
+    const attachments = opts?.attachments ?? [];
+    const rfc2822 = buildRfc2822Message({
+      to,
+      subject,
+      body,
+      cc: opts?.cc,
+      inReplyTo: opts?.inReplyTo,
+      references: opts?.references,
+      attachments,
+    });
+
+    // Use native `gws --upload` multipart upload whenever attachments are present (supports up to 25 MB, avoids argv limits!)
+    if (attachments.length > 0 || Buffer.byteLength(rfc2822, "utf8") > 48_000) {
+      const tmpDir = mkdtempSync(join(tmpdir(), "neev-mail-"));
+      try {
+        writeFileSync(join(tmpDir, "msg.eml"), rfc2822, "utf8");
+        const args = [
+          "gmail",
+          "users",
+          "messages",
+          "send",
+          "--params",
+          JSON.stringify({ userId: "me" }),
+          ...(opts?.threadId ? ["--json", JSON.stringify({ threadId: opts.threadId })] : []),
+          "--upload",
+          "msg.eml",
+          "--upload-content-type",
+          "message/rfc822",
+        ];
+        await execFileAsync(gws, args, { cwd: tmpDir, encoding: "utf8", timeout: 60_000 });
+        return { ok: true, attachmentCount: attachments.length };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
     const raw = Buffer.from(rfc2822, "utf8")
       .toString("base64")
       .replace(/\+/g, "-")
@@ -547,28 +580,65 @@ export class GoogleWorkspaceConnector {
       ],
       { encoding: "utf8", timeout: 15_000 },
     );
-    return { ok: true };
+    return { ok: true, attachmentCount: 0 };
   }
 
-  /** Save a draft email in Gmail without sending it (safe for proactive background prep). */
+  /** Save a draft email in Gmail without sending it (supports real MIME file attachments up to 25 MB). */
   async createDraft(
     to: string,
     subject: string,
     body: string,
-    opts?: { cc?: string; threadId?: string; inReplyTo?: string; references?: string },
-  ): Promise<{ ok: true; draftId: string | null; threadId: string | null }> {
+    opts?: {
+      cc?: string;
+      threadId?: string;
+      inReplyTo?: string;
+      references?: string;
+      attachments?: GmailAttachmentInput[];
+    },
+  ): Promise<{ ok: true; draftId: string | null; threadId: string | null; attachmentCount?: number }> {
     const gws = this.findGws();
     if (!gws) throw new Error("gws CLI not found");
-    const headers: string[] = [
-      `To: ${to}`,
-      ...(opts?.cc ? [`Cc: ${opts.cc}`] : []),
-      `Subject: ${encodeMimeSubject(subject)}`,
-      ...(opts?.inReplyTo ? [`In-Reply-To: ${opts.inReplyTo}`] : []),
-      ...(opts?.references ? [`References: ${opts.references}`] : []),
-      "MIME-Version: 1.0",
-      "Content-Type: text/plain; charset=UTF-8",
-    ];
-    const rfc2822 = `${headers.join("\r\n")}\r\n\r\n${body}`;
+    const attachments = opts?.attachments ?? [];
+    const rfc2822 = buildRfc2822Message({
+      to,
+      subject,
+      body,
+      cc: opts?.cc,
+      inReplyTo: opts?.inReplyTo,
+      references: opts?.references,
+      attachments,
+    });
+
+    if (attachments.length > 0 || Buffer.byteLength(rfc2822, "utf8") > 48_000) {
+      const tmpDir = mkdtempSync(join(tmpdir(), "neev-draft-"));
+      try {
+        writeFileSync(join(tmpDir, "msg.eml"), rfc2822, "utf8");
+        const args = [
+          "gmail",
+          "users",
+          "drafts",
+          "create",
+          "--params",
+          JSON.stringify({ userId: "me" }),
+          ...(opts?.threadId ? ["--json", JSON.stringify({ message: { threadId: opts.threadId } })] : []),
+          "--upload",
+          "msg.eml",
+          "--upload-content-type",
+          "message/rfc822",
+        ];
+        const { stdout } = await execFileAsync(gws, args, { cwd: tmpDir, encoding: "utf8", timeout: 60_000 });
+        const parsed = parseJsonFromGws(stdout) as { id?: string; message?: { threadId?: string } } | null;
+        return {
+          ok: true,
+          draftId: typeof parsed?.id === "string" ? parsed.id : null,
+          threadId: typeof parsed?.message?.threadId === "string" ? parsed.message.threadId : opts?.threadId ?? null,
+          attachmentCount: attachments.length,
+        };
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
     const raw = Buffer.from(rfc2822, "utf8")
       .toString("base64")
       .replace(/\+/g, "-")
@@ -597,6 +667,7 @@ export class GoogleWorkspaceConnector {
       ok: true,
       draftId: typeof parsed?.id === "string" ? parsed.id : null,
       threadId: typeof parsed?.message?.threadId === "string" ? parsed.message.threadId : opts?.threadId ?? null,
+      attachmentCount: 0,
     };
   }
 
@@ -865,6 +936,135 @@ function decodeBase64Url(data?: string): string {
 function encodeMimeSubject(subject: string): string {
   if (/^[\x20-\x7e]*$/.test(subject)) return subject;
   return `=?UTF-8?B?${Buffer.from(subject, "utf8").toString("base64")}?=`;
+}
+
+export interface GmailAttachmentInput {
+  filename: string;
+  path: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+const ATTACHMENT_MIME_BY_EXT: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".csv": "text/csv",
+  ".md": "text/markdown",
+  ".txt": "text/plain",
+  ".json": "application/json",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".zip": "application/zip",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".step": "application/step",
+  ".stp": "application/step",
+  ".stl": "model/stl",
+  ".obj": "model/obj",
+  ".glb": "model/gltf-binary",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+};
+
+export function guessAttachmentMimeType(filename: string): string {
+  const ext = extname(filename).toLowerCase();
+  return ATTACHMENT_MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+function wrapBase6476(b64: string): string {
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += 76) {
+    lines.push(b64.slice(i, i + 76));
+  }
+  return lines.join("\r\n");
+}
+
+function sanitizeAttachmentFilename(raw: string): string {
+  return basename(raw).replace(/[\r\n"\\]/g, "_").trim() || "attachment";
+}
+
+const MAX_GMAIL_RAW_ATTACHMENT_BYTES = 18 * 1024 * 1024; // ~18 MB raw -> ~24 MB Base64 (safely under Gmail's 25 MB limit)
+
+/**
+ * Builds an RFC 2822 email string — plain `text/plain` when no attachments are given,
+ * or full `multipart/mixed` MIME with Base64-encoded file attachments when attachments exist.
+ */
+export function buildRfc2822Message(input: {
+  to: string;
+  subject: string;
+  body: string;
+  cc?: string;
+  inReplyTo?: string;
+  references?: string;
+  attachments?: GmailAttachmentInput[];
+}): string {
+  const attachments = input.attachments ?? [];
+  const baseHeaders: string[] = [
+    `To: ${input.to}`,
+    ...(input.cc ? [`Cc: ${input.cc}`] : []),
+    `Subject: ${encodeMimeSubject(input.subject)}`,
+    ...(input.inReplyTo ? [`In-Reply-To: ${input.inReplyTo}`] : []),
+    ...(input.references ? [`References: ${input.references}`] : []),
+    "MIME-Version: 1.0",
+  ];
+
+  if (attachments.length === 0) {
+    return `${[...baseHeaders, "Content-Type: text/plain; charset=UTF-8"].join("\r\n")}\r\n\r\n${input.body}`;
+  }
+
+  let totalBytes = 0;
+  const loadedParts: { filename: string; mimeType: string; b64: string }[] = [];
+  for (const att of attachments) {
+    if (!existsSync(att.path)) {
+      throw new Error(`Attachment file not found: ${att.filename || att.path}`);
+    }
+    const st = statSync(att.path);
+    if (!st.isFile()) {
+      throw new Error(`Attachment path is not a file: ${att.filename || att.path}`);
+    }
+    totalBytes += st.size;
+    if (totalBytes > MAX_GMAIL_RAW_ATTACHMENT_BYTES) {
+      throw new Error(
+        `Total email attachments exceed Gmail's safe ~18 MB raw limit (${(totalBytes / (1024 * 1024)).toFixed(1)} MB). Upload the files to Google Drive and email the link instead.`,
+      );
+    }
+    const safeName = sanitizeAttachmentFilename(att.filename || att.path);
+    const mimeType = att.mimeType || guessAttachmentMimeType(safeName);
+    const b64 = wrapBase6476(readFileSync(att.path).toString("base64"));
+    loadedParts.push({ filename: safeName, mimeType, b64 });
+  }
+
+  const boundary = `----neev_mime_${randomBytes(12).toString("hex")}`;
+  const headers = [...baseHeaders, `Content-Type: multipart/mixed; boundary="${boundary}"`];
+  const parts: string[] = [
+    [
+      `--${boundary}`,
+      "Content-Type: text/plain; charset=UTF-8",
+      "Content-Transfer-Encoding: 8bit",
+      "",
+      input.body,
+    ].join("\r\n"),
+    ...loadedParts.map((p) =>
+      [
+        `--${boundary}`,
+        `Content-Type: ${p.mimeType}; name="${p.filename}"`,
+        `Content-Disposition: attachment; filename="${p.filename}"`,
+        "Content-Transfer-Encoding: base64",
+        "",
+        p.b64,
+      ].join("\r\n"),
+    ),
+    `--${boundary}--`,
+  ];
+
+  return `${headers.join("\r\n")}\r\n\r\n${parts.join("\r\n")}\r\n`;
 }
 
 function decodeHtmlEntities(input: string): string {

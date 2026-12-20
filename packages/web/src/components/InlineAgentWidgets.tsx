@@ -165,36 +165,83 @@ function ActionGateCard({ widget, onSendAction, onStageTarget }: {
   );
 }
 
+function inferChoiceIcon(label: string): string {
+  const s = label.toLowerCase();
+  if (/drive|upload|cloud|link|share/.test(s)) return "☁️";
+  if (/attach|file|zip|pdf|doc/.test(s)) return "📎";
+  if (/render|image|visual|drawing|photo|preview/.test(s)) return "🖼";
+  if (/send|email|mail|reply|draft/.test(s)) return "✉️";
+  if (/schedule|calendar|book|remind|daily/.test(s)) return "📅";
+  if (/skip|cancel|no|ignore|dismiss/.test(s)) return "✕";
+  if (/yes|approve|confirm|done|proceed/.test(s)) return "✓";
+  return "";
+}
+
 function QuickChoicesCard({ widget, onSendAction }: {
   widget: InlineQuickChoicesWidget;
   onSendAction: (p: string) => void;
 }) {
   const [picked, setPicked] = useState<string | null>(null);
-  return (
-    <div className="inline-widget-card">
-      {widget.title && (
-        <div className="inline-widget-head">
-          <span className="inline-widget-title">{widget.title}</span>
-          <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>1-TAP</span>
+  const useCompactChips =
+    widget.options.length <= 4 &&
+    widget.options.every((opt) => !opt.subtitle && opt.label.trim().length <= 26);
+
+  const handleSelect = (opt: InlineQuickChoicesWidget["options"][number]) => {
+    setPicked(opt.id);
+    const val = (opt.value ?? opt.label).trim();
+    const prefix = widget.promptPrefix?.trim() ? `${widget.promptPrefix.trim()}: ` : "";
+    onSendAction(`${prefix}${val}`);
+  };
+
+  if (useCompactChips) {
+    return (
+      <div className="chat-choices-block">
+        {widget.title && <div className="chat-choices-prompt">{widget.title}</div>}
+        <div className="chat-reply-chips">
+          {widget.options.map((opt) => {
+            const active = picked === opt.id;
+            const icon = inferChoiceIcon(opt.label);
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                className={`chat-reply-chip ${active ? "is-picked" : ""}`}
+                onClick={() => handleSelect(opt)}
+              >
+                {icon && <span className="chat-choice-ico" aria-hidden="true">{icon}</span>}
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
         </div>
-      )}
-      <div className="inline-choice-well">
+      </div>
+    );
+  }
+
+  return (
+    <div className="chat-choices-block">
+      {widget.title && <div className="chat-choices-prompt">{widget.title}</div>}
+      <div className="chat-action-list">
         {widget.options.map((opt) => {
           const active = picked === opt.id;
+          const icon = inferChoiceIcon(opt.label);
           return (
             <button
               key={opt.id}
               type="button"
-              className={`inline-choice-pill ${active ? "is-active" : ""}`}
-              onClick={() => {
-                setPicked(opt.id);
-                const val = opt.value ?? opt.label;
-                const prefix = widget.promptPrefix ? `${widget.promptPrefix}: ` : "Selected option: ";
-                onSendAction(`${prefix}${val}`);
-              }}
+              className={`chat-action-row ${active ? "is-picked" : ""}`}
+              onClick={() => handleSelect(opt)}
             >
-              <span>{opt.label}</span>
-              {opt.subtitle && <span style={{ fontSize: 10.5, opacity: 0.72 }}>{opt.subtitle}</span>}
+              <span className="chat-action-row-left">
+                {icon && <span className="chat-choice-ico" aria-hidden="true">{icon}</span>}
+                <span className="chat-action-row-text">
+                  <span className="chat-action-row-label">{opt.label}</span>
+                  {opt.subtitle && <span className="chat-action-row-sub">{opt.subtitle}</span>}
+                </span>
+              </span>
+              <span className="chat-action-row-chev" aria-hidden="true">
+                {active ? "✓" : "›"}
+              </span>
             </button>
           );
         })}

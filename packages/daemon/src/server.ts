@@ -2882,14 +2882,22 @@ export class NeevDaemon {
           sendJson(res, 400, { error: "to, subject, and body are required" });
           return;
         }
+        const rawAttachments = Array.isArray(body.attachments) ? body.attachments.map((x: unknown) => String(x).trim()).filter(Boolean) : [];
+        const attachments = rawAttachments.map((raw) => {
+          const ref = this.drive.resolveLocalReference(raw);
+          if (ref.kind !== "file") throw new HttpError(400, `Attachment is not a file: ${raw}`);
+          const resolved = this.drive.resolvePath(ref.rootId, ref.relPath, false);
+          return { filename: ref.name, path: resolved.abs, sizeBytes: ref.sizeBytes };
+        });
         await this.connectors.google.sendMail(to, subject, msgBody, {
           cc: typeof body.cc === "string" && body.cc.trim() ? body.cc.trim() : undefined,
           threadId: typeof body.threadId === "string" && body.threadId.trim() ? body.threadId.trim() : undefined,
           inReplyTo: typeof body.inReplyTo === "string" && body.inReplyTo.trim() ? body.inReplyTo.trim() : undefined,
           references: typeof body.references === "string" && body.references.trim() ? body.references.trim() : undefined,
+          attachments,
         });
         this.store.recordOutbound("gmail", to, `${subject}: ${msgBody.slice(0, 120)}`, "interactive");
-        sendJson(res, 200, { ok: true });
+        sendJson(res, 200, { ok: true, attachmentCount: attachments.length });
         return;
       }
 

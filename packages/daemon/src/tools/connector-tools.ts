@@ -5,9 +5,39 @@
  * Every write/send/create/delete tool is protected by Neev's ActionGate (approval + audit).
  * Tools are grouped by `ConnectorPackId` so founders can enable/disable packs anytime.
  */
+import { existsSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import { wrapUntrustedData, type ActionKind, type ConnectorPackId } from "@neev/core";
+import type { GmailAttachmentInput } from "../connectors/google.ts";
 import type { ToolContext } from "./registry.ts";
+
+function resolveGmailAttachments(rawPaths: string[] | undefined, ctx: ToolContext): GmailAttachmentInput[] {
+  if (!rawPaths || rawPaths.length === 0) return [];
+  const out: GmailAttachmentInput[] = [];
+  for (const raw of rawPaths) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (ctx.drive) {
+      const ref = ctx.drive.resolveLocalReference(trimmed);
+      if (ref.kind !== "file") {
+        throw new Error(`Attachment "${trimmed}" is not a file.`);
+      }
+      const resolved = ctx.drive.resolvePath(ref.rootId, ref.relPath, false);
+      out.push({
+        filename: ref.name,
+        path: resolved.abs,
+        sizeBytes: ref.sizeBytes,
+      });
+    } else {
+      const candidate = join(ctx.paths.filesDir, trimmed.replace(/^\/+/, ""));
+      if (!existsSync(candidate)) throw new Error(`Attachment file not found: ${trimmed}`);
+      const st = statSync(candidate);
+      out.push({ filename: basename(candidate), path: candidate, sizeBytes: st.size });
+    }
+  }
+  return out;
+}
 
 export interface RegisterableTool<T extends z.ZodTypeAny = z.ZodTypeAny> {
   name: string;
@@ -104,7 +134,8 @@ export function buildConnectorTools(): RegisterableTool[] {
   add({
     name: "gmail_send",
     pack: "google-mail",
-    description: "Send or reply to an email via connected Gmail (requires Vermilion founder approval).",
+    description:
+      "Send or reply to an email via connected Gmail (supports real MIME file attachments up to ~18 MB raw via `attachments` paths from Neev Drive/workspace; requires founder approval).",
     actionKind: "send",
     schema: z.object({
       to: z.string().email(),
@@ -112,6 +143,7 @@ export function buildConnectorTools(): RegisterableTool[] {
       body: z.string().min(1),
       cc: z.string().optional(),
       threadId: z.string().optional(),
+      attachments: z.array(z.string().min(1)).max(15).optional(),
     }),
     jsonSchema: {
       type: "object",
@@ -122,17 +154,34 @@ export function buildConnectorTools(): RegisterableTool[] {
         body: { type: "string" },
         cc: { type: "string" },
         threadId: { type: "string" },
+        attachments: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional list of local file paths from Neev Drive/workspace or bare filenames to attach directly to the email (e.g. ['products/vessel-750/render.jpg', 'vessel-750.step']).",
+        },
       },
     },
-    summarize: (a) => `Send Gmail to ${a.to}: "${a.subject}"`,
+    summarize: (a) => {
+      const attCount = a.attachments?.length ?? 0;
+      const attNote = attCount > 0 ? ` (+ ${attCount} attachment${attCount === 1 ? "" : "s"})` : "";
+      return `Send Gmail to ${a.to}: "${a.subject}"${attNote}`;
+    },
     execute: async (args, ctx) => {
       if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+      const attachments = resolveGmailAttachments(args.attachments, ctx);
       await ctx.connectors.google.sendMail(args.to, args.subject, args.body, {
         cc: args.cc,
         threadId: args.threadId,
+        attachments,
       });
-      ctx.store.recordOutbound("gmail", args.to, `${args.subject}: ${args.body.slice(0, 120)}`, ctx.origin);
-      return { data: { sent: true, to: args.to }, summary: `Sent Gmail to ${args.to}: "${args.subject}"` };
+      const attNames = attachments.map((a) => a.filename);
+      const attSummary = attNames.length > 0 ? ` with ${attNames.length} attachment(s): ${attNames.join(", ")}` : "";
+      ctx.store.recordOutbound("gmail", args.to, `${args.subject}${attSummary}: ${args.body.slice(0, 120)}`, ctx.origin);
+      return {
+        data: { sent: true, to: args.to, attachments: attNames },
+        summary: `Sent Gmail to ${args.to}: "${args.subject}"${attSummary}`,
+      };
     },
   });
 
@@ -140,7 +189,7 @@ export function buildConnectorTools(): RegisterableTool[] {
     name: "gmail_create_draft",
     pack: "google-mail",
     description:
-      "Save a draft email or reply in Gmail WITHOUT sending it. Ideal for preparing replies proactively so the founder can review and approve with 1 click.",
+      "Save a draft email or reply in Gmail WITHOUT sending it (supports real MIME file attachments via `attachments` paths from Neev Drive/workspace). Ideal for preparing replies proactively so the founder can review and approve with 1 click.",
     actionKind: "write",
     schema: z.object({
       to: z.string().email(),
@@ -148,6 +197,7 @@ export function buildConnectorTools(): RegisterableTool[] {
       body: z.string().min(1),
       cc: z.string().optional(),
       threadId: z.string().optional(),
+      attachments: z.array(z.string().min(1)).max(15).optional(),
     }),
     jsonSchema: {
       type: "object",
@@ -158,18 +208,31 @@ export function buildConnectorTools(): RegisterableTool[] {
         body: { type: "string" },
         cc: { type: "string" },
         threadId: { type: "string" },
+        attachments: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of file paths from Neev Drive/workspace to attach to the Gmail draft.",
+        },
       },
     },
-    summarize: (a) => `Save Gmail draft to ${a.to}: "${a.subject}"`,
+    summarize: (a) => {
+      const attCount = a.attachments?.length ?? 0;
+      const attNote = attCount > 0 ? ` (+ ${attCount} attachment${attCount === 1 ? "" : "s"})` : "";
+      return `Save Gmail draft to ${a.to}: "${a.subject}"${attNote}`;
+    },
     execute: async (args, ctx) => {
       if (!ctx.connectors) throw new Error("ConnectorHub unavailable");
+      const attachments = resolveGmailAttachments(args.attachments, ctx);
       const out = await ctx.connectors.google.createDraft(args.to, args.subject, args.body, {
         cc: args.cc,
         threadId: args.threadId,
+        attachments,
       });
+      const attNames = attachments.map((a) => a.filename);
+      const attSummary = attNames.length > 0 ? ` with ${attNames.length} attachment(s)` : "";
       return {
-        data: { drafted: true, draftId: out.draftId, threadId: out.threadId, to: args.to, subject: args.subject },
-        summary: `Saved Gmail draft to ${args.to}: "${args.subject}"`,
+        data: { drafted: true, draftId: out.draftId, threadId: out.threadId, to: args.to, subject: args.subject, attachments: attNames },
+        summary: `Saved Gmail draft to ${args.to}: "${args.subject}"${attSummary}`,
       };
     },
   });

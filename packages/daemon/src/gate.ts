@@ -12,6 +12,7 @@ import type { EventBroker } from "./events-bus.ts";
 import type { NeevStore } from "./store.ts";
 
 export const BURST_CAP_PER_TURN = 20;
+const BURST_WINDOW_MS = 60_000;
 
 export const DEFAULT_GATE_MODES: Record<ActionKind, AskMode> = {
   read: "never",
@@ -29,7 +30,7 @@ export function hashPayload(payloadJson: string): string {
 export class ActionGate {
   private store: NeevStore;
   private broker: EventBroker;
-  private burstCounts = new Map<string, number>();
+  private burstWindows = new Map<string, number[]>();
   private waiters = new Map<string, ((card: ApprovalCard) => void)[]>();
 
   constructor(store: NeevStore, broker: EventBroker) {
@@ -38,26 +39,33 @@ export class ActionGate {
   }
 
   resetTurn(turnKey: string): void {
-    this.burstCounts.delete(turnKey);
+    this.burstWindows.delete(turnKey);
   }
 
   private bumpBurst(turnKey: string): number {
-    const next = (this.burstCounts.get(turnKey) ?? 0) + 1;
-    this.burstCounts.set(turnKey, next);
-    return next;
+    const now = Date.now();
+    const cutoff = now - BURST_WINDOW_MS;
+    const recent = (this.burstWindows.get(turnKey) ?? []).filter((ts) => ts >= cutoff);
+    recent.push(now);
+    this.burstWindows.set(turnKey, recent);
+    return recent.length;
   }
 
   requiresApproval(actionKind: ActionKind, turnKey: string): { needs: boolean; reason?: string } {
-    const count = this.bumpBurst(turnKey);
-    if (count > BURST_CAP_PER_TURN) {
-      return {
-        needs: true,
-        reason: `Burst guard triggered (${count} actions in one turn, cap=${BURST_CAP_PER_TURN})`,
-      };
+    // Pure read-only calls must never trigger the mutating runaway burst guard
+    if (actionKind === "read") {
+      return { needs: false };
     }
     const mode = DEFAULT_GATE_MODES[actionKind] ?? "ask";
     if (mode === "ask") {
       return { needs: true, reason: `Consequential action (${actionKind}) requires founder approval` };
+    }
+    const count = this.bumpBurst(turnKey);
+    if (count > BURST_CAP_PER_TURN) {
+      return {
+        needs: true,
+        reason: `Burst guard triggered (${count} write actions in 60s, cap=${BURST_CAP_PER_TURN})`,
+      };
     }
     return { needs: false };
   }

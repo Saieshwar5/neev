@@ -1619,59 +1619,206 @@ export function LeftWing(props: Props) {
                 );
               }
 
-              // Inline Vermilion Approval Card (Action Gate)
+              // Human-Readable Inline Approval Card (Action Gate — zero raw JSON by default!)
               if (ev.role === "approval") {
                 const aprId = typeof ev.meta?.approvalId === "string" ? ev.meta.approvalId : "";
                 const card = approvalMap.get(aprId);
                 const status = card?.status ?? "waiting";
+                const toolName = card?.toolName ?? String(ev.meta?.toolName ?? "");
+                let payloadObj: Record<string, unknown> | null = null;
+                if (card?.payloadJson) {
+                  try {
+                    const parsed = JSON.parse(card.payloadJson) as unknown;
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                      payloadObj = parsed as Record<string, unknown>;
+                    }
+                  } catch {
+                    payloadObj = null;
+                  }
+                }
+
+                const isEmailTool = toolName === "gmail_send" || toolName === "gmail_create_draft";
+                const emailTo = typeof payloadObj?.to === "string" ? payloadObj.to : "";
+                const emailCc = typeof payloadObj?.cc === "string" ? payloadObj.cc : "";
+                const emailSubject = typeof payloadObj?.subject === "string" ? payloadObj.subject : "";
+                const emailBody = typeof payloadObj?.body === "string" ? payloadObj.body : "";
+                const emailAtts = Array.isArray(payloadObj?.attachments)
+                  ? payloadObj.attachments.map((x) => String(x)).filter(Boolean)
+                  : [];
+
+                const prettyToolTitle = (() => {
+                  if (toolName === "gmail_send") return status === "waiting" ? "✉️ Ready to send email" : status === "approved" ? "✉️ Email sent" : "✉️ Email cancelled";
+                  if (toolName === "gmail_create_draft") return status === "waiting" ? "✉️ Ready to save draft" : "✉️ Draft saved";
+                  if (toolName === "gmail_archive") return "📥 Archive email";
+                  if (toolName === "file_delete" || toolName === "drive_delete") return "🗑️ Delete file";
+                  if (toolName.startsWith("github_")) return `🐙 ${toolName.replace(/^github_/, "GitHub ").replace(/_/g, " ")}`;
+                  if (toolName.startsWith("calendar_")) return `📅 ${toolName.replace(/^calendar_/, "Calendar ").replace(/_/g, " ")}`;
+                  return `🛡️ ${toolName ? toolName.replace(/_/g, " ") : "Action needs your OK"}`;
+                })();
+
+                const attIcon = (p: string): string => {
+                  const low = p.toLowerCase();
+                  if (/\.(jpg|jpeg|png|webp|gif|svg)$/.test(low)) return "🖼";
+                  if (/\.(step|stp|stl|fcstd|obj|glb|zip)$/.test(low)) return "📦";
+                  if (/\.(csv|xlsx|xls)$/.test(low)) return "📊";
+                  if (/\.(pdf|docx|doc|md|txt)$/.test(low)) return "📄";
+                  return "📎";
+                };
+                const baseNameOf = (p: string): string => p.split(/[\\/]/).pop() || p;
+
+                const statusBadge =
+                  status === "waiting"
+                    ? "Waiting for your OK"
+                    : status === "approved"
+                      ? "✓ Approved"
+                      : status === "declined"
+                        ? "✕ Declined"
+                        : "Expired";
+
+                const primaryCta =
+                  toolName === "gmail_send"
+                    ? "Send Email"
+                    : toolName === "gmail_create_draft"
+                      ? "Save Draft"
+                      : toolName === "file_delete" || toolName === "drive_delete"
+                        ? "Delete"
+                        : "Approve";
+
+                // Compact receipt once decided
+                if (status !== "waiting") {
+                  return (
+                    <React.Fragment key={ev.id}>
+                      {chapterBanner}
+                      <div
+                        data-event-id={ev.id}
+                        className="chat-approval-card"
+                        style={{ padding: "8px 13px", opacity: 0.86 }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.2, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                            {prettyToolTitle} · {isEmailTool && emailTo ? `${emailTo}${emailSubject ? ` — "${emailSubject}"` : ""}` : ev.content}
+                          </span>
+                          <span className="tabular" style={{ fontSize: 11, color: status === "approved" ? "var(--pigment-emerald)" : "var(--ink-muted)", fontWeight: 600 }}>
+                            {statusBadge}
+                          </span>
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+
+                const readableEntries =
+                  !isEmailTool && payloadObj
+                    ? Object.entries(payloadObj)
+                        .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
+                        .slice(0, 6)
+                    : [];
+
                 return (
                   <React.Fragment key={ev.id}>
                     {chapterBanner}
-                    <div
-                      data-event-id={ev.id}
-                      className="neev-card"
-                      style={{
-                        padding: "10px 12px",
-                        borderColor: status === "waiting" ? "var(--pigment-vermilion)" : "var(--border-subtle)",
-                        boxShadow: status === "waiting" ? "var(--shadow-step-sm)" : "none",
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontWeight: 800, fontSize: 12, color: status === "waiting" ? "var(--pigment-vermilion)" : "var(--ink-muted)" }}>
-                          {status === "waiting" ? "● Needs Approval" : `Approval ${status.toUpperCase()}`} · {card?.toolName ?? String(ev.meta?.toolName ?? "")}
+                    <div data-event-id={ev.id} className="chat-approval-card is-waiting">
+                      <div className="chat-approval-head">
+                        <span style={{ fontWeight: 700, fontSize: 12.5, color: "var(--pigment-vermilion, var(--agent-accent))" }}>
+                          {prettyToolTitle}
                         </span>
-                        <span className="tabular" style={{ fontSize: 10, color: "var(--ink-muted)" }}>
-                          sha256:{card?.payloadHash ?? String(ev.meta?.payloadHash ?? "")}
+                        <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          {statusBadge}
                         </span>
                       </div>
-                      <div style={{ fontSize: 12.5, marginTop: 5, fontWeight: 600 }}>{ev.content}</div>
-                      {card?.payloadJson && status === "waiting" && (
-                        <pre className="raw-drawer" style={{ marginTop: 6, maxHeight: 110 }}>{card.payloadJson}</pre>
+
+                      {isEmailTool && (emailTo || emailSubject || emailBody) ? (
+                        <>
+                          <div className="chat-approval-meta">
+                            {emailTo && (
+                              <div className="chat-approval-meta-row">
+                                <span className="chat-approval-meta-k">To</span>
+                                <strong style={{ wordBreak: "break-word" }}>{emailTo}</strong>
+                              </div>
+                            )}
+                            {emailCc && (
+                              <div className="chat-approval-meta-row">
+                                <span className="chat-approval-meta-k">Cc</span>
+                                <span>{emailCc}</span>
+                              </div>
+                            )}
+                            {emailSubject && (
+                              <div className="chat-approval-meta-row">
+                                <span className="chat-approval-meta-k">Subject</span>
+                                <span>{emailSubject}</span>
+                              </div>
+                            )}
+                          </div>
+                          {emailBody && <div className="chat-approval-body">{emailBody}</div>}
+                          {emailAtts.length > 0 && (
+                            <div className="chat-approval-atts">
+                              {emailAtts.map((att, idx) => (
+                                <span key={`${att}-${idx}`} className="chat-approval-att-pill" title={att}>
+                                  <span>{attIcon(att)}</span>
+                                  <span>{baseNameOf(att)}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ padding: "10px 14px", fontSize: 12.6, fontWeight: 600 }}>{ev.content}</div>
+                          {readableEntries.length > 0 && (
+                            <div className="chat-approval-meta" style={{ borderTop: "1px solid var(--border-subtle)", borderBottom: "none" }}>
+                              {readableEntries.map(([k, v]) => (
+                                <div key={k} className="chat-approval-meta-row">
+                                  <span className="chat-approval-meta-k" style={{ width: 84, textTransform: "capitalize" }}>
+                                    {k.replace(/([A-Z])/g, " $1").replace(/_/g, " ")}
+                                  </span>
+                                  <span style={{ wordBreak: "break-word", whiteSpace: "pre-wrap" }}>
+                                    {typeof v === "string" || typeof v === "number" || typeof v === "boolean"
+                                      ? String(v).slice(0, 260)
+                                      : Array.isArray(v)
+                                        ? v.map(String).join(", ").slice(0, 260)
+                                        : JSON.stringify(v).slice(0, 200)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
                       )}
-                      {status === "waiting" && card && (
-                        <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-                          <button
-                            type="button"
-                            className="neev-btn neev-btn-accent"
-                            style={{ padding: "4px 10px", fontSize: 11 }}
-                            onClick={async () => {
-                              await api.decideApproval(card.id, true);
-                              props.onRefresh();
-                            }}
-                          >
-                            Approve &amp; Run
-                          </button>
-                          <button
-                            type="button"
-                            className="neev-btn neev-btn-ghost"
-                            style={{ padding: "4px 10px", fontSize: 11 }}
-                            onClick={async () => {
-                              await api.decideApproval(card.id, false);
-                              props.onRefresh();
-                            }}
-                          >
-                            Decline
-                          </button>
+
+                      {card && (
+                        <div className="chat-approval-foot">
+                          <details style={{ fontSize: 11, color: "var(--ink-muted)", cursor: "pointer" }}>
+                            <summary style={{ userSelect: "none" }}>Details</summary>
+                            {card.payloadJson && (
+                              <pre className="raw-drawer" style={{ marginTop: 6, maxHeight: 140, maxWidth: 420 }}>
+                                {card.payloadJson}
+                              </pre>
+                            )}
+                          </details>
+                          <div style={{ display: "flex", gap: 7 }}>
+                            <button
+                              type="button"
+                              className="neev-btn neev-btn-ghost"
+                              style={{ padding: "5px 11px", fontSize: 12 }}
+                              onClick={async () => {
+                                await api.decideApproval(card.id, false);
+                                props.onRefresh();
+                              }}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="neev-btn neev-btn-accent"
+                              style={{ padding: "5px 13px", fontSize: 12 }}
+                              onClick={async () => {
+                                await api.decideApproval(card.id, true);
+                                props.onRefresh();
+                              }}
+                            >
+                              {primaryCta}
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
