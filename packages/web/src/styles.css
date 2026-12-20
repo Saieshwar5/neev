@@ -7088,23 +7088,6 @@ html.theme-switching *::after {
   gap: 14px;
 }
 
-.rt-magic-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--border-subtle);
-}
-
-.rt-recipe-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .rt-chip {
   padding: 4px 10px;
   border-radius: 999px;

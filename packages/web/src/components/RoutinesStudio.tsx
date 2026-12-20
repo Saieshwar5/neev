@@ -378,83 +378,6 @@ function buildApiPayloadFromDraft(d: BuilderDraft): Record<string, unknown> {
   };
 }
 
-const STARTER_RECIPES: {
-  id: string;
-  label: string;
-  apply: () => Partial<BuilderDraft>;
-}[] = [
-  {
-    id: "morning",
-    label: "☀️ Weekday Morning Brief",
-    apply: () => ({
-      name: "Weekday Morning Brief",
-      prompt: "Summarize urgent emails, today's calendar, and open priorities in 5 crisp bullets.",
-      cadence: "daily",
-      weekdaysOnly: true,
-      time: "08:30",
-      delivery: "always_chat",
-      stopMode: "forever",
-      stopGoal: "",
-    }),
-  },
-  {
-    id: "competitor",
-    label: "🔭 Competitor Radar",
-    apply: () => ({
-      name: "Competitor Pricing Radar",
-      prompt: "Check top competitors for pricing, launches, or promos. Stay completely silent unless something changed.",
-      cadence: "weekly",
-      days: [1, 4],
-      time: "10:00",
-      delivery: "diff_only",
-      stopMode: "forever",
-      stopGoal: "",
-    }),
-  },
-  {
-    id: "followup",
-    label: "⏳ Client Follow-Up",
-    apply: () => ({
-      name: "Client Invoice Follow-Up",
-      prompt: "Check Gmail for payment confirmation. If still unpaid, draft a polite reminder and ask me before sending.",
-      cadence: "daily",
-      weekdaysOnly: true,
-      time: "11:00",
-      delivery: "draft_and_ask",
-      stopMode: "until_resolved",
-      stopGoal: "Client confirms payment",
-    }),
-  },
-  {
-    id: "monthly",
-    label: "📊 Monthly Spend Digest",
-    apply: () => ({
-      name: "Monthly Spend & API Digest",
-      prompt: "Review monthly cloud, software, and AI API spend, flag spikes, and highlight easy savings.",
-      cadence: "monthly",
-      dom: 1,
-      time: "09:00",
-      delivery: "always_chat",
-      stopMode: "forever",
-      stopGoal: "",
-    }),
-  },
-  {
-    id: "once",
-    label: "⏰ One-Time Reminder",
-    apply: () => ({
-      name: "One-Time Reminder",
-      prompt: "Remind me about this upcoming deadline and pull any relevant notes or emails.",
-      cadence: "once",
-      onceDate: defaultTomorrowDate(),
-      onceTime: "10:00",
-      delivery: "always_chat",
-      stopMode: "forever",
-      stopGoal: "",
-    }),
-  },
-];
-
 export interface RoutinesStudioProps {
   agentName: string;
   autonomy: AutonomySnapshot;
@@ -473,8 +396,6 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
     return customCount === 0;
   });
   const [draft, setDraft] = useState<BuilderDraft>(() => createEmptyDraft());
-  const [magicInput, setMagicInput] = useState("");
-  const [magicBusy, setMagicBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [stopExpanded, setStopExpanded] = useState(false);
 
@@ -484,7 +405,6 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
     const title = props.initialDraftTitle.trim();
     if (!title) return;
     setBuilderOpen(true);
-    setMagicInput(title);
     setDraft((prev) => ({
       ...createEmptyDraft(),
       name: title,
@@ -514,7 +434,6 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
 
   function openNewBuilder() {
     setDraft(createEmptyDraft());
-    setMagicInput("");
     setStopExpanded(false);
     setBuilderOpen(true);
   }
@@ -541,120 +460,8 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
       escalation: s.escalationPolicy ?? "auto_expire_silent",
       quiet: s.respectQuietHours !== false,
     });
-    setMagicInput("");
     setStopExpanded(stopMode !== "forever");
     setBuilderOpen(true);
-  }
-
-  async function handleMagicFill() {
-    const raw = magicInput.trim();
-    if (!raw) return;
-    setMagicBusy(true);
-    try {
-      const next: BuilderDraft = {
-        ...draft,
-        name: raw.length > 52 ? `${raw.slice(0, 52)}…` : raw,
-        prompt: raw,
-      };
-      let parsedFromServer = false;
-      try {
-        const res = await autonomyApi<{
-          ok?: boolean;
-          intervalSpec?: ScheduleIntervalSpec;
-          deliveryMode?: ScheduleDeliveryMode;
-          expiresAt?: number | null;
-          maxRuns?: number | null;
-          stopCondition?: string | null;
-        }>("/schedules/parse", "POST", { when: raw });
-        if (res.ok && res.intervalSpec) {
-          parsedFromServer = true;
-          const inferred = inferTimingFromRule({
-            cronExpr: "",
-            intervalSpec: res.intervalSpec,
-          });
-          Object.assign(next, inferred);
-          if (res.deliveryMode && res.deliveryMode !== "silent_log") {
-            next.delivery = res.deliveryMode;
-          }
-          if (res.stopCondition) {
-            next.stopMode = "until_resolved";
-            next.stopGoal = res.stopCondition;
-            setStopExpanded(true);
-          } else if (res.expiresAt) {
-            next.stopMode = "until_date";
-            next.endDate = isoDateLocal(new Date(res.expiresAt));
-            setStopExpanded(true);
-          } else if (res.maxRuns) {
-            next.stopMode = "max_runs";
-            next.maxRuns = res.maxRuns;
-            setStopExpanded(true);
-          }
-        }
-      } catch {
-        // Fall through cleanly to local heuristic parser
-      }
-
-      if (!parsedFromServer) {
-        const lower = raw.toLowerCase();
-        const tm =
-          /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(lower) ||
-          /\bat\s+(\d{1,2}):(\d{2})\b/i.exec(lower);
-        if (tm) {
-          let h = Number(tm[1]);
-          const m = Number(tm[2] || 0);
-          const ap = (tm[3] || "").toLowerCase();
-          if (ap === "pm" && h < 12) h += 12;
-          if (ap === "am" && h === 12) h = 0;
-          const hhmm = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
-          next.time = hhmm;
-          next.onceTime = hhmm;
-        }
-        const hrs = /every\s+(\d+)\s*(?:hr|hour)/i.exec(lower);
-        const dayHits: number[] = [];
-        const dayTokens: [string, number][] = [
-          ["sun", 0],
-          ["mon", 1],
-          ["tue", 2],
-          ["wed", 3],
-          ["thu", 4],
-          ["fri", 5],
-          ["sat", 6],
-        ];
-        for (const [tok, idx] of dayTokens) {
-          if (new RegExp(`\\b${tok}[a-z]*\\b`, "i").test(lower)) dayHits.push(idx);
-        }
-        if (hrs) {
-          next.cadence = "hourly";
-          next.everyHrs = Math.max(1, Number(hrs[1]));
-        } else if (/\btomorrow\b|\bonce\b|\bremind me on\b/.test(lower)) {
-          next.cadence = "once";
-          next.onceDate = defaultTomorrowDate();
-        } else if (/\bmonthly\b|\b1st\b|\b15th\b/.test(lower)) {
-          next.cadence = "monthly";
-          const dm = /\b(\d{1,2})(?:st|nd|rd|th)\b/.exec(lower);
-          next.dom = dm ? Math.max(1, Math.min(28, Number(dm[1]))) : 1;
-        } else if (dayHits.length > 0) {
-          next.cadence = "weekly";
-          next.days = dayHits;
-        } else if (/\bweekday/.test(lower)) {
-          next.cadence = "daily";
-          next.weekdaysOnly = true;
-        } else if (/\bdaily\b|\bevery\s+day\b/.test(lower)) {
-          next.cadence = "daily";
-          next.weekdaysOnly = false;
-        }
-        if (/only\s+(?:if|when|message|ping|alert).*chang|quiet unless/i.test(lower)) {
-          next.delivery = "diff_only";
-        } else if (/draft|ask before/i.test(lower)) {
-          next.delivery = "draft_and_ask";
-        }
-      }
-
-      setDraft(next);
-      await props.onFlash("Auto-filled visual controls — verify the days & time below, then click Save.");
-    } finally {
-      setMagicBusy(false);
-    }
   }
 
   async function handleSaveRoutine(e: React.FormEvent) {
@@ -672,7 +479,6 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
       }
       setBuilderOpen(false);
       setDraft(createEmptyDraft());
-      setMagicInput("");
       props.onRefresh();
     } catch (err) {
       await props.onFlash(err instanceof Error ? err.message : "Could not save routine.");
@@ -734,7 +540,7 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
                 {draft.editingId ? "Edit Routine" : "New Routine"}
               </div>
               <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-                Describe it in English to auto-fill, pick a starter recipe, or dial in exact days &amp; time visually.
+                Set the task, exact schedule, and how {props.agentName} should report back.
               </div>
             </div>
             <button
@@ -748,53 +554,6 @@ export function RoutinesStudio(props: RoutinesStudioProps) {
               ✕
             </button>
           </div>
-
-          {/* Unified Magic-Fill Bar + Starter Recipes */}
-          {!draft.editingId && (
-            <div className="rt-magic-box">
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <input
-                  className="neev-input"
-                  style={{ flex: "1 1 240px", fontSize: 12.5, background: "var(--bg-elevated)" }}
-                  placeholder='✨ Quick fill: "Every Mon, Wed, Fri at 9am check competitor prices, only ping if changed"'
-                  value={magicInput}
-                  onChange={(e) => setMagicInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handleMagicFill();
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="neev-btn"
-                  style={{ padding: "5px 11px", fontSize: 12, whiteSpace: "nowrap" }}
-                  disabled={magicBusy || !magicInput.trim()}
-                  onClick={() => void handleMagicFill()}
-                >
-                  {magicBusy ? "Filling…" : "✨ Auto-fill controls"}
-                </button>
-              </div>
-              <div className="rt-recipe-row">
-                <span style={{ fontSize: 11, color: "var(--ink-muted)", marginRight: 2 }}>Starters:</span>
-                {STARTER_RECIPES.map((rec) => (
-                  <button
-                    key={rec.id}
-                    type="button"
-                    className="rt-chip"
-                    onClick={() => {
-                      const patch = rec.apply();
-                      setDraft((prev) => ({ ...prev, ...patch }));
-                      setStopExpanded(Boolean(patch.stopMode && patch.stopMode !== "forever"));
-                    }}
-                  >
-                    {rec.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
 
           {/* STEP 1: WHAT */}
           <div className="rt-step-block">
