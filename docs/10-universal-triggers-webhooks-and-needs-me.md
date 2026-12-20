@@ -1,7 +1,7 @@
 # 10 — Neev v7: Universal Event Triggers, Inbound Webhooks, \$0 MCP Watchers & 8-Type Interactive `Needs Me`
 
-> **Status:** Live Implemented Architecture (`v7` — commit `5a7c856`)  
-> **Primary Modules:** `packages/core/src/index.ts`, `packages/core/src/connectors.ts`, `packages/daemon/src/autonomy/webhooks.ts`, `packages/daemon/src/autonomy/mcp-watchers.ts`, `packages/daemon/src/autonomy/needs-me-engine.ts`, `packages/daemon/src/autonomy/engine.ts`, `packages/daemon/src/tools/registry.ts`, `packages/web/src/components/NeedsMeCard.tsx`, `packages/web/src/components/TriggersHubPanel.tsx`
+> **Status:** Live Implemented Architecture (`v7` — commit `5a7c856`, UI simplified & hardened in `f68df71` / `a0c7bf9`)  
+> **Primary Modules:** `packages/core/src/index.ts`, `packages/core/src/connectors.ts`, `packages/daemon/src/autonomy/webhooks.ts`, `packages/daemon/src/autonomy/mcp-watchers.ts`, `packages/daemon/src/autonomy/needs-me-engine.ts`, `packages/daemon/src/autonomy/engine.ts`, `packages/daemon/src/tools/registry.ts`, `packages/web/src/components/NeedsMeCard.tsx`, `packages/web/src/components/RoutinesStudio.tsx`, `packages/web/src/components/IntegrationsStudio.tsx`
 
 ---
 
@@ -25,7 +25,7 @@ flowchart LR
 ### The 3 Universal Ingestion Pathways
 
 1. **Pathway 1 — Native Built-In Connectors (`packages/daemon/src/connectors/live-engine.ts`)**
-   - Gmail (`historyId` delta), Calendar (upcoming & schedule updates), Drive (`changes.list`), and GitHub (`If-Modified-Since` 304).
+   - Gmail (`historyId` delta scoped to `labelId: "INBOX"` and matched against synced inbox messages so outbound replies/drafts never self-trigger), Calendar (upcoming & schedule updates), Drive (`changes.list`), and GitHub (`If-Modified-Since` 304).
 2. **Pathway 2 — Universal Inbound Webhooks (`POST /api/webhooks/in/:hookId`, `packages/daemon/src/autonomy/webhooks.ts`)**
    - Supports any external SaaS or custom company system you build.
    - **Constant-Time Auth Verification (`verifyWebhookAuth`):**
@@ -81,7 +81,7 @@ Previously, custom `Needs Me` cards were passive dead-ends — clicking Approve 
 | **3** | **`decision_choice`** | `choices: [{ id, label, description?, recommended? }]` | 2–6 clickable option cards with `★ Pick` tag on agent's recommendation | Clicking any option **resumes task, auto-closes linked Living Mission (`missionId`), and logs choice to v5 Memory** |
 | **4** | **`input_needed`** | `fields: [{ id, label, type, placeholder?, options?, required? }]` | 1–6 typed form inputs (`text`, `number`, `select`, `boolean`) + *"Remember as default"* toggle | **Submit Answer** delivers answers straight into paused `waiting_on_you` task (`tasks.deliverNote`) & optionally saves defaults to Memory |
 | **5** | **`money_approval`** | `money: { amount, currency, payee, reason?, recurring?, reversible? }` | Prominent amount/currency/payee callout + reversibility badge | **Approve Payment** runs ActionGate/bound tool; **Decline** opens inline founder-rule input saved to Memory |
-| **6** | **`action_approval`** | `toolArgsPreview` (auto-attached on ActionGate approvals) | Tool name badge + collapsible JSON args inspector | **Approve & Execute** unblocks ActionGate synchronously |
+| **6** | **`action_approval`** | `toolArgsPreview`, `actionKind`, `reason`, `taskTitle` (auto-attached & deduplicated by ActionGate, swept on startup) | Context-aware badge (`✉️ Send Email`, `🗑️ Confirm Delete`, `🛡️ Tool Approval`), **Email Envelope Preview** (To/Cc/Subject/Body/Attachment pills) or clean Key-Value summary + collapsible `Technical details` | **Send Email / Approve & Run** unblocks ActionGate synchronously |
 | **7** | **`human_handoff`** | `handoff: { wall?, url?, instructions? }` + `rightTarget` | Wall/auth explanation + 1-click **Open Browser / Reconnect** button | **Done — Resume** sends `handoff_done` to unblock paused worker right where it stopped |
 | **8** | **`alert_escalation`** | Severity/urgency, impact, recommendation | Urgent/high tag, evidence, agent's proposed next move | **Let Agent Handle** launches bound follow-up task; **Snooze 2h** or **Dismiss** |
 
@@ -106,8 +106,9 @@ Every `needs_me_raise` call can attach a typed continuation callback:
 ## 3. UI & REST API Reference
 
 ### Agent Studio Surfaces
-- **Home → Needs You:** Filter pills (`All` · `Drafts & Content` · `Decisions & Inputs` · `Approvals & Handoffs`) + interactive `<NeedsMeCard />` components.
-- **Automations → `⚡ Triggers, Webhooks & MCP Watchers`:** Starter recipes strip (`Gmail Draft & Ask`, `Shopify Customer Care`, `Social Post Review`, `Custom System Alert`), Visual Trigger Builder + Run Ledger, Universal Inbound Webhooks (Copy URL, Copy `curl`, Send Test, Tunnel Base URL), and \$0 MCP Delta Watchers (`Poll now`).
+- **Home → Needs You:** Filter pills (`All` · `Drafts & Content` · `Decisions & Inputs` · `Approvals & Handoffs`) + interactive `<NeedsMeCard />` components (with human-readable Email Envelope and Key-Value previews for ActionGate approvals).
+- **Automations → `Live Watching · When Events Happen` (`RoutinesStudio.tsx`):** Clean read/toggle surface with inline connected-app pills (`✓ Gmail`, `✓ Calendar`, `✓ GitHub`) and active custom Watch Rules & MCP Watchers (`Test` / `Check`, On/Off switch, `✕` Delete) — new watch rules and MCP watchers are created naturally via **Chat** (`trigger_manage`) rather than developer forms.
+- **Integrations → `🔗 Custom Inbound Webhooks` (`IntegrationsStudio.tsx`):** Collapsible webhook connection panel for Shopify, Stripe, GitHub, and custom user systems (Generate URL, Auth Mode, Copy URL, Copy `curl`, Test, optional Tunnel URL).
 
 ### REST Endpoints
 - **Inbound Webhook Receiver:** `POST /api/webhooks/in/:hookId` (`202 Accepted` on valid auth, `401` on invalid secret/HMAC)
