@@ -63,4 +63,12 @@ export {
   renderNetLog,
   sanitizeHeaders,
 } from "./netlog.ts";
-export { buildHandoffPrompt, classifyChallenge, detectChallenge } from "./challenge.ts";
+export {
+  buildHandoffPrompt,
+  classifyChallenge,
+  detectChallenge,
+  isSensitivePaymentUrl,
+  isStrictOAuthUrl,
+  parseOAuthContext,
+  type OAuthContext,
+} from "./challenge.ts";

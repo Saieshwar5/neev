@@ -22,7 +22,7 @@ export type UiFeedbackKind =
   | "move_ghost"
   | "style_tweak"
   | "lock"
-  | "tvashter_3d";
+  | "doc_selection";
 
 export interface CoDesignRect {
   x: number;
@@ -36,7 +36,7 @@ export interface UiFeedbackChip {
   badge: number;
   kind: UiFeedbackKind;
   label: string;
-  source: "browser" | "tvashter";
+  source: "browser" | "document";
   tabId?: string;
   url?: string;
   note?: string;
@@ -47,8 +47,9 @@ export interface UiFeedbackChip {
   targetRect?: CoDesignRect;
   styleDiff?: Record<string, { before: string; after: string }>;
   imageRelPath?: string;
-  partId?: string;
-  pointMm?: [number, number, number];
+  filePath?: string;
+  rangeLabel?: string;
+  selectionText?: string;
   createdAt: number;
 }
 
@@ -657,7 +658,7 @@ const KIND_LABELS: Record<UiFeedbackKind, string> = {
   move_ghost: "MOVE/RESIZE",
   style_tweak: "STYLE TWEAK",
   lock: "LOCK",
-  tvashter_3d: "TVASHTER 3D PIN",
+  doc_selection: "DOC SELECTION",
 };
 
 /**
@@ -682,8 +683,8 @@ export function formatFeedbackChipsForPrompt(
       if (chip.tag && !chip.label.toLowerCase().includes(`<${chip.tag.toLowerCase()}`)) {
         headParts.push(`<${chip.tag}>`);
       }
-      if (chip.source === "tvashter") {
-        headParts.push("(source: tvashter)");
+      if (chip.source === "document") {
+        headParts.push("(source: document)");
       }
       lines.push(`- ${headParts.join(" ")}`);
 
@@ -719,15 +720,15 @@ export function formatFeedbackChipsForPrompt(
         lines.push(`  Image: ${chip.imageRelPath}`);
       }
 
-      if (chip.kind === "tvashter_3d" || chip.partId || chip.pointMm) {
-        const cadParts: string[] = [];
-        if (chip.partId) cadParts.push(`part=${chip.partId}`);
-        if (chip.pointMm) {
-          const [mx, my, mz] = chip.pointMm;
-          cadParts.push(`point_mm=[${mx}, ${my}, ${mz}]`);
+      if (chip.kind === "doc_selection" || chip.filePath || chip.rangeLabel || chip.selectionText) {
+        const docParts: string[] = [];
+        if (chip.filePath) docParts.push(`file=${chip.filePath}`);
+        if (chip.rangeLabel) docParts.push(`range=${chip.rangeLabel}`);
+        if (docParts.length > 0) {
+          lines.push(`  Document: ${docParts.join(", ")}`);
         }
-        if (cadParts.length > 0) {
-          lines.push(`  CAD 3D: ${cadParts.join(", ")}`);
+        if (chip.selectionText) {
+          lines.push(`  Selected text: "${chip.selectionText.slice(0, 400).replace(/\s+/g, " ")}"`);
         }
       }
 

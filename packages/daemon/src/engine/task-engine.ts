@@ -11,13 +11,17 @@ import type {
   AgentTask,
   AgentTaskOrigin,
   EventOrigin,
+  LockedUiElement,
   MemoryFact,
   NeevConfig,
+  RightWingContext,
   RunnerHealth,
   RunnerId,
   TimelineEvent,
+  UiFeedbackChip,
 } from "@neev/core";
 import { LoopWatch } from "@neev/core";
+import { formatFeedbackChipsForPrompt } from "@neev/browser";
 import { assembleContext, type AssembledPrompt } from "../context.ts";
 import { getTargetRawBudget } from "../memory/compaction.ts";
 import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
@@ -37,6 +41,8 @@ export interface TaskEngineDeps {
   getIdentity: () => AgentIdentity;
   getToolGuide: () => string;
   getMemories: () => MemoryFact[];
+  getRightWingContext?: () => RightWingContext | null;
+  getLockedUi?: () => LockedUiElement[];
   /** Cached provider health (installed/authenticated) for fallback decisions. */
   getDoctor: () => RunnerHealth[];
   /** True when the founder is not actively looking at Neev (no live clients / idle). */
@@ -227,12 +233,18 @@ export class TaskEngine {
     topicId?: string | null;
     sourceEventId?: string | null;
     announce?: boolean;
+    feedbackChips?: UiFeedbackChip[];
   }): AgentTask {
     const cfg = this.deps.getConfig();
     const providerId = input.providerId ?? cfg.activeRunner;
+    const chipsBlock =
+      input.feedbackChips && input.feedbackChips.length > 0
+        ? formatFeedbackChipsForPrompt(input.feedbackChips, [])
+        : "";
+    const fullPrompt = chipsBlock ? `${chipsBlock}\n\n${input.prompt}` : input.prompt;
     const task = this.deps.store.createAgentTask({
       title: input.title?.trim() || deriveTaskTitle(input.prompt),
-      prompt: input.prompt,
+      prompt: fullPrompt,
       providerId,
       model: input.model ?? (providerId === cfg.activeRunner ? cfg.activeModel : ""),
       origin: input.origin,
@@ -263,10 +275,13 @@ export class TaskEngine {
   }
 
   /** Deliver a founder note to a task (live session next turn, or queued until it runs). */
-  deliverNote(taskId: string, text: string, eventId: string | null): AgentTask | null {
+  deliverNote(taskId: string, text: string, eventId: string | null, feedbackChips?: UiFeedbackChip[]): AgentTask | null {
     const task = this.deps.store.getAgentTask(taskId);
     if (!task) return null;
-    this.deps.store.addAgentTaskMessage(task.id, "note", text, { pending: true, eventId });
+    const chipsBlock =
+      feedbackChips && feedbackChips.length > 0 ? formatFeedbackChipsForPrompt(feedbackChips, []) : "";
+    const noteText = chipsBlock ? `${chipsBlock}\n\n${text}` : text;
+    this.deps.store.addAgentTaskMessage(task.id, "note", noteText, { pending: true, eventId });
     if (task.status === "waiting_on_you" || task.status === "done" || task.status === "failed" || task.status === "cancelled") {
       // Follow-up re-opens the task; it resumes with full transcript context.
       const reopened = this.deps.store.updateAgentTask(task.id, {
@@ -456,6 +471,8 @@ export class TaskEngine {
       memoryBudgetTokens: this.deps.getConfig().memoryBudgetTokens ?? 8_000,
       frozenSessionKey: `task:${task.id}`,
       turnNote: `${TASK_WORKER_PROTOCOL}\nWork item: "${task.title}" (internal id ${task.id}).`,
+      rightWingContext: this.deps.getRightWingContext?.() ?? null,
+      lockedUiElements: this.deps.getLockedUi?.() ?? [],
     });
   }
 

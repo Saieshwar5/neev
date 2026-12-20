@@ -29,18 +29,26 @@ import {
   type StylePreviewResult,
 } from "./codesign.ts";
 import {
+  classifyRiskyClick,
   executeBrowserCommand,
   type BrowserCommandActionEvent,
   type BrowserCommandRequest,
   type BrowserCommandResult,
   type DriverHost,
   type DriverTabRuntime,
+  type RiskyBrowserAction,
 } from "./driver.ts";
-import { createSnapshotMemory, NetLog, resetSnapshotMemory } from "./read/index.ts";
+import {
+  createSnapshotMemory,
+  isSensitivePaymentUrl,
+  isStrictOAuthUrl,
+  NetLog,
+  resetSnapshotMemory,
+} from "./read/index.ts";
 import { DialogTracker, DownloadTracker } from "./act/index.ts";
 
-export { findChromium };
-export type { BrowserCommandActionEvent, BrowserCommandRequest, BrowserCommandResult };
+export { classifyRiskyClick, findChromium };
+export type { BrowserCommandActionEvent, BrowserCommandRequest, BrowserCommandResult, RiskyBrowserAction };
 export * from "./codesign.ts";
 export * from "./read/index.ts";
 export {
@@ -58,7 +66,9 @@ export {
   landingPoint,
   looksLikeSubmission,
   moveAndClick,
+  moveHover,
   pressKey,
+  pressKeyCombo,
   scrollSmooth,
   selectOption,
   typeHuman,
@@ -117,21 +127,6 @@ export interface BrowserStatus {
   error?: string;
 }
 
-export function isStrictOAuthUrl(rawUrl: string): boolean {
-  try {
-    const u = new URL(rawUrl);
-    const h = u.hostname.toLowerCase();
-    return (
-      h === "accounts.google.com" ||
-      h === "accounts.youtube.com" ||
-      h === "appleid.apple.com" ||
-      h === "login.microsoftonline.com"
-    );
-  } catch {
-    return false;
-  }
-}
-
 export interface BrowserInspectedElement {
   found: boolean;
   tag?: string;
@@ -145,7 +140,7 @@ export interface BrowserDevice {
   readonly engine: "chromium" | "electron";
   status(): BrowserStatus;
   ensureStarted(): Promise<BrowserStatus>;
-  openTab(url?: string, opts?: { driver?: "user" | "agent"; private?: boolean }): Promise<BrowserTabSummary>;
+  openTab(url?: string, opts?: { driver?: "user" | "agent"; private?: boolean; taskId?: string }): Promise<BrowserTabSummary>;
   selectTab(tabId: string): Promise<BrowserTabSummary>;
   closeTab(tabId: string): Promise<void>;
   setDriver(tabId: string, driver: "user" | "agent"): BrowserTabSummary;
@@ -170,7 +165,13 @@ export interface BrowserDevice {
   subscribeFrames(listener: (frame: BrowserFrame) => void): () => void;
   readPage(tabId?: string, caller?: "user" | "agent"): Promise<BrowserPageSnapshot>;
   inspectPoint(tabId: string | undefined, x: number, y: number): Promise<BrowserInspectedElement>;
-  evalInTab<T = unknown>(tabId: string | undefined, expression: string, caller?: "user" | "agent"): Promise<T>;
+  evalInTab<T = unknown>(tabId: string | undefined, expression: string, caller?: "user" | "agent" | "vault"): Promise<T>;
+  sendCdpToTab?<T = Record<string, unknown>>(
+    tabId: string | undefined,
+    method: string,
+    params?: Record<string, unknown>,
+    caller?: "user" | "agent" | "vault",
+  ): Promise<T>;
   inspectHierarchy(
     tabId: string | undefined,
     x: number,
@@ -215,6 +216,8 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   private launched: LaunchedChromium | null = null;
   private startPromise: Promise<void> | null = null;
   private tabs = new Map<string, TabRecord>();
+  private taskTabs = new Map<string, string>();
+  private pendingAttachTargets = new Set<string>();
   private activeTabId: string | null = null;
   private viewport = { width: 1280, height: 800 };
   private frameListeners = new Set<(frame: BrowserFrame) => void>();
@@ -231,6 +234,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   private sleepingIdle = false;
   private onStateChange?: () => void;
   private onAgentAction?: (ev: BrowserCommandActionEvent) => void;
+  private onSignInResumed?: (info: { restoredUrl?: string; activeTabId: string | null }) => void;
 
   constructor(opts: {
     profileDir: string;
@@ -240,6 +244,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     idleTimeoutMs?: number;
     onStateChange?: () => void;
     onAgentAction?: (ev: BrowserCommandActionEvent) => void;
+    onSignInResumed?: (info: { restoredUrl?: string; activeTabId: string | null }) => void;
   }) {
     this.profileDir = opts.profileDir;
     this.filesRootDir = opts.filesRootDir ?? join(opts.profileDir, "..", "files");
@@ -247,6 +252,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     this.idleTimeoutMs = opts.idleTimeoutMs ?? 3 * 60_000;
     this.onStateChange = opts.onStateChange;
     this.onAgentAction = opts.onAgentAction;
+    this.onSignInResumed = opts.onSignInResumed;
   }
 
   private touchActivity(): void {
@@ -426,12 +432,45 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       if (tab) void this.refreshTabMeta(tab);
     });
 
+    launched.cdp.on("Target.targetCreated", (params) => {
+      const info = params.targetInfo as
+        | { targetId?: string; type?: string; url?: string; title?: string; openerId?: string }
+        | undefined;
+      const tid = String(info?.targetId ?? "");
+      if (!tid || info?.type !== "page") return;
+      const rawUrl = String(info?.url ?? "");
+      if (rawUrl.startsWith("devtools://") || rawUrl.startsWith("chrome-extension://")) return;
+      if (this.tabs.has(tid) || this.pendingAttachTargets.has(tid)) return;
+      // Only auto-attach popups / tabs spawned by an existing page (openerId present),
+      // leaving explicit openTab() calls to attach directly without racing.
+      if (!info?.openerId) return;
+      const opener = this.tabs.get(info.openerId);
+      const inheritedDriver: "agent" | "user" =
+        isStrictOAuthUrl(rawUrl) || isSensitivePaymentUrl(rawUrl)
+          ? "user"
+          : (opener?.driver ?? "agent");
+      this.pendingAttachTargets.add(tid);
+      void this.attachTarget(tid, rawUrl || "about:blank", info?.title || rawUrl || "New Tab", inheritedDriver, false)
+        .then(() => {
+          this.emitChange();
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.pendingAttachTargets.delete(tid);
+        });
+    });
+
     launched.cdp.on("Target.targetInfoChanged", (params) => {
       const info = params.targetInfo as { targetId?: string; url?: string; title?: string } | undefined;
       if (!info?.targetId) return;
       const tab = this.tabs.get(info.targetId);
       if (tab) {
-        if (info.url) tab.url = info.url;
+        if (info.url) {
+          tab.url = info.url;
+          if (tab.driver === "agent" && (isStrictOAuthUrl(info.url) || isSensitivePaymentUrl(info.url))) {
+            tab.driver = "user";
+          }
+        }
         if (info.title) tab.title = info.title;
         this.emitChange();
       }
@@ -444,6 +483,9 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         old.detachNetLog?.();
         old.dialogs.detach();
         this.tabs.delete(tid);
+        for (const [k, leasedId] of this.taskTabs.entries()) {
+          if (leasedId === tid) this.taskTabs.delete(k);
+        }
         if (this.activeTabId === tid) {
           this.activeTabId = this.tabs.keys().next().value ?? null;
         }
@@ -572,33 +614,61 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     }
   }
 
-  private getTabOrThrow(tabId?: string): TabRecord {
+  private getTabOrThrow(tabId?: string, taskId?: string): TabRecord {
     this.touchActivity();
-    const id = tabId || this.activeTabId || this.tabs.keys().next().value;
+    const leasedId = !tabId && taskId ? this.taskTabs.get(taskId) : undefined;
+    const validLeased = leasedId && this.tabs.has(leasedId) ? leasedId : undefined;
+    const id = tabId || validLeased || this.activeTabId || this.tabs.keys().next().value;
     if (!id) throw new Error("No open browser tab.");
     const tab = this.tabs.get(id);
     if (!tab) throw new Error(`Unknown browser tab: ${id}`);
     return tab;
   }
 
-  private assertCallerAllowed(tab: TabRecord, caller: "user" | "agent", action: string): void {
-    if (caller === "agent" && tab.private) {
+  private assertCallerAllowed(tab: TabRecord, caller: "user" | "agent" | "vault", action: string): void {
+    if ((caller === "agent" || caller === "vault") && tab.private) {
       throw new Error(`Tab "${tab.title}" is marked Private — Kiran cannot access it.`);
     }
-    if (caller === "agent" && tab.driver === "user" && action !== "read") {
-      throw new Error(
-        `Founder currently has Take Over control on "${tab.title}". Ask the founder to click "Hand Back to Kiran" first.`,
-      );
+    if (caller === "agent" && action !== "read") {
+      if (isStrictOAuthUrl(tab.url)) {
+        tab.driver = "user";
+        this.emitChange();
+        throw new Error(
+          `Strict OAuth / identity page (${tab.url}) requires human interaction. Tab switched to You Driving — use Clean Chrome Sign-In.`,
+        );
+      }
+      if (isSensitivePaymentUrl(tab.url)) {
+        tab.driver = "user";
+        this.emitChange();
+        throw new Error(
+          `Sensitive banking / payment page (${tab.url}) requires human interaction. Tab switched to You Driving.`,
+        );
+      }
+      if (tab.driver === "user") {
+        throw new Error(
+          `Founder currently has Take Over control on "${tab.title}". Ask the founder to click "Hand Back to Kiran" first.`,
+        );
+      }
     }
   }
 
-  async openTab(url = "about:blank", opts: { driver?: "user" | "agent"; private?: boolean } = {}): Promise<BrowserTabSummary> {
+  async openTab(
+    url = "about:blank",
+    opts: { driver?: "user" | "agent"; private?: boolean; taskId?: string } = {},
+  ): Promise<BrowserTabSummary> {
     await this.ensureStarted({ skipDefaultTab: true });
     const targetUrl = normalizeUrl(url);
     const { targetId } = await this.launched!.cdp.send<{ targetId: string }>("Target.createTarget", {
       url: targetUrl,
     });
-    const rec = await this.attachTarget(targetId, targetUrl, targetUrl, opts.driver ?? "user", Boolean(opts.private));
+    const effectiveDriver: "user" | "agent" =
+      isStrictOAuthUrl(targetUrl) || isSensitivePaymentUrl(targetUrl)
+        ? "user"
+        : (opts.driver ?? "user");
+    const rec = await this.attachTarget(targetId, targetUrl, targetUrl, effectiveDriver, Boolean(opts.private));
+    if (opts.taskId) {
+      this.taskTabs.set(opts.taskId, targetId);
+    }
     this.activeTabId = targetId;
     await this.launched!.cdp.send("Target.activateTarget", { targetId });
     await this.syncScreencasts();
@@ -638,6 +708,9 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     tab.dialogs.detach();
     this.tabs.delete(tabId);
     this.lastFrameByTab.delete(tabId);
+    for (const [k, leasedId] of this.taskTabs.entries()) {
+      if (leasedId === tabId) this.taskTabs.delete(k);
+    }
     if (this.activeTabId === tabId) {
       this.activeTabId = this.tabs.keys().next().value ?? null;
     }
@@ -927,7 +1000,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   async evalInTab<T = unknown>(
     tabId: string | undefined,
     expression: string,
-    caller: "user" | "agent" = "user",
+    caller: "user" | "agent" | "vault" = "user",
   ): Promise<T> {
     await this.ensureStarted();
     const tab = this.getTabOrThrow(tabId);
@@ -937,7 +1010,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       exceptionDetails?: { text?: string; exception?: { description?: string } };
     }>(
       "Runtime.evaluate",
-      { expression, returnByValue: true, awaitPromise: true },
+      { expression, returnByValue: true, awaitPromise: true, userGesture: caller === "user" || caller === "vault" },
       tab.sessionId,
     );
     if (res.exceptionDetails) {
@@ -948,6 +1021,18 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       throw new Error(msg);
     }
     return res.result?.value as T;
+  }
+
+  async sendCdpToTab<T = Record<string, unknown>>(
+    tabId: string | undefined,
+    method: string,
+    params: Record<string, unknown> = {},
+    caller: "user" | "agent" | "vault" = "vault",
+  ): Promise<T> {
+    await this.ensureStarted();
+    const tab = this.getTabOrThrow(tabId);
+    this.assertCallerAllowed(tab, caller, "cdp");
+    return this.launched!.cdp.send<T>(method, params, tab.sessionId);
   }
 
   async inspectHierarchy(
@@ -1036,7 +1121,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       filesRootDir: this.filesRootDir,
       downloads,
       listTabs: () => this.status().tabs,
-      getTab: (tabId?: string) => this.getTabOrThrow(tabId),
+      getTab: (tabId?: string, taskId?: string) => this.getTabOrThrow(tabId, taskId),
       openTab: async (url, opts) => {
         const summary = await this.openTab(url, opts);
         return this.getTabOrThrow(summary.id);
@@ -1045,6 +1130,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         await this.selectTab(tabId);
         return this.getTabOrThrow(tabId);
       },
+      closeTab: (tabId) => this.closeTab(tabId),
       navigateTab: async (tabId, url, caller) => {
         await this.navigate(tabId, url, caller);
         return this.getTabOrThrow(tabId);
@@ -1153,6 +1239,11 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         }
       }
       this.emitChange();
+      try {
+        this.onSignInResumed?.({ restoredUrl: restoreUrl, activeTabId: this.activeTabId });
+      } catch {
+        // non-fatal callback error
+      }
       return this.status();
     } finally {
       this.resumingSignIn = false;
@@ -1170,6 +1261,8 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     this.downloads?.detach();
     this.downloads = null;
     this.tabs.clear();
+    this.taskTabs.clear();
+    this.pendingAttachTargets.clear();
     this.activeTabId = null;
     this.lastFrameByTab.clear();
     if (cur) await cur.close();

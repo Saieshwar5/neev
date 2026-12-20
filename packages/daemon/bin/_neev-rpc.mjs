@@ -1,6 +1,6 @@
 /**
  * Shared zero-dependency HTTP + Unix Domain Socket client for Neev local CLIs
- * (`neev-browser`, `neev-view`, `neev-studio`, `neev-tool`).
+ * (`neev-browser`, `neev-view`, `neev-tool`).
  *
  * Tries `NEEV_SOCKET_PATH` (or `~/neev/neevd.sock`) cleanly whenever HTTP loopback
  * (`127.0.0.1:4747`) is blocked by an agent's network sandbox, or directly if
@@ -21,7 +21,22 @@ export function getSocketPath() {
   return join(home, "neevd.sock");
 }
 
-function requestViaUnixSocket(socketPath, reqPath, { method = "GET", body } = {}) {
+function buildCliHeaders(payload, extraHeaders) {
+  const taskId = process.env.NEEV_TASK_ID || process.env.NEEV_JOB_ID || "";
+  return {
+    "X-Neev-Caller": "agent",
+    ...(taskId ? { "X-Neev-Task-Id": taskId } : {}),
+    ...(payload !== undefined
+      ? {
+          "Content-Type": "application/json",
+          "Content-Length": String(Buffer.byteLength(payload)),
+        }
+      : {}),
+    ...(extraHeaders || {}),
+  };
+}
+
+function requestViaUnixSocket(socketPath, reqPath, { method = "GET", body, headers } = {}) {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
     const req = http.request(
@@ -29,14 +44,7 @@ function requestViaUnixSocket(socketPath, reqPath, { method = "GET", body } = {}
         socketPath,
         path: reqPath,
         method,
-        headers: {
-          ...(payload !== undefined
-            ? {
-                "Content-Type": "application/json",
-                "Content-Length": Buffer.byteLength(payload),
-              }
-            : {}),
-        },
+        headers: buildCliHeaders(payload, headers),
         timeout: 60_000,
       },
       (res) => {
@@ -62,11 +70,14 @@ function requestViaUnixSocket(socketPath, reqPath, { method = "GET", body } = {}
   });
 }
 
-async function requestViaHttp(baseUrl, reqPath, { method = "GET", body } = {}) {
+async function requestViaHttp(baseUrl, reqPath, { method = "GET", body, headers } = {}) {
+  const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  const reqHeaders = buildCliHeaders(payload, headers);
+  delete reqHeaders["Content-Length"];
   const res = await fetch(`${baseUrl}${reqPath}`, {
     method,
-    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    headers: reqHeaders,
+    body: payload,
   });
   const rawText = await res.text();
   let data = null;

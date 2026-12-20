@@ -3,7 +3,6 @@ import {
   inferViewportKindFromUrl,
   type BrowserAgentAction,
   type LockedUiElement,
-  type TvashterStatus,
   type UiFeedbackChip,
   type ViewportKind,
 } from "@neev/core";
@@ -41,7 +40,7 @@ export interface ViewportAsset {
 }
 
 const STUDIO_BADGE: Record<ViewportKind, { icon: string; label: string }> = {
-  product: { icon: "🧊", label: "Product Studio" },
+  product: { icon: "🧊", label: "3D Viewer" },
   image: { icon: "🖼️", label: "Visual Studio" },
   document: { icon: "📄", label: "Document Studio" },
   preview: { icon: "✨", label: "Preview Studio" },
@@ -53,16 +52,20 @@ function rawDownloadUrlFromView(url?: string): string | null {
   if (!url) return null;
   const match = /\/view\/([^/]+)\/(.+?)(?:[?#].*)?$/.exec(url);
   if (!match) return null;
-  return `/files/${match[1]}/${match[2]}`;
+  const root = decodeURIComponent(match[1]!);
+  const path = match[2]!
+    .split("/")
+    .map((seg) => decodeURIComponent(seg))
+    .join("/");
+  return `/api/files/raw?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}&download=1`;
 }
 
 export interface UnifiedBrowserStageProps {
   visible: boolean;
   agentName?: string;
   browser: BrowserStatusPayload;
-  tvashter?: TvashterStatus;
   customApps: CustomAppManifestPayload[];
-  pendingUrl: { id: number; url: string; tabId?: string; handoffToUser?: boolean; reason?: string; viewportKind?: ViewportKind; title?: string } | null;
+  pendingUrl: { id: number; url: string; tabId?: string; handoffToUser?: boolean; reason?: string; viewportKind?: ViewportKind; title?: string; authMethod?: string } | null;
   sessionAssets?: ViewportAsset[];
   activeAssetId?: string | null;
   refreshingAssetId?: string | null;
@@ -80,8 +83,14 @@ export interface UnifiedBrowserStageProps {
   onAddFeedbackChip: (chip: Omit<UiFeedbackChip, "id" | "badge" | "createdAt">) => void;
   onLocksChanged: (locks: LockedUiElement[]) => void;
   onRefresh: () => void;
-  onOpenTvashter: () => void;
   onTabCountChange?: (count: number) => void;
+  onDocumentContextChange?: (ctx: {
+    rootId?: string;
+    path?: string;
+    page?: number;
+    selectionSnippet?: string;
+    selectedRows?: number[];
+  } | null) => void;
 }
 
 // ─── Electron Native WebContentsView Bridge Types (mirrors packages/desktop/src/preload.ts) ───
@@ -278,15 +287,6 @@ function resolveAbsoluteUrl(url: string): string {
   return url;
 }
 
-function isTvashterUrl(url: string, tvashter?: TvashterStatus): boolean {
-  const trimmed = (url || "").trim();
-  if (!trimmed) return false;
-  if (tvashter?.url && trimmed.startsWith(tvashter.url)) return true;
-  if (tvashter?.embedUrl && trimmed.startsWith(tvashter.embedUrl)) return true;
-  const port = tvashter?.port || 7421;
-  return new RegExp(`^https?://(127\\.0\\.0\\.1|localhost):${port}(\\/|$|\\?)`, "i").test(trimmed);
-}
-
 function isLocalFileViewerUrl(url: string): boolean {
   const trimmed = (url || "").trim();
   if (trimmed.startsWith("/view/")) return true;
@@ -315,21 +315,17 @@ function isLocalCustomAppUrl(url: string): boolean {
   }
 }
 
-function isLocalIframeEligible(url: string, tvashter?: TvashterStatus): boolean {
-  return isLocalFileViewerUrl(url) || isLocalCustomAppUrl(url) || isTvashterUrl(url, tvashter);
+function isLocalIframeEligible(url: string): boolean {
+  return isLocalFileViewerUrl(url) || isLocalCustomAppUrl(url);
 }
 
-function tabIconForUrl(url: string, tvashter?: TvashterStatus): string {
-  if (isTvashterUrl(url, tvashter)) return "🧊";
+function tabIconForUrl(url: string): string {
   if (isLocalCustomAppUrl(url)) return "⚡";
   if (isLocalFileViewerUrl(url)) return "📄";
   return "🌐";
 }
 
-function friendlyTitleForUrl(url: string, customApps: CustomAppManifestPayload[], tvashter?: TvashterStatus): string {
-  if (isTvashterUrl(url, tvashter)) {
-    return tvashter?.activeProject ? `Tvashter · ${tvashter.activeProject}` : "Tvashter 3D Studio";
-  }
+function friendlyTitleForUrl(url: string, customApps: CustomAppManifestPayload[]): string {
   const appMatch = /\/app\/([^/?#]+)/.exec(url);
   if (appMatch?.[1]) {
     const id = decodeURIComponent(appMatch[1]);
@@ -575,17 +571,18 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const [previewWidthMode, setPreviewWidthMode] = useState<"desktop" | "mobile">("desktop");
   const lastAssetVersionRef = useRef<string>("");
 
-  // Electron Native tab state
+  // Electron Native tab state (used strictly for local /view/ and /app/ interactive surfaces)
   const [nativeTabs, setNativeTabs] = useState<StageTabInfo[]>([]);
   const [nativeActiveTabId, setNativeActiveTabId] = useState<string | null>(null);
   const [nativeDriver, setNativeDriver] = useState<"agent" | "user">("user");
+  const [activeSurface, setActiveSurface] = useState<"native" | "cdp">("cdp");
   const [frozenNativeFrame, setFrozenNativeFrame] = useState<{
     dataUrl: string;
     width: number;
     height: number;
   } | null>(null);
 
-  // Web mode local direct-iframe tabs (instant 60 FPS for /view/, /app/, Tvashter!)
+  // Web mode local direct-iframe tabs (instant 60 FPS for /view/ documents and /app/ apps)
   const [localTabs, setLocalTabs] = useState<LocalIframeTab[]>([]);
   const [activeLocalTabId, setActiveLocalTabId] = useState<string | null>(null);
   const [forceCdpTabs, setForceCdpTabs] = useState<Record<string, boolean>>({});
@@ -601,7 +598,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const [followKiran, setFollowKiran] = useState(true);
 
   // Handoff Banner state
-  const [handoffBanner, setHandoffBanner] = useState<{ reason?: string; tabId?: string } | null>(null);
+  const [handoffBanner, setHandoffBanner] = useState<{ reason?: string; tabId?: string; authMethod?: string } | null>(null);
 
   // Co-Design & Before/After Compare state
   const [coDesignEnabled, setCoDesignEnabled] = useState(false);
@@ -644,14 +641,17 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     return () => clearTimeout(t);
   }, [statusNotice]);
 
-  // Build unified tab list across whichever engine is active
+  // Build unified tab list across local GPU views + shared daemon Chromium (zero split-brain in Desktop!)
   const unifiedTabs: UnifiedTabView[] = useMemo(() => {
     if (isNative) {
-      return nativeTabs.map((t) => ({
+      const preferNative =
+        (activeSurface === "native" && nativeTabs.length > 0) ||
+        (props.browser.tabs.length === 0 && nativeTabs.length > 0);
+      const nativeMapped: UnifiedTabView[] = nativeTabs.map((t) => ({
         id: t.id,
         url: t.url,
-        title: t.title || friendlyTitleForUrl(t.url, props.customApps, props.tvashter),
-        active: t.id === nativeActiveTabId || t.active,
+        title: t.title || friendlyTitleForUrl(t.url, props.customApps),
+        active: preferNative && (t.id === nativeActiveTabId || t.active),
         source: "native" as const,
         driver: nativeDriver,
         private: false,
@@ -659,12 +659,22 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         canGoBack: t.canGoBack,
         canGoForward: t.canGoForward,
       }));
+      const cdpMapped: UnifiedTabView[] = props.browser.tabs.map((t) => ({
+        id: t.id,
+        url: t.url,
+        title: t.title || friendlyTitleForUrl(t.url, props.customApps),
+        active: !preferNative && (t.id === props.browser.activeTabId || t.active),
+        source: "cdp" as const,
+        driver: t.driver,
+        private: t.private,
+      }));
+      return [...nativeMapped, ...cdpMapped];
     }
 
     const cdpTabs: UnifiedTabView[] = props.browser.tabs.map((t) => ({
       id: t.id,
       url: t.url,
-      title: t.title || friendlyTitleForUrl(t.url, props.customApps, props.tvashter),
+      title: t.title || friendlyTitleForUrl(t.url, props.customApps),
       active: !activeLocalTabId && (t.id === props.browser.activeTabId || t.active),
       source: "cdp" as const,
       driver: t.driver,
@@ -686,13 +696,13 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     return [...localMapped, ...cdpTabs];
   }, [
     isNative,
+    activeSurface,
     nativeTabs,
     nativeActiveTabId,
     nativeDriver,
     props.browser.tabs,
     props.browser.activeTabId,
     props.customApps,
-    props.tvashter,
     localTabs,
     activeLocalTabId,
   ]);
@@ -700,6 +710,9 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const activeTab: UnifiedTabView | null = useMemo(() => {
     return unifiedTabs.find((t) => t.active) ?? unifiedTabs[0] ?? null;
   }, [unifiedTabs]);
+
+  // True ONLY when Electron's native WebContentsView owns the currently active tab (local viewers / 3D)
+  const isActiveNative = Boolean(isNative && activeTab?.source === "native");
 
   useEffect(() => {
     props.onTabCountChange?.(unifiedTabs.length);
@@ -712,10 +725,10 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
 
   // Decide whether Web mode renders a crisp 60 FPS direct iframe vs Chromium CDP stream
   const renderDirectIframe = useMemo(() => {
-    if (isNative || !activeTab) return false;
+    if (isActiveNative || !activeTab) return false;
     if (activeTab.source === "local") return true;
-    return isLocalIframeEligible(activeTab.url, props.tvashter) && !forceCdpTabs[activeTab.id];
-  }, [isNative, activeTab, props.tvashter, forceCdpTabs]);
+    return isLocalIframeEligible(activeTab.url) && !forceCdpTabs[activeTab.id];
+  }, [isActiveNative, activeTab, forceCdpTabs]);
 
   const coDesignNeedsOverlay = (coDesignEnabled && activeTool !== "off") || Boolean(compareOverlay);
 
@@ -750,7 +763,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       if (!raw || typeof raw !== "object") return;
       const kind = typeof raw.kind === "string" ? (raw.kind as UiFeedbackChip["kind"]) : "pick";
       const label = typeof raw.label === "string" ? raw.label : "Visual feedback";
-      const source = raw.source === "tvashter" ? "tvashter" : "browser";
+      const source = raw.source === "document" ? "document" : "browser";
       props.onAddFeedbackChip({
         kind,
         label,
@@ -798,6 +811,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       props.visible &&
       !props.suspendedForOverlay &&
       !coDesignNeedsOverlay &&
+      isActiveNative &&
       nativeTabs.length > 0;
 
     let cancelled = false;
@@ -829,7 +843,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       }
     };
 
-    if (!props.visible) {
+    if (!props.visible || !isActiveNative) {
       void nativeStage.hide().catch(() => {});
       return;
     }
@@ -866,6 +880,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     props.visible,
     props.suspendedForOverlay,
     coDesignNeedsOverlay,
+    isActiveNative,
     nativeTabs.length,
     nativeActiveTabId,
     props.isMaximized,
@@ -876,7 +891,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     refreshFrozenNativeFrame,
   ]);
 
-  // Measure viewport container size in Web mode (for iframe Co-Design + CDP ResizeObserver)
+  // Measure viewport container size (for iframe Co-Design + CDP ResizeObserver across Web & Desktop!)
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -888,7 +903,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       const h = Math.round(rect.height);
       setViewportBoxSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
 
-      if (!isNative && props.visible && props.browser.running && !renderDirectIframe) {
+      if (!isActiveNative && props.visible && props.browser.running && !renderDirectIframe) {
         if (cdpTimer) clearTimeout(cdpTimer);
         cdpTimer = setTimeout(() => {
           void api.browserResize(w, h).catch(() => {});
@@ -900,11 +915,11 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       if (cdpTimer) clearTimeout(cdpTimer);
       ro.disconnect();
     };
-  }, [isNative, props.visible, props.browser.running, renderDirectIframe]);
+  }, [isActiveNative, props.visible, props.browser.running, renderDirectIframe]);
 
-  // ─── Web/CDP Live SSE Frame Subscription ──────────────────────────────────────────────────────
+  // ─── Web/CDP Live SSE Frame Subscription (Active for all external web tabs in both Web & Desktop!) ──
   useEffect(() => {
-    if (isNative || !props.visible || !props.browser.running || renderDirectIframe) {
+    if (isActiveNative || !props.visible || !props.browser.running || renderDirectIframe) {
       return;
     }
     const es = new EventSource("/api/browser/stream");
@@ -924,11 +939,11 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       })
       .catch(() => {});
     return () => es.close();
-  }, [isNative, props.visible, props.browser.running, renderDirectIframe, activeTab?.id, activeTab?.source, props.browser.activeTabId]);
+  }, [isActiveNative, props.visible, props.browser.running, renderDirectIframe, activeTab?.id, activeTab?.source, props.browser.activeTabId]);
 
   // ─── Host postMessage bridge for direct iframe custom apps (/app/) & file viewers (/view/) ───
   useEffect(() => {
-    if (isNative || !renderDirectIframe) return;
+    if (isActiveNative || !renderDirectIframe) return;
     const onMessage = async (ev: MessageEvent) => {
       const msg = ev.data as {
         source?: string;
@@ -940,15 +955,46 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       };
       if (!msg || typeof msg !== "object") return;
 
-      if (msg.source === "neev-viewer" && msg.method === "askKiran" && typeof msg.prompt === "string") {
-        props.onAddFeedbackChip({
-          kind: "pick",
-          source: "browser",
-          tabId: activeTab?.id,
-          url: activeTab?.url,
-          label: `File note (${activeTab?.title || "Viewer"})`,
-          note: msg.prompt,
+      if (msg.source === "neev-viewer" && msg.method === "contextChanged") {
+        const p = (msg.params ?? msg) as Record<string, unknown>;
+        const rawRows = Array.isArray(p.selectedRows)
+          ? p.selectedRows.filter((n): n is number => typeof n === "number" && Number.isFinite(n))
+          : undefined;
+        props.onDocumentContextChange?.({
+          rootId: typeof p.rootId === "string" ? p.rootId : undefined,
+          path: typeof p.path === "string" ? p.path : undefined,
+          page: typeof p.page === "number" ? p.page : undefined,
+          selectionSnippet: typeof p.selectionSnippet === "string" ? p.selectionSnippet : undefined,
+          selectedRows: rawRows && rawRows.length > 0 ? rawRows : undefined,
         });
+        return;
+      }
+
+      if (msg.source === "neev-viewer" && msg.method === "askKiran") {
+        const p = (msg.params ?? msg) as Record<string, unknown>;
+        const prompt = typeof p.prompt === "string" ? p.prompt : typeof msg.prompt === "string" ? msg.prompt : "";
+        const filePath = typeof p.filePath === "string" ? p.filePath : undefined;
+        const rangeLabel = typeof p.rangeLabel === "string" ? p.rangeLabel : undefined;
+        const selectionText = typeof p.selectionText === "string" ? p.selectionText : undefined;
+        const label =
+          typeof p.label === "string" && p.label.trim()
+            ? p.label.trim()
+            : rangeLabel
+              ? `${activeTab?.title || "Doc"} · ${rangeLabel}`
+              : `Doc note (${activeTab?.title || "Viewer"})`;
+        if (prompt || selectionText) {
+          props.onAddFeedbackChip({
+            kind: selectionText || rangeLabel ? "doc_selection" : "pick",
+            source: "document",
+            tabId: activeTab?.id,
+            url: activeTab?.url,
+            label,
+            ...(filePath ? { filePath } : {}),
+            ...(rangeLabel ? { rangeLabel } : {}),
+            ...(selectionText ? { selectionText } : {}),
+            ...(prompt ? { note: prompt } : {}),
+          });
+        }
         return;
       }
 
@@ -996,7 +1042,26 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [isNative, renderDirectIframe, activeTab?.id, activeTab?.url, activeTab?.title, props.onAddFeedbackChip, props.onRefresh]);
+  }, [isActiveNative, renderDirectIframe, activeTab?.id, activeTab?.url, activeTab?.title, props.onAddFeedbackChip, props.onDocumentContextChange, props.onRefresh]);
+
+  // Report active local document path to Eye Sync whenever Viewport switches tabs/files
+  useEffect(() => {
+    if (!props.visible || !activeTab?.url) {
+      props.onDocumentContextChange?.(null);
+      return;
+    }
+    const m = /\/view\/([^/]+)\/(.+?)(?:[?#].*)?$/.exec(activeTab.url);
+    if (m) {
+      const rootId = decodeURIComponent(m[1]!);
+      const relPath = m[2]!
+        .split("/")
+        .map((seg) => decodeURIComponent(seg))
+        .join("/");
+      props.onDocumentContextChange?.({ rootId, path: `${rootId}/${relPath}` });
+    } else {
+      props.onDocumentContextChange?.(null);
+    }
+  }, [props.visible, activeTab?.url, props.onDocumentContextChange]);
 
   // ─── Live Agent Cursor & Click Ripple Tracking ────────────────────────────────────────────────
   useEffect(() => {
@@ -1009,9 +1074,10 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       setClickCursorVisible(true);
     }
 
-    // Live Follow-Kiran: auto-switch off any local iframe tab onto Kiran's active Chrome tab & refresh frame!
-    if (followKiran && !isNative) {
+    // Live Follow-Kiran: auto-switch onto Kiran's active shared Chrome tab & refresh frame (works in Web AND Desktop!)
+    if (followKiran) {
       setActiveLocalTabId(null);
+      setActiveSurface("cdp");
       if (action.tabId && action.tabId !== props.browser.activeTabId) {
         void api
           .browserSelectTab(action.tabId)
@@ -1031,7 +1097,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       setClickCursorVisible(false);
     }, 5500);
     return () => clearTimeout(t);
-  }, [props.lastAgentAction?.id, followKiran, isNative]);
+  }, [props.lastAgentAction?.id, followKiran]);
 
   // Clear transient marks / net drawer when switching tabs
   useEffect(() => {
@@ -1052,7 +1118,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       const tab: LocalIframeTab = {
         id,
         url: normalized,
-        title: opts?.title || friendlyTitleForUrl(normalized, props.customApps, props.tvashter),
+        title: opts?.title || friendlyTitleForUrl(normalized, props.customApps),
         driver: opts?.driver ?? "user",
         private: false,
         history: [normalized],
@@ -1063,7 +1129,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       setActiveLocalTabId(id);
       return id;
     },
-    [localTabs, props.customApps, props.tvashter],
+    [localTabs, props.customApps],
   );
 
   const openOrNavigate = useCallback(
@@ -1071,28 +1137,27 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       const normalized = normalizeAddressInput(rawTarget);
       setErrorMsg(null);
 
-      // Electron Native Mode
-      if (nativeStage) {
-        const absUrl = resolveAbsoluteUrl(normalized);
-        setLaunching(true);
-        try {
-          if (!opts?.newTab && nativeActiveTabId && nativeTabs.length > 0) {
-            await nativeStage.navigate(nativeActiveTabId, absUrl);
-          } else {
-            const created = await nativeStage.openTab(absUrl);
-            setNativeActiveTabId(created.id);
+      // Local Neev viewers (/view/, /app/): use Electron native GPU view in Desktop, or direct iframe in Web
+      if (isLocalIframeEligible(normalized)) {
+        if (nativeStage) {
+          const absUrl = resolveAbsoluteUrl(normalized);
+          setLaunching(true);
+          try {
+            setActiveSurface("native");
+            if (!opts?.newTab && nativeActiveTabId && nativeTabs.length > 0 && activeTab?.source === "native") {
+              await nativeStage.navigate(nativeActiveTabId, absUrl);
+            } else {
+              const created = await nativeStage.openTab(absUrl);
+              setNativeActiveTabId(created.id);
+            }
+            if (opts?.driver) setNativeDriver(opts.driver);
+          } catch (e) {
+            setErrorMsg(e instanceof Error ? e.message : String(e));
+          } finally {
+            setLaunching(false);
           }
-          if (opts?.driver) setNativeDriver(opts.driver);
-        } catch (e) {
-          setErrorMsg(e instanceof Error ? e.message : String(e));
-        } finally {
-          setLaunching(false);
+          return;
         }
-        return;
-      }
-
-      // Web Mode: Instant 60 FPS direct iframe for local Neev views / apps / Tvashter
-      if (isLocalIframeEligible(normalized, props.tvashter)) {
         if (!opts?.newTab && activeLocalTabRecord) {
           setLocalTabs((prev) =>
             prev.map((t) => {
@@ -1101,7 +1166,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
               return {
                 ...t,
                 url: normalized,
-                title: friendlyTitleForUrl(normalized, props.customApps, props.tvashter),
+                title: friendlyTitleForUrl(normalized, props.customApps),
                 history: nextHistory,
                 historyIndex: nextHistory.length - 1,
               };
@@ -1113,10 +1178,11 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         return;
       }
 
-      // Web Mode: External URLs go to Real Chromium CDP
+      // ALL external web URLs (in BOTH Desktop & Web) go through Neev's single shared Real Chromium profile!
       setLaunching(true);
       try {
         setActiveLocalTabId(null);
+        setActiveSurface("cdp");
         if (!props.browser.running) {
           await api.browserStart(normalized);
         } else if (!opts?.newTab && activeTab?.source === "cdp") {
@@ -1135,7 +1201,6 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       nativeStage,
       nativeActiveTabId,
       nativeTabs.length,
-      props.tvashter,
       props.customApps,
       props.browser.running,
       props.onRefresh,
@@ -1153,17 +1218,18 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     lastHandledPendingIdRef.current = p.id;
 
     if (p.handoffToUser) {
-      setHandoffBanner({ reason: p.reason, tabId: p.tabId });
-      if (isNative) setNativeDriver("user");
+      setHandoffBanner({ reason: p.reason, tabId: p.tabId, authMethod: p.authMethod });
+      if (isActiveNative) setNativeDriver("user");
     }
 
-    // If a specific real Chrome tabId is targeted (e.g. Kiran ran neev-browser click/open/type),
-    // immediately follow it when Follow-Kiran is ON or a human handoff is required!
-    if (!isNative && p.tabId) {
+    // If a specific shared Chromium tabId is targeted (e.g. Kiran ran neev-browser click/open/type or handoff),
+    // immediately follow it in BOTH Web & Desktop!
+    if (p.tabId) {
       const matchedTab = props.browser.tabs.find((t) => t.id === p.tabId);
       if (matchedTab || !p.url) {
         if (followKiran || p.handoffToUser) {
           setActiveLocalTabId(null);
+          setActiveSurface("cdp");
           void api
             .browserSelectTab(p.tabId)
             .then(async () => {
@@ -1181,12 +1247,15 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     }
 
     if (!p.url) return;
+    const normalized = normalizeAddressInput(p.url);
 
-    // In Electron Native mode, select matching tab if already open, else open new tab
-    if (nativeStage) {
-      const absUrl = resolveAbsoluteUrl(normalizeAddressInput(p.url));
+    // Local viewers/apps in Electron Native mode use native GPU stage
+    if (nativeStage && isLocalIframeEligible(normalized)) {
+      const absUrl = resolveAbsoluteUrl(normalized);
+      setActiveSurface("native");
       const existing = nativeTabs.find((t) => t.url === absUrl);
       if (existing) {
+        setNativeActiveTabId(existing.id);
         void nativeStage.selectTab(existing.id);
       } else {
         void openOrNavigate(p.url, { newTab: true, driver: p.handoffToUser ? "user" : "agent" });
@@ -1194,11 +1263,11 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       return;
     }
 
-    // In Web mode, reuse matching tab or open in appropriate engine
-    const normalized = normalizeAddressInput(p.url);
+    // Reuse matching shared Chromium tab or open in appropriate engine
     const existingCdp = props.browser.tabs.find((t) => t.url === normalized);
     if (existingCdp) {
       setActiveLocalTabId(null);
+      setActiveSurface("cdp");
       void api.browserSelectTab(existingCdp.id).then(async () => {
         if (p.handoffToUser) {
           await api.browserSetDriver(existingCdp.id, "user").catch(() => {});
@@ -1210,12 +1279,13 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       return;
     }
     void openOrNavigate(p.url, { newTab: true, driver: p.handoffToUser ? "user" : "agent" });
-  }, [props.pendingUrl, isNative, nativeStage, nativeTabs, props.browser.tabs, props.onRefresh, openOrNavigate, followKiran]);
+  }, [props.pendingUrl, isActiveNative, nativeStage, nativeTabs, props.browser.tabs, props.onRefresh, openOrNavigate, followKiran]);
 
   // ─── Tab Strip Actions ────────────────────────────────────────────────────────────────────────
   const handleSelectTab = (tab: UnifiedTabView) => {
     setCompareOverlay(null);
     if (tab.source === "native" && nativeStage) {
+      setActiveSurface("native");
       setNativeActiveTabId(tab.id);
       void nativeStage.selectTab(tab.id);
       return;
@@ -1225,6 +1295,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       return;
     }
     setActiveLocalTabId(null);
+    setActiveSurface("cdp");
     void api.browserSelectTab(tab.id).then(() => props.onRefresh());
   };
 
@@ -1270,12 +1341,12 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           if (action === "back" && t.historyIndex > 0) {
             const idx = t.historyIndex - 1;
             const url = t.history[idx] ?? t.url;
-            return { ...t, historyIndex: idx, url, title: friendlyTitleForUrl(url, props.customApps, props.tvashter) };
+            return { ...t, historyIndex: idx, url, title: friendlyTitleForUrl(url, props.customApps) };
           }
           if (action === "forward" && t.historyIndex < t.history.length - 1) {
             const idx = t.historyIndex + 1;
             const url = t.history[idx] ?? t.url;
-            return { ...t, historyIndex: idx, url, title: friendlyTitleForUrl(url, props.customApps, props.tvashter) };
+            return { ...t, historyIndex: idx, url, title: friendlyTitleForUrl(url, props.customApps) };
           }
           if (action === "reload") {
             return { ...t, reloadKey: t.reloadKey + 1 };
@@ -1312,16 +1383,29 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   };
 
   const handleHandBackToKiran = async () => {
+    const handoffTabId = handoffBanner?.tabId || (activeTab?.source === "cdp" ? activeTab.id : undefined);
     setHandoffBanner(null);
     if (activeTab?.source === "native") {
       setNativeDriver("agent");
     } else if (activeTab?.source === "local") {
       setLocalTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, driver: "agent" } : t)));
-    } else if (activeTab?.source === "cdp") {
-      await api.browserSetDriver(activeTab.id, "agent").catch(() => {});
-      props.onRefresh();
     }
-    showNotice(`✓ Handed control back to ${agentName}`, "ok");
+    try {
+      const res = await api.browserHandoffComplete(handoffTabId);
+      props.onRefresh();
+      showNotice(
+        res.resumedTaskIds.length > 0
+          ? `✓ Handed back to ${agentName} — resumed ${res.resumedTaskIds.length} waiting task`
+          : `✓ Handed control back to ${agentName}`,
+        "ok",
+      );
+    } catch {
+      if (activeTab?.source === "cdp") {
+        await api.browserSetDriver(activeTab.id, "agent").catch(() => {});
+        props.onRefresh();
+      }
+      showNotice(`✓ Handed control back to ${agentName}`, "ok");
+    }
     props.onHandBackComplete?.();
   };
 
@@ -1365,6 +1449,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     setErrorMsg(null);
     try {
       await api.browserSignInResume();
+      setHandoffBanner(null);
       showNotice("✓ Session synced — resumed inside Neev Browser!", "ok");
       props.onRefresh();
     } catch (e) {
@@ -1379,7 +1464,10 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
     setVaultBusy(true);
     setErrorMsg(null);
     try {
-      const res = await api.vaultBlindFill({ approvedByHuman: true });
+      const res = await api.vaultBlindFill({
+        approvedByHuman: true,
+        ...(activeTab?.source === "cdp" ? { tabId: activeTab.id } : {}),
+      });
       if (res.action === "filled") {
         const fields = res.filledFields?.length ? ` (${res.filledFields.join(", ")})` : "";
         showNotice(`🔐 Filled securely${fields}`, "ok");
@@ -1614,7 +1702,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
 
   // ─── Co-Design Unified Adapter (bridges Electron Native, Direct Same-Origin Iframe, and CDP) ──
   const coDesignViewport = useMemo(() => {
-    if (isNative) {
+    if (isActiveNative) {
       return {
         width: frozenNativeFrame?.width || viewportBoxSize.width || 1280,
         height: frozenNativeFrame?.height || viewportBoxSize.height || 800,
@@ -1630,7 +1718,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       width: frame?.width || props.browser.viewport.width || 1280,
       height: frame?.height || props.browser.viewport.height || 800,
     };
-  }, [isNative, frozenNativeFrame, viewportBoxSize, renderDirectIframe, frame, props.browser.viewport]);
+  }, [isActiveNative, frozenNativeFrame, viewportBoxSize, renderDirectIframe, frame, props.browser.viewport]);
 
   const coDesignAdapter: CoDesignAdapter = useMemo(() => {
     const tabKey = activeTab?.id ?? "default";
@@ -1850,7 +1938,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   };
 
   const hasAnyTabs = unifiedTabs.length > 0;
-  const dockNativeBarBelowViewport = isNative && coDesignEnabled && activeTool === "off" && !compareOverlay;
+  const dockNativeBarBelowViewport = isActiveNative && coDesignEnabled && activeTool === "off" && !compareOverlay;
   const sessionAssets = props.sessionAssets ?? [];
   const activeAsset = useMemo(
     () =>
@@ -1862,16 +1950,16 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const activeKind: ViewportKind = useMemo(() => {
     if (handoffBanner) return "handoff";
     if (activeAsset?.kind) return activeAsset.kind;
-    if (activeTab?.url) return inferViewportKindFromUrl(activeTab.url, { handoffToUser: activeTab.driver === "user" && !isLocalIframeEligible(activeTab.url, props.tvashter) });
+    if (activeTab?.url) return inferViewportKindFromUrl(activeTab.url, { handoffToUser: activeTab.driver === "user" && !isLocalIframeEligible(activeTab.url) });
     return "peek";
-  }, [handoffBanner, activeAsset, activeTab, props.tvashter]);
+  }, [handoffBanner, activeAsset, activeTab]);
   const studioMeta = STUDIO_BADGE[activeKind];
   const isRefreshing = Boolean(activeAsset && props.refreshingAssetId && props.refreshingAssetId === activeAsset.id);
   const isWebViewport = activeKind === "handoff" || activeKind === "peek";
   const activeAssetIndex = activeAsset ? sessionAssets.findIndex((a) => a.id === activeAsset.id) : -1;
   const displayTitle =
     activeAsset?.title ||
-    (activeTab ? activeTab.title || friendlyTitleForUrl(activeTab.url, props.customApps, props.tvashter) : "Viewport");
+    (activeTab ? activeTab.title || friendlyTitleForUrl(activeTab.url, props.customApps) : "Viewport");
   const downloadHref = rawDownloadUrlFromView(activeAsset?.url ?? activeTab?.url);
 
   // Seamless in-place reload when the same asset receives an update (v1 -> v2)
@@ -1954,26 +2042,29 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
 
         {/* Serene Universal Actions */}
         <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+          <button
+            type="button"
+            className={`stage-pill-action ${props.eyeSync ? "is-accent-soft" : ""}`}
+            onClick={props.onToggleEyeSync}
+            title={
+              props.eyeSync
+                ? `Eye Sync ON — ${agentName} can see your active document/selection & webpage`
+                : `Eye Sync OFF — ${agentName} will not see your Viewport context`
+            }
+          >
+            {props.eyeSync ? "👁 Sync" : "🙈 Off"}
+          </button>
+
           {activeKind === "product" && hasAnyTabs && (
-            <>
-              <button
-                type="button"
-                className={`stage-pill-action ${activeTool === "pin" ? "is-accent" : ""}`}
-                onClick={() => void activateDockTool("pin")}
-                title="Pin feedback directly on a 3D part"
-              >
-                📍 Pin 3D
-              </button>
-              <button
-                type="button"
-                className="stage-pill-action"
-                onClick={() => handleNavAction("reload")}
-                title="Refresh 3D Studio"
-                style={{ padding: "0 9px" }}
-              >
-                ↻
-              </button>
-            </>
+            <button
+              type="button"
+              className="stage-pill-action"
+              onClick={() => handleNavAction("reload")}
+              title="Reload 3D Viewer"
+              style={{ padding: "0 9px" }}
+            >
+              ↻
+            </button>
           )}
 
           {isWebViewport && (
@@ -2118,7 +2209,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
                   {activeTab.driver === "user" ? "🧑‍💻 You Driving" : `🤖 ${agentName} Driving`}
                 </button>
               )}
-              {!isNative && activeTab?.source === "cdp" && !renderDirectIframe && (
+              {!isActiveNative && activeTab?.source === "cdp" && !renderDirectIframe && (
                 <>
                   <button
                     type="button"
@@ -2170,8 +2261,44 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         </div>
       )}
 
-      {/* ─── 🔑 GOOGLE / OAUTH CLEAN CHROME SIGN-IN CALLOUT (Only on sign-in pages) ─── */}
-      {!signInActive && isWebViewport && isOAuthOrSignInPage && (
+      {/* ─── SINGLE CONTEXTUAL TOP BANNER (Handoff OR OAuth Clean Chrome OR Live Peek — never stacked!) ─── */}
+      {handoffBanner ? (
+        <div className="vp-context-banner is-handoff">
+          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 720, color: "var(--ink-primary)" }}>
+              🔐 {agentName} paused here for your step
+            </span>
+            <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+              {handoffBanner.reason || "Complete this action below — once you hand back, your agent resumes automatically."}
+            </span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+            {!signInActive &&
+              (isOAuthOrSignInPage ||
+                handoffBanner.authMethod === "google_oauth" ||
+                handoffBanner.authMethod === "oauth" ||
+                /google|oauth|sign.?in|log.?in|sso/i.test(handoffBanner.reason || "")) && (
+                <button
+                  type="button"
+                  className="neev-btn"
+                  disabled={signInBusy}
+                  style={{ padding: "5px 11px", fontSize: 11.5 }}
+                  onClick={() => void handleOpenCleanSignIn()}
+                >
+                  {signInBusy ? "Opening Chrome…" : "🔑 Sign In in Chrome"}
+                </button>
+              )}
+            <button
+              type="button"
+              className="neev-btn neev-btn-accent"
+              style={{ padding: "5px 13px", fontSize: 12 }}
+              onClick={() => void handleHandBackToKiran()}
+            >
+              ✓ Done — Hand Back
+            </button>
+          </div>
+        </div>
+      ) : !signInActive && isWebViewport && isOAuthOrSignInPage ? (
         <div className="vp-context-banner is-amber">
           <span style={{ fontSize: 12, fontWeight: 620, color: "var(--ink-primary)", flex: 1, minWidth: 200 }}>
             🔑 Signing in with <b>Google</b>, Apple, or Passkeys? Open a genuine Chrome window once — {agentName} resumes automatically.
@@ -2186,32 +2313,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
             {signInBusy ? "Opening Chrome…" : "🔑 Sign In in Chrome"}
           </button>
         </div>
-      )}
-
-      {/* ─── 🔐 HUMAN HANDOFF BANNER (Sign-In / 2FA / Choice / Doubt) ─── */}
-      {handoffBanner && (
-        <div className="vp-context-banner is-handoff">
-          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-            <span style={{ fontSize: 12.5, fontWeight: 720, color: "var(--ink-primary)" }}>
-              🔐 {agentName} paused here for your step
-            </span>
-            <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-              {handoffBanner.reason || "Complete this action below — once you hand back, this viewport closes cleanly."}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="neev-btn neev-btn-accent"
-            style={{ padding: "5px 13px", fontSize: 12 }}
-            onClick={() => void handleHandBackToKiran()}
-          >
-            ✓ Done — Hand Back
-          </button>
-        </div>
-      )}
-
-      {/* ─── 👁 QUIET LIVE PEEK BANNER (When user voluntarily clicked "Peek live") ─── */}
-      {!handoffBanner && activeKind === "peek" && hasAnyTabs && (
+      ) : activeKind === "peek" && hasAnyTabs ? (
         <div className="vp-context-banner is-peek">
           <span style={{ fontSize: 12, color: "var(--ink-secondary)", flex: 1, minWidth: 160 }}>
             👁 <strong>Live Peek</strong> · {visibleAction?.label || `${agentName} is working quietly here`}
@@ -2237,7 +2339,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
             </button>
           </div>
         </div>
-      )}
+      ) : null}
 
       {/* ─── MAIN ADAPTIVE VIEWPORT CANVAS ─── */}
       <div
@@ -2246,7 +2348,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
         onContextMenu={(e) => {
-          if (!isNative && !renderDirectIframe) e.preventDefault();
+          if (!isActiveNative && !renderDirectIframe) e.preventDefault();
         }}
         style={{
           flex: 1,
@@ -2336,14 +2438,14 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
               {isNative ? "Native GPU Chromium Stage · Persistent Profile" : "Unified Browser · 60 FPS Hybrid Stage"}
             </SectionLabel>
             <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: "-0.015em" }}>
-              Web, Interactive Files, Kiran Apps &amp; 3D Studio
+              Web, Live Editable Documents &amp; Custom Apps
             </h2>
             <p style={{ margin: 0, fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.55, maxWidth: 430 }}>
-              Open any website, local viewer, Kiran-built custom app, or Tvashter 3D workspace right beside chat. Toggle{" "}
+              Open any website, co-edit Markdown, Word, Excel, PowerPoint, or PDF documents, preview 3D files, or run custom apps right beside chat. Toggle{" "}
               <b>✦ Co-Design</b> anytime to visually point, sketch, tweak, or lock elements.
             </p>
 
-            {/* Primary 1-Click Launch Pills */}
+            {/* Primary 1-Click Launch Pill */}
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
               <button
                 type="button"
@@ -2352,9 +2454,6 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
                 onClick={() => void openOrNavigate("https://www.google.com", { newTab: true, driver: "user" })}
               >
                 {launching ? "Opening…" : "🌐 Open Google"}
-              </button>
-              <button type="button" className="neev-btn" onClick={props.onOpenTvashter}>
-                Launch 🧊 Tvashter 3D Studio
               </button>
             </div>
 
@@ -2422,7 +2521,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
               </div>
             )}
           </div>
-        ) : isNative ? (
+        ) : isActiveNative ? (
           /* ELECTRON NATIVE WEBCONTENTSVIEW STAGE */
           <div style={{ position: "relative", width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
             {coDesignNeedsOverlay && frozenNativeFrame ? (
@@ -2451,7 +2550,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
             )}
           </div>
         ) : renderDirectIframe && activeTab ? (
-          /* WEB MODE: INSTANT 60 FPS DIRECT IFRAME (Local /view/, /app/, Tvashter 3D) */
+          /* WEB MODE: INSTANT 60 FPS DIRECT IFRAME (Local /view/ documents and /app/ apps) */
           <iframe
             key={`${activeTab.id}:${activeLocalTabRecord?.reloadKey ?? 0}`}
             ref={iframeRef}
@@ -2633,7 +2732,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         )}
 
         {/* ─── ASSET-ADAPTIVE FLOATING COLLABORATION DOCK (Morphs tools per Viewport mode — zero browser tabs!) ─── */}
-        {!isNative && hasAnyTabs && activeKind !== "product" && !coDesignEnabled && !compareOverlay && !diffOpen && (
+        {!isActiveNative && hasAnyTabs && activeKind !== "product" && !coDesignEnabled && !compareOverlay && !diffOpen && (
           <div className="studio-vp-dock" role="toolbar" aria-label={`${studioMeta.label} tools`}>
             {activeKind === "image" && (
               <>
@@ -2753,7 +2852,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       </div>
 
       {/* DOCKED COLLABORATION BAR FOR ELECTRON NATIVE MODE (Below WebContentsView so GPU surface never overlaps it) */}
-      {isNative && hasAnyTabs && !coDesignEnabled && (
+      {isActiveNative && hasAnyTabs && !coDesignEnabled && (
         <div className="stage-native-dock">
           <button type="button" className="vp-dock-btn" onClick={() => void activateDockTool("pin")}>
             📍 Pin

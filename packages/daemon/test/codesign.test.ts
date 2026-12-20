@@ -63,13 +63,13 @@ describe("Universal 8-Tool Human-to-Agent UI Co-Design Engine", () => {
       {
         id: "c8",
         badge: 8,
-        kind: "tvashter_3d",
-        label: "Bottle Neck Thread",
-        source: "tvashter",
-        partId: "neck-collar-v2",
-        pointMm: [14.5, 0, 182.2],
-        imageRelPath: ".annotations/tvashter-pin-8.png",
-        note: "Increase fillet radius to 2mm for mold release",
+        kind: "doc_selection",
+        label: "Pricing Table · B2:D6",
+        source: "document",
+        filePath: "workspace/docs/pricing.xlsx",
+        rangeLabel: "Sheet1!B2:D6",
+        selectionText: "Unit Cost | GST 18% | Margin",
+        note: "Add 3 MOQ tier columns with live formulas",
         createdAt: now,
       },
       {
@@ -190,15 +190,15 @@ describe("Universal 8-Tool Human-to-Agent UI Co-Design Engine", () => {
     assert.match(prompt, /#6 \[STYLE TWEAK\] Summary Card/);
     assert.match(prompt, /padding: 12px -> 20px; borderRadius: 4px -> 12px/);
     assert.match(prompt, /#7 \[LOCK\] Brand Wordmark/);
-    assert.match(prompt, /#8 \[TVASHTER 3D PIN\] Bottle Neck Thread \(source: tvashter\)/);
-    assert.match(prompt, /part=neck-collar-v2, point_mm=\[14\.5, 0, 182\.2\]/);
+    assert.match(prompt, /#8 \[DOC SELECTION\] Pricing Table · B2:D6 \(source: document\)/);
+    assert.match(prompt, /file=workspace\/docs\/pricing\.xlsx, range=Sheet1!B2:D6/);
     assert.match(prompt, /\[LOCKED UI ELEMENTS\]/);
     assert.match(prompt, /DO NOT alter/);
     assert.match(prompt, /`header \.brand-logo`/);
     assert.match(prompt, /`footer\.legal-bar`/);
 
     // Ensure badge ordering #1 comes before #8
-    assert.ok(prompt.indexOf("#1 [PICK]") < prompt.indexOf("#8 [TVASHTER 3D PIN]"));
+    assert.ok(prompt.indexOf("#1 [PICK]") < prompt.indexOf("#8 [DOC SELECTION]"));
   });
 
   it("BeforeAfterStore enforces per-tab ring buffer capacity and staged captureBefore/commitAfter", () => {

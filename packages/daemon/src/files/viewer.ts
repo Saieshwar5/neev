@@ -1,4 +1,9 @@
-import type { OfficeReadResult } from "./office.ts";
+import type {
+  OfficePresentationResult,
+  OfficeReadResult,
+  OfficeSpreadsheetResult,
+  OfficeWordResult,
+} from "./office.ts";
 
 export interface FileViewerOptions {
   rootId: string;
@@ -10,6 +15,7 @@ export interface FileViewerOptions {
   saveApiUrl: string;
   textContent?: string;
   officeData?: OfficeReadResult;
+  mtimeMs?: number;
   theme?: string;
 }
 
@@ -19,6 +25,7 @@ const SHEET_EXTS = new Set([".csv", ".tsv"]);
 const TEXT_CODE_EXTS = new Set([
   ".md",
   ".markdown",
+  ".mmd",
   ".txt",
   ".log",
   ".json",
@@ -137,8 +144,15 @@ html, body {
 .mono {
   font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
 }
-html.is-embedded .neev-topbar,
-html.is-embedded .topbar {
+html.is-embedded .neev-topbar {
+  height: 38px;
+  min-height: 38px;
+  padding: 0 10px;
+}
+html.is-embedded .brand-mark,
+html.is-embedded .path-badge,
+html.is-embedded #btn-theme,
+html.is-embedded .standalone-only {
   display: none !important;
 }
 html.is-embedded .neev-main,
@@ -147,6 +161,43 @@ html.is-embedded .md-preview,
 html.is-embedded .viewer-body,
 html.is-embedded .doc-sheet {
   padding-bottom: 72px !important;
+}
+.neev-sel-bar {
+  position: fixed;
+  z-index: 95;
+  display: none;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  background: var(--elevated);
+  border: 1.5px solid var(--accent);
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.neev-sel-bar.open {
+  display: inline-flex;
+}
+.neev-sel-bar button {
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.neev-sel-bar button:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.neev-sel-bar button.primary {
+  background: var(--accent);
+  color: #fff;
+}
+.neev-sel-bar button.primary:hover {
+  filter: brightness(1.06);
+  color: #fff;
 }
 .neev-shell {
   display: flex;
@@ -382,6 +433,10 @@ const SHARED_UI_SCRIPT = `
   const rootEl = document.documentElement;
   const themeBtn = document.getElementById("btn-theme");
   const toastEl = document.getElementById("neev-toast");
+  const pop = document.getElementById("kiran-popover");
+  const ctxFilePath = pop ? (pop.getAttribute("data-context") || "") : "";
+  const ctxParts = ctxFilePath.split("/");
+  const ctxRootId = ctxParts[0] || "workspace";
   let toastTimer = null;
 
   window.__neevToast = function(msg, kind) {
@@ -391,7 +446,55 @@ const SHARED_UI_SCRIPT = `
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toastEl.className = "neev-toast";
-    }, 2800);
+    }, 3000);
+  };
+
+  window.__neevReportContext = function(extra) {
+    if (!window.parent || window.parent === window) return;
+    try {
+      window.parent.postMessage({
+        source: "neev-viewer",
+        method: "contextChanged",
+        params: Object.assign({ rootId: ctxRootId, path: ctxFilePath }, extra || {})
+      }, "*");
+    } catch {}
+  };
+
+  window.__neevAskKiran = async function(payload) {
+    const prompt = String((payload && payload.prompt) || "").trim();
+    const selectionText = payload && payload.selectionText ? String(payload.selectionText).trim() : "";
+    const rangeLabel = payload && payload.rangeLabel ? String(payload.rangeLabel).trim() : "";
+    const label = payload && payload.label ? String(payload.label).trim() : "";
+    if (!prompt && !selectionText) return;
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({
+        source: "neev-viewer",
+        method: "askKiran",
+        prompt,
+        params: {
+          prompt,
+          filePath: ctxFilePath,
+          rangeLabel,
+          selectionText,
+          label,
+        },
+      }, "*");
+      window.__neevToast("Added to chat composer", "ok");
+      return;
+    }
+    const fullText = ctxFilePath
+      ? "[File: " + ctxFilePath + (rangeLabel ? " · " + rangeLabel : "") + "]\\n" + (selectionText ? "> " + selectionText.slice(0, 300) + "\\n\\n" : "") + prompt
+      : prompt;
+    const resp = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: fullText }),
+    });
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData.error || "Request failed (" + resp.status + ")");
+    }
+    window.__neevToast("Sent to Kiran", "ok");
   };
 
   if (themeBtn) {
@@ -404,7 +507,6 @@ const SHARED_UI_SCRIPT = `
   }
 
   const askBtn = document.getElementById("btn-ask-kiran");
-  const pop = document.getElementById("kiran-popover");
   const askInput = document.getElementById("kiran-prompt-input");
   const askSend = document.getElementById("btn-kiran-send");
   const askClose = document.getElementById("btn-kiran-close");
@@ -422,25 +524,11 @@ const SHARED_UI_SCRIPT = `
     askSend.addEventListener("click", async () => {
       const q = askInput.value.trim();
       if (!q) return;
-      const ctxLabel = pop.getAttribute("data-context") || "";
-      const prompt = ctxLabel ? "[File: " + ctxLabel + "]\\n" + q : q;
       askSend.disabled = true;
       try {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ source: "neev-viewer", method: "askKiran", prompt }, "*");
-        }
-        const resp = await fetch("/api/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: prompt }),
-        });
-        if (!resp.ok) {
-          const errData = await resp.json().catch(() => ({}));
-          throw new Error(errData.error || "Request failed (" + resp.status + ")");
-        }
+        await window.__neevAskKiran({ prompt: q });
         askInput.value = "";
         pop.classList.remove("open");
-        window.__neevToast("Sent to Kiran", "ok");
       } catch (err) {
         window.__neevToast("Ask Kiran failed: " + (err && err.message ? err.message : String(err)), "err");
       } finally {
@@ -448,6 +536,61 @@ const SHARED_UI_SCRIPT = `
       }
     });
   }
+
+  // Floating selection-to-agent pill + live Eye Sync selection reporting
+  const selBar = document.createElement("div");
+  selBar.className = "neev-sel-bar";
+  selBar.innerHTML = '<button type="button" class="primary" data-sel-act="ask">✦ Ask Kiran</button><button type="button" data-sel-act="rewrite">✏️ Rewrite</button>';
+  document.body.appendChild(selBar);
+  let lastSelText = "";
+
+  function hideSelBar() {
+    selBar.classList.remove("open");
+  }
+
+  document.addEventListener("mouseup", () => {
+    setTimeout(() => {
+      const sel = window.getSelection();
+      const text = sel ? String(sel.toString() || "").trim() : "";
+      if (text.length < 3 || text.length > 2400) {
+        hideSelBar();
+        return;
+      }
+      if (pop && pop.contains(sel.anchorNode)) return;
+      lastSelText = text;
+      window.__neevReportContext({ selectionSnippet: text.slice(0, 400) });
+      try {
+        const range = sel.getRangeAt(0);
+        const rect = range.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          const top = Math.max(44, rect.top - 42);
+          const left = Math.min(window.innerWidth - 210, Math.max(12, rect.left + rect.width / 2 - 95));
+          selBar.style.top = top + "px";
+          selBar.style.left = left + "px";
+          selBar.classList.add("open");
+        }
+      } catch {}
+    }, 20);
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (!selBar.contains(e.target)) hideSelBar();
+  });
+
+  selBar.addEventListener("click", (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest("button[data-sel-act]") : null;
+    if (!btn || !lastSelText) return;
+    const act = btn.getAttribute("data-sel-act");
+    hideSelBar();
+    void window.__neevAskKiran({
+      selectionText: lastSelText,
+      label: "Selection · " + (ctxParts[ctxParts.length - 1] || "Doc"),
+      prompt: act === "rewrite" ? "Improve and tighten this highlighted section." : "",
+    });
+  });
+
+  // Report document opened immediately for Eye Sync
+  if (ctxFilePath) window.__neevReportContext({});
 })();
 `;
 
@@ -464,7 +607,7 @@ function renderTopBar(params: {
   const accessLabel = params.access === "rw" ? "RW" : "RO · Read-Only";
   const saveCopyHtml =
     params.showSaveCopy !== false
-      ? `<a class="btn btn-subtle" href="${escapeHtml(params.rawUrl)}" download="${escapeHtml(params.name)}">Save Copy</a>`
+      ? `<a class="btn btn-subtle standalone-only" href="${escapeHtml(params.rawUrl)}" download="${escapeHtml(params.name)}">Save Copy</a>`
       : "";
   return `
   <script>if(window.self!==window.top){document.documentElement.classList.add("is-embedded");try{var pt=window.parent.document.documentElement.getAttribute("data-theme");if(pt)document.documentElement.setAttribute("data-theme",pt);}catch(e){}}</script>
@@ -498,21 +641,94 @@ function renderTopBar(params: {
 }
 
 function renderPdfViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
-  const pdfSrc = `${opts.rawUrl}#toolbar=1`;
+  const isReadOnly = opts.access !== "rw";
+  const pdfSrc = `${opts.rawUrl}&t=${Math.round(opts.mtimeMs ?? Date.now())}#toolbar=1`;
+  const pdfCfg = {
+    rootId: opts.rootId,
+    relPath: opts.relPath,
+    name: opts.name,
+    rawUrl: opts.rawUrl,
+    readOnly: isReadOnly,
+  };
+  const extraControls = isReadOnly
+    ? ""
+    : `
+    <button type="button" class="btn btn-subtle" id="btn-pdf-forms">📋 Fill Form</button>
+    <button type="button" class="btn btn-subtle" id="btn-pdf-stamp">✏️ Add Note</button>
+  `;
   return `<!doctype html>
 <html lang="en" data-theme="${theme}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(opts.name)} — Neev Viewer</title>
+  <title>${escapeHtml(opts.name)} — Neev PDF Studio</title>
   <style>
     ${SHARED_THEME_CSS}
+    .pdf-layout { display: flex; flex: 1; min-height: 0; position: relative; }
     .pdf-frame {
+      flex: 1;
       width: 100%;
       height: 100%;
       border: none;
       background: #2B2724;
       display: block;
+    }
+    .pdf-drawer {
+      width: 310px;
+      max-width: 85vw;
+      background: var(--surface);
+      border-left: 1.5px solid var(--border);
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .pdf-drawer.open { display: flex; }
+    .pdf-drawer-head {
+      padding: 10px 12px;
+      background: var(--rail);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+    .pdf-drawer-body {
+      flex: 1;
+      overflow: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .pdf-field label {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--secondary);
+      margin-bottom: 4px;
+    }
+    .pdf-field input[type="text"],
+    .pdf-field input[type="number"],
+    .pdf-field select,
+    .pdf-field textarea {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--ink);
+      font: inherit;
+      font-size: 12.5px;
+    }
+    .pdf-drawer-foot {
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--rail);
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
     }
   </style>
 </head>
@@ -525,13 +741,211 @@ function renderPdfViewer(opts: FileViewerOptions, theme: "limestone" | "basalt")
       access: opts.access,
       rawUrl: opts.rawUrl,
       theme,
+      extraControlsHtml: extraControls,
     })}
-    <main class="neev-stage">
-      <iframe class="pdf-frame" src="${escapeHtml(pdfSrc)}" title="${escapeHtml(opts.name)}"></iframe>
+    <main class="neev-stage pdf-layout">
+      <iframe class="pdf-frame" src="${escapeHtml(pdfSrc)}" id="pdf-frame" title="${escapeHtml(opts.name)}"></iframe>
+      <aside id="pdf-forms-drawer" class="pdf-drawer" aria-label="PDF Form Fields">
+        <div class="pdf-drawer-head">
+          <span>📋 Fillable PDF Form Fields</span>
+          <button type="button" class="btn btn-subtle" id="btn-close-forms" style="padding:2px 7px;">×</button>
+        </div>
+        <div id="pdf-forms-body" class="pdf-drawer-body">
+          <div style="color:var(--muted);font-size:12px;">Loading form fields…</div>
+        </div>
+        <div class="pdf-drawer-foot">
+          <button type="button" class="btn btn-accent" id="btn-save-forms">Save Form to PDF</button>
+        </div>
+      </aside>
+      <aside id="pdf-stamp-drawer" class="pdf-drawer" aria-label="Add PDF Stamp or Note">
+        <div class="pdf-drawer-head">
+          <span>✏️ Add Note / Highlight to PDF</span>
+          <button type="button" class="btn btn-subtle" id="btn-close-stamp" style="padding:2px 7px;">×</button>
+        </div>
+        <div class="pdf-drawer-body">
+          <div class="pdf-field">
+            <label for="stamp-page">Page Number</label>
+            <input id="stamp-page" type="number" min="1" value="1" />
+          </div>
+          <div class="pdf-field">
+            <label for="stamp-pos">Placement</label>
+            <select id="stamp-pos">
+              <option value="0.08,0.06">Top Left</option>
+              <option value="0.62,0.06">Top Right</option>
+              <option value="0.08,0.48">Middle Left</option>
+              <option value="0.08,0.88">Bottom Left</option>
+              <option value="0.58,0.88">Bottom Right</option>
+            </select>
+          </div>
+          <div class="pdf-field">
+            <label for="stamp-color">Color</label>
+            <select id="stamp-color">
+              <option value="terracotta">Terracotta</option>
+              <option value="ink">Ink Black</option>
+              <option value="emerald">Emerald Green</option>
+              <option value="red">Crimson Red</option>
+            </select>
+          </div>
+          <div class="pdf-field">
+            <label for="stamp-text">Note / Stamp Text</label>
+            <textarea id="stamp-text" rows="4" placeholder="e.g. Approved by Founder — Proceed with MOQ 500"></textarea>
+          </div>
+        </div>
+        <div class="pdf-drawer-foot">
+          <button type="button" class="btn btn-accent" id="btn-apply-stamp">Apply &amp; Save</button>
+        </div>
+      </aside>
     </main>
   </div>
   <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
   <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const CFG = ${safeJsonForScript(pdfCfg)};
+      const frame = document.getElementById("pdf-frame");
+      const formsBtn = document.getElementById("btn-pdf-forms");
+      const stampBtn = document.getElementById("btn-pdf-stamp");
+      const formsDrawer = document.getElementById("pdf-forms-drawer");
+      const stampDrawer = document.getElementById("pdf-stamp-drawer");
+      const formsBody = document.getElementById("pdf-forms-body");
+      let loadedFields = [];
+
+      function reloadPdf() {
+        frame.src = CFG.rawUrl + "&t=" + Date.now() + "#toolbar=1";
+      }
+
+      async function loadFields() {
+        formsBody.innerHTML = '<div style="color:var(--muted);font-size:12px;">Inspecting AcroForm fields…</div>';
+        try {
+          const resp = await fetch("/api/files/pdf/fields?root=" + encodeURIComponent(CFG.rootId) + "&path=" + encodeURIComponent(CFG.relPath));
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || "Failed to inspect PDF");
+          loadedFields = data.fields || [];
+          const pageInput = document.getElementById("stamp-page");
+          if (pageInput && data.pageCount) pageInput.max = String(data.pageCount);
+          if (loadedFields.length === 0) {
+            formsBody.innerHTML = '<div style="color:var(--muted);font-size:12.5px;line-height:1.5;">No interactive AcroForm fields in this PDF. Use <strong>✏️ Add Note</strong> to stamp text directly onto any page, or ask Kiran to edit it.</div>';
+            return;
+          }
+          formsBody.innerHTML = "";
+          loadedFields.forEach((f, idx) => {
+            const wrap = document.createElement("div");
+            wrap.className = "pdf-field";
+            const lbl = document.createElement("label");
+            lbl.textContent = f.name + " (" + f.type + ")";
+            wrap.appendChild(lbl);
+            if (f.type === "checkbox") {
+              const chk = document.createElement("input");
+              chk.type = "checkbox";
+              chk.checked = Boolean(f.value);
+              chk.dataset.fieldIdx = String(idx);
+              wrap.appendChild(chk);
+            } else if ((f.type === "dropdown" || f.type === "radio") && Array.isArray(f.options) && f.options.length > 0) {
+              const sel = document.createElement("select");
+              sel.dataset.fieldIdx = String(idx);
+              f.options.forEach((opt) => {
+                const o = document.createElement("option");
+                o.value = opt;
+                o.textContent = opt;
+                if (String(f.value) === opt || (Array.isArray(f.value) && f.value.includes(opt))) o.selected = true;
+                sel.appendChild(o);
+              });
+              wrap.appendChild(sel);
+            } else {
+              const inp = document.createElement("input");
+              inp.type = "text";
+              inp.value = Array.isArray(f.value) ? f.value.join(", ") : String(f.value || "");
+              inp.dataset.fieldIdx = String(idx);
+              wrap.appendChild(inp);
+            }
+            formsBody.appendChild(wrap);
+          });
+        } catch (err) {
+          formsBody.innerHTML = '<div style="color:var(--crimson);font-size:12px;">' + (err && err.message ? err.message : String(err)) + '</div>';
+        }
+      }
+
+      if (formsBtn && formsDrawer) {
+        formsBtn.addEventListener("click", () => {
+          stampDrawer.classList.remove("open");
+          const open = formsDrawer.classList.toggle("open");
+          if (open) void loadFields();
+        });
+      }
+      if (stampBtn && stampDrawer) {
+        stampBtn.addEventListener("click", () => {
+          formsDrawer.classList.remove("open");
+          stampDrawer.classList.toggle("open");
+        });
+      }
+      const closeForms = document.getElementById("btn-close-forms");
+      if (closeForms) closeForms.addEventListener("click", () => formsDrawer.classList.remove("open"));
+      const closeStamp = document.getElementById("btn-close-stamp");
+      if (closeStamp) closeStamp.addEventListener("click", () => stampDrawer.classList.remove("open"));
+
+      const saveFormsBtn = document.getElementById("btn-save-forms");
+      if (saveFormsBtn) {
+        saveFormsBtn.addEventListener("click", async () => {
+          if (loadedFields.length === 0) return;
+          const ops = [];
+          formsBody.querySelectorAll("[data-field-idx]").forEach((el) => {
+            const f = loadedFields[Number(el.dataset.fieldIdx)];
+            if (!f) return;
+            const val = el.type === "checkbox" ? Boolean(el.checked) : el.value;
+            ops.push({ kind: "form_field", fieldName: f.name, value: val });
+          });
+          saveFormsBtn.disabled = true;
+          try {
+            const resp = await fetch("/api/files/pdf/annotate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ rootId: CFG.rootId, relPath: CFG.relPath, operations: ops }),
+            });
+            const out = await resp.json();
+            if (!resp.ok) throw new Error(out.error || "Failed to save PDF form");
+            window.__neevToast("Saved " + out.applied + " PDF form field(s)", "ok");
+            reloadPdf();
+          } catch (err) {
+            window.__neevToast(err && err.message ? err.message : String(err), "err");
+          } finally {
+            saveFormsBtn.disabled = false;
+          }
+        });
+      }
+
+      const applyStampBtn = document.getElementById("btn-apply-stamp");
+      if (applyStampBtn) {
+        applyStampBtn.addEventListener("click", async () => {
+          const text = (document.getElementById("stamp-text").value || "").trim();
+          if (!text) return window.__neevToast("Enter note text first.", "err");
+          const page = Math.max(1, Number(document.getElementById("stamp-page").value || 1));
+          const posParts = String(document.getElementById("stamp-pos").value || "0.08,0.06").split(",");
+          const color = document.getElementById("stamp-color").value || "terracotta";
+          applyStampBtn.disabled = true;
+          try {
+            const resp = await fetch("/api/files/pdf/annotate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                rootId: CFG.rootId,
+                relPath: CFG.relPath,
+                operations: [{ kind: "text", page, x: Number(posParts[0]), y: Number(posParts[1]), text, color, fontSize: 11 }],
+              }),
+            });
+            const out = await resp.json();
+            if (!resp.ok) throw new Error(out.error || "Failed to stamp PDF");
+            document.getElementById("stamp-text").value = "";
+            window.__neevToast("Added note to page " + page, "ok");
+            reloadPdf();
+          } catch (err) {
+            window.__neevToast(err && err.message ? err.message : String(err), "err");
+          } finally {
+            applyStampBtn.disabled = false;
+          }
+        });
+      }
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -546,6 +960,7 @@ function renderSheetViewer(opts: FileViewerOptions, theme: "limestone" | "basalt
     ext: opts.ext.toLowerCase(),
     access: opts.access,
     saveApiUrl: opts.saveApiUrl,
+    mtimeMs: opts.mtimeMs ?? null,
     delimiter,
     content: opts.textContent ?? "",
   };
@@ -857,6 +1272,12 @@ function renderSheetViewer(opts: FileViewerOptions, theme: "limestone" | "basalt
             if (readOnly) inp.readOnly = true;
             inp.dataset.row = String(rIdx);
             inp.dataset.col = String(cIdx);
+            inp.addEventListener("focus", () => {
+              if (window.__neevReportContext) {
+                const rowText = (grid[rIdx] || []).join(" | ").slice(0, 180);
+                window.__neevReportContext({ selectedRows: [rIdx + 1], selectionSnippet: "Row " + (rIdx + 1) + ": " + rowText });
+              }
+            });
             inp.addEventListener("input", () => {
               grid[rIdx][cIdx] = inp.value;
               markDirty(true);
@@ -875,7 +1296,8 @@ function renderSheetViewer(opts: FileViewerOptions, theme: "limestone" | "basalt
         }
       }
 
-      async function saveSheet() {
+      let lastMtimeMs = CFG.mtimeMs;
+      async function saveSheet(forceOverwrite) {
         if (readOnly) {
           window.__neevToast("Cannot save: file is mounted read-only (RO).", "err");
           return;
@@ -884,17 +1306,31 @@ function renderSheetViewer(opts: FileViewerOptions, theme: "limestone" | "basalt
         saveBtn.textContent = "Saving...";
         try {
           const content = serializeDelimited(grid, sep);
+          const payload = {
+            rootId: CFG.rootId,
+            relPath: CFG.relPath,
+            content,
+          };
+          if (!forceOverwrite && typeof lastMtimeMs === "number") payload.baseMtimeMs = lastMtimeMs;
+          if (forceOverwrite) payload.force = true;
           const resp = await fetch(CFG.saveApiUrl, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              rootId: CFG.rootId,
-              relPath: CFG.relPath,
-              content,
-            }),
+            body: JSON.stringify(payload),
           });
           const data = await resp.json().catch(() => ({}));
+          if (resp.status === 409) {
+            const ok = window.confirm((data.error || "File was modified externally.") + "\\n\\nOverwrite with your edits? Click Cancel to reload the latest version.");
+            if (ok) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = "Save";
+              return saveSheet(true);
+            }
+            window.location.reload();
+            return;
+          }
           if (!resp.ok) throw new Error(data.error || "Save failed (" + resp.status + ")");
+          if (typeof data.mtimeMs === "number") lastMtimeMs = data.mtimeMs;
           markDirty(false);
           window.__neevToast("Saved " + CFG.name, "ok");
         } catch (err) {
@@ -929,7 +1365,7 @@ function renderSheetViewer(opts: FileViewerOptions, theme: "limestone" | "basalt
         });
       }
 
-      if (saveBtn) saveBtn.addEventListener("click", saveSheet);
+      if (saveBtn) saveBtn.addEventListener("click", () => saveSheet(false));
       if (filterInput) {
         filterInput.addEventListener("input", () => {
           filterText = filterInput.value;
@@ -940,7 +1376,7 @@ function renderSheetViewer(opts: FileViewerOptions, theme: "limestone" | "basalt
       window.addEventListener("keydown", (ev) => {
         if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
           ev.preventDefault();
-          saveSheet();
+          saveSheet(false);
         }
       });
 
@@ -965,12 +1401,14 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
     isJson,
     access: opts.access,
     saveApiUrl: opts.saveApiUrl,
+    mtimeMs: opts.mtimeMs ?? null,
     content: opts.textContent ?? "",
   };
 
   const extraControls = `
     <div class="seg-group" role="tablist" aria-label="View mode">
       <button type="button" class="seg-btn active" id="tab-preview" role="tab" aria-selected="true">Preview</button>
+      ${!isReadOnly ? '<button type="button" class="seg-btn" id="tab-split" role="tab" aria-selected="false">Split</button>' : ""}
       <button type="button" class="seg-btn" id="tab-edit" role="tab" aria-selected="false">Edit</button>
     </div>
     ${isJson && !isReadOnly ? '<button type="button" class="btn btn-subtle" id="btn-format-json">Format JSON</button>' : ""}
@@ -985,11 +1423,18 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
   <title>${escapeHtml(opts.name)} — Neev Editor</title>
   <style>
     ${SHARED_THEME_CSS}
+    .text-stage {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
     .doc-pane {
       flex: 1;
       overflow: auto;
-      padding: 20px 24px 48px;
+      padding: 18px 22px 48px;
       background: var(--bg);
+      min-width: 0;
     }
     .doc-sheet {
       max-width: 960px;
@@ -997,19 +1442,20 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 24px 28px;
+      padding: 22px 26px;
       min-height: calc(100vh - 108px);
     }
     .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
-      margin-top: 1.3em;
-      margin-bottom: 0.5em;
+      margin-top: 1.25em;
+      margin-bottom: 0.45em;
       line-height: 1.25;
       color: var(--ink);
     }
-    .md-body h1 { font-size: 24px; border-bottom: 1.5px solid var(--border); padding-bottom: 6px; margin-top: 0; }
-    .md-body h2 { font-size: 19px; }
+    .md-body h1 { font-size: 23px; border-bottom: 1.5px solid var(--border); padding-bottom: 6px; margin-top: 0; }
+    .md-body h2 { font-size: 18.5px; }
     .md-body h3 { font-size: 15.5px; }
-    .md-body p { margin: 0.7em 0; color: var(--secondary); }
+    .md-body p { margin: 0.65em 0; color: var(--secondary); }
+    .md-body img { max-width: 100%; border-radius: 6px; border: 1px solid var(--border); margin: 8px 0; }
     .md-body code {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 0.9em;
@@ -1050,6 +1496,8 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
     }
     .md-body th { background: var(--rail); font-weight: 700; }
     .md-body ul, .md-body ol { padding-left: 22px; color: var(--secondary); }
+    .md-body li.task-item { list-style: none; margin-left: -18px; display: flex; align-items: flex-start; gap: 7px; }
+    .md-body li.task-item input[type="checkbox"] { margin-top: 4px; accent-color: var(--accent); cursor: pointer; }
     .md-body hr { border: none; border-top: 1px solid var(--border); margin: 18px 0; }
     .md-body a { color: var(--accent); }
 
@@ -1085,17 +1533,39 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
       display: none;
       flex-direction: column;
       min-height: 0;
+      min-width: 0;
       background: var(--surface);
     }
     .editor-pane.active { display: flex; }
+    .text-stage.is-split .editor-pane { border-right: 1.5px solid var(--border); }
     .doc-pane.hidden { display: none; }
+    .md-fmt-bar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 10px;
+      background: var(--rail);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .md-fmt-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .md-fmt-btn:hover { border-color: var(--accent); color: var(--accent); }
     #code-editor {
       flex: 1;
       width: 100%;
       border: none;
       outline: none;
       resize: none;
-      padding: 18px 22px;
+      padding: 16px 20px;
       background: var(--surface);
       color: var(--ink);
       font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
@@ -1127,16 +1597,30 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
       theme,
       extraControlsHtml: extraControls,
     })}
-    <main class="neev-stage">
-      <section id="preview-pane" class="doc-pane">
-        <div id="preview-content" class="doc-sheet ${isMarkdown ? "md-body" : ""}"></div>
-      </section>
+    <main id="text-stage" class="neev-stage text-stage">
       <section id="editor-pane" class="editor-pane">
-        <textarea id="code-editor" spellcheck="false" ${isReadOnly ? "readonly" : ""}></textarea>
+        ${
+          isMarkdown && !isReadOnly
+            ? `<div class="md-fmt-bar" aria-label="Markdown formatting">
+                <button type="button" class="md-fmt-btn" data-md="h1">H1</button>
+                <button type="button" class="md-fmt-btn" data-md="h2">H2</button>
+                <button type="button" class="md-fmt-btn" data-md="bold"><strong>B</strong></button>
+                <button type="button" class="md-fmt-btn" data-md="italic"><em>I</em></button>
+                <button type="button" class="md-fmt-btn" data-md="list">• List</button>
+                <button type="button" class="md-fmt-btn" data-md="check">☐ Task</button>
+                <button type="button" class="md-fmt-btn" data-md="table">▦ Table</button>
+                <button type="button" class="md-fmt-btn" data-md="code">&lt;/&gt;</button>
+              </div>`
+            : ""
+        }
+        <textarea id="code-editor" spellcheck="${isMarkdown ? "true" : "false"}" ${isReadOnly ? "readonly" : ""}></textarea>
         <div class="editor-footer mono">
           <span id="editor-stats">0 lines · 0 chars</span>
           <span>${isReadOnly ? "Read-Only Mount (saving disabled)" : "Ctrl+S / Cmd+S to save"}</span>
         </div>
+      </section>
+      <section id="preview-pane" class="doc-pane">
+        <div id="preview-content" class="doc-sheet ${isMarkdown ? "md-body" : ""}"></div>
       </section>
     </main>
   </div>
@@ -1147,14 +1631,18 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
       const CFG = ${safeJsonForScript(config)};
       const readOnly = CFG.access !== "rw";
       let content = CFG.content;
+      let baseMtimeMs = CFG.mtimeMs;
       let dirty = false;
+      let mode = "preview";
 
+      const stage = document.getElementById("text-stage");
       const previewPane = document.getElementById("preview-pane");
       const previewContent = document.getElementById("preview-content");
       const editorPane = document.getElementById("editor-pane");
       const editor = document.getElementById("code-editor");
       const statsEl = document.getElementById("editor-stats");
       const tabPreview = document.getElementById("tab-preview");
+      const tabSplit = document.getElementById("tab-split");
       const tabEdit = document.getElementById("tab-edit");
       const saveBtn = document.getElementById("btn-save");
       const fmtBtn = document.getElementById("btn-format-json");
@@ -1162,6 +1650,11 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
 
       function esc(s) {
         return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      }
+
+      function markDirty() {
+        dirty = true;
+        if (dirtyDot) dirtyDot.classList.add("visible");
       }
 
       function renderMarkdown(md) {
@@ -1179,12 +1672,17 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
 
         function inlineFmt(raw) {
           let s = esc(raw);
+          s = s.replace(/!\\[([^\\]]*)\\]\\((https?:\\/\\/[^)\\s]+|\\/(?:api|view)[^)\\s]+)\\)/g, '<img alt="$1" src="$2" />');
           s = s.replace(/\`([^\`]+)\`/g, "<code>$1</code>");
           s = s.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
           s = s.replace(/\\*([^*]+)\\*/g, "<em>$1</em>");
           s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
           s = s.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
           return s;
+        }
+
+        function splitTableRow(raw) {
+          return raw.trim().replace(/^\\|/, "").replace(/\\|$/, "").split("|").map((c) => c.trim());
         }
 
         for (let i = 0; i < lines.length; i++) {
@@ -1204,6 +1702,22 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
             codeLines.push(line);
             continue;
           }
+          // GFM Table
+          if (line.trim().startsWith("|") && i + 1 < lines.length && /^\\s*\\|?[\\s:-]+\\|[\\s|:-]*$/.test(lines[i + 1] || "")) {
+            closeLists();
+            const headers = splitTableRow(line);
+            i += 2;
+            const rows = [];
+            while (i < lines.length && (lines[i] || "").trim().startsWith("|")) {
+              rows.push(splitTableRow(lines[i]));
+              i++;
+            }
+            i--;
+            const ths = headers.map((h) => "<th>" + inlineFmt(h) + "</th>").join("");
+            const trs = rows.map((r) => "<tr>" + headers.map((_, ci) => "<td>" + inlineFmt(r[ci] || "") + "</td>").join("") + "</tr>").join("");
+            out.push("<table><thead><tr>" + ths + "</tr></thead><tbody>" + trs + "</tbody></table>");
+            continue;
+          }
           if (/^\\s*---+$/.test(line) || /^\\s*\\*\\*\\*+$/.test(line)) {
             closeLists();
             out.push("<hr />");
@@ -1221,14 +1735,19 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
             out.push("<blockquote>" + inlineFmt(line.trim().slice(2)) + "</blockquote>");
             continue;
           }
+          const taskMatch = /^\\s*[-*+]\\s+\\[([ xX])\\]\\s+(.+)$/.exec(line);
+          if (taskMatch) {
+            if (inOl) { out.push("</ol>"); inOl = false; }
+            if (!inUl) { out.push("<ul>"); inUl = true; }
+            const checked = taskMatch[1].toLowerCase() === "x";
+            out.push('<li class="task-item"><input type="checkbox" data-task-line="' + i + '"' + (checked ? " checked" : "") + (readOnly ? " disabled" : "") + ' /><span>' + inlineFmt(taskMatch[2]) + "</span></li>");
+            continue;
+          }
           const ulMatch = /^\\s*[-*+]\\s+(.+)$/.exec(line);
           if (ulMatch) {
             if (inOl) { out.push("</ol>"); inOl = false; }
             if (!inUl) { out.push("<ul>"); inUl = true; }
-            const item = ulMatch[1]
-              .replace(/^\\[x\\]\\s+/i, "☑ ")
-              .replace(/^\\[ \\]\\s+/, "☐ ");
-            out.push("<li>" + inlineFmt(item) + "</li>");
+            out.push("<li>" + inlineFmt(ulMatch[1]) + "</li>");
             continue;
           }
           const olMatch = /^\\s*\\d+\\.\\s+(.+)$/.exec(line);
@@ -1265,7 +1784,7 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
         s = s.replace(/(&quot;(?:(?!&quot;).)*?&quot;|&#39;(?:(?!&#39;).)*?&#39;)/g, '<span class="tok-str">$1</span>');
         if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", ".go", ".rs", ".css", ".sql"].includes(ext)) {
           s = s.replace(
-            /\\b(import|export|from|const|let|var|function|return|async|await|class|interface|type|if|else|for|while|try|catch|def|class|elif|with|as|pass|True|False|None|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE)\\b/g,
+            /\\b(import|export|from|const|let|var|function|return|async|await|class|interface|type|if|else|for|while|try|catch|def|elif|with|as|pass|True|False|None|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE)\\b/g,
             '<span class="tok-kw">$1</span>'
           );
         }
@@ -1279,6 +1798,21 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
       function renderPreview() {
         if (CFG.isMarkdown) {
           previewContent.innerHTML = renderMarkdown(content);
+          previewContent.querySelectorAll("input[data-task-line]").forEach((chk) => {
+            chk.addEventListener("change", () => {
+              const lineIdx = Number(chk.getAttribute("data-task-line"));
+              const lines = content.replace(/\\r\\n/g, "\\n").split("\\n");
+              if (lines[lineIdx] !== undefined) {
+                lines[lineIdx] = chk.checked
+                  ? lines[lineIdx].replace(/\\[ \\]/, "[x]")
+                  : lines[lineIdx].replace(/\\[[xX]\\]/, "[ ]");
+                content = lines.join("\\n");
+                editor.value = content;
+                markDirty();
+                updateStats();
+              }
+            });
+          });
         } else {
           const lines = content.replace(/\\r\\n/g, "\\n").split("\\n");
           const rows = lines.map((ln, idx) =>
@@ -1293,19 +1827,49 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
         statsEl.textContent = lines + " lines · " + content.length + " chars";
       }
 
-      function setMode(mode) {
-        const editing = mode === "edit";
-        tabPreview.classList.toggle("active", !editing);
-        tabEdit.classList.toggle("active", editing);
-        tabPreview.setAttribute("aria-selected", String(!editing));
-        tabEdit.setAttribute("aria-selected", String(editing));
-        previewPane.classList.toggle("hidden", editing);
-        editorPane.classList.toggle("active", editing);
-        if (!editing) renderPreview();
-        else editor.focus();
+      function setMode(nextMode) {
+        mode = nextMode;
+        const showPreview = nextMode === "preview" || nextMode === "split";
+        const showEdit = nextMode === "edit" || nextMode === "split";
+        tabPreview.classList.toggle("active", nextMode === "preview");
+        if (tabSplit) tabSplit.classList.toggle("active", nextMode === "split");
+        tabEdit.classList.toggle("active", nextMode === "edit");
+        stage.classList.toggle("is-split", nextMode === "split");
+        previewPane.classList.toggle("hidden", !showPreview);
+        editorPane.classList.toggle("active", showEdit);
+        if (showPreview) renderPreview();
+        if (showEdit) editor.focus();
       }
 
-      async function saveText() {
+      function wrapSelection(prefix, suffix, placeholder) {
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        const sel = editor.value.slice(start, end) || placeholder;
+        editor.value = editor.value.slice(0, start) + prefix + sel + suffix + editor.value.slice(end);
+        editor.selectionStart = start + prefix.length;
+        editor.selectionEnd = start + prefix.length + sel.length;
+        content = editor.value;
+        markDirty();
+        updateStats();
+        if (mode === "split") renderPreview();
+        editor.focus();
+      }
+
+      document.querySelectorAll("[data-md]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const k = btn.getAttribute("data-md");
+          if (k === "h1") wrapSelection("# ", "", "Heading");
+          else if (k === "h2") wrapSelection("## ", "", "Section");
+          else if (k === "bold") wrapSelection("**", "**", "bold text");
+          else if (k === "italic") wrapSelection("*", "*", "italic text");
+          else if (k === "list") wrapSelection("- ", "", "List item");
+          else if (k === "check") wrapSelection("- [ ] ", "", "Action item");
+          else if (k === "code") wrapSelection("\`\`\`\\n", "\\n\`\`\`", "code");
+          else if (k === "table") wrapSelection("\\n| Column 1 | Column 2 |\\n| --- | --- |\\n| ", " | Value |\\n", "Item");
+        });
+      });
+
+      async function saveText(force) {
         if (readOnly) {
           window.__neevToast("Cannot save: mounted read-only (RO).", "err");
           return;
@@ -1320,10 +1884,18 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
               rootId: CFG.rootId,
               relPath: CFG.relPath,
               content,
+              ...(baseMtimeMs ? { baseMtimeMs } : {}),
+              ...(force ? { force: true } : {}),
             }),
           });
           const data = await resp.json().catch(() => ({}));
+          if (resp.status === 409 && !force) {
+            const overwrite = window.confirm("This file was updated on disk (likely by Kiran). Click OK to overwrite with your version, or Cancel to keep editing / reload.");
+            if (overwrite) return await saveText(true);
+            return;
+          }
           if (!resp.ok) throw new Error(data.error || "Save failed (" + resp.status + ")");
+          if (typeof data.mtimeMs === "number") baseMtimeMs = data.mtimeMs;
           dirty = false;
           if (dirtyDot) dirtyDot.classList.remove("visible");
           renderPreview();
@@ -1342,9 +1914,9 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
 
       editor.addEventListener("input", () => {
         content = editor.value;
-        dirty = true;
-        if (dirtyDot) dirtyDot.classList.add("visible");
+        markDirty();
         updateStats();
+        if (mode === "split") renderPreview();
       });
 
       editor.addEventListener("keydown", (ev) => {
@@ -1355,22 +1927,22 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
           editor.value = editor.value.slice(0, start) + "  " + editor.value.slice(end);
           editor.selectionStart = editor.selectionEnd = start + 2;
           content = editor.value;
-          dirty = true;
-          if (dirtyDot) dirtyDot.classList.add("visible");
+          markDirty();
           updateStats();
+          if (mode === "split") renderPreview();
         }
       });
 
       tabPreview.addEventListener("click", () => setMode("preview"));
+      if (tabSplit) tabSplit.addEventListener("click", () => setMode("split"));
       tabEdit.addEventListener("click", () => setMode("edit"));
-      if (saveBtn) saveBtn.addEventListener("click", saveText);
+      if (saveBtn) saveBtn.addEventListener("click", () => void saveText(false));
       if (fmtBtn) {
         fmtBtn.addEventListener("click", () => {
           try {
             content = JSON.stringify(JSON.parse(content), null, 2) + "\\n";
             editor.value = content;
-            dirty = true;
-            if (dirtyDot) dirtyDot.classList.add("visible");
+            markDirty();
             updateStats();
             renderPreview();
             window.__neevToast("Formatted JSON", "ok");
@@ -1383,7 +1955,7 @@ function renderTextCodeViewer(opts: FileViewerOptions, theme: "limestone" | "bas
       window.addEventListener("keydown", (ev) => {
         if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
           ev.preventDefault();
-          saveText();
+          void saveText(false);
         }
       });
     })();
@@ -1975,14 +2547,40 @@ function render3dMeshViewer(opts: FileViewerOptions, theme: "limestone" | "basal
       gl.bufferData(gl.ARRAY_BUFFER, p, gl.STATIC_DRAW);
       const aPos = gl.getAttribLocation(prog, "aPos");
       gl.enableVertexAttribArray(aPos);
-      gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
 
       const normBuf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
       gl.bufferData(gl.ARRAY_BUFFER, n, gl.STATIC_DRAW);
       const aNorm = gl.getAttribLocation(prog, "aNorm");
       gl.enableVertexAttribArray(aNorm);
-      gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, 0, 0);
+
+      // Build accurate triangle-edge buffer for crisp wireframe mode (3 edges = 6 verts per triangle)
+      const wirePos = new Float32Array(mesh.triCount * 18);
+      const wireNorm = new Float32Array(mesh.triCount * 18);
+      for (let t = 0; t < mesh.triCount; t++) {
+        const s = t * 9;
+        const d = t * 18;
+        // Edge 0-1
+        wirePos[d]=p[s]; wirePos[d+1]=p[s+1]; wirePos[d+2]=p[s+2];
+        wirePos[d+3]=p[s+3]; wirePos[d+4]=p[s+4]; wirePos[d+5]=p[s+5];
+        // Edge 1-2
+        wirePos[d+6]=p[s+3]; wirePos[d+7]=p[s+4]; wirePos[d+8]=p[s+5];
+        wirePos[d+9]=p[s+6]; wirePos[d+10]=p[s+7]; wirePos[d+11]=p[s+8];
+        // Edge 2-0
+        wirePos[d+12]=p[s+6]; wirePos[d+13]=p[s+7]; wirePos[d+14]=p[s+8];
+        wirePos[d+15]=p[s]; wirePos[d+16]=p[s+1]; wirePos[d+17]=p[s+2];
+        for (let k = 0; k < 6; k++) {
+          wireNorm[d + k * 3] = n[s];
+          wireNorm[d + k * 3 + 1] = n[s + 1];
+          wireNorm[d + k * 3 + 2] = n[s + 2];
+        }
+      }
+      const wirePosBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, wirePosBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, wirePos, gl.STATIC_DRAW);
+      const wireNormBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, wireNormBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, wireNorm, gl.STATIC_DRAW);
 
       const uMvp = gl.getUniformLocation(prog, "uMvp");
       const uNormMat = gl.getUniformLocation(prog, "uNormMat");
@@ -2077,6 +2675,7 @@ function render3dMeshViewer(opts: FileViewerOptions, theme: "limestone" | "basal
 
       gl.enable(gl.DEPTH_TEST);
       const vertCount = mesh.triCount * 3;
+      const wireVertCount = mesh.triCount * 6;
       function frame() {
         resize();
         if (autoSpin) yaw += 0.0055;
@@ -2100,7 +2699,19 @@ function render3dMeshViewer(opts: FileViewerOptions, theme: "limestone" | "basal
         gl.uniform3fv(uBaseColor, activeMat.color);
         gl.uniform1f(uSpecPow, activeMat.pow);
         gl.uniform1f(uSpecStr, activeMat.str);
-        gl.drawArrays(wireframe ? gl.LINES : gl.TRIANGLES, 0, vertCount);
+        if (wireframe) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, wirePosBuf);
+          gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, wireNormBuf);
+          gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, 0, 0);
+          gl.drawArrays(gl.LINES, 0, wireVertCount);
+        } else {
+          gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+          gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+          gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, 0, 0);
+          gl.drawArrays(gl.TRIANGLES, 0, vertCount);
+        }
         requestAnimationFrame(frame);
       }
       requestAnimationFrame(frame);
@@ -2118,137 +2729,1817 @@ function sanitizeOfficeHtml(html: string): string {
     .replace(/javascript\s*:/gi, "");
 }
 
-function renderOfficeViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
-  const data = opts.officeData!;
-  const downloadUrl = `${opts.rawUrl}${opts.rawUrl.includes("?") ? "&" : "?"}download=1`;
-  const kindLabel =
-    data.kind === "spreadsheet"
-      ? `Excel · ${data.sheetNames.length} sheet${data.sheetNames.length === 1 ? "" : "s"}`
-      : data.kind === "word"
-        ? `Word · ${data.wordCount.toLocaleString()} words`
-        : `Slides · ${data.slideCount} slide${data.slideCount === 1 ? "" : "s"}`;
+function renderExcelCoEditor(
+  opts: FileViewerOptions,
+  data: OfficeSpreadsheetResult,
+  theme: "limestone" | "basalt",
+): string {
+  const isXlsx = opts.ext.toLowerCase() === ".xlsx";
+  const isReadOnly = opts.access !== "rw" || !isXlsx;
+  const initialSheets = (data.sheets.length > 0 ? data.sheets : [{ name: "Sheet1", rowCount: 4, colCount: 4, rows: [], formulas: [] }]).map(
+    (sh) => {
+      const rCount = Math.max(sh.rows.length, sh.formulas?.length ?? 0, 5);
+      let cCount = Math.max(sh.colCount, 4);
+      for (const r of sh.rows) cCount = Math.max(cCount, r.length);
+      for (const f of sh.formulas ?? []) cCount = Math.max(cCount, f.length);
+      const raw: string[][] = [];
+      for (let r = 0; r < rCount; r++) {
+        const row: string[] = [];
+        for (let c = 0; c < cCount; c++) {
+          const formula = sh.formulas?.[r]?.[c] ?? "";
+          const val = sh.rows?.[r]?.[c] ?? "";
+          row.push(formula || val);
+        }
+        raw.push(row);
+      }
+      return { name: sh.name || "Sheet1", raw };
+    },
+  );
 
-  let bodyHtml = "";
-  let extraScript = "";
+  const config = {
+    rootId: opts.rootId,
+    relPath: opts.relPath,
+    name: opts.name,
+    ext: opts.ext.toLowerCase(),
+    access: opts.access,
+    readOnly: isReadOnly,
+    readOnlyReason: opts.access !== "rw" ? "Mounted read-only (RO)" : !isXlsx ? `Legacy ${opts.ext.toLowerCase()} (read-only)` : "",
+    saveUrl: "/api/files/office/xlsx",
+    mtimeMs: opts.mtimeMs ?? null,
+    sheets: initialSheets,
+  };
 
-  if (data.kind === "spreadsheet") {
-    const tabsHtml = data.sheets
-      .map(
-        (sh, idx) =>
-          `<button type="button" class="sheet-tab ${idx === 0 ? "is-active" : ""}" data-sheet-idx="${idx}">${escapeHtml(sh.name)} <span class="tab-dim">(${sh.rowCount})</span></button>`,
-      )
-      .join("");
-    const panelsHtml = data.sheets
-      .map((sh, idx) => {
-        const header = sh.rows[0] ?? [];
-        const rows = sh.rows.slice(1);
-        const thead = header.length
-          ? `<thead><tr><th class="row-num">#</th>${header.map((c) => `<th>${escapeHtml(c || "—")}</th>`).join("")}</tr></thead>`
-          : "";
-        const tbody = rows
-          .map(
-            (r, ri) =>
-              `<tr><td class="row-num">${ri + 2}</td>${Array.from({ length: Math.max(header.length, r.length) }, (_, ci) => `<td>${escapeHtml(r[ci] ?? "")}</td>`).join("")}</tr>`,
-          )
-          .join("");
-        return `<div class="sheet-panel ${idx === 0 ? "is-active" : ""}" data-sheet-panel="${idx}"><div class="table-wrap"><table class="office-table">${thead}<tbody>${tbody || `<tr><td colspan="12" style="color:var(--muted);padding:18px;">Empty sheet</td></tr>`}</tbody></table></div></div>`;
-      })
-      .join("");
-    bodyHtml = `
-      <div class="office-toolbar">
-        <div class="sheet-tabs" role="tablist">${tabsHtml}</div>
-        <input id="office-filter" class="office-search" type="search" placeholder="Filter rows…" />
-      </div>
-      <div class="office-body">${panelsHtml}</div>`;
-    extraScript = `
-      const tabs = document.querySelectorAll(".sheet-tab");
-      const panels = document.querySelectorAll(".sheet-panel");
-      tabs.forEach((btn) => btn.addEventListener("click", () => {
-        const idx = btn.getAttribute("data-sheet-idx");
-        tabs.forEach((t) => t.classList.toggle("is-active", t === btn));
-        panels.forEach((p) => p.classList.toggle("is-active", p.getAttribute("data-sheet-panel") === idx));
-      }));
-      const filterInput = document.getElementById("office-filter");
-      if (filterInput) {
-        filterInput.addEventListener("input", () => {
-          const q = filterInput.value.trim().toLowerCase();
-          document.querySelectorAll(".sheet-panel.is-active tbody tr").forEach((tr) => {
-            tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? "" : "none";
-          });
-        });
-      }`;
-  } else if (data.kind === "word") {
-    const safeHtml = sanitizeOfficeHtml(data.html || `<pre>${escapeHtml(data.text)}</pre>`);
-    bodyHtml = `<article class="office-doc">${safeHtml}</article>`;
-  } else {
-    const slidesHtml = data.slides
-      .map(
-        (s) => `
-      <section class="slide-card">
-        <div class="slide-head mono">SLIDE ${s.slide}</div>
-        <div class="slide-body">${escapeHtml(s.text || "(empty slide)").replace(/\n/g, "<br/>")}</div>
-        ${s.notes ? `<div class="slide-notes"><strong>Notes:</strong> ${escapeHtml(s.notes)}</div>` : ""}
-      </section>`,
-      )
-      .join("");
-    bodyHtml = `<div class="slides-deck">${slidesHtml || '<p style="color:var(--muted);">No slides found.</p>'}</div>`;
-  }
+  const extraControls = `
+    <button type="button" class="btn btn-subtle" id="btn-xl-row" ${isReadOnly ? "disabled" : ""}>+ Row</button>
+    <button type="button" class="btn btn-subtle" id="btn-xl-col" ${isReadOnly ? "disabled" : ""}>+ Col</button>
+    <button type="button" class="btn btn-subtle" id="btn-xl-sheet" ${isReadOnly ? "disabled" : ""}>+ Sheet</button>
+    <button type="button" class="btn btn-subtle" id="btn-xl-ask-range" title="Send selected cells to Kiran">✦ Ask Range</button>
+    <button type="button" class="btn btn-accent" id="btn-save" ${isReadOnly ? "disabled" : ""}>Save</button>
+  `;
 
   return `<!doctype html>
 <html lang="en" data-theme="${theme}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeHtml(opts.name)} — Neev</title>
+  <title>${escapeHtml(opts.name)} — Neev Excel</title>
   <style>
     ${SHARED_THEME_CSS}
-    body { margin: 0; background: var(--bg); color: var(--ink); font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
-    .topbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
-    .badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
-    .path { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .btn { padding: 6px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--elevated); color: var(--ink); font-size: 12px; font-weight: 600; cursor: pointer; text-decoration: none; }
-    .btn:hover { border-color: var(--accent); color: var(--accent); }
-    .office-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 16px; background: var(--rail); border-bottom: 1px solid var(--border); flex-shrink: 0; flex-wrap: wrap; }
-    .sheet-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-    .sheet-tab { padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--secondary); font-size: 12px; font-weight: 600; cursor: pointer; }
-    .sheet-tab.is-active { background: var(--accent); color: #fff; border-color: var(--accent); }
-    .tab-dim { opacity: 0.72; font-size: 11px; }
-    .office-search { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); font-size: 12px; width: 200px; }
-    .office-body { flex: 1; overflow: auto; }
-    .sheet-panel { display: none; height: 100%; }
-    .sheet-panel.is-active { display: block; }
-    .table-wrap { width: 100%; overflow: auto; }
-    .office-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-    .office-table th, .office-table td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
-    .office-table thead th { position: sticky; top: 0; background: var(--rail); font-weight: 700; z-index: 2; }
-    .office-table .row-num { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; text-align: right; width: 40px; background: var(--rail); }
-    .office-doc { flex: 1; overflow: auto; max-width: 780px; width: 100%; margin: 20px auto; padding: 28px 34px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; line-height: 1.65; font-size: 14.5px; }
-    .office-doc h1, .office-doc h2, .office-doc h3 { margin-top: 1.2em; }
-    .office-doc table { border-collapse: collapse; width: 100%; margin: 12px 0; }
-    .office-doc td, .office-doc th { border: 1px solid var(--border); padding: 6px 8px; }
-    .slides-deck { flex: 1; overflow: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; max-width: 820px; width: 100%; margin: 0 auto; }
-    .slide-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px 24px; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }
-    .slide-head { font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: var(--accent); margin-bottom: 10px; }
-    .slide-body { font-size: 14.5px; line-height: 1.6; }
-    .slide-notes { margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--border); font-size: 12.5px; color: var(--secondary); }
+    .xl-tabs-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 12px;
+      background: var(--rail);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .xl-tabs { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+    .xl-tab {
+      padding: 4px 10px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--secondary);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .xl-tab.is-active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .xl-search {
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 12px;
+      width: 190px;
+    }
+    .xl-fx-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .xl-ref-pill {
+      min-width: 72px;
+      padding: 3px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--rail);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 800;
+      text-align: center;
+    }
+    .xl-fx-label {
+      font-style: italic;
+      font-weight: 800;
+      color: var(--accent);
+      font-size: 13px;
+      user-select: none;
+    }
+    .xl-fx-input {
+      flex: 1;
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--ink);
+      font-size: 12.5px;
+      outline: none;
+    }
+    .xl-fx-input:focus { border-color: var(--accent); }
+    .xl-meta {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .xl-wrap {
+      flex: 1;
+      overflow: auto;
+      background: var(--bg);
+      padding: 8px 10px 24px;
+    }
+    table.xl-grid {
+      border-collapse: separate;
+      border-spacing: 0;
+      width: max-content;
+      min-width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    .xl-grid th, .xl-grid td {
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      padding: 0;
+      min-width: 108px;
+      max-width: 340px;
+      vertical-align: middle;
+    }
+    .xl-grid thead th {
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      background: var(--rail);
+      color: var(--secondary);
+      font-size: 11px;
+      font-weight: 800;
+      text-align: center;
+      padding: 5px 8px;
+      user-select: none;
+    }
+    .xl-grid .row-num {
+      min-width: 48px;
+      width: 48px;
+      text-align: center;
+      padding: 4px 6px;
+      color: var(--muted);
+      background: var(--rail);
+      font-size: 11px;
+      position: sticky;
+      left: 0;
+      z-index: 3;
+      user-select: none;
+    }
+    .xl-grid thead .row-num { z-index: 6; }
+    .xl-cell {
+      width: 100%;
+      min-height: 29px;
+      padding: 4px 8px;
+      border: 2px solid transparent;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      outline: none;
+    }
+    .xl-cell:focus {
+      border-color: var(--accent);
+      background: var(--elevated);
+    }
+    .xl-cell.is-formula {
+      color: var(--cobalt);
+      font-weight: 600;
+    }
+    td.is-selected {
+      background: var(--accent-soft);
+    }
+    td.is-anchor {
+      box-shadow: inset 0 0 0 1.5px var(--accent);
+    }
+    .row-del-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 11px;
+      padding: 0 2px;
+      opacity: 0.45;
+    }
+    tr:hover .row-del-btn { opacity: 1; }
+    .row-del-btn:hover { color: var(--crimson); }
   </style>
 </head>
 <body>
-  <script>if(window.self!==window.top){document.documentElement.classList.add("is-embedded");try{var pt=window.parent.document.documentElement.getAttribute("data-theme");if(pt)document.documentElement.setAttribute("data-theme",pt);}catch(e){}}</script>
-  <header class="topbar">
-    <div class="topbar-left">
-      <span class="badge">${escapeHtml(kindLabel)}</span>
-      <span class="path" title="${escapeHtml(`${opts.rootId}/${opts.relPath}`)}">${escapeHtml(opts.name)}</span>
+  <div class="neev-shell" data-viewer-kind="excel">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: isReadOnly ? "ro" : opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      extraControlsHtml: extraControls,
+    })}
+    <div class="xl-tabs-bar">
+      <div class="xl-tabs" id="xl-tabs" role="tablist"></div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span class="xl-meta mono" id="xl-dims"></span>
+        <input id="xl-filter" class="xl-search" type="search" placeholder="Filter rows…" />
+      </div>
     </div>
-    <div style="display:flex;gap:8px;">
-      <a class="btn" href="${escapeHtml(downloadUrl)}">Download</a>
+    <div class="xl-fx-bar">
+      <span class="xl-ref-pill mono" id="xl-ref">A1</span>
+      <span class="xl-fx-label">fx</span>
+      <input id="xl-fx" class="xl-fx-input mono" type="text" placeholder="Value or formula (=SUM(B2:B5), =B2*C2, =AVERAGE(...))" ${isReadOnly ? "readonly" : ""} />
+      ${isReadOnly ? `<span class="xl-meta" style="color:var(--turmeric);font-weight:700;">${escapeHtml(config.readOnlyReason)}</span>` : '<span class="xl-meta">Shift+Click for range · Ctrl+S to save</span>'}
     </div>
-  </header>
-  ${bodyHtml}
-  <script>(function(){${extraScript}})();</script>
+    <main class="neev-stage">
+      <div class="xl-wrap">
+        <table class="xl-grid" id="xl-grid">
+          <thead id="xl-head"></thead>
+          <tbody id="xl-body"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const CFG = ${safeJsonForScript(config)};
+      const readOnly = !!CFG.readOnly;
+      const sheets = CFG.sheets;
+      let activeIdx = 0;
+      let anchor = { r: 0, c: 0 };
+      let selEnd = { r: 0, c: 0 };
+      let filterText = "";
+      let dirty = false;
+      let lastMtimeMs = CFG.mtimeMs;
+
+      const tabsEl = document.getElementById("xl-tabs");
+      const headEl = document.getElementById("xl-head");
+      const bodyEl = document.getElementById("xl-body");
+      const refEl = document.getElementById("xl-ref");
+      const fxEl = document.getElementById("xl-fx");
+      const dimsEl = document.getElementById("xl-dims");
+      const filterEl = document.getElementById("xl-filter");
+      const dirtyDot = document.getElementById("dirty-dot");
+      const saveBtn = document.getElementById("btn-save");
+      const addRowBtn = document.getElementById("btn-xl-row");
+      const addColBtn = document.getElementById("btn-xl-col");
+      const addSheetBtn = document.getElementById("btn-xl-sheet");
+      const askRangeBtn = document.getElementById("btn-xl-ask-range");
+
+      function colToLetters(c) {
+        let n = c + 1;
+        let out = "";
+        while (n > 0) {
+          const rem = (n - 1) % 26;
+          out = String.fromCharCode(65 + rem) + out;
+          n = Math.floor((n - 1) / 26);
+        }
+        return out;
+      }
+
+      function lettersToCol(str) {
+        let col = 0;
+        const s = str.toUpperCase();
+        for (let i = 0; i < s.length; i++) {
+          col = col * 26 + (s.charCodeAt(i) - 64);
+        }
+        return col - 1;
+      }
+
+      function cellRef(r, c) {
+        return colToLetters(c) + String(r + 1);
+      }
+
+      function parseCellRef(token) {
+        const m = /^\\$?([A-Za-z]{1,3})\\$?(\\d{1,6})$/.exec(token.trim());
+        if (!m) return null;
+        return { r: Number(m[2]) - 1, c: lettersToCol(m[1]) };
+      }
+
+      function markDirty(next) {
+        dirty = next;
+        if (dirtyDot) dirtyDot.classList.toggle("visible", dirty);
+      }
+
+      // Safe recursive-descent formula evaluator (no eval / new Function)
+      function tokenizeFormula(expr) {
+        const tokens = [];
+        let i = 0;
+        while (i < expr.length) {
+          const ch = expr[i];
+          if (/\\s/.test(ch)) { i++; continue; }
+          if (ch === '"') {
+            let s = "";
+            i++;
+            while (i < expr.length) {
+              if (expr[i] === '"') {
+                if (expr[i + 1] === '"') { s += '"'; i += 2; continue; }
+                i++;
+                break;
+              }
+              s += expr[i++];
+            }
+            tokens.push({ t: "str", v: s });
+            continue;
+          }
+          if (/[0-9.]/.test(ch)) {
+            let num = "";
+            while (i < expr.length && /[0-9.]/.test(expr[i])) num += expr[i++];
+            tokens.push({ t: "num", v: Number(num) });
+            continue;
+          }
+          if (/[A-Za-z_$]/.test(ch)) {
+            let id = "";
+            while (i < expr.length && /[A-Za-z0-9_$]/.test(expr[i])) id += expr[i++];
+            tokens.push({ t: "id", v: id });
+            continue;
+          }
+          const two = expr.slice(i, i + 2);
+          if (two === "<=" || two === ">=" || two === "<>" || two === "!=") {
+            tokens.push({ t: "op", v: two });
+            i += 2;
+            continue;
+          }
+          if ("+-*/(),:=<>".includes(ch)) {
+            tokens.push({ t: "op", v: ch });
+            i++;
+            continue;
+          }
+          throw new Error("Unexpected char " + ch);
+        }
+        return tokens;
+      }
+
+      function evalCellValue(sheet, r, c, visited) {
+        if (r < 0 || c < 0 || r >= sheet.raw.length || c >= (sheet.raw[r] || []).length) return "";
+        const raw = String(sheet.raw[r][c] ?? "");
+        if (!raw.startsWith("=")) {
+          if (raw === "") return "";
+          const n = Number(raw);
+          return !Number.isNaN(n) && raw.trim() !== "" ? n : raw;
+        }
+        const key = r + ":" + c;
+        if (visited.has(key)) return "#CYCLE!";
+        visited.add(key);
+        try {
+          const val = evalFormulaExpr(sheet, raw.slice(1), visited);
+          visited.delete(key);
+          return val;
+        } catch (err) {
+          visited.delete(key);
+          return err && err.message === "#DIV/0!" ? "#DIV/0!" : "#ERR";
+        }
+      }
+
+      function toNum(v) {
+        if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+        if (typeof v === "boolean") return v ? 1 : 0;
+        const s = String(v ?? "").trim();
+        if (!s) return 0;
+        const n = Number(s);
+        return Number.isFinite(n) ? n : 0;
+      }
+
+      function evalFormulaExpr(sheet, expr, visited) {
+        const tokens = tokenizeFormula(expr);
+        let pos = 0;
+        const peek = (off) => tokens[pos + (off || 0)];
+        const consume = () => tokens[pos++];
+
+        function collectRange(aRef, bRef) {
+          const r1 = Math.min(aRef.r, bRef.r);
+          const r2 = Math.max(aRef.r, bRef.r);
+          const c1 = Math.min(aRef.c, bRef.c);
+          const c2 = Math.max(aRef.c, bRef.c);
+          const out = [];
+          for (let rr = r1; rr <= r2; rr++) {
+            for (let cc = c1; cc <= c2; cc++) {
+              out.push(evalCellValue(sheet, rr, cc, visited));
+            }
+          }
+          return out;
+        }
+
+        function parseCompare() {
+          let left = parseAddSub();
+          while (peek() && peek().t === "op" && ["=", "!=", "<>", "<", ">", "<=", ">="].includes(peek().v)) {
+            const op = consume().v;
+            const right = parseAddSub();
+            if (op === "=") left = left == right;
+            else if (op === "!=" || op === "<>") left = left != right;
+            else if (op === "<") left = toNum(left) < toNum(right);
+            else if (op === ">") left = toNum(left) > toNum(right);
+            else if (op === "<=") left = toNum(left) <= toNum(right);
+            else if (op === ">=") left = toNum(left) >= toNum(right);
+          }
+          return left;
+        }
+
+        function parseAddSub() {
+          let left = parseMulDiv();
+          while (peek() && peek().t === "op" && (peek().v === "+" || peek().v === "-")) {
+            const op = consume().v;
+            const right = parseMulDiv();
+            left = op === "+" ? toNum(left) + toNum(right) : toNum(left) - toNum(right);
+          }
+          return left;
+        }
+
+        function parseMulDiv() {
+          let left = parseUnary();
+          while (peek() && peek().t === "op" && (peek().v === "*" || peek().v === "/")) {
+            const op = consume().v;
+            const right = parseUnary();
+            if (op === "*") left = toNum(left) * toNum(right);
+            else {
+              const denom = toNum(right);
+              if (denom === 0) throw new Error("#DIV/0!");
+              left = toNum(left) / denom;
+            }
+          }
+          return left;
+        }
+
+        function parseUnary() {
+          if (peek() && peek().t === "op" && peek().v === "-") {
+            consume();
+            return -toNum(parseUnary());
+          }
+          if (peek() && peek().t === "op" && peek().v === "+") {
+            consume();
+            return toNum(parseUnary());
+          }
+          return parsePrimary();
+        }
+
+        function parsePrimary() {
+          const tok = peek();
+          if (!tok) return 0;
+          if (tok.t === "num") { consume(); return tok.v; }
+          if (tok.t === "str") { consume(); return tok.v; }
+          if (tok.t === "op" && tok.v === "(") {
+            consume();
+            const val = parseCompare();
+            if (peek() && peek().t === "op" && peek().v === ")") consume();
+            return val;
+          }
+          if (tok.t === "id") {
+            const id = consume().v;
+            // Function call
+            if (peek() && peek().t === "op" && peek().v === "(") {
+              consume();
+              const fn = id.toUpperCase();
+              const args = [];
+              if (!(peek() && peek().t === "op" && peek().v === ")")) {
+                while (pos < tokens.length) {
+                  // Range arg e.g. A1:C5
+                  if (
+                    peek() && peek().t === "id" &&
+                    peek(1) && peek(1).t === "op" && peek(1).v === ":" &&
+                    peek(2) && peek(2).t === "id"
+                  ) {
+                    const startRef = parseCellRef(consume().v);
+                    consume(); // :
+                    const endRef = parseCellRef(consume().v);
+                    if (startRef && endRef) {
+                      args.push({ isRange: true, values: collectRange(startRef, endRef) });
+                    } else {
+                      args.push({ isRange: false, value: 0 });
+                    }
+                  } else {
+                    args.push({ isRange: false, value: parseCompare() });
+                  }
+                  if (peek() && peek().t === "op" && peek().v === ",") { consume(); continue; }
+                  break;
+                }
+              }
+              if (peek() && peek().t === "op" && peek().v === ")") consume();
+
+              const flat = [];
+              for (const a of args) {
+                if (a.isRange) flat.push(...a.values);
+                else flat.push(a.value);
+              }
+              const nums = flat.filter((v) => typeof v === "number" && Number.isFinite(v));
+              if (fn === "SUM") return nums.reduce((a, b) => a + b, 0);
+              if (fn === "AVERAGE" || fn === "AVG") return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : 0;
+              if (fn === "MIN") return nums.length ? Math.min(...nums) : 0;
+              if (fn === "MAX") return nums.length ? Math.max(...nums) : 0;
+              if (fn === "COUNT") return nums.length;
+              if (fn === "COUNTA") return flat.filter((v) => String(v ?? "").trim() !== "").length;
+              if (fn === "ABS") return Math.abs(toNum(flat[0]));
+              if (fn === "ROUND") {
+                const digits = Math.max(0, Math.min(10, Math.round(toNum(flat[1] ?? 0))));
+                const p = Math.pow(10, digits);
+                return Math.round(toNum(flat[0]) * p) / p;
+              }
+              if (fn === "IF") return flat[0] ? (flat[1] ?? "") : (flat[2] ?? "");
+              throw new Error("#NAME?");
+            }
+            if (id.toUpperCase() === "TRUE") return true;
+            if (id.toUpperCase() === "FALSE") return false;
+            const ref = parseCellRef(id);
+            if (ref) return evalCellValue(sheet, ref.r, ref.c, visited);
+            return id;
+          }
+          consume();
+          return 0;
+        }
+
+        return parseCompare();
+      }
+
+      function formatDisplay(sheet, r, c) {
+        const raw = String((sheet.raw[r] && sheet.raw[r][c]) ?? "");
+        if (!raw.startsWith("=")) return raw;
+        const val = evalCellValue(sheet, r, c, new Set());
+        if (typeof val === "number") {
+          const rounded = Math.round(val * 1e10) / 1e10;
+          return String(rounded);
+        }
+        return String(val ?? "");
+      }
+
+      function getSelectionBounds() {
+        return {
+          r1: Math.min(anchor.r, selEnd.r),
+          r2: Math.max(anchor.r, selEnd.r),
+          c1: Math.min(anchor.c, selEnd.c),
+          c2: Math.max(anchor.c, selEnd.c),
+        };
+      }
+
+      function getSelectionRefLabel() {
+        const b = getSelectionBounds();
+        if (b.r1 === b.r2 && b.c1 === b.c2) return cellRef(b.r1, b.c1);
+        return cellRef(b.r1, b.c1) + ":" + cellRef(b.r2, b.c2);
+      }
+
+      function getSelectionPreviewText() {
+        const sh = sheets[activeIdx];
+        const b = getSelectionBounds();
+        const lines = [];
+        for (let r = b.r1; r <= Math.min(b.r2, b.r1 + 24); r++) {
+          const cells = [];
+          for (let c = b.c1; c <= Math.min(b.c2, b.c1 + 12); c++) {
+            const raw = (sh.raw[r] && sh.raw[r][c]) || "";
+            const disp = formatDisplay(sh, r, c);
+            cells.push(raw.startsWith("=") ? disp + " (" + raw + ")" : disp);
+          }
+          lines.push(cells.join(" | "));
+        }
+        return lines.join("\\n");
+      }
+
+      function syncSelectionUI() {
+        const sh = sheets[activeIdx];
+        const b = getSelectionBounds();
+        const refLabel = getSelectionRefLabel();
+        refEl.textContent = refLabel;
+        fxEl.value = (sh.raw[anchor.r] && sh.raw[anchor.r][anchor.c]) || "";
+        bodyEl.querySelectorAll("td[data-r]").forEach((td) => {
+          const rr = Number(td.dataset.r);
+          const cc = Number(td.dataset.c);
+          const inSel = rr >= b.r1 && rr <= b.r2 && cc >= b.c1 && cc <= b.c2;
+          td.classList.toggle("is-selected", inSel);
+          td.classList.toggle("is-anchor", rr === anchor.r && cc === anchor.c);
+        });
+        if (window.__neevReportContext) {
+          const rows = [];
+          for (let r = b.r1; r <= Math.min(b.r2, b.r1 + 15); r++) rows.push(r + 1);
+          window.__neevReportContext({
+            selectedRows: rows,
+            selectionSnippet: (sh.name + "!" + refLabel + ": " + getSelectionPreviewText()).slice(0, 220),
+          });
+        }
+      }
+
+      function refreshFormulaDisplays() {
+        const sh = sheets[activeIdx];
+        bodyEl.querySelectorAll("input.xl-cell").forEach((inp) => {
+          if (document.activeElement === inp) return;
+          const r = Number(inp.dataset.r);
+          const c = Number(inp.dataset.c);
+          const raw = (sh.raw[r] && sh.raw[r][c]) || "";
+          inp.value = formatDisplay(sh, r, c);
+          inp.classList.toggle("is-formula", raw.startsWith("="));
+        });
+      }
+
+      function renderTabs() {
+        tabsEl.innerHTML = "";
+        sheets.forEach((sh, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "xl-tab" + (idx === activeIdx ? " is-active" : "");
+          btn.textContent = sh.name + " (" + sh.raw.length + ")";
+          btn.addEventListener("click", () => {
+            activeIdx = idx;
+            anchor = { r: 0, c: 0 };
+            selEnd = { r: 0, c: 0 };
+            renderTabs();
+            renderGrid();
+          });
+          tabsEl.appendChild(btn);
+        });
+      }
+
+      function renderGrid() {
+        const sh = sheets[activeIdx];
+        const colCount = Math.max(1, sh.raw.reduce((m, row) => Math.max(m, row.length), 0));
+        sh.raw.forEach((row) => {
+          while (row.length < colCount) row.push("");
+        });
+        dimsEl.textContent = sh.name + " · " + sh.raw.length + " rows × " + colCount + " cols";
+
+        // Column letters header
+        headEl.innerHTML = "";
+        const htr = document.createElement("tr");
+        const corner = document.createElement("th");
+        corner.className = "row-num mono";
+        corner.textContent = "#";
+        htr.appendChild(corner);
+        for (let c = 0; c < colCount; c++) {
+          const th = document.createElement("th");
+          th.className = "mono";
+          th.textContent = colToLetters(c);
+          htr.appendChild(th);
+        }
+        headEl.appendChild(htr);
+
+        // Rows
+        bodyEl.innerHTML = "";
+        const q = filterText.trim().toLowerCase();
+        for (let r = 0; r < sh.raw.length; r++) {
+          const row = sh.raw[r];
+          if (q) {
+            const matched = row.some((v, c) => String(v).toLowerCase().includes(q) || formatDisplay(sh, r, c).toLowerCase().includes(q));
+            if (!matched) continue;
+          }
+          const tr = document.createElement("tr");
+          const numTd = document.createElement("td");
+          numTd.className = "row-num mono";
+          numTd.textContent = String(r + 1);
+          if (!readOnly && sh.raw.length > 1) {
+            const del = document.createElement("button");
+            del.type = "button";
+            del.className = "row-del-btn";
+            del.title = "Delete row " + (r + 1);
+            del.textContent = "×";
+            del.addEventListener("click", () => {
+              sh.raw.splice(r, 1);
+              markDirty(true);
+              renderTabs();
+              renderGrid();
+            });
+            numTd.appendChild(document.createTextNode(" "));
+            numTd.appendChild(del);
+          }
+          tr.appendChild(numTd);
+
+          for (let c = 0; c < colCount; c++) {
+            const td = document.createElement("td");
+            td.dataset.r = String(r);
+            td.dataset.c = String(c);
+            const inp = document.createElement("input");
+            inp.className = "xl-cell";
+            const raw = row[c] || "";
+            inp.value = formatDisplay(sh, r, c);
+            if (raw.startsWith("=")) inp.classList.add("is-formula");
+            if (readOnly) inp.readOnly = true;
+            inp.dataset.r = String(r);
+            inp.dataset.c = String(c);
+
+            inp.addEventListener("mousedown", (ev) => {
+              if (ev.shiftKey) {
+                ev.preventDefault();
+                selEnd = { r, c };
+                syncSelectionUI();
+              } else {
+                anchor = { r, c };
+                selEnd = { r, c };
+                syncSelectionUI();
+              }
+            });
+            inp.addEventListener("focus", () => {
+              anchor = { r, c };
+              const curRaw = sh.raw[r][c] || "";
+              inp.value = curRaw;
+              fxEl.value = curRaw;
+              syncSelectionUI();
+            });
+            inp.addEventListener("input", () => {
+              sh.raw[r][c] = inp.value;
+              fxEl.value = inp.value;
+              inp.classList.toggle("is-formula", inp.value.startsWith("="));
+              markDirty(true);
+              refreshFormulaDisplays();
+            });
+            inp.addEventListener("blur", () => {
+              const curRaw = sh.raw[r][c] || "";
+              inp.value = formatDisplay(sh, r, c);
+              inp.classList.toggle("is-formula", curRaw.startsWith("="));
+              refreshFormulaDisplays();
+            });
+            inp.addEventListener("keydown", (ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                const next = bodyEl.querySelector('input[data-r="' + (r + 1) + '"][data-c="' + c + '"]');
+                if (next) {
+                  anchor = { r: r + 1, c };
+                  selEnd = { r: r + 1, c };
+                  next.focus();
+                } else {
+                  inp.blur();
+                }
+              } else if (ev.key === "ArrowDown" && !ev.altKey) {
+                const next = bodyEl.querySelector('input[data-r="' + (r + 1) + '"][data-c="' + c + '"]');
+                if (next) { ev.preventDefault(); anchor = { r: r + 1, c }; selEnd = { r: r + 1, c }; next.focus(); }
+              } else if (ev.key === "ArrowUp" && !ev.altKey) {
+                const prev = bodyEl.querySelector('input[data-r="' + (r - 1) + '"][data-c="' + c + '"]');
+                if (prev) { ev.preventDefault(); anchor = { r: r - 1, c }; selEnd = { r: r - 1, c }; prev.focus(); }
+              }
+            });
+            td.appendChild(inp);
+            tr.appendChild(td);
+          }
+          bodyEl.appendChild(tr);
+        }
+        syncSelectionUI();
+      }
+
+      if (fxEl) {
+        fxEl.addEventListener("input", () => {
+          if (readOnly) return;
+          const sh = sheets[activeIdx];
+          if (!sh.raw[anchor.r]) return;
+          sh.raw[anchor.r][anchor.c] = fxEl.value;
+          markDirty(true);
+          refreshFormulaDisplays();
+        });
+        fxEl.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            refreshFormulaDisplays();
+            const next = bodyEl.querySelector('input[data-r="' + (anchor.r + 1) + '"][data-c="' + anchor.c + '"]');
+            if (next) { anchor = { r: anchor.r + 1, c: anchor.c }; selEnd = { ...anchor }; next.focus(); }
+          }
+        });
+      }
+
+      function coerceCellForSave(raw) {
+        const s = String(raw ?? "");
+        if (s === "") return "";
+        if (s.startsWith("=")) return s;
+        if (/^-?\\d+(\\.\\d+)?$/.test(s.trim())) {
+          const n = Number(s.trim());
+          if (Number.isFinite(n)) return n;
+        }
+        return s;
+      }
+
+      async function saveWorkbook(forceOverwrite) {
+        if (readOnly) {
+          window.__neevToast(CFG.readOnlyReason || "Workbook is read-only.", "err");
+          return;
+        }
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving...";
+        try {
+          const payloadSheets = sheets.map((sh) => ({
+            name: sh.name,
+            rows: sh.raw.map((row) => row.map(coerceCellForSave)),
+          }));
+          const payload = {
+            rootId: CFG.rootId,
+            relPath: CFG.relPath,
+            sheets: payloadSheets,
+            preserveUntouchedSheets: false,
+          };
+          if (forceOverwrite === true) payload.force = true;
+          else if (typeof lastMtimeMs === "number") payload.baseMtimeMs = lastMtimeMs;
+
+          const resp = await fetch(CFG.saveUrl, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const out = await resp.json().catch(() => ({}));
+          if (resp.status === 409) {
+            const ok = window.confirm((out.error || "Workbook was modified externally.") + "\\n\\nOverwrite with your edits? Click Cancel to reload.");
+            if (ok) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = "Save";
+              return saveWorkbook(true);
+            }
+            window.location.reload();
+            return;
+          }
+          if (!resp.ok) throw new Error(out.error || "Save failed (" + resp.status + ")");
+          if (typeof out.mtimeMs === "number") lastMtimeMs = out.mtimeMs;
+          markDirty(false);
+          window.__neevToast("Saved " + CFG.name, "ok");
+        } catch (err) {
+          window.__neevToast("Save failed: " + (err && err.message ? err.message : String(err)), "err");
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save";
+        }
+      }
+
+      if (addRowBtn) {
+        addRowBtn.addEventListener("click", () => {
+          if (readOnly) return;
+          const sh = sheets[activeIdx];
+          const cols = Math.max(1, sh.raw[0] ? sh.raw[0].length : 4);
+          sh.raw.push(new Array(cols).fill(""));
+          markDirty(true);
+          renderTabs();
+          renderGrid();
+        });
+      }
+      if (addColBtn) {
+        addColBtn.addEventListener("click", () => {
+          if (readOnly) return;
+          const sh = sheets[activeIdx];
+          sh.raw.forEach((row) => row.push(""));
+          markDirty(true);
+          renderGrid();
+        });
+      }
+      if (addSheetBtn) {
+        addSheetBtn.addEventListener("click", () => {
+          if (readOnly) return;
+          const base = "Sheet" + (sheets.length + 1);
+          sheets.push({ name: base, raw: [["Column A", "Column B", "Column C", "Column D"], ["", "", "", ""], ["", "", "", ""], ["", "", "", ""]] });
+          activeIdx = sheets.length - 1;
+          anchor = { r: 0, c: 0 };
+          selEnd = { r: 0, c: 0 };
+          markDirty(true);
+          renderTabs();
+          renderGrid();
+        });
+      }
+      if (askRangeBtn) {
+        askRangeBtn.addEventListener("click", () => {
+          const sh = sheets[activeIdx];
+          const rangeLabel = sh.name + "!" + getSelectionRefLabel();
+          const preview = getSelectionPreviewText();
+          window.__neevAskKiran({
+            label: rangeLabel,
+            rangeLabel,
+            selectionText: preview,
+            prompt: "Review " + rangeLabel + " in " + CFG.name + ":",
+          });
+        });
+      }
+      if (saveBtn) saveBtn.addEventListener("click", () => saveWorkbook(false));
+      if (filterEl) {
+        filterEl.addEventListener("input", () => {
+          filterText = filterEl.value;
+          renderGrid();
+        });
+      }
+      window.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+          ev.preventDefault();
+          saveWorkbook(false);
+        }
+      });
+
+      renderTabs();
+      renderGrid();
+    })();
+  </script>
 </body>
 </html>`;
+}
+
+function renderWordCoEditor(
+  opts: FileViewerOptions,
+  data: OfficeWordResult,
+  theme: "limestone" | "basalt",
+): string {
+  const isReadOnly = opts.access !== "rw";
+  const safeHtml = sanitizeOfficeHtml(
+    data.html && data.html.trim()
+      ? data.html
+      : `<p>${escapeHtml(data.text || "").replace(/\n\n+/g, "</p><p>").replace(/\n/g, "<br/>")}</p>`,
+  );
+
+  const config = {
+    rootId: opts.rootId,
+    relPath: opts.relPath,
+    name: opts.name,
+    access: opts.access,
+    readOnly: isReadOnly,
+    saveUrl: "/api/files/office/docx",
+    mtimeMs: opts.mtimeMs ?? null,
+  };
+
+  const extraControls = `
+    <button type="button" class="btn btn-accent" id="btn-save" ${isReadOnly ? "disabled" : ""}>Save</button>
+  `;
+
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev Word</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .word-fmt-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      background: var(--rail);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .word-fmt-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .fmt-btn {
+      padding: 4px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .fmt-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .fmt-sep { width: 1px; height: 18px; background: var(--border); margin: 0 3px; }
+    .word-meta { font-size: 11.5px; color: var(--muted); }
+    .word-stage {
+      flex: 1;
+      overflow: auto;
+      padding: 20px 18px 48px;
+      background: var(--bg);
+    }
+    .office-doc {
+      max-width: 800px;
+      min-height: 70vh;
+      margin: 0 auto;
+      padding: 32px 40px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: 0 2px 14px rgba(0, 0, 0, 0.04);
+      line-height: 1.7;
+      font-size: 14.5px;
+      color: var(--ink);
+      outline: none;
+    }
+    .office-doc:focus { border-color: var(--accent); }
+    .office-doc h1 { font-size: 1.65em; margin: 0.4em 0 0.5em; line-height: 1.25; }
+    .office-doc h2 { font-size: 1.32em; margin: 1.1em 0 0.4em; line-height: 1.3; }
+    .office-doc h3 { font-size: 1.12em; margin: 1em 0 0.35em; line-height: 1.35; }
+    .office-doc p { margin: 0.55em 0; }
+    .office-doc ul, .office-doc ol { margin: 0.55em 0; padding-left: 24px; }
+    .office-doc blockquote {
+      margin: 0.8em 0;
+      padding: 6px 14px;
+      border-left: 3px solid var(--accent);
+      background: var(--rail);
+      color: var(--secondary);
+    }
+    .office-doc table { border-collapse: collapse; width: 100%; margin: 14px 0; }
+    .office-doc td, .office-doc th {
+      border: 1px solid var(--border);
+      padding: 7px 10px;
+      min-width: 60px;
+      vertical-align: top;
+    }
+    .office-doc th { background: var(--rail); font-weight: 700; text-align: left; }
+  </style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="word">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      extraControlsHtml: extraControls,
+    })}
+    <div class="word-fmt-bar">
+      <div class="word-fmt-group">
+        ${
+          !isReadOnly
+            ? `
+          <button type="button" class="fmt-btn" data-cmd="h1" title="Heading 1">H1</button>
+          <button type="button" class="fmt-btn" data-cmd="h2" title="Heading 2">H2</button>
+          <button type="button" class="fmt-btn" data-cmd="h3" title="Heading 3">H3</button>
+          <button type="button" class="fmt-btn" data-cmd="p" title="Normal Paragraph">¶</button>
+          <span class="fmt-sep"></span>
+          <button type="button" class="fmt-btn" data-cmd="bold" title="Bold"><strong>B</strong></button>
+          <button type="button" class="fmt-btn" data-cmd="italic" title="Italic"><em>I</em></button>
+          <span class="fmt-sep"></span>
+          <button type="button" class="fmt-btn" data-cmd="ul" title="Bullet List">• List</button>
+          <button type="button" class="fmt-btn" data-cmd="ol" title="Numbered List">1. List</button>
+          <button type="button" class="fmt-btn" data-cmd="quote" title="Quote">Quote</button>
+          <button type="button" class="fmt-btn" data-cmd="table" title="Insert Table">+ Table</button>
+        `
+            : '<span class="word-meta" style="color:var(--turmeric);font-weight:700;">Read-Only Mount</span>'
+        }
+      </div>
+      <div class="word-meta mono">
+        <span id="doc-word-count">${data.wordCount.toLocaleString()} words</span>
+        ${!isReadOnly ? " · Select text to Ask Kiran · Ctrl+S to save" : ""}
+      </div>
+    </div>
+    <main class="neev-stage">
+      <div class="word-stage">
+        <article id="word-editor" class="office-doc" ${!isReadOnly ? 'contenteditable="true" spellcheck="true"' : ""}>${safeHtml}</article>
+      </div>
+    </main>
+  </div>
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const CFG = ${safeJsonForScript(config)};
+      const readOnly = !!CFG.readOnly;
+      const editor = document.getElementById("word-editor");
+      const wordCountEl = document.getElementById("doc-word-count");
+      const dirtyDot = document.getElementById("dirty-dot");
+      const saveBtn = document.getElementById("btn-save");
+      let dirty = false;
+      let lastMtimeMs = CFG.mtimeMs;
+
+      function markDirty(next) {
+        dirty = next;
+        if (dirtyDot) dirtyDot.classList.toggle("visible", dirty);
+      }
+
+      function updateWordCount() {
+        const text = (editor.innerText || "").trim();
+        const count = text ? text.split(/\\s+/).filter(Boolean).length : 0;
+        if (wordCountEl) wordCountEl.textContent = count.toLocaleString() + " words";
+      }
+
+      function serializeInline(node) {
+        if (node.nodeType === 3) return node.nodeValue || "";
+        if (node.nodeType !== 1) return "";
+        const tag = node.tagName.toUpperCase();
+        if (tag === "BR") return "\\n";
+        let inner = "";
+        node.childNodes.forEach((ch) => { inner += serializeInline(ch); });
+        if (!inner) return "";
+        if (tag === "STRONG" || tag === "B") return "**" + inner + "**";
+        if (tag === "EM" || tag === "I") return "*" + inner + "*";
+        return inner;
+      }
+
+      function serializeDomToBlocks(root) {
+        const blocks = [];
+        function walk(container) {
+          container.childNodes.forEach((node) => {
+            if (node.nodeType === 3) {
+              const t = (node.nodeValue || "").trim();
+              if (t) blocks.push({ kind: "p", text: t });
+              return;
+            }
+            if (node.nodeType !== 1) return;
+            const tag = node.tagName.toUpperCase();
+            if (tag === "H1" || tag === "H2" || tag === "H3" || tag === "H4") {
+              const kind = tag === "H1" ? "h1" : tag === "H2" ? "h2" : "h3";
+              const text = serializeInline(node).trim();
+              if (text) blocks.push({ kind, text });
+            } else if (tag === "BLOCKQUOTE") {
+              const text = serializeInline(node).trim();
+              if (text) blocks.push({ kind: "quote", text });
+            } else if (tag === "UL") {
+              node.querySelectorAll(":scope > li").forEach((li) => {
+                const text = serializeInline(li).trim();
+                if (text) blocks.push({ kind: "li", text });
+              });
+            } else if (tag === "OL") {
+              let idx = 1;
+              node.querySelectorAll(":scope > li").forEach((li) => {
+                const text = serializeInline(li).trim();
+                if (text) blocks.push({ kind: "p", text: idx + ". " + text });
+                idx++;
+              });
+            } else if (tag === "TABLE") {
+              const rows = [];
+              node.querySelectorAll("tr").forEach((tr) => {
+                const cells = [];
+                tr.querySelectorAll("th, td").forEach((cell) => {
+                  cells.push(serializeInline(cell).replace(/\\s+/g, " ").trim());
+                });
+                if (cells.length > 0) rows.push(cells);
+              });
+              if (rows.length > 0) blocks.push({ kind: "table", rows });
+            } else if (tag === "P" || tag === "PRE") {
+              const text = serializeInline(node).trim();
+              if (text) blocks.push({ kind: "p", text });
+            } else if (tag === "DIV" || tag === "SECTION" || tag === "ARTICLE") {
+              const hasBlockChild = Array.from(node.children).some((ch) =>
+                ["H1", "H2", "H3", "H4", "P", "UL", "OL", "TABLE", "BLOCKQUOTE", "DIV"].includes(ch.tagName.toUpperCase()),
+              );
+              if (hasBlockChild) walk(node);
+              else {
+                const text = serializeInline(node).trim();
+                if (text) blocks.push({ kind: "p", text });
+              }
+            } else {
+              const text = serializeInline(node).trim();
+              if (text) blocks.push({ kind: "p", text });
+            }
+          });
+        }
+        walk(root);
+        return blocks.length > 0 ? blocks : [{ kind: "p", text: "" }];
+      }
+
+      document.querySelectorAll(".fmt-btn[data-cmd]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (readOnly) return;
+          const cmd = btn.getAttribute("data-cmd");
+          editor.focus();
+          if (cmd === "h1" || cmd === "h2" || cmd === "h3" || cmd === "p" || cmd === "quote") {
+            const tag = cmd === "quote" ? "BLOCKQUOTE" : cmd.toUpperCase();
+            document.execCommand("formatBlock", false, tag);
+          } else if (cmd === "bold") {
+            document.execCommand("bold", false);
+          } else if (cmd === "italic") {
+            document.execCommand("italic", false);
+          } else if (cmd === "ul") {
+            document.execCommand("insertUnorderedList", false);
+          } else if (cmd === "ol") {
+            document.execCommand("insertOrderedList", false);
+          } else if (cmd === "table") {
+            const html = "<table><thead><tr><th>Column 1</th><th>Column 2</th><th>Column 3</th></tr></thead><tbody><tr><td>Value 1</td><td>Value 2</td><td>Value 3</td></tr></tbody></table><p></p>";
+            document.execCommand("insertHTML", false, html);
+          }
+          markDirty(true);
+          updateWordCount();
+        });
+      });
+
+      editor.addEventListener("input", () => {
+        if (readOnly) return;
+        markDirty(true);
+        updateWordCount();
+      });
+
+      let ctxTimer = null;
+      document.addEventListener("selectionchange", () => {
+        clearTimeout(ctxTimer);
+        ctxTimer = setTimeout(() => {
+          const sel = window.getSelection();
+          const txt = sel ? String(sel.toString() || "").trim() : "";
+          if (txt && window.__neevReportContext) {
+            window.__neevReportContext({ selectionSnippet: txt.slice(0, 220) });
+          }
+        }, 220);
+      });
+
+      async function saveDocx(forceOverwrite) {
+        if (readOnly) {
+          window.__neevToast("Cannot save: mounted read-only (RO).", "err");
+          return;
+        }
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving...";
+        try {
+          const blocks = serializeDomToBlocks(editor);
+          const payload = { rootId: CFG.rootId, relPath: CFG.relPath, blocks };
+          if (forceOverwrite === true) payload.force = true;
+          else if (typeof lastMtimeMs === "number") payload.baseMtimeMs = lastMtimeMs;
+
+          const resp = await fetch(CFG.saveUrl, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const out = await resp.json().catch(() => ({}));
+          if (resp.status === 409) {
+            const ok = window.confirm((out.error || "Document was modified externally.") + "\\n\\nOverwrite with your edits? Click Cancel to reload.");
+            if (ok) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = "Save";
+              return saveDocx(true);
+            }
+            window.location.reload();
+            return;
+          }
+          if (!resp.ok) throw new Error(out.error || "Save failed (" + resp.status + ")");
+          if (typeof out.mtimeMs === "number") lastMtimeMs = out.mtimeMs;
+          markDirty(false);
+          window.__neevToast("Saved " + CFG.name, "ok");
+        } catch (err) {
+          window.__neevToast("Save failed: " + (err && err.message ? err.message : String(err)), "err");
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save";
+        }
+      }
+
+      if (saveBtn) saveBtn.addEventListener("click", () => saveDocx(false));
+      window.addEventListener("keydown", (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+          ev.preventDefault();
+          saveDocx(false);
+        }
+      });
+      updateWordCount();
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderSlidesCoEditor(
+  opts: FileViewerOptions,
+  data: OfficePresentationResult,
+  theme: "limestone" | "basalt",
+): string {
+  const isReadOnly = opts.access !== "rw";
+  const initialSlides =
+    data.slides.length > 0
+      ? data.slides.map((s) => ({
+          title: s.title || "",
+          body: s.body || "",
+          notes: s.notes || "",
+        }))
+      : [{ title: opts.name.replace(/\.pptx$/i, ""), body: "", notes: "" }];
+
+  const config = {
+    rootId: opts.rootId,
+    relPath: opts.relPath,
+    name: opts.name,
+    access: opts.access,
+    readOnly: isReadOnly,
+    saveUrl: "/api/files/office/pptx",
+    mtimeMs: opts.mtimeMs ?? null,
+    slides: initialSlides,
+  };
+
+  const extraControls = `
+    <button type="button" class="btn btn-subtle" id="btn-slide-add" ${isReadOnly ? "disabled" : ""}>+ Slide</button>
+    <button type="button" class="btn btn-subtle" id="btn-slide-present">▶ Present</button>
+    <button type="button" class="btn btn-subtle" id="btn-slide-ask">✦ Ask Slide</button>
+    <button type="button" class="btn btn-accent" id="btn-save" ${isReadOnly ? "disabled" : ""}>Save</button>
+  `;
+
+  return `<!doctype html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(opts.name)} — Neev Slides</title>
+  <style>
+    ${SHARED_THEME_CSS}
+    .slides-layout {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .filmstrip {
+      width: 215px;
+      flex-shrink: 0;
+      background: var(--rail);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .filmstrip-actions {
+      display: flex;
+      gap: 4px;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .film-btn {
+      flex: 1;
+      padding: 4px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .film-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    .film-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .filmstrip-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .thumb-card {
+      text-align: left;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1.5px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      overflow: hidden;
+    }
+    .thumb-card.is-active {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .thumb-num { font-size: 10px; font-weight: 800; color: var(--accent); }
+    .thumb-title { font-size: 11.5px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .thumb-body { font-size: 10px; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+    .slide-workspace {
+      flex: 1;
+      overflow: auto;
+      padding: 20px 24px 36px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+    .slide-canvas {
+      width: min(860px, 100%);
+      aspect-ratio: 16 / 9;
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.06);
+      padding: 28px 34px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .slide-canvas-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+    }
+    .slide-title-input {
+      width: 100%;
+      border: none;
+      border-bottom: 1px dashed var(--border);
+      background: transparent;
+      color: var(--ink);
+      font-size: clamp(20px, 2.4vw, 30px);
+      font-weight: 800;
+      padding: 4px 0 8px;
+      outline: none;
+    }
+    .slide-title-input:focus { border-bottom-color: var(--accent); }
+    .slide-body-input {
+      flex: 1;
+      width: 100%;
+      resize: none;
+      border: none;
+      background: transparent;
+      color: var(--ink);
+      font-family: inherit;
+      font-size: clamp(14px, 1.35vw, 17px);
+      line-height: 1.65;
+      outline: none;
+    }
+    .notes-card {
+      width: min(860px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .notes-label { font-size: 11px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+    .notes-input {
+      width: 100%;
+      min-height: 62px;
+      resize: vertical;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--elevated);
+      color: var(--ink);
+      font: inherit;
+      font-size: 13px;
+      padding: 7px 10px;
+      outline: none;
+    }
+    .notes-input:focus { border-color: var(--accent); }
+    .present-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: #141413;
+      color: #f4f3ef;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 40px;
+    }
+    .present-overlay.open { display: flex; }
+    .present-slide {
+      width: min(1080px, 92vw);
+      aspect-ratio: 16 / 9;
+      background: #1d1c1a;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 14px;
+      padding: 52px 64px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      overflow: auto;
+    }
+    .present-title { font-size: clamp(28px, 3.6vw, 46px); font-weight: 800; line-height: 1.2; margin: 0; }
+    .present-body { font-size: clamp(18px, 2vw, 24px); line-height: 1.6; white-space: pre-wrap; color: #e2e0d8; margin: 0; }
+    .present-controls {
+      margin-top: 20px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .present-btn {
+      padding: 7px 14px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .present-btn:hover { background: rgba(255, 255, 255, 0.18); }
+  </style>
+</head>
+<body>
+  <div class="neev-shell" data-viewer-kind="slides">
+    ${renderTopBar({
+      rootId: opts.rootId,
+      relPath: opts.relPath,
+      name: opts.name,
+      access: opts.access,
+      rawUrl: opts.rawUrl,
+      theme,
+      extraControlsHtml: extraControls,
+    })}
+    <main class="neev-stage">
+      <div class="slides-layout">
+        <aside class="filmstrip">
+          <div class="filmstrip-actions">
+            <button type="button" class="film-btn" id="btn-slide-dup" ${isReadOnly ? "disabled" : ""}>Dup</button>
+            <button type="button" class="film-btn" id="btn-slide-up" ${isReadOnly ? "disabled" : ""}>↑</button>
+            <button type="button" class="film-btn" id="btn-slide-down" ${isReadOnly ? "disabled" : ""}>↓</button>
+            <button type="button" class="film-btn" id="btn-slide-del" ${isReadOnly ? "disabled" : ""}>Del</button>
+          </div>
+          <div class="filmstrip-list" id="filmstrip-list"></div>
+        </aside>
+        <section class="slide-workspace">
+          <div class="slide-canvas">
+            <div class="slide-canvas-head mono">
+              <span id="slide-counter">SLIDE 1 / 1</span>
+              <span>16:9 · ${isReadOnly ? "READ-ONLY" : "LIVE EDIT"}</span>
+            </div>
+            <input id="slide-title-input" class="slide-title-input" type="text" placeholder="Slide Title" ${isReadOnly ? "readonly" : ""} />
+            <textarea id="slide-body-input" class="slide-body-input" placeholder="Write slide points (one per line)…" ${isReadOnly ? "readonly" : ""}></textarea>
+          </div>
+          <div class="notes-card">
+            <label class="notes-label" for="slide-notes-input">Speaker Notes</label>
+            <textarea id="slide-notes-input" class="notes-input" placeholder="Talking points for this slide…" ${isReadOnly ? "readonly" : ""}></textarea>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="present-overlay" id="present-overlay" role="dialog" aria-label="Presentation mode">
+    <div class="present-slide">
+      <h1 class="present-title" id="present-title"></h1>
+      <div class="present-body" id="present-body"></div>
+    </div>
+    <div class="present-controls">
+      <button type="button" class="present-btn" id="present-prev">← Prev</button>
+      <span class="mono" id="present-counter" style="font-size:13px;opacity:0.85;">1 / 1</span>
+      <button type="button" class="present-btn" id="present-next">Next →</button>
+      <button type="button" class="present-btn" id="present-exit">Esc · Exit</button>
+    </div>
+  </div>
+
+  <div id="neev-toast" class="neev-toast" role="status" aria-live="polite"></div>
+  <script>${SHARED_UI_SCRIPT}</script>
+  <script>
+    (function() {
+      const CFG = ${safeJsonForScript(config)};
+      const readOnly = !!CFG.readOnly;
+      const slides = CFG.slides;
+      let activeIdx = 0;
+      let dirty = false;
+      let lastMtimeMs = CFG.mtimeMs;
+      let presenting = false;
+
+      const listEl = document.getElementById("filmstrip-list");
+      const counterEl = document.getElementById("slide-counter");
+      const titleEl = document.getElementById("slide-title-input");
+      const bodyEl = document.getElementById("slide-body-input");
+      const notesEl = document.getElementById("slide-notes-input");
+      const dirtyDot = document.getElementById("dirty-dot");
+      const saveBtn = document.getElementById("btn-save");
+      const addBtn = document.getElementById("btn-slide-add");
+      const dupBtn = document.getElementById("btn-slide-dup");
+      const upBtn = document.getElementById("btn-slide-up");
+      const downBtn = document.getElementById("btn-slide-down");
+      const delBtn = document.getElementById("btn-slide-del");
+      const presentBtn = document.getElementById("btn-slide-present");
+      const askSlideBtn = document.getElementById("btn-slide-ask");
+
+      const presentOverlay = document.getElementById("present-overlay");
+      const presentTitle = document.getElementById("present-title");
+      const presentBody = document.getElementById("present-body");
+      const presentCounter = document.getElementById("present-counter");
+      const presentPrev = document.getElementById("present-prev");
+      const presentNext = document.getElementById("present-next");
+      const presentExit = document.getElementById("present-exit");
+
+      function markDirty(next) {
+        dirty = next;
+        if (dirtyDot) dirtyDot.classList.toggle("visible", dirty);
+      }
+
+      function renderFilmstrip() {
+        listEl.innerHTML = "";
+        slides.forEach((s, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "thumb-card" + (idx === activeIdx ? " is-active" : "");
+          const num = document.createElement("div");
+          num.className = "thumb-num mono";
+          num.textContent = "SLIDE " + (idx + 1);
+          const tit = document.createElement("div");
+          tit.className = "thumb-title";
+          tit.textContent = s.title || "(Untitled)";
+          const bod = document.createElement("div");
+          bod.className = "thumb-body";
+          bod.textContent = s.body || "";
+          btn.appendChild(num);
+          btn.appendChild(tit);
+          btn.appendChild(bod);
+          btn.addEventListener("click", () => {
+            activeIdx = idx;
+            renderAll();
+          });
+          listEl.appendChild(btn);
+        });
+        if (!readOnly) {
+          upBtn.disabled = activeIdx === 0;
+          downBtn.disabled = activeIdx >= slides.length - 1;
+          delBtn.disabled = slides.length <= 1;
+        }
+      }
+
+      function renderActiveSlide() {
+        const s = slides[activeIdx];
+        counterEl.textContent = "SLIDE " + (activeIdx + 1) + " / " + slides.length;
+        titleEl.value = s.title || "";
+        bodyEl.value = s.body || "";
+        notesEl.value = s.notes || "";
+        if (presenting) renderPresentSlide();
+        if (window.__neevReportContext) {
+          window.__neevReportContext({
+            page: activeIdx + 1,
+            selectionSnippet: ("Slide " + (activeIdx + 1) + ": " + (s.title || "(Untitled)")).slice(0, 180),
+          });
+        }
+      }
+
+      function renderPresentSlide() {
+        const s = slides[activeIdx];
+        presentTitle.textContent = s.title || "(Untitled)";
+        presentBody.textContent = s.body || "";
+        presentCounter.textContent = (activeIdx + 1) + " / " + slides.length;
+      }
+
+      function renderAll() {
+        renderFilmstrip();
+        renderActiveSlide();
+      }
+
+      titleEl.addEventListener("input", () => {
+        if (readOnly) return;
+        slides[activeIdx].title = titleEl.value;
+        markDirty(true);
+        renderFilmstrip();
+      });
+      bodyEl.addEventListener("input", () => {
+        if (readOnly) return;
+        slides[activeIdx].body = bodyEl.value;
+        markDirty(true);
+        renderFilmstrip();
+      });
+      notesEl.addEventListener("input", () => {
+        if (readOnly) return;
+        slides[activeIdx].notes = notesEl.value;
+        markDirty(true);
+      });
+
+      if (addBtn) {
+        addBtn.addEventListener("click", () => {
+          if (readOnly) return;
+          slides.splice(activeIdx + 1, 0, { title: "New Slide", body: "- Key point 1\\n- Key point 2", notes: "" });
+          activeIdx += 1;
+          markDirty(true);
+          renderAll();
+          titleEl.focus();
+          titleEl.select();
+        });
+      }
+      if (dupBtn) {
+        dupBtn.addEventListener("click", () => {
+          if (readOnly) return;
+          const cur = slides[activeIdx];
+          slides.splice(activeIdx + 1, 0, { title: cur.title, body: cur.body, notes: cur.notes });
+          activeIdx += 1;
+          markDirty(true);
+          renderAll();
+        });
+      }
+      if (upBtn) {
+        upBtn.addEventListener("click", () => {
+          if (readOnly || activeIdx <= 0) return;
+          const tmp = slides[activeIdx - 1];
+          slides[activeIdx - 1] = slides[activeIdx];
+          slides[activeIdx] = tmp;
+          activeIdx -= 1;
+          markDirty(true);
+          renderAll();
+        });
+      }
+      if (downBtn) {
+        downBtn.addEventListener("click", () => {
+          if (readOnly || activeIdx >= slides.length - 1) return;
+          const tmp = slides[activeIdx + 1];
+          slides[activeIdx + 1] = slides[activeIdx];
+          slides[activeIdx] = tmp;
+          activeIdx += 1;
+          markDirty(true);
+          renderAll();
+        });
+      }
+      if (delBtn) {
+        delBtn.addEventListener("click", () => {
+          if (readOnly || slides.length <= 1) return;
+          slides.splice(activeIdx, 1);
+          activeIdx = Math.min(activeIdx, slides.length - 1);
+          markDirty(true);
+          renderAll();
+        });
+      }
+
+      function setPresenting(open) {
+        presenting = open;
+        presentOverlay.classList.toggle("open", open);
+        if (open) renderPresentSlide();
+      }
+      if (presentBtn) presentBtn.addEventListener("click", () => setPresenting(true));
+      if (presentExit) presentExit.addEventListener("click", () => setPresenting(false));
+      if (presentPrev) presentPrev.addEventListener("click", () => { if (activeIdx > 0) { activeIdx--; renderAll(); } });
+      if (presentNext) presentNext.addEventListener("click", () => { if (activeIdx < slides.length - 1) { activeIdx++; renderAll(); } });
+
+      if (askSlideBtn) {
+        askSlideBtn.addEventListener("click", () => {
+          const s = slides[activeIdx];
+          const label = "Slide " + (activeIdx + 1);
+          window.__neevAskKiran({
+            label,
+            rangeLabel: label,
+            selectionText: (s.title + "\\n" + s.body + (s.notes ? "\\nNotes: " + s.notes : "")).trim(),
+            prompt: "Improve " + label + " (" + (s.title || "Untitled") + ") in " + CFG.name + ":",
+          });
+        });
+      }
+
+      async function saveDeck(forceOverwrite) {
+        if (readOnly) {
+          window.__neevToast("Cannot save: mounted read-only (RO).", "err");
+          return;
+        }
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving...";
+        try {
+          const payload = { rootId: CFG.rootId, relPath: CFG.relPath, slides };
+          if (forceOverwrite === true) payload.force = true;
+          else if (typeof lastMtimeMs === "number") payload.baseMtimeMs = lastMtimeMs;
+
+          const resp = await fetch(CFG.saveUrl, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const out = await resp.json().catch(() => ({}));
+          if (resp.status === 409) {
+            const ok = window.confirm((out.error || "Presentation was modified externally.") + "\\n\\nOverwrite with your edits? Click Cancel to reload.");
+            if (ok) {
+              saveBtn.disabled = false;
+              saveBtn.textContent = "Save";
+              return saveDeck(true);
+            }
+            window.location.reload();
+            return;
+          }
+          if (!resp.ok) throw new Error(out.error || "Save failed (" + resp.status + ")");
+          if (typeof out.mtimeMs === "number") lastMtimeMs = out.mtimeMs;
+          markDirty(false);
+          window.__neevToast("Saved " + CFG.name, "ok");
+        } catch (err) {
+          window.__neevToast("Save failed: " + (err && err.message ? err.message : String(err)), "err");
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save";
+        }
+      }
+
+      if (saveBtn) saveBtn.addEventListener("click", () => saveDeck(false));
+      window.addEventListener("keydown", (ev) => {
+        if (presenting) {
+          if (ev.key === "Escape") { ev.preventDefault(); setPresenting(false); }
+          else if (ev.key === "ArrowRight" || ev.key === " " || ev.key === "PageDown") {
+            ev.preventDefault();
+            if (activeIdx < slides.length - 1) { activeIdx++; renderAll(); }
+          } else if (ev.key === "ArrowLeft" || ev.key === "PageUp") {
+            ev.preventDefault();
+            if (activeIdx > 0) { activeIdx--; renderAll(); }
+          }
+          return;
+        }
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+          ev.preventDefault();
+          saveDeck(false);
+        }
+      });
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderOfficeViewer(opts: FileViewerOptions, theme: "limestone" | "basalt"): string {
+  const data = opts.officeData!;
+  if (data.kind === "spreadsheet") {
+    return renderExcelCoEditor(opts, data, theme);
+  }
+  if (data.kind === "word") {
+    return renderWordCoEditor(opts, data, theme);
+  }
+  return renderSlidesCoEditor(opts, data, theme);
 }
 
 export function renderFileViewerHtml(opts: FileViewerOptions): string {

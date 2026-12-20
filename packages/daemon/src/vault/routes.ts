@@ -7,7 +7,7 @@
  * - Broadcasts `{ type: "vault_changed" }` over EventBroker on state mutations.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { ServerNotice, VaultTrustTier } from "@neev/core";
+import type { ServerNotice, VaultAuthMethod, VaultTrustTier } from "@neev/core";
 import {
   blindFillActiveTab,
   type BlindFillDeps,
@@ -28,9 +28,19 @@ export interface VaultRoutesContext {
   broker?: { publish: (notice: ServerNotice) => void };
   blindFillDeps?: Omit<BlindFillDeps, "vault"> | (() => Omit<BlindFillDeps, "vault">);
   blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
+  /**
+   * Optional verifier that determines whether an HTTP caller is genuinely the
+   * human UI (not an agent CLI or untrusted localhost script) before honoring
+   * `approvedByHuman: true` on `/api/vault/blind-fill`.
+   */
+  verifyHumanApproval?: (req: IncomingMessage, body: Record<string, unknown>) => boolean;
   sendJson?: (res: ServerResponse, status: number, body: unknown) => void;
   readJsonBody?: (req: IncomingMessage) => Promise<Record<string, unknown>>;
 }
+
+const UNLOCK_MAX_FAILURES = 5;
+const UNLOCK_COOLDOWN_MS = 30_000;
+const unlockRateState = new WeakMap<NeevPasswordVault, { failures: number; lockedUntil: number }>();
 
 function defaultSendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -102,6 +112,17 @@ export async function handleVaultRoutes(
       return true;
     }
 
+    if (p === "/api/vault/check" && method === "GET") {
+      const targetUrl = url.searchParams.get("url") ?? "";
+      if (!targetUrl.trim()) {
+        sendJson(res, 400, { ok: false, error: "url query parameter is required." });
+        return true;
+      }
+      const check = ctx.vault.checkDomain(targetUrl);
+      sendJson(res, 200, { ok: true, ...check });
+      return true;
+    }
+
     if (p === "/api/vault/init" && method === "POST") {
       const body = await readJson(req);
       const masterPassword = typeof body.masterPassword === "string" ? body.masterPassword : "";
@@ -113,22 +134,48 @@ export async function handleVaultRoutes(
         ...(typeof body.autoLockMinutes === "number" ? { autoLockMinutes: body.autoLockMinutes } : {}),
         ...(typeof body.saveToKeyring === "boolean" ? { saveToKeyring: body.saveToKeyring } : {}),
       });
+      unlockRateState.delete(ctx.vault);
       publishVaultChanged();
       sendJson(res, 201, { ok: true, status });
       return true;
     }
 
     if (p === "/api/vault/unlock" && method === "POST") {
+      const rate = unlockRateState.get(ctx.vault);
+      if (rate && Date.now() < rate.lockedUntil) {
+        const retryAfterSec = Math.max(1, Math.ceil((rate.lockedUntil - Date.now()) / 1000));
+        sendJson(res, 429, {
+          ok: false,
+          error: `Too many failed vault unlock attempts. Try again in ${retryAfterSec}s.`,
+          retryAfterSec,
+        });
+        return true;
+      }
+
       const body = await readJson(req);
       const masterPassword = typeof body.masterPassword === "string" ? body.masterPassword : "";
       if (!masterPassword) {
         sendJson(res, 400, { ok: false, error: "masterPassword is required." });
         return true;
       }
-      const status = ctx.vault.unlock(masterPassword);
-      publishVaultChanged();
-      sendJson(res, 200, { ok: true, status, credentials: ctx.vault.list() });
-      return true;
+      try {
+        const status = ctx.vault.unlock(masterPassword);
+        unlockRateState.delete(ctx.vault);
+        publishVaultChanged();
+        sendJson(res, 200, { ok: true, status, credentials: ctx.vault.list() });
+        return true;
+      } catch (unlockErr) {
+        if (unlockErr instanceof VaultAuthError) {
+          const cur = unlockRateState.get(ctx.vault) ?? { failures: 0, lockedUntil: 0 };
+          cur.failures += 1;
+          if (cur.failures >= UNLOCK_MAX_FAILURES) {
+            cur.lockedUntil = Date.now() + UNLOCK_COOLDOWN_MS;
+            cur.failures = 0;
+          }
+          unlockRateState.set(ctx.vault, cur);
+        }
+        throw unlockErr;
+      }
     }
 
     if (p === "/api/vault/lock" && method === "POST") {
@@ -148,18 +195,31 @@ export async function handleVaultRoutes(
     if (p === "/api/vault/credentials" && method === "POST") {
       const body = await readJson(req);
       const domain = typeof body.domain === "string" ? body.domain : "";
+      const authMethod =
+        typeof body.authMethod === "string" && body.authMethod.trim()
+          ? (body.authMethod.trim() as VaultAuthMethod)
+          : "password";
+      const linkedAccount = typeof body.linkedAccount === "string" ? body.linkedAccount : "";
       const username = typeof body.username === "string" ? body.username : "";
       const password = typeof body.password === "string" ? body.password : "";
-      if (!domain.trim() || !username.trim() || !password) {
-        sendJson(res, 400, { ok: false, error: "domain, username, and password are required." });
+      const isPasswordAuth = authMethod === "password";
+      if (!domain.trim() || (isPasswordAuth && (!username.trim() || !password))) {
+        sendJson(res, 400, {
+          ok: false,
+          error: isPasswordAuth
+            ? "domain, username, and password are required."
+            : "domain is required.",
+        });
         return true;
       }
 
       const credential = ctx.vault.addCredential({
         domain,
         ...(typeof body.label === "string" ? { label: body.label } : {}),
-        username,
-        password,
+        ...(username.trim() ? { username } : {}),
+        ...(password ? { password } : {}),
+        authMethod,
+        ...(linkedAccount.trim() ? { linkedAccount } : {}),
         ...(typeof body.totpSecret === "string" ? { totpSecret: body.totpSecret } : {}),
         ...(body.trustTier !== undefined ? { trustTier: body.trustTier as VaultTrustTier } : {}),
         ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
@@ -187,6 +247,8 @@ export async function handleVaultRoutes(
           ...(typeof body.password === "string" ? { password: body.password } : {}),
           ...(typeof body.totpSecret === "string" ? { totpSecret: body.totpSecret } : {}),
           ...(body.trustTier !== undefined ? { trustTier: body.trustTier as VaultTrustTier } : {}),
+          ...(body.authMethod !== undefined ? { authMethod: body.authMethod as VaultAuthMethod } : {}),
+          ...(typeof body.linkedAccount === "string" ? { linkedAccount: body.linkedAccount } : {}),
           ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
         };
         const credential = ctx.vault.updateCredential(id, patch);
@@ -219,12 +281,24 @@ export async function handleVaultRoutes(
 
     if (p === "/api/vault/blind-fill" && method === "POST") {
       const body = await readJson(req);
+      const rawApproved = body.approvedByHuman === true;
+      const verifiedApproved =
+        rawApproved && (ctx.verifyHumanApproval ? ctx.verifyHumanApproval(req, body) : true);
+      const headerTaskId = req.headers["x-neev-task-id"];
+      const taskId =
+        typeof body.taskId === "string" && body.taskId.trim()
+          ? body.taskId.trim()
+          : typeof headerTaskId === "string" && headerTaskId.trim()
+            ? headerTaskId.trim()
+            : undefined;
       const opts: BlindFillOptions = {
         ...(typeof body.credentialId === "string" && body.credentialId.trim()
           ? { credentialId: body.credentialId.trim() }
           : {}),
+        ...(typeof body.tabId === "string" && body.tabId.trim() ? { tabId: body.tabId.trim() } : {}),
+        ...(taskId ? { taskId } : {}),
         ...(typeof body.submit === "boolean" ? { submit: body.submit } : {}),
-        ...(typeof body.approvedByHuman === "boolean" ? { approvedByHuman: body.approvedByHuman } : {}),
+        ...(verifiedApproved ? { approvedByHuman: true } : {}),
         ...(typeof body.pageSnippet === "string" ? { pageSnippet: body.pageSnippet } : {}),
       };
 

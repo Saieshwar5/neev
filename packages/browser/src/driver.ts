@@ -3,22 +3,27 @@
  *
  * Orchestrates `read/` (Viewport AXTree + DOMSnapshot stable `eN` refs, `--diff`,
  * OOPIF frames, form/extract/find, Set-of-Marks `--marks`/`--zoom`, NetLog, Challenge)
- * and `act/` (Fitts's-law Bézier hands, React-safe typing, overlay/dismiss,
- * post-action scene/submission guard, menus, dialogs, uploads/downloads) over
- * Neev's shared real Chromium pipe.
+ * and `act/` (Fitts's-law Bézier hands, React-safe typing, atomic `fill` batching,
+ * `press`/`hover`/`close-tab`, `--dialog` arming, overlay/dismiss, smart network
+ * auto-settle, pre-click risk & OAuth guards, post-action scene/NetLog/popup notes)
+ * over Neev's shared real Chromium pipe.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { PipeConnection } from "./pipe.ts";
 import {
+  buildHandoffPrompt,
   capturePageSnapshot,
   collectFrames,
   detectChallenge,
   extractPageContent,
   findInMemoryOrPage,
   injectMarksOverlay,
+  isSensitivePaymentUrl,
+  isStrictOAuthUrl,
   marksFromMemory,
   parseCoords,
+  parseOAuthContext,
   readFormFields,
   removeMarksOverlay,
   resolveRefBox,
@@ -35,10 +40,13 @@ import {
 import {
   captureScene,
   describeSceneChanges,
+  dialogIntent,
   dismissBlockingOverlay,
   formatDialogNotes,
   formatFileSize,
   moveAndClick,
+  moveHover,
+  pressKeyCombo,
   scrollSmooth,
   selectOption,
   typeHuman,
@@ -54,6 +62,7 @@ export interface BrowserCommandRequest {
   verb: string;
   args?: Record<string, unknown>;
   tabId?: string;
+  taskId?: string;
   caller?: "agent" | "user";
 }
 
@@ -67,6 +76,15 @@ export interface BrowserCommandActionEvent {
   tabId: string;
 }
 
+export interface RiskyBrowserAction {
+  kind: "money" | "delete" | "send" | "oauth";
+  label: string;
+  reason: string;
+  url: string;
+  tabId: string;
+  target: string;
+}
+
 export interface BrowserCommandResult {
   ok: boolean;
   verb: string;
@@ -76,6 +94,7 @@ export interface BrowserCommandResult {
   imagePath?: string;
   imageRelPath?: string;
   challenge?: ChallengeSignal;
+  riskyAction?: RiskyBrowserAction;
   error?: string;
 }
 
@@ -100,9 +119,10 @@ export interface DriverHost {
   filesRootDir: string;
   downloads: DownloadTracker;
   listTabs(): { id: string; url: string; title: string; driver: "agent" | "user"; private: boolean; active: boolean }[];
-  getTab(tabId?: string): DriverTabRuntime;
-  openTab(url: string, opts: { driver: "agent" | "user" }): Promise<DriverTabRuntime>;
+  getTab(tabId?: string, taskId?: string): DriverTabRuntime;
+  openTab(url: string, opts: { driver: "agent" | "user"; taskId?: string }): Promise<DriverTabRuntime>;
   selectTab(tabId: string): Promise<DriverTabRuntime>;
+  closeTab(tabId: string): Promise<void>;
   navigateTab(tabId: string, url: string, caller: "agent" | "user"): Promise<DriverTabRuntime>;
   navBack(tabId: string): Promise<void>;
   navForward(tabId: string): Promise<void>;
@@ -112,6 +132,9 @@ export interface DriverHost {
   emitAction(ev: BrowserCommandActionEvent): void;
 }
 
+const MAX_ANNOTATION_FILES = 40;
+const MAX_ANNOTATION_AGE_MS = 24 * 60 * 60_000;
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -120,13 +143,194 @@ function parsePace(raw: unknown): Pace {
   return raw === "fast" || raw === "careful" ? raw : "natural";
 }
 
+function safeHost(url: string): string {
+  try {
+    return new URL(url).host || "page";
+  } catch {
+    return "page";
+  }
+}
+
+/**
+ * Quarantine untrusted webpage text (AXTree snapshots, extracted content,
+ * forms, search snippets) when returning output to AI agents so webpage text
+ * cannot masquerade as system or founder instructions.
+ */
+function wrapUntrustedPage(url: string, content: string, caller: "agent" | "user"): string {
+  const trimmed = content.trim();
+  if (!trimmed || caller !== "agent") return content;
+  const source = `browser:${safeHost(url)}`.replace(/[^a-zA-Z0-9._:/-]/g, "_").slice(0, 120);
+  const safeBody = trimmed.replace(/<\/untrusted_data>/gi, "&lt;/untrusted_data&gt;");
+  return `<untrusted_data source="${source}">\n${safeBody}\n</untrusted_data>`;
+}
+
+/**
+ * Smart post-action network & DOM settle wait.
+ * Returns quickly on static pages (~minMs) while waiting for in-flight XHR/fetch
+ * calls on dynamic React/Next/SaaS pages up to `maxMs`.
+ */
+async function waitForPageSettle(
+  tab: DriverTabRuntime,
+  opts: { minMs?: number; maxMs?: number; quietMs?: number } = {},
+): Promise<void> {
+  const minMs = opts.minMs ?? 120;
+  const maxMs = opts.maxMs ?? 1_600;
+  const quietMs = opts.quietMs ?? 160;
+  const started = Date.now();
+  if (minMs > 0) await sleep(minMs);
+
+  while (Date.now() - started < maxMs) {
+    const inFlight = tab.netLog.inFlightCount;
+    const quietFor = Date.now() - tab.netLog.lastActivityAt;
+    if (inFlight === 0 && quietFor >= quietMs) {
+      return;
+    }
+    await sleep(60);
+  }
+}
+
+/** Arm the next JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`) if requested in args. */
+function maybeArmDialog(tab: DriverTabRuntime, args: Record<string, unknown>): void {
+  const intent = dialogIntent(args);
+  if (intent) {
+    tab.dialogs.armNextDialog(intent.accept, intent.promptText);
+  }
+}
+
+/** Prune stale Set-of-Marks screenshots in `.annotations/` so disk stays bounded. */
+function pruneAnnotationsDir(annDir: string): void {
+  try {
+    const now = Date.now();
+    const entries = readdirSync(annDir)
+      .filter((f) => f.startsWith("see-") && f.endsWith(".png"))
+      .map((name) => {
+        const full = join(annDir, name);
+        try {
+          const st = statSync(full);
+          return { full, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is { full: string; mtimeMs: number } => x !== null)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]!;
+      if (i >= MAX_ANNOTATION_FILES || now - e.mtimeMs > MAX_ANNOTATION_AGE_MS) {
+        try {
+          unlinkSync(e.full);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+const MONEY_CLICK_RE =
+  /\b(pay\s+now|pay\s+(?:₹|\$|€|£|inr|usd|eur)\s*[\d,.]+(?:\s+now)?|place\s+order|complete\s+(?:purchase|order|payment)|confirm\s+(?:payment|purchase|order)|authorize\s+payment|buy\s+now|charge\s+card|send\s+money|wire\s+transfer|transfer\s+funds|checkout\s*&\s*pay|confirm\s*&\s*pay)\b/i;
+
+const DESTRUCTIVE_CLICK_RE =
+  /\b(delete account|permanently delete|erase all|destroy workspace|terminate account|cancel subscription|delete organization)\b/i;
+
+const GOOGLE_SSO_CLICK_RE =
+  /^(?:continue|sign\s*in|log\s*in|sign\s*up)\s+with\s+(google|apple|microsoft)$/i;
+
+const OAUTH_ALLOW_CLICK_RE =
+  /^(?:allow|authorize|grant access|accept\s*(?:&|and)\s*continue|approve access)$/i;
+
+/**
+ * Pre-click safety classifier: catches irreversible money/delete clicks AND
+ * Google/SSO OAuth sign-in or consent clicks BEFORE dispatching mouse input.
+ */
+export function classifyRiskyClick(
+  label: string,
+  url: string,
+  tabId: string,
+  target: string,
+): { risky?: RiskyBrowserAction; oauthHandoff?: ChallengeSignal } {
+  const cleanLabel = label.replace(/\s*\(e\d+\)\s*$/i, "").trim();
+
+  // 1. Clicking "Continue with Google" / "Sign in with Google" on any app -> trigger Clean Chrome OAuth Handoff!
+  const ssoMatch = GOOGLE_SSO_CLICK_RE.exec(cleanLabel);
+  if (ssoMatch) {
+    const provider = ssoMatch[1]!.toLowerCase() as "google" | "apple" | "microsoft";
+    const reason = `Agent wants to sign in using "${cleanLabel}" — requires human approval & clean Chrome`;
+    return {
+      oauthHandoff: {
+        detected: true,
+        wall: "oauth",
+        vendor: provider,
+        oauthProvider: provider,
+        canOpenCleanChrome: true,
+        reason,
+        handoffPrompt: buildHandoffPrompt(url, "oauth", reason, { oauthProvider: provider }),
+      },
+    };
+  }
+
+  // 2. Clicking "Allow" / "Authorize" on an OAuth screen -> hard OAuth handoff
+  const oauthCtx = parseOAuthContext(url);
+  if ((oauthCtx.strict || /oauth|consent|authorize/i.test(url)) && OAUTH_ALLOW_CLICK_RE.test(cleanLabel)) {
+    const reason = `OAuth permission grant ("${cleanLabel}") requires explicit human consent`;
+    return {
+      oauthHandoff: {
+        detected: true,
+        wall: "oauth",
+        vendor: oauthCtx.provider ?? "oauth",
+        oauthProvider: oauthCtx.provider ?? "oauth",
+        ...(oauthCtx.scopes.length > 0 ? { scopes: oauthCtx.scopes } : {}),
+        canOpenCleanChrome: true,
+        reason,
+        handoffPrompt: buildHandoffPrompt(url, "oauth", reason, {
+          oauthProvider: oauthCtx.provider,
+          scopes: oauthCtx.scopes,
+        }),
+      },
+    };
+  }
+
+  // 3. Payment / checkout / money commitment buttons -> pre-click ActionGate pause
+  if (MONEY_CLICK_RE.test(cleanLabel) || isSensitivePaymentUrl(url)) {
+    return {
+      risky: {
+        kind: "money",
+        label: cleanLabel || label,
+        reason: `Irreversible payment / checkout action ("${cleanLabel || label}") requires founder approval before clicking.`,
+        url,
+        tabId,
+        target,
+      },
+    };
+  }
+
+  // 4. Irreversible destructive account/data deletion buttons -> pre-click ActionGate pause
+  if (DESTRUCTIVE_CLICK_RE.test(cleanLabel)) {
+    return {
+      risky: {
+        kind: "delete",
+        label: cleanLabel || label,
+        reason: `Destructive action ("${cleanLabel || label}") requires founder approval before clicking.`,
+        url,
+        tabId,
+        target,
+      },
+    };
+  }
+
+  return {};
+}
+
 async function resolveTarget(
   host: DriverHost,
   tab: DriverTabRuntime,
   rawTarget: string,
 ): Promise<{ ref?: RefTarget; box: Box; label: string }> {
   const t = rawTarget.trim();
-  if (!t) throw new Error("Target is required (e.g. e7, \"Sign In\", or x,y).");
+  if (!t) throw new Error('Target is required (e.g. e7, "Sign In", or x,y).');
 
   // 1. Direct coordinates "x,y"
   const xy = parseCoords(t, 2);
@@ -186,6 +390,16 @@ function appendNotes(lines: string[], extra: string[]): string {
   return [...lines, ...extra].filter(Boolean).join("\n");
 }
 
+function describeNewTabs(
+  host: DriverHost,
+  tabsBefore: Set<string>,
+): { notes: string[]; oauthTab?: { id: string; url: string; title: string } } {
+  const created = host.listTabs().filter((t) => !tabsBefore.has(t.id));
+  const notes = created.map((t) => `[New tab opened: ${t.id} — "${t.title}" (${t.url})]`);
+  const oauthTab = created.find((t) => isStrictOAuthUrl(t.url));
+  return { notes, oauthTab };
+}
+
 export async function executeBrowserCommand(
   host: DriverHost,
   req: BrowserCommandRequest,
@@ -193,12 +407,13 @@ export async function executeBrowserCommand(
   const verb = String(req.verb ?? "").trim().toLowerCase();
   const args = req.args ?? {};
   const caller = req.caller ?? "agent";
+  const taskId = typeof req.taskId === "string" && req.taskId.trim() ? req.taskId.trim() : undefined;
 
   if (!verb || verb === "help") {
     return {
       ok: true,
       verb: "help",
-      text: "Use: open <url> | read [--full|--diff] | click <eN> | type <eN> <text> [--enter] | select <eN> <opt> | scroll <dir> [--in eN] | form | find <q> | extract [mode] | dismiss | see [--marks] | upload <eN> <file> | downloads | net | tabs",
+      text: "Use: open <url> | read [--full|--diff] | click <eN> | type <eN> <text> [--enter] | fill '<json>' [--submit eN] | press <key> | hover <eN> | select <eN> <opt> | scroll <dir> [--in eN] | wait [ms|--for-text|--for-url|--for-idle] | form | find <q> | extract [mode] | dismiss | see [--marks] | upload <eN> <file> | request-auth | close-tab | downloads | net | tabs",
     };
   }
 
@@ -221,6 +436,24 @@ export async function executeBrowserCommand(
     return { ok: true, verb, tabId: tab.targetId, text: `Switched to tab ${tab.targetId}: ${tab.title} (${tab.url})` };
   }
 
+  if (verb === "close-tab" || verb === "close") {
+    const rawId = String(args.id ?? args.tabId ?? "").trim();
+    const targetTab = rawId ? host.getTab(rawId, taskId) : host.getTab(req.tabId, taskId);
+    if (caller === "agent" && targetTab.private) {
+      throw new Error(`Tab "${targetTab.title}" is marked Private — cannot close it.`);
+    }
+    const closedId = targetTab.targetId;
+    const closedTitle = targetTab.title;
+    await host.closeTab(closedId);
+    return {
+      ok: true,
+      verb: "close-tab",
+      tabId: closedId,
+      text: `Closed tab ${closedId} ("${closedTitle}").`,
+      data: { closedId, remainingTabs: host.listTabs().length },
+    };
+  }
+
   if (verb === "downloads") {
     const list = host.downloads.listDownloads();
     const text =
@@ -232,12 +465,6 @@ export async function executeBrowserCommand(
     return { ok: true, verb, text, data: { downloads: list } };
   }
 
-  if (verb === "wait") {
-    const ms = Math.max(50, Math.min(10_000, Number(args.ms ?? 1000)));
-    await sleep(ms);
-    return { ok: true, verb, text: `Waited ${ms}ms.` };
-  }
-
   if (verb === "open") {
     const url = String(args.url ?? "").trim();
     if (!url) return { ok: false, verb, text: "open requires a URL.", error: "URL required" };
@@ -245,21 +472,22 @@ export async function executeBrowserCommand(
     let tab: DriverTabRuntime;
     const tabs = host.listTabs();
     if (wantNew || tabs.length === 0) {
-      tab = await host.openTab(url, { driver: caller });
+      tab = await host.openTab(url, { driver: caller, taskId });
     } else {
-      const current = host.getTab(req.tabId);
+      const current = host.getTab(req.tabId, taskId);
+      maybeArmDialog(current, args);
       if (caller === "agent" && current.url === "about:blank" && !current.private) {
         host.setDriver(current.targetId, "agent");
         tab = await host.navigateTab(current.targetId, url, caller);
       } else if (caller === "agent" && (current.driver === "user" || current.private)) {
         // Polite co-working: never hijack a tab the founder is actively driving or marked Private!
-        tab = await host.openTab(url, { driver: "agent" });
+        tab = await host.openTab(url, { driver: "agent", taskId });
       } else {
         tab = await host.navigateTab(current.targetId, url, caller);
       }
     }
     host.emitAction({ kind: "navigate", label: `Opened ${tab.url.slice(0, 56)}`, tabId: tab.targetId });
-    await sleep(320);
+    await waitForPageSettle(tab, { minMs: 220, maxMs: 2_600, quietMs: 180 });
 
     const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
       viewport: host.viewport,
@@ -279,7 +507,9 @@ export async function executeBrowserCommand(
           [
             `Opened ${tab.url} — "${tab.title}"`,
             `[HUMAN HANDOFF REQUIRED · ${(challenge.wall ?? "challenge").toUpperCase()}] ${challenge.handoffPrompt}`,
-            "Tab switched to You Driving. Wait for founder to complete verification and hand control back.",
+            challenge.canOpenCleanChrome
+              ? "Tab switched to You Driving. Offer Clean Chrome Sign-In so Google/SSO works cleanly — Neev will auto-resume when Chrome closes."
+              : "Tab switched to You Driving. Wait for founder to complete verification and hand control back.",
           ],
           dialogNotes,
         ),
@@ -291,25 +521,150 @@ export async function executeBrowserCommand(
       ok: true,
       verb,
       tabId: tab.targetId,
-      text: appendNotes([`Opened ${tab.url} — "${tab.title}"`, snap.text], dialogNotes),
+      text: appendNotes(
+        [`Opened ${tab.url} — "${tab.title}"`, wrapUntrustedPage(tab.url, snap.text, caller)],
+        dialogNotes,
+      ),
       data: { url: tab.url, title: tab.title, refCount: snap.refs.length },
     };
   }
 
-  // All remaining verbs operate on an active/specified tab
-  const tab = host.getTab(req.tabId);
+  // All remaining verbs operate on an active/task-leased/specified tab
+  const tab = host.getTab(req.tabId, taskId);
+
+  if (verb === "wait") {
+    const forText = typeof args.forText === "string" ? args.forText.trim() : typeof args.text === "string" ? args.text.trim() : "";
+    const forUrl = typeof args.forUrl === "string" ? args.forUrl.trim() : typeof args.url === "string" ? args.url.trim() : "";
+    const forIdle = args.forIdle === true || args.idle === true;
+    const timeoutMs = Math.max(200, Math.min(20_000, Number(args.timeoutMs ?? args.timeout ?? 8_000)));
+
+    if (forText || forUrl || forIdle) {
+      host.assertAllowed(tab, caller, "read");
+      const started = Date.now();
+      let matched = false;
+      while (Date.now() - started < timeoutMs) {
+        if (forIdle) {
+          if (tab.netLog.inFlightCount === 0 && Date.now() - tab.netLog.lastActivityAt >= 260) {
+            matched = true;
+            break;
+          }
+        } else if (forUrl) {
+          const curRes = await host.cdp
+            .send<{ result?: { value?: string } }>("Runtime.evaluate", { expression: "location.href", returnByValue: true }, tab.sessionId)
+            .catch(() => ({ result: { value: tab.url } }));
+          const curUrl = curRes.result?.value || tab.url;
+          if (curUrl.toLowerCase().includes(forUrl.toLowerCase())) {
+            tab.url = curUrl;
+            matched = true;
+            break;
+          }
+        } else if (forText) {
+          const txtRes = await host.cdp
+            .send<{ result?: { value?: boolean } }>(
+              "Runtime.evaluate",
+              {
+                expression: `Boolean(document.body && document.body.innerText && document.body.innerText.toLowerCase().includes(${JSON.stringify(forText.toLowerCase())}))`,
+                returnByValue: true,
+              },
+              tab.sessionId,
+            )
+            .catch(() => ({ result: { value: false } }));
+          if (txtRes.result?.value === true) {
+            matched = true;
+            break;
+          }
+        }
+        await sleep(110);
+      }
+      const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
+        diff: true,
+        viewport: host.viewport,
+        attachedFrames: tab.attachedFrames,
+      });
+      const what = forText ? `text "${forText}"` : forUrl ? `URL "${forUrl}"` : "network idle";
+      const elapsed = Date.now() - started;
+      return {
+        ok: matched,
+        verb,
+        tabId: tab.targetId,
+        text: `${matched ? `Condition met (${what} in ${elapsed}ms)` : `Timed out waiting for ${what} after ${timeoutMs}ms`}\n${wrapUntrustedPage(tab.url, snap.text, caller)}`,
+        data: { matched, elapsedMs: elapsed, condition: what },
+        ...(matched ? {} : { error: `Timed out waiting for ${what}` }),
+      };
+    }
+
+    const ms = Math.max(50, Math.min(10_000, Number(args.ms ?? 1000)));
+    await sleep(ms);
+    return { ok: true, verb, tabId: tab.targetId, text: `Waited ${ms}ms.` };
+  }
+
+  if (verb === "request-auth" || verb === "auth") {
+    const authMethodRaw = String(args.authMethod ?? args.method ?? "google_oauth").toLowerCase();
+    const provider: ChallengeSignal["oauthProvider"] =
+      authMethodRaw.includes("google")
+        ? "google"
+        : authMethodRaw.includes("apple")
+          ? "apple"
+          : authMethodRaw.includes("microsoft")
+            ? "microsoft"
+            : authMethodRaw.includes("github")
+              ? "github"
+              : "oauth";
+    const appName = typeof args.appName === "string" && args.appName.trim() ? args.appName.trim() : tab.title || safeHost(tab.url);
+    const reason =
+      typeof args.reason === "string" && args.reason.trim()
+        ? args.reason.trim()
+        : `Sign in to ${appName} to continue`;
+    const isOAuth = authMethodRaw.includes("oauth") || authMethodRaw.includes("google") || authMethodRaw.includes("sso");
+    const oauthCtx = parseOAuthContext(tab.url);
+    const scopes = Array.isArray(args.scopes)
+      ? args.scopes.map(String).filter(Boolean).slice(0, 12)
+      : oauthCtx.scopes;
+
+    host.setDriver(tab.targetId, "user");
+    const challenge: ChallengeSignal = {
+      detected: true,
+      wall: isOAuth ? "oauth" : "signin",
+      vendor: isOAuth ? provider : undefined,
+      ...(isOAuth ? { oauthProvider: provider } : {}),
+      ...(scopes.length > 0 ? { scopes } : {}),
+      canOpenCleanChrome: isOAuth || authMethodRaw.includes("passkey"),
+      reason,
+      handoffPrompt: buildHandoffPrompt(tab.url, isOAuth ? "oauth" : "signin", reason, {
+        oauthProvider: isOAuth ? provider : undefined,
+        scopes,
+      }),
+    };
+    return {
+      ok: true,
+      verb: "request-auth",
+      tabId: tab.targetId,
+      challenge,
+      text: [
+        `[HUMAN HANDOFF REQUIRED · ${challenge.wall!.toUpperCase()}] ${challenge.handoffPrompt}`,
+        `Paused for founder authentication on ${appName} (${tab.url}).`,
+      ].join("\n"),
+      data: { url: tab.url, title: tab.title, appName, challenge },
+    };
+  }
 
   if (verb === "back" || verb === "forward" || verb === "reload") {
     host.assertAllowed(tab, caller, "navigate");
+    maybeArmDialog(tab, args);
     if (verb === "back") await host.navBack(tab.targetId);
     else if (verb === "forward") await host.navForward(tab.targetId);
     else await host.navReload(tab.targetId);
-    await sleep(300);
+    await waitForPageSettle(tab, { minMs: 200, maxMs: 2_000, quietMs: 180 });
     const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
       viewport: host.viewport,
       attachedFrames: tab.attachedFrames,
     });
-    return { ok: true, verb, tabId: tab.targetId, text: `${verb} -> ${tab.url}\n${snap.text}` };
+    return {
+      ok: true,
+      verb,
+      tabId: tab.targetId,
+      text: `${verb} -> ${tab.url}\n${wrapUntrustedPage(tab.url, snap.text, caller)}`,
+    };
   }
 
   if (verb === "read") {
@@ -333,7 +688,7 @@ export async function executeBrowserCommand(
         text: appendNotes(
           [
             `[HUMAN HANDOFF REQUIRED · ${(challenge.wall ?? "challenge").toUpperCase()}] ${challenge.handoffPrompt}`,
-            snap.text,
+            wrapUntrustedPage(tab.url, snap.text, caller),
           ],
           dialogNotes,
         ),
@@ -344,8 +699,84 @@ export async function executeBrowserCommand(
       ok: true,
       verb,
       tabId: tab.targetId,
-      text: appendNotes([`${tab.title} (${tab.url})`, snap.text], dialogNotes),
+      text: appendNotes([`${tab.title} (${tab.url})`, wrapUntrustedPage(tab.url, snap.text, caller)], dialogNotes),
       data: { url: tab.url, title: tab.title, refCount: snap.refs.length },
+    };
+  }
+
+  if (verb === "hover") {
+    host.assertAllowed(tab, caller, "click");
+    const targetStr = String(args.target ?? "").trim();
+    const resolved = await resolveTarget(host, tab, targetStr);
+    const pace = parsePace(args.pace);
+    const cx = resolved.box.x + resolved.box.width / 2;
+    const cy = resolved.box.y + resolved.box.height / 2;
+    host.emitAction({
+      kind: "click",
+      x: cx,
+      y: cy,
+      viewportWidth: host.viewport.width,
+      viewportHeight: host.viewport.height,
+      label: `Hovered ${resolved.label}`,
+      tabId: tab.targetId,
+    });
+    tab.pointer = await moveHover(host.cdp, tab.sessionId, tab.pointer, resolved.box, { pace });
+    await sleep(160);
+    const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
+      diff: true,
+      viewport: host.viewport,
+      attachedFrames: tab.attachedFrames,
+    });
+    return {
+      ok: true,
+      verb,
+      tabId: tab.targetId,
+      text: `Hovered ${resolved.label}\n${wrapUntrustedPage(tab.url, snap.text, caller)}`,
+      data: { label: resolved.label, x: Math.round(cx), y: Math.round(cy) },
+    };
+  }
+
+  if (verb === "press") {
+    host.assertAllowed(tab, caller, "type");
+    const keyCombo = String(args.key ?? args.combo ?? "").trim();
+    if (!keyCombo) return { ok: false, verb, text: "press requires a key or combo (e.g. Escape, Tab, Cmd+K).", error: "key required" };
+    const pace = parsePace(args.pace);
+    maybeArmDialog(tab, args);
+
+    if (typeof args.target === "string" && args.target.trim()) {
+      const resolved = await resolveTarget(host, tab, args.target.trim());
+      tab.pointer = await moveAndClick(host.cdp, tab.sessionId, tab.pointer, resolved.box, { pace });
+      await sleep(50);
+    }
+
+    const actionStartedAt = Date.now();
+    const tabsBefore = new Set(host.listTabs().map((t) => t.id));
+    const sceneBefore = await captureScene(host.cdp, tab.sessionId);
+    const sent = await pressKeyCombo(host.cdp, tab.sessionId, keyCombo, pace);
+    host.emitAction({ kind: "type", label: `Pressed ${sent}`, tabId: tab.targetId });
+    await waitForPageSettle(tab, { minMs: 120, maxMs: 1_500, quietMs: 160 });
+
+    const sceneAfter = await captureScene(host.cdp, tab.sessionId);
+    const sceneNotes = describeSceneChanges(sceneBefore, sceneAfter, {
+      requests: tab.netLog.recentMutatingRequests(actionStartedAt),
+    });
+    const { notes: newTabNotes } = describeNewTabs(host, tabsBefore);
+    const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
+      diff: true,
+      viewport: host.viewport,
+      attachedFrames: tab.attachedFrames,
+    });
+    const dialogNotes = formatDialogNotes(tab.dialogs.drainDialogs(), true);
+
+    return {
+      ok: true,
+      verb,
+      tabId: tab.targetId,
+      text: appendNotes(
+        [`Pressed ${sent}`, ...sceneNotes, ...newTabNotes, wrapUntrustedPage(tab.url, snap.text, caller)],
+        dialogNotes,
+      ),
+      data: { key: sent },
     };
   }
 
@@ -353,7 +784,41 @@ export async function executeBrowserCommand(
     host.assertAllowed(tab, caller, "click");
     const targetStr = String(args.target ?? "").trim();
     const resolved = await resolveTarget(host, tab, targetStr);
+
+    // Pre-click safety & Google/SSO OAuth boundary BEFORE dispatching mouse events!
+    if (caller === "agent" && args.confirmed !== true) {
+      const risk = classifyRiskyClick(resolved.label, tab.url, tab.targetId, targetStr);
+      if (risk.oauthHandoff) {
+        host.setDriver(tab.targetId, "user");
+        return {
+          ok: true,
+          verb,
+          tabId: tab.targetId,
+          challenge: risk.oauthHandoff,
+          text: [
+            `[HUMAN HANDOFF REQUIRED · OAUTH] ${risk.oauthHandoff.handoffPrompt}`,
+            `Paused BEFORE clicking "${resolved.label}" so you can approve and complete OAuth safely in clean Chrome.`,
+          ].join("\n"),
+          data: { url: tab.url, title: tab.title, label: resolved.label, challenge: risk.oauthHandoff },
+        };
+      }
+      if (risk.risky) {
+        return {
+          ok: false,
+          verb,
+          tabId: tab.targetId,
+          riskyAction: risk.risky,
+          text: `[APPROVAL REQUIRED · ${risk.risky.kind.toUpperCase()}] ${risk.risky.reason}`,
+          error: risk.risky.reason,
+          data: { riskyAction: risk.risky },
+        };
+      }
+    }
+
     const pace = parsePace(args.pace);
+    maybeArmDialog(tab, args);
+    const actionStartedAt = Date.now();
+    const tabsBefore = new Set(host.listTabs().map((t) => t.id));
     const sceneBefore = await captureScene(host.cdp, tab.sessionId);
 
     const cx = resolved.box.x + resolved.box.width / 2;
@@ -372,19 +837,44 @@ export async function executeBrowserCommand(
       pace,
       clickCount: args.double === true ? 2 : 1,
     });
-    await sleep(220);
+    await waitForPageSettle(tab, { minMs: 140, maxMs: 1_800, quietMs: 160 });
 
     const sceneAfter = await captureScene(host.cdp, tab.sessionId);
-    const sceneNotes = describeSceneChanges(sceneBefore, sceneAfter);
+    const sceneNotes = describeSceneChanges(sceneBefore, sceneAfter, {
+      requests: tab.netLog.recentMutatingRequests(actionStartedAt),
+    });
+    const { notes: newTabNotes, oauthTab } = describeNewTabs(host, tabsBefore);
     const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
       diff: true,
       viewport: host.viewport,
       attachedFrames: tab.attachedFrames,
     });
     const dialogNotes = formatDialogNotes(tab.dialogs.drainDialogs(), true);
-    const challenge = await detectChallenge(host.cdp, tab.sessionId, sceneAfter.url || tab.url, sceneAfter.title || tab.title, {
-      text: snap.text,
-    });
+
+    let challenge = await detectChallenge(
+      host.cdp,
+      tab.sessionId,
+      sceneAfter.url || tab.url,
+      sceneAfter.title || tab.title,
+      { text: snap.text },
+    );
+    if (!challenge.detected && oauthTab) {
+      const oauthCtx = parseOAuthContext(oauthTab.url);
+      const reason = `Popup opened strict OAuth screen (${oauthTab.url})`;
+      challenge = {
+        detected: true,
+        wall: "oauth",
+        vendor: oauthCtx.provider ?? "oauth",
+        oauthProvider: oauthCtx.provider ?? "oauth",
+        ...(oauthCtx.scopes.length > 0 ? { scopes: oauthCtx.scopes } : {}),
+        canOpenCleanChrome: true,
+        reason,
+        handoffPrompt: buildHandoffPrompt(oauthTab.url, "oauth", reason, {
+          oauthProvider: oauthCtx.provider,
+          scopes: oauthCtx.scopes,
+        }),
+      };
+    }
     if (challenge.detected) {
       host.setDriver(tab.targetId, "user");
     }
@@ -398,8 +888,11 @@ export async function executeBrowserCommand(
         [
           `Clicked ${resolved.label}`,
           ...sceneNotes,
-          ...(challenge.detected ? [`[HUMAN HANDOFF REQUIRED · ${(challenge.wall ?? "challenge").toUpperCase()}] ${challenge.handoffPrompt}`] : []),
-          snap.text,
+          ...newTabNotes,
+          ...(challenge.detected
+            ? [`[HUMAN HANDOFF REQUIRED · ${(challenge.wall ?? "challenge").toUpperCase()}] ${challenge.handoffPrompt}`]
+            : []),
+          wrapUntrustedPage(sceneAfter.url || tab.url, snap.text, caller),
         ],
         dialogNotes,
       ),
@@ -413,6 +906,8 @@ export async function executeBrowserCommand(
     const textVal = String(args.text ?? "");
     if (!textVal) return { ok: false, verb, text: "type requires text to enter.", error: "text required" };
     const pace = parsePace(args.pace);
+    maybeArmDialog(tab, args);
+    const actionStartedAt = Date.now();
     const sceneBefore = await captureScene(host.cdp, tab.sessionId);
 
     let label = "focused field";
@@ -431,7 +926,7 @@ export async function executeBrowserCommand(
         tabId: tab.targetId,
       });
       tab.pointer = await moveAndClick(host.cdp, tab.sessionId, tab.pointer, resolved.box, { pace });
-      await sleep(60);
+      await sleep(50);
     } else {
       host.emitAction({ kind: "type", label: `Typed "${textVal.slice(0, 30)}"`, tabId: tab.targetId });
     }
@@ -441,10 +936,12 @@ export async function executeBrowserCommand(
       clear: args.clear === true,
       enter: args.enter === true,
     });
-    await sleep(args.enter ? 260 : 120);
+    await waitForPageSettle(tab, { minMs: args.enter ? 180 : 90, maxMs: args.enter ? 1_800 : 800, quietMs: 140 });
 
     const sceneAfter = await captureScene(host.cdp, tab.sessionId);
-    const sceneNotes = describeSceneChanges(sceneBefore, sceneAfter);
+    const sceneNotes = describeSceneChanges(sceneBefore, sceneAfter, {
+      requests: tab.netLog.recentMutatingRequests(actionStartedAt),
+    });
     const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
       diff: true,
       viewport: host.viewport,
@@ -456,7 +953,123 @@ export async function executeBrowserCommand(
       ok: true,
       verb,
       tabId: tab.targetId,
-      text: appendNotes([`Typed ${textVal.length} char(s) into ${label}${args.enter ? " + Enter" : ""}`, ...sceneNotes, snap.text], dialogNotes),
+      text: appendNotes(
+        [
+          `Typed ${textVal.length} char(s) into ${label}${args.enter ? " + Enter" : ""}`,
+          ...sceneNotes,
+          wrapUntrustedPage(sceneAfter.url || tab.url, snap.text, caller),
+        ],
+        dialogNotes,
+      ),
+    };
+  }
+
+  if (verb === "fill") {
+    host.assertAllowed(tab, caller, "type");
+    const rawFields = args.fields;
+    const entries: { target: string; value: string; clear?: boolean }[] = [];
+    if (Array.isArray(rawFields)) {
+      for (const item of rawFields) {
+        if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          const target = String(rec.target ?? "").trim();
+          const value = String(rec.value ?? "");
+          if (target) entries.push({ target, value, clear: rec.clear !== false });
+        }
+      }
+    } else if (rawFields && typeof rawFields === "object") {
+      for (const [target, val] of Object.entries(rawFields as Record<string, unknown>)) {
+        if (target.trim()) entries.push({ target: target.trim(), value: String(val ?? ""), clear: true });
+      }
+    }
+    if (entries.length === 0) {
+      return { ok: false, verb, text: 'fill requires `fields` (e.g. {"e3":"Acme","Finish":"Matte"}).', error: "fields required" };
+    }
+
+    const pace: Pace = args.pace === "natural" || args.pace === "careful" ? args.pace : "fast";
+    maybeArmDialog(tab, args);
+    const actionStartedAt = Date.now();
+    const tabsBefore = new Set(host.listTabs().map((t) => t.id));
+    const sceneBefore = await captureScene(host.cdp, tab.sessionId);
+    const results: string[] = [];
+
+    for (const entry of entries) {
+      const resolved = await resolveTarget(host, tab, entry.target);
+      const role = (resolved.ref?.role ?? "").toLowerCase();
+      if ((role === "combobox" || role === "listbox" || role === "select") && resolved.ref) {
+        const sel = await selectOption(host.cdp, tab.sessionId, resolved.ref.backendNodeId, entry.value, tab.pointer, { pace });
+        tab.pointer = sel.pointer;
+        results.push(`selected "${sel.selected}" on ${resolved.label}`);
+      } else if (role === "checkbox" || role === "switch" || role === "radio") {
+        const wantChecked = !["false", "0", "no", "off", "unchecked"].includes(entry.value.trim().toLowerCase());
+        if (wantChecked || role === "radio") {
+          tab.pointer = await moveAndClick(host.cdp, tab.sessionId, tab.pointer, resolved.box, { pace });
+          results.push(`clicked ${resolved.label}`);
+        }
+      } else {
+        tab.pointer = await moveAndClick(host.cdp, tab.sessionId, tab.pointer, resolved.box, { pace });
+        await sleep(35);
+        await typeHuman(host.cdp, tab.sessionId, entry.value, { pace, clear: entry.clear !== false });
+        results.push(`filled ${resolved.label} (${entry.value.length} chars)`);
+      }
+    }
+
+    let submitNote = "";
+    if (typeof args.submit === "string" && args.submit.trim()) {
+      const subTarget = args.submit.trim();
+      const subResolved = await resolveTarget(host, tab, subTarget);
+      if (caller === "agent" && args.confirmed !== true) {
+        const risk = classifyRiskyClick(subResolved.label, tab.url, tab.targetId, subTarget);
+        if (risk.risky) {
+          return {
+            ok: false,
+            verb,
+            tabId: tab.targetId,
+            riskyAction: risk.risky,
+            text: `Filled ${results.length} field(s), then paused BEFORE clicking "${subResolved.label}":\n[APPROVAL REQUIRED · ${risk.risky.kind.toUpperCase()}] ${risk.risky.reason}`,
+            error: risk.risky.reason,
+            data: { filled: results, riskyAction: risk.risky },
+          };
+        }
+      }
+      tab.pointer = await moveAndClick(host.cdp, tab.sessionId, tab.pointer, subResolved.box, { pace });
+      submitNote = `Submitted via ${subResolved.label}`;
+    }
+
+    host.emitAction({
+      kind: "type",
+      label: `Batch-filled ${results.length} field(s)${submitNote ? " & submitted" : ""}`,
+      tabId: tab.targetId,
+    });
+    await waitForPageSettle(tab, { minMs: submitNote ? 180 : 100, maxMs: submitNote ? 2_000 : 800, quietMs: 160 });
+
+    const sceneAfter = await captureScene(host.cdp, tab.sessionId);
+    const sceneNotes = describeSceneChanges(sceneBefore, sceneAfter, {
+      requests: tab.netLog.recentMutatingRequests(actionStartedAt),
+    });
+    const { notes: newTabNotes } = describeNewTabs(host, tabsBefore);
+    const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
+      diff: true,
+      viewport: host.viewport,
+      attachedFrames: tab.attachedFrames,
+    });
+    const dialogNotes = formatDialogNotes(tab.dialogs.drainDialogs(), true);
+
+    return {
+      ok: true,
+      verb,
+      tabId: tab.targetId,
+      text: appendNotes(
+        [
+          `Batch-filled ${results.length} field(s): ${results.join("; ")}`,
+          submitNote,
+          ...sceneNotes,
+          ...newTabNotes,
+          wrapUntrustedPage(sceneAfter.url || tab.url, snap.text, caller),
+        ],
+        dialogNotes,
+      ),
+      data: { filled: results, submitted: Boolean(submitNote) },
     };
   }
 
@@ -475,7 +1088,7 @@ export async function executeBrowserCommand(
     const sel = await selectOption(host.cdp, tab.sessionId, resolved.ref.backendNodeId, optionQuery, tab.pointer, { pace });
     tab.pointer = sel.pointer;
     host.emitAction({ kind: "click", label: `Selected "${sel.selected || optionQuery}"`, tabId: tab.targetId });
-    await sleep(160);
+    await waitForPageSettle(tab, { minMs: 120, maxMs: 900, quietMs: 140 });
     const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
       diff: true,
       viewport: host.viewport,
@@ -485,7 +1098,7 @@ export async function executeBrowserCommand(
       ok: true,
       verb,
       tabId: tab.targetId,
-      text: `Selected "${sel.selected}" (${sel.kind})\n${snap.text}`,
+      text: `Selected "${sel.selected}" (${sel.kind})\n${wrapUntrustedPage(tab.url, snap.text, caller)}`,
     };
   }
 
@@ -504,18 +1117,29 @@ export async function executeBrowserCommand(
       };
     }
     await scrollSmooth(host.cdp, tab.sessionId, dir, amount, atPoint, parsePace(args.pace));
-    await sleep(180);
+    await waitForPageSettle(tab, { minMs: 120, maxMs: 900, quietMs: 140 });
     const snap = await capturePageSnapshot(host.cdp, tab.sessionId, tab.memory, {
       viewport: host.viewport,
       attachedFrames: tab.attachedFrames,
     });
-    return { ok: true, verb, tabId: tab.targetId, text: `Scrolled ${dir} ${amount}px\n${snap.text}` };
+    return {
+      ok: true,
+      verb,
+      tabId: tab.targetId,
+      text: `Scrolled ${dir} ${amount}px\n${wrapUntrustedPage(tab.url, snap.text, caller)}`,
+    };
   }
 
   if (verb === "form") {
     host.assertAllowed(tab, caller, "read");
     const form = await readFormFields(host.cdp, tab.sessionId, tab.memory);
-    return { ok: true, verb, tabId: tab.targetId, text: form.text, data: { fieldCount: form.fields.length } };
+    return {
+      ok: true,
+      verb,
+      tabId: tab.targetId,
+      text: wrapUntrustedPage(tab.url, form.text, caller),
+      data: { fieldCount: form.fields.length },
+    };
   }
 
   if (verb === "find") {
@@ -523,11 +1147,12 @@ export async function executeBrowserCommand(
     const query = String(args.query ?? "").trim();
     if (!query) return { ok: false, verb, text: "find requires a query.", error: "query required" };
     const found = await findInMemoryOrPage(host.cdp, tab.sessionId, tab.memory, query, { highlight: false });
+    const body = found.text || `No matches for "${query}" on "${tab.title}".`;
     return {
       ok: true,
       verb,
       tabId: tab.targetId,
-      text: found.text || `No matches for "${query}" on "${tab.title}".`,
+      text: found.text ? wrapUntrustedPage(tab.url, body, caller) : body,
       data: { refs: found.refMatches, snippets: found.textMatches },
     };
   }
@@ -538,7 +1163,13 @@ export async function executeBrowserCommand(
     const mode: ExtractMode =
       rawMode === "links" || rawMode === "tables" || rawMode === "markdown" ? rawMode : "text";
     const out = await extractPageContent(host.cdp, tab.sessionId, mode);
-    return { ok: true, verb, tabId: tab.targetId, text: out.text, data: { mode, wordCount: out.wordCount } };
+    return {
+      ok: true,
+      verb,
+      tabId: tab.targetId,
+      text: wrapUntrustedPage(tab.url, out.text, caller),
+      data: { mode, wordCount: out.wordCount },
+    };
   }
 
   if (verb === "dismiss") {
@@ -555,7 +1186,7 @@ export async function executeBrowserCommand(
       ok: true,
       verb,
       tabId: tab.targetId,
-      text: `${res.reason}\n${snap.text}`,
+      text: `${res.reason}\n${wrapUntrustedPage(tab.url, snap.text, caller)}`,
       data: { dismissed: res.dismissed, overlayName: res.overlayName },
     };
   }
@@ -611,6 +1242,7 @@ export async function executeBrowserCommand(
     const fileName = `see-${Date.now()}.png`;
     const absPath = join(annDir, fileName);
     writeFileSync(absPath, Buffer.from(dataBase64, "base64"));
+    pruneAnnotationsDir(annDir);
     const relPath = relative(host.filesRootDir, absPath);
 
     tab.lastShot = {

@@ -46,6 +46,7 @@ type PendingBrowserUrl = {
   reason?: string;
   viewportKind?: ViewportKind;
   title?: string;
+  authMethod?: string;
 };
 
 const KIND_ICON: Record<ViewportKind, string> = {
@@ -74,7 +75,6 @@ function friendlyAssetTitle(url?: string, fallback?: string): string {
     const seg = decodeURIComponent(viewMatch[1]!.split("/").pop() || viewMatch[1]!);
     return seg;
   }
-  if (url.includes(":7421")) return "3D Product Studio";
   try {
     return new URL(url).hostname.replace(/^www\./, "");
   } catch {
@@ -162,7 +162,6 @@ export function App() {
   const [focusComposerSignal, setFocusComposerSignal] = useState(0);
   const [filesRefreshSeq, setFilesRefreshSeq] = useState(0);
   const [vaultRefreshSeq, setVaultRefreshSeq] = useState(0);
-  const [tvashterStarting, setTvashterStarting] = useState(false);
   const [shellToast, setShellToast] = useState<string | null>(null);
 
   // Resizable Split Ratio (persisted in localStorage — defaults strictly to 40% Chat / 60% Viewport!)
@@ -433,6 +432,7 @@ export function App() {
               reason: nextAsset.reason,
               viewportKind: nextAsset.kind,
               title: nextAsset.title,
+              ...(notice.authMethod ? { authMethod: notice.authMethod } : {}),
             });
           }
         };
@@ -474,8 +474,6 @@ export function App() {
         scheduleReload();
       } else if (notice.type === "vault_changed") {
         setVaultRefreshSeq((n) => n + 1);
-        scheduleReload();
-      } else if (notice.type === "tvashter_changed") {
         scheduleReload();
       } else if (notice.type === "connector_event") {
         setData((prev) =>
@@ -562,42 +560,6 @@ export function App() {
     );
   }, [scheduleReload]);
 
-  // Listen to Tvashter 3D Studio postMessage pin events
-  useEffect(() => {
-    const onMessage = (ev: MessageEvent) => {
-      const payload = ev.data;
-      if (!payload || typeof payload !== "object") return;
-      const msg = payload as Record<string, unknown>;
-      if (msg.source !== "tvashter" || msg.type !== "pin_created") return;
-
-      const partId = typeof msg.partId === "string" ? msg.partId : typeof msg.part === "string" ? msg.part : undefined;
-      const note = typeof msg.note === "string" ? msg.note : typeof msg.comment === "string" ? msg.comment : undefined;
-      const rawPt = Array.isArray(msg.pointMm) ? msg.pointMm : Array.isArray(msg.point) ? msg.point : null;
-      const pointMm: [number, number, number] | undefined =
-        rawPt && rawPt.length >= 3 && rawPt.slice(0, 3).every((n) => typeof n === "number")
-          ? [rawPt[0] as number, rawPt[1] as number, rawPt[2] as number]
-          : undefined;
-      const label =
-        typeof msg.label === "string" && msg.label.trim()
-          ? msg.label.trim()
-          : partId
-            ? `3D Pin on ${partId}`
-            : "3D Studio Pin";
-
-      handleAddFeedbackChip({
-        kind: "tvashter_3d",
-        source: "tvashter",
-        label,
-        ...(note ? { note } : {}),
-        ...(partId ? { partId } : {}),
-        ...(pointMm ? { pointMm } : {}),
-        ...(typeof msg.url === "string" ? { url: msg.url } : {}),
-      });
-    };
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [handleAddFeedbackChip]);
-
   // Global keyboard shortcuts (Esc, Cmd/Ctrl+K -> Centered Agent OS Sessions, Alt+1 -> Agent OS, Alt+B, Alt+M, Alt+Space)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -645,16 +607,40 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Push Eye Sync workspace context to daemon
+  const [activeDocContext, setActiveDocContext] = useState<{
+    rootId?: string;
+    path?: string;
+    page?: number;
+    selectionSnippet?: string;
+    selectedRows?: number[];
+  } | null>(null);
+
+  // Push Eye Sync workspace context to daemon (supports both active Document Studio files & Browser tabs)
   useEffect(() => {
     if (!data) return;
     const activeTab =
       data.browser.tabs.find((t) => t.id === data.browser.activeTabId) ?? data.browser.tabs[0];
+    const docPath = activeDocContext?.path;
+    const hasDoc = Boolean(browserOpen && docPath);
+    const extMatch = docPath ? /(\.[^./]+)$/.exec(docPath) : null;
+    const docExt = extMatch ? extMatch[1]!.toLowerCase() : "";
     const payload: Partial<RightWingContext> = {
       eyeSync,
-      activeApp: "browser",
+      activeApp: hasDoc ? "studio" : "browser",
+      studio:
+        hasDoc && docPath && activeDocContext
+          ? {
+              path: docPath,
+              ext: docExt,
+              ...(activeDocContext.page !== undefined ? { page: activeDocContext.page } : {}),
+              ...(activeDocContext.selectionSnippet ? { selectionSnippet: activeDocContext.selectionSnippet } : {}),
+              ...(activeDocContext.selectedRows && activeDocContext.selectedRows.length > 0
+                ? { selectedRows: activeDocContext.selectedRows }
+                : {}),
+            }
+          : undefined,
       web:
-        browserOpen && activeTab
+        browserOpen && !hasDoc && activeTab
           ? {
               url: activeTab.private ? "" : activeTab.url,
               title: activeTab.private ? "Private Tab" : activeTab.title,
@@ -664,7 +650,7 @@ export function App() {
           : undefined,
     };
     void api.updateWorkspaceContext(payload).catch(() => {});
-  }, [data?.browser.activeTabId, data?.browser.tabs.length, eyeSync, browserOpen]);
+  }, [data?.browser.activeTabId, data?.browser.tabs.length, eyeSync, browserOpen, activeDocContext]);
 
   // Drag-to-resize split between Left Co-Work Stream and Dynamic Right Agent Surface
   function startDragSplit(e: React.PointerEvent) {
@@ -837,26 +823,6 @@ export function App() {
       ];
     });
   }, []);
-
-  const handleOpenTvashter = useCallback(async () => {
-    setTvashterStarting(true);
-    setAgentOsOpen(false);
-    try {
-      const res = await api.tvashterStart();
-      const targetUrl = res.tvashter?.embedUrl || `${res.tvashter?.url || "http://127.0.0.1:4748"}/?embed=neev`;
-      openViewportAsset({
-        url: targetUrl,
-        kind: "product",
-        title: res.tvashter?.activeProject ? `${res.tvashter.activeProject} · 3D Product` : "3D Product Studio",
-        reason: "3D Physical Product Studio",
-      });
-      void reload();
-    } catch (err) {
-      setShellToast(err instanceof Error ? err.message : "Could not start Tvashter 3D Studio.");
-    } finally {
-      setTvashterStarting(false);
-    }
-  }, [reload, openViewportAsset]);
 
   const handleOpenRightTarget = useCallback(
     (target: NonNullable<NeedsMeItem["rightTarget"]>) => {
@@ -1237,7 +1203,6 @@ export function App() {
             visible={browserOpen}
             agentName={data.identity.name}
             browser={data.browser}
-            tvashter={data.tvashter}
             customApps={data.customApps}
             pendingUrl={pendingBrowserUrl}
             sessionAssets={sessionAssets}
@@ -1266,8 +1231,8 @@ export function App() {
             onAddFeedbackChip={handleAddFeedbackChip}
             onLocksChanged={(locks: LockedUiElement[]) => setLockedElements(locks)}
             onRefresh={() => void reload()}
-            onOpenTvashter={() => void handleOpenTvashter()}
             onTabCountChange={setStageTabCount}
+            onDocumentContextChange={setActiveDocContext}
           />
         </main>
       </div>
@@ -1420,8 +1385,6 @@ export function App() {
         onAttachFileToChat={handleAttachFileToChat}
         onOpenRightTarget={handleOpenRightTarget}
         onOpenSearch={() => setSearchOpen(true)}
-        onOpenTvashter={() => void handleOpenTvashter()}
-        tvashterStarting={tvashterStarting}
         onDraftToChat={handleDraftToChat}
         onToggleTheme={() => void handleToggleTheme()}
         onOpenSetupWizard={() => {

@@ -6,8 +6,39 @@
 import path from "node:path";
 import { neevRequest } from "./_neev-rpc.mjs";
 
-const VALUE_FLAGS = new Set(["pace", "in", "amount", "zoom", "limit", "tab", "credential"]);
-const BOOL_FLAGS = new Set(["new-tab", "full", "diff", "double", "enter", "clear", "marks", "json", "help", "h", "submit"]);
+const VALUE_FLAGS = new Set([
+  "pace",
+  "in",
+  "amount",
+  "zoom",
+  "limit",
+  "tab",
+  "task",
+  "credential",
+  "for-text",
+  "for-url",
+  "timeout",
+  "dialog",
+  "dialog-text",
+  "submit-target",
+  "target",
+  "method",
+  "app",
+]);
+const BOOL_FLAGS = new Set([
+  "new-tab",
+  "full",
+  "diff",
+  "double",
+  "enter",
+  "clear",
+  "marks",
+  "json",
+  "help",
+  "h",
+  "submit",
+  "for-idle",
+]);
 
 const HELP_TEXT = `neev-browser — Shared Real Chromium CLI for AI agents
 
@@ -18,8 +49,10 @@ NAVIGATION & TABS
   open <url> [--new-tab]             Open or navigate active tab (or open a new tab)
   tabs                               List open tabs with IDs, titles, URLs, and driver
   tab <id>                           Switch active tab by ID
+  close-tab [id]                     Close target or active tab
   back | forward | reload            History & reload actions on active tab
-  wait [ms]                          Wait for page settle or fixed ms (default 1000)
+  wait [ms] [--for-text "..."] [--for-url "..."] [--for-idle] [--timeout <ms>]
+                                     Wait for condition, network idle, or fixed ms
 
 OBSERVE & EXTRACT
   read [--full] [--diff]             Read compact interactive ref tree (e1, e2, ...)
@@ -30,16 +63,25 @@ OBSERVE & EXTRACT
   see [--marks] [--zoom x,y,w,h]     Capture screenshot (with Set-of-Marks or crop)
 
 INTERACT
-  click <target> [--pace fast|natural|careful] [--double]
+  click <target> [--pace fast|natural|careful] [--double] [--dialog accept|dismiss]
                                      Click ref (e7), label ("Sign In"), or coords (x,y)
   type <target> <text> [--enter] [--clear]
                                      Type text into target ref/label/coords
+  fill '<json>' [--submit-target <eN>] [--pace fast|natural|careful]
+                                     Atomically fill multiple fields in one call
+  press <key-or-combo> [--target <eN>]
+                                     Send Escape, Tab, Enter, Cmd+K, Ctrl+A, etc.
+  hover <target> [--pace fast|natural|careful]
+                                     Hover over target to reveal menus/tooltips
   select <target> <option>           Select dropdown option by label or value
   scroll <up|down|left|right> [--in <eN>] [--amount <px>]
                                      Scroll viewport or scrollable container ref
   upload <target> <filePath>         Attach local file to a file input
   dismiss                            Dismiss cookie banners, popups, and modals
+  check-login [url]                  Check Vault metadata (password vs Google OAuth) safely
   fill-login [--submit]              Zero-Leak Blind Autofill saved login from Neev Vault
+  request-auth [reason] [--method google_oauth|password|passkey] [--app "..."]
+                                     Pause & hand off cleanly to founder for sign-in / OAuth
   show [url]                         Slide open the founder's Right Browser stage to show UI
 
 INSPECT
@@ -48,6 +90,9 @@ INSPECT
 
 GLOBAL FLAGS
   --tab <id>                         Target a specific tab ID (or NEEV_BROWSER_TAB_ID)
+  --task <id>                        Bind tab lease to task ID (or NEEV_TASK_ID)
+  --dialog accept|dismiss            Pre-arm JS alert/confirm/prompt dialog handling
+  --dialog-text "..."                Optional prompt text when using --dialog accept
   --json                             Output raw JSON response
   help, -h, --help                   Show this cheatsheet`;
 
@@ -86,7 +131,6 @@ function parseArgs(argv) {
         } else if (BOOL_FLAGS.has(key)) {
           flags[key] = true;
         } else {
-          // Unknown flag: treat as boolean unless followed by a non-flag value? Safer to reject clearly.
           fail(`Unknown flag: --${key}. Run "neev-browser help" for usage.`);
         }
       }
@@ -110,11 +154,28 @@ function parsePositiveInt(raw, flagName) {
   return n;
 }
 
+function attachDialogFlags(args, flags) {
+  if (flags.dialog) {
+    const d = String(flags.dialog).toLowerCase();
+    if (d !== "accept" && d !== "dismiss") {
+      fail(`Invalid --dialog "${flags.dialog}". Expected: accept or dismiss.`);
+    }
+    args.dialog = d;
+  }
+  if (flags["dialog-text"] !== undefined) {
+    args.dialogText = String(flags["dialog-text"]);
+  }
+  return args;
+}
+
 function buildCommand(rawVerb, pos, flags) {
   let verb = rawVerb;
   if (verb === "goto" || verb === "nav") verb = "open";
   if (verb === "snapshot" || verb === "snap") verb = "read";
-  if (verb === "fill") verb = "type";
+  // Backwards-compatible: `fill e1 "hello"` -> `type`, while `fill '{"e1":"a"}'` -> atomic batch `fill`
+  if (verb === "fill" && pos[0] && !pos[0].trim().startsWith("{") && !pos[0].trim().startsWith("[")) {
+    verb = "type";
+  }
 
   switch (verb) {
     case "open": {
@@ -122,10 +183,13 @@ function buildCommand(rawVerb, pos, flags) {
       if (!url) fail('Usage: neev-browser open <url> [--new-tab]');
       return {
         verb: "open",
-        args: {
-          url,
-          ...(flags["new-tab"] ? { newTab: true } : {}),
-        },
+        args: attachDialogFlags(
+          {
+            url,
+            ...(flags["new-tab"] ? { newTab: true } : {}),
+          },
+          flags,
+        ),
       };
     }
 
@@ -148,11 +212,14 @@ function buildCommand(rawVerb, pos, flags) {
       }
       return {
         verb: "click",
-        args: {
-          target,
-          ...(pace ? { pace } : {}),
-          ...(flags.double ? { double: true } : {}),
-        },
+        args: attachDialogFlags(
+          {
+            target,
+            ...(pace ? { pace } : {}),
+            ...(flags.double ? { double: true } : {}),
+          },
+          flags,
+        ),
       };
     }
 
@@ -164,11 +231,73 @@ function buildCommand(rawVerb, pos, flags) {
       }
       return {
         verb: "type",
+        args: attachDialogFlags(
+          {
+            target,
+            text,
+            ...(flags.enter ? { enter: true } : {}),
+            ...(flags.clear ? { clear: true } : {}),
+          },
+          flags,
+        ),
+      };
+    }
+
+    case "fill": {
+      const rawJson = pos.join(" ").trim();
+      if (!rawJson) {
+        fail('Usage: neev-browser fill \'{"e1":"value","e2":"value"}\' [--submit-target <eN>]');
+      }
+      let fields;
+      try {
+        fields = JSON.parse(rawJson);
+      } catch (err) {
+        fail(`Invalid JSON for fill: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const pace = flags.pace;
+      if (pace && !["fast", "natural", "careful"].includes(pace)) {
+        fail(`Invalid --pace "${pace}". Expected: fast, natural, or careful.`);
+      }
+      return {
+        verb: "fill",
+        args: attachDialogFlags(
+          {
+            fields,
+            ...(flags["submit-target"] ? { submit: flags["submit-target"] } : flags.submit ? { submit: true } : {}),
+            ...(pace ? { pace } : {}),
+          },
+          flags,
+        ),
+      };
+    }
+
+    case "press": {
+      const key = pos[0];
+      if (!key) fail("Usage: neev-browser press <key-or-combo> [--target <eN>]");
+      return {
+        verb: "press",
+        args: attachDialogFlags(
+          {
+            key,
+            ...(flags.target ? { target: flags.target } : {}),
+          },
+          flags,
+        ),
+      };
+    }
+
+    case "hover": {
+      const target = pos.join(" ").trim();
+      if (!target) fail("Usage: neev-browser hover <target> [--pace fast|natural|careful]");
+      const pace = flags.pace;
+      if (pace && !["fast", "natural", "careful"].includes(pace)) {
+        fail(`Invalid --pace "${pace}". Expected: fast, natural, or careful.`);
+      }
+      return {
+        verb: "hover",
         args: {
           target,
-          text,
-          ...(flags.enter ? { enter: true } : {}),
-          ...(flags.clear ? { clear: true } : {}),
+          ...(pace ? { pace } : {}),
         },
       };
     }
@@ -265,17 +394,28 @@ function buildCommand(rawVerb, pos, flags) {
       return { verb: "tab", args: { id }, tabIdOverride: id };
     }
 
+    case "close-tab": {
+      const id = pos[0];
+      return { verb: "close-tab", args: id ? { id } : {} };
+    }
+
     case "back":
-      return { verb: "back", args: {} };
+      return { verb: "back", args: attachDialogFlags({}, flags) };
 
     case "forward":
-      return { verb: "forward", args: {} };
+      return { verb: "forward", args: attachDialogFlags({}, flags) };
 
     case "reload":
-      return { verb: "reload", args: {} };
+      return { verb: "reload", args: attachDialogFlags({}, flags) };
 
     case "wait": {
       const args = {};
+      if (flags["for-text"]) args.forText = String(flags["for-text"]);
+      if (flags["for-url"]) args.forUrl = String(flags["for-url"]);
+      if (flags["for-idle"]) args.forIdle = true;
+      if (flags.timeout !== undefined) {
+        args.timeout = parsePositiveInt(flags.timeout, "timeout");
+      }
       if (pos[0] !== undefined) {
         const ms = Number(pos[0]);
         if (!Number.isFinite(ms) || ms < 0) {
@@ -284,6 +424,28 @@ function buildCommand(rawVerb, pos, flags) {
         args.ms = Math.round(ms);
       }
       return { verb: "wait", args };
+    }
+
+    case "request-auth": {
+      const reason = pos.join(" ").trim();
+      return {
+        verb: "request-auth",
+        args: {
+          ...(reason ? { reason } : {}),
+          ...(flags.method ? { authMethod: flags.method } : {}),
+          ...(flags.app ? { appName: flags.app } : {}),
+        },
+      };
+    }
+
+    case "check-login": {
+      return {
+        verb: "check-login",
+        localCheckLogin: true,
+        args: {
+          ...(pos[0] ? { url: pos[0] } : {}),
+        },
+      };
     }
 
     case "fill-login": {
@@ -329,14 +491,47 @@ if (flags.help || positionals.length === 0 || positionals[0] === "help") {
 const [rawVerb, ...restPos] = positionals;
 const cmd = buildCommand(rawVerb, restPos, flags);
 const tabId = flags.tab || cmd.tabIdOverride || process.env.NEEV_BROWSER_TAB_ID || undefined;
+const taskId = flags.task || process.env.NEEV_TASK_ID || process.env.NEEV_JOB_ID || undefined;
 const baseUrl = (process.env.NEEV_API_URL || "http://127.0.0.1:4747").replace(/\/+$/, "");
 
-const endpoint = cmd.endpoint || "/api/browser/cmd";
-const reqBody = cmd.endpoint
-  ? { ...cmd.args, ...(tabId ? { tabId } : {}) }
-  : { verb: cmd.verb, args: cmd.args, ...(tabId ? { tabId } : {}) };
-
 try {
+  if (cmd.localCheckLogin) {
+    let targetUrl = cmd.args.url;
+    if (!targetUrl) {
+      const stRes = await neevRequest("/api/browser/status", { method: "GET" });
+      const tabs = stRes.data?.browser?.tabs || stRes.data?.tabs || [];
+      const active = (tabId ? tabs.find((t) => t.id === tabId) : null) || tabs.find((t) => t.active) || tabs[0];
+      targetUrl = active?.url;
+    }
+    if (!targetUrl) {
+      fail("No URL specified and no active browser tab found.");
+    }
+    const res = await neevRequest(`/api/vault/check?url=${encodeURIComponent(targetUrl)}`, { method: "GET" });
+    if (flags.json) {
+      console.log(res.data !== null ? JSON.stringify(res.data, null, 2) : res.rawText);
+      process.exit(res.ok ? 0 : 1);
+    }
+    const d = res.data || {};
+    if (!d.initialized) {
+      console.log("Vault is not initialized. Ask the founder to sign in directly or set up Vault.");
+    } else if (!d.unlocked) {
+      console.log("Vault is locked. Ask the founder to unlock Vault or sign in directly.");
+    } else if (!Array.isArray(d.matches) || d.matches.length === 0) {
+      console.log(`No saved Vault entry for ${d.hostname || targetUrl}.`);
+    } else {
+      const lines = d.matches.map(
+        (m) => `- ${m.label} (${m.domain}) · user=${m.username} · method=${m.authMethod || "password"} · tier=${m.trustTier}${m.hasTotp ? " · totp=yes" : ""}`,
+      );
+      console.log(`Vault matches for ${d.hostname || targetUrl}:\n${lines.join("\n")}`);
+    }
+    process.exit(0);
+  }
+
+  const endpoint = cmd.endpoint || "/api/browser/cmd";
+  const reqBody = cmd.endpoint
+    ? { ...cmd.args, ...(tabId ? { tabId } : {}), ...(taskId ? { taskId } : {}) }
+    : { verb: cmd.verb, args: cmd.args, ...(tabId ? { tabId } : {}), ...(taskId ? { taskId } : {}) };
+
   const res = await neevRequest(endpoint, {
     method: "POST",
     body: reqBody,
@@ -361,7 +556,7 @@ try {
       }
       process.exit(0);
     }
-    const errText = data.error || data.text || `Command failed (HTTP ${res.status})`;
+    const errText = data.error || data.text || data.message || `Command failed (HTTP ${res.status})`;
     console.error(errText);
     process.exit(1);
   }

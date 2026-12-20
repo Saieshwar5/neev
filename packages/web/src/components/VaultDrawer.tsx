@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import type { VaultCredentialSummary, VaultStatus, VaultTrustTier } from "@neev/core";
+import type { VaultAuthMethod, VaultCredentialSummary, VaultStatus, VaultTrustTier } from "@neev/core";
 import { SectionLabel } from "@neev/ui-kit";
 import { api } from "../api.ts";
 
@@ -44,6 +44,23 @@ function tierInfo(tier: VaultTrustTier) {
   return TRUST_TIERS.find((t) => t.id === tier) ?? TRUST_TIERS[1]!;
 }
 
+function authMethodBadge(method?: VaultAuthMethod): string | null {
+  switch (method) {
+    case "google_oauth":
+      return "Google OAuth";
+    case "github_oauth":
+      return "GitHub OAuth";
+    case "microsoft_oauth":
+      return "Microsoft OAuth";
+    case "apple_oauth":
+      return "Apple Sign-In";
+    case "passkey":
+      return "Passkey";
+    default:
+      return null;
+  }
+}
+
 export function VaultDrawer(props: VaultDrawerProps) {
   const [status, setStatus] = useState<VaultStatus | null>(props.vaultStatus ?? null);
   const [credentials, setCredentials] = useState<VaultCredentialSummary[]>([]);
@@ -55,6 +72,7 @@ export function VaultDrawer(props: VaultDrawerProps) {
   const [initPw, setInitPw] = useState("");
   const [initConfirm, setInitConfirm] = useState("");
   const [initAutoLock, setInitAutoLock] = useState(30);
+  const [initSaveToKeyring, setInitSaveToKeyring] = useState(false);
   const [initBusy, setInitBusy] = useState(false);
 
   // Unlock form state
@@ -63,6 +81,7 @@ export function VaultDrawer(props: VaultDrawerProps) {
 
   // Add login form state
   const [showAddForm, setShowAddForm] = useState(false);
+  const [authMethod, setAuthMethod] = useState<VaultAuthMethod>("password");
   const [domain, setDomain] = useState("");
   const [label, setLabel] = useState("");
   const [username, setUsername] = useState("");
@@ -138,11 +157,17 @@ export function VaultDrawer(props: VaultDrawerProps) {
       const res = await api.vaultInit({
         masterPassword: initPw,
         autoLockMinutes: Math.max(1, Math.min(1440, Number(initAutoLock) || 30)),
+        saveToKeyring: initSaveToKeyring,
       });
       setStatus(res.status);
       setInitPw("");
       setInitConfirm("");
-      setToast({ tone: "ok", text: "Encrypted AES-256-GCM vault initialized & unlocked." });
+      setToast({
+        tone: "ok",
+        text: initSaveToKeyring
+          ? "Encrypted vault initialized & saved to OS keyring."
+          : "Encrypted AES-256-GCM vault initialized & unlocked.",
+      });
       props.onRefreshBootstrap();
       await loadVault();
     } catch (err) {
@@ -187,17 +212,21 @@ export function VaultDrawer(props: VaultDrawerProps) {
 
   async function handleAddLogin(e: React.FormEvent) {
     e.preventDefault();
-    if (!domain.trim() || !username.trim() || !password) return;
+    const isPassword = authMethod === "password";
+    if (!domain.trim()) return;
+    if (isPassword && (!username.trim() || !password)) return;
     setErrorMsg(null);
     setAddBusy(true);
     try {
       await api.vaultAdd({
         domain: domain.trim(),
         ...(label.trim() ? { label: label.trim() } : {}),
-        username: username.trim(),
-        password,
-        trustTier,
-        ...(totpSecret.trim() ? { totpSecret: totpSecret.trim() } : {}),
+        authMethod,
+        ...(username.trim() ? { username: username.trim() } : {}),
+        ...(isPassword ? { password } : {}),
+        ...(!isPassword && username.trim() ? { linkedAccount: username.trim() } : {}),
+        trustTier: isPassword ? trustTier : "human_only",
+        ...(isPassword && totpSecret.trim() ? { totpSecret: totpSecret.trim() } : {}),
       });
       setDomain("");
       setLabel("");
@@ -205,8 +234,12 @@ export function VaultDrawer(props: VaultDrawerProps) {
       setPassword("");
       setTotpSecret("");
       setTrustTier("ask");
+      setAuthMethod("password");
       setShowAddForm(false);
-      setToast({ tone: "ok", text: "Login encrypted and saved to local vault." });
+      setToast({
+        tone: "ok",
+        text: isPassword ? "Login encrypted and saved to local vault." : "OAuth app recorded in vault.",
+      });
       props.onRefreshBootstrap();
       await loadVault();
     } catch (err) {
@@ -236,7 +269,13 @@ export function VaultDrawer(props: VaultDrawerProps) {
     setBusyCredId(cred.id);
     setErrorMsg(null);
     try {
-      const res = await api.vaultBlindFill({ credentialId: cred.id });
+      if (cred.authMethod && cred.authMethod !== "password") {
+        await api.browserSignInChrome(`https://${cred.domain}`);
+        setToast({ tone: "ok", text: `Opened clean Chrome for ${cred.label} (${authMethodBadge(cred.authMethod) || cred.authMethod}).` });
+        props.onRefreshBootstrap();
+        return;
+      }
+      const res = await api.vaultBlindFill({ credentialId: cred.id, approvedByHuman: true });
       const tone =
         res.action === "filled"
           ? "ok"
@@ -357,6 +396,25 @@ export function VaultDrawer(props: VaultDrawerProps) {
                 />
               </div>
 
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 7,
+                  fontSize: 11.5,
+                  color: "var(--ink-secondary)",
+                  cursor: "pointer",
+                  marginTop: 2,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={initSaveToKeyring}
+                  onChange={(e) => setInitSaveToKeyring(e.target.checked)}
+                />
+                <span>Remember master password in OS Keyring (auto-unlock on startup)</span>
+              </label>
+
               <button
                 type="submit"
                 className="neev-btn neev-btn-accent"
@@ -431,7 +489,7 @@ export function VaultDrawer(props: VaultDrawerProps) {
 
             {/* Zero-Leak Info Callout */}
             <div className="vault-callout">
-              🛡️ <b>Zero-Leak Blind Fill:</b> Kiran never sees your passwords or TOTP seeds.
+              🛡️ <b>Zero-Leak Blind Fill:</b> Kiran never sees your passwords or TOTP seeds. OAuth apps open real Chrome cleanly.
             </div>
 
             {/* Add Login Form */}
@@ -439,68 +497,94 @@ export function VaultDrawer(props: VaultDrawerProps) {
               <form className="vault-add-form" onSubmit={handleAddLogin}>
                 <SectionLabel>Add Site Login</SectionLabel>
                 <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                  <div className="vault-tier-pills">
+                    <button
+                      type="button"
+                      className={`vault-tier-pill ${authMethod === "password" ? "is-selected" : ""}`}
+                      onClick={() => setAuthMethod("password")}
+                    >
+                      🔑 Password
+                    </button>
+                    <button
+                      type="button"
+                      className={`vault-tier-pill ${authMethod === "google_oauth" ? "is-selected" : ""}`}
+                      onClick={() => setAuthMethod("google_oauth")}
+                    >
+                      G Google OAuth
+                    </button>
+                  </div>
+
                   <input
                     autoFocus
                     className="neev-input"
                     style={{ fontSize: 12, padding: "5px 8px" }}
-                    placeholder="Domain (e.g. portal.shiprocket.in)"
+                    placeholder={authMethod === "password" ? "Domain (e.g. portal.shiprocket.in)" : "App Domain (e.g. linear.app)"}
                     value={domain}
                     onChange={(e) => setDomain(e.target.value)}
                   />
                   <input
                     className="neev-input"
                     style={{ fontSize: 12, padding: "5px 8px" }}
-                    placeholder="Label (optional, e.g. Shiprocket)"
+                    placeholder="Label (optional, e.g. Shiprocket or Linear)"
                     value={label}
                     onChange={(e) => setLabel(e.target.value)}
                   />
                   <input
                     className="neev-input"
                     style={{ fontSize: 12, padding: "5px 8px" }}
-                    placeholder="Username / Email"
+                    placeholder={authMethod === "password" ? "Username / Email" : "Linked Google Email (optional)"}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                   />
-                  <input
-                    type="password"
-                    className="neev-input"
-                    style={{ fontSize: 12, padding: "5px 8px" }}
-                    placeholder="Password (masked & encrypted)"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                  />
 
-                  <div>
-                    <SectionLabel>Trust Tier</SectionLabel>
-                    <div className="vault-tier-pills">
-                      {TRUST_TIERS.map((t) => (
-                        <button
-                          key={t.id}
-                          type="button"
-                          className={`vault-tier-pill ${t.className} ${trustTier === t.id ? "is-selected" : ""}`}
-                          onClick={() => setTrustTier(t.id)}
-                          title={t.desc}
-                        >
-                          {t.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  {authMethod === "password" ? (
+                    <>
+                      <input
+                        type="password"
+                        className="neev-input"
+                        style={{ fontSize: 12, padding: "5px 8px" }}
+                        placeholder="Password (masked & encrypted)"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                      />
 
-                  <div>
-                    <SectionLabel>TOTP Secret (Optional)</SectionLabel>
-                    <input
-                      type="password"
-                      className="neev-input tabular"
-                      style={{ fontSize: 12, padding: "5px 8px" }}
-                      placeholder="Base32 authenticator secret (optional)…"
-                      value={totpSecret}
-                      onChange={(e) => setTotpSecret(e.target.value)}
-                    />
-                    <div style={{ fontSize: 10.5, color: "var(--ink-muted)", marginTop: 3, lineHeight: 1.35 }}>
-                      Optional TOTP blind-fill works only on Auto-Login sites.
+                      <div>
+                        <SectionLabel>Trust Tier</SectionLabel>
+                        <div className="vault-tier-pills">
+                          {TRUST_TIERS.map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              className={`vault-tier-pill ${t.className} ${trustTier === t.id ? "is-selected" : ""}`}
+                              onClick={() => setTrustTier(t.id)}
+                              title={t.desc}
+                            >
+                              {t.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <SectionLabel>TOTP Secret (Optional)</SectionLabel>
+                        <input
+                          type="password"
+                          className="neev-input tabular"
+                          style={{ fontSize: 12, padding: "5px 8px" }}
+                          placeholder="Base32 authenticator secret (optional)…"
+                          value={totpSecret}
+                          onChange={(e) => setTotpSecret(e.target.value)}
+                        />
+                        <div style={{ fontSize: 10.5, color: "var(--ink-muted)", marginTop: 3, lineHeight: 1.35 }}>
+                          Optional TOTP blind-fill works only on Auto-Login sites.
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{ fontSize: 11, color: "var(--ink-muted)", lineHeight: 1.4 }}>
+                      No password stored. When Kiran encounters this site signed out, it will pause and offer 1-click Clean Chrome Google sign-in.
                     </div>
-                  </div>
+                  )}
 
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, marginTop: 2 }}>
                     <button
@@ -514,9 +598,13 @@ export function VaultDrawer(props: VaultDrawerProps) {
                       type="submit"
                       className="neev-btn neev-btn-accent"
                       style={{ padding: "4px 10px", fontSize: 11 }}
-                      disabled={addBusy || !domain.trim() || !username.trim() || !password}
+                      disabled={
+                        addBusy ||
+                        !domain.trim() ||
+                        (authMethod === "password" && (!username.trim() || !password))
+                      }
                     >
-                      {addBusy ? "Encrypting…" : "Save Login"}
+                      {addBusy ? "Saving…" : authMethod === "password" ? "Save Login" : "Save OAuth App"}
                     </button>
                   </div>
                 </div>
@@ -545,6 +633,8 @@ export function VaultDrawer(props: VaultDrawerProps) {
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 {filteredCredentials.map((cred) => {
                   const tier = tierInfo(cred.trustTier);
+                  const oauthLabel = authMethodBadge(cred.authMethod);
+                  const isOAuth = Boolean(oauthLabel);
                   const busy = busyCredId === cred.id;
                   return (
                     <div key={cred.id} className="vault-cred-card">
@@ -555,20 +645,28 @@ export function VaultDrawer(props: VaultDrawerProps) {
                             <div style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{cred.label}</div>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          className={`vault-tier-badge ${tier.className}`}
-                          disabled={busy}
-                          onClick={() => void handleCycleTier(cred)}
-                          title={`${tier.desc} (Click to cycle trust tier)`}
-                        >
-                          {tier.label}
-                        </button>
+                        {!isOAuth ? (
+                          <button
+                            type="button"
+                            className={`vault-tier-badge ${tier.className}`}
+                            disabled={busy}
+                            onClick={() => void handleCycleTier(cred)}
+                            title={`${tier.desc} (Click to cycle trust tier)`}
+                          >
+                            {tier.label}
+                          </button>
+                        ) : (
+                          <span className="vault-tier-badge tier-human" title="OAuth app — signed in via browser session">
+                            {oauthLabel}
+                          </span>
+                        )}
                       </div>
 
                       <div className="vault-cred-user tabular">
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{cred.username}</span>
-                        <span style={{ color: "var(--ink-muted)", flexShrink: 0 }}>••••••••</span>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {cred.linkedAccount || cred.username}
+                        </span>
+                        {!isOAuth && <span style={{ color: "var(--ink-muted)", flexShrink: 0 }}>••••••••</span>}
                       </div>
 
                       <div className="vault-cred-footer">
@@ -586,9 +684,13 @@ export function VaultDrawer(props: VaultDrawerProps) {
                             className="file-action-btn is-open"
                             disabled={busy}
                             onClick={() => void handleBlindFill(cred)}
-                            title="Blind-fill this credential into the active browser tab"
+                            title={
+                              isOAuth
+                                ? "Open real Chrome to sign into this OAuth app cleanly"
+                                : "Blind-fill this credential into the active browser tab"
+                            }
                           >
-                            {busy ? "…" : "Blind Fill"}
+                            {busy ? "…" : isOAuth ? "🔑 Sign In" : "Blind Fill"}
                           </button>
                           <button
                             type="button"

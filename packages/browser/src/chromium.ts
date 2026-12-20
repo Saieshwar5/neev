@@ -79,6 +79,21 @@ export function findChromium(env: NodeJS.ProcessEnv = process.env): string | nul
       }
       if (found) break;
     }
+    if (!found && process.platform === "darwin") {
+      const macCandidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      ];
+      found = macCandidates.find(isExecutable) ?? null;
+    } else if (!found && process.platform === "win32") {
+      const winCandidates = [
+        join(env.PROGRAMFILES ?? "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+        join(env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "Google", "Chrome", "Application", "chrome.exe"),
+        join(env.LOCALAPPDATA ?? "", "Google", "Chrome", "Application", "chrome.exe"),
+      ].filter(Boolean);
+      found = winCandidates.find(isExecutable) ?? null;
+    }
   }
   cachedChromiumKey = cacheKey;
   cachedChromiumPath = found;

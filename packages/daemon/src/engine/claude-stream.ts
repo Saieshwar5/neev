@@ -143,9 +143,7 @@ export class ClaudeStreamSession implements AgentSession {
         "mcp__neev__*",
         "Bash(neev-browser:*)",
         "Bash(neev-view:*)",
-        "Bash(neev-studio:*)",
         "Bash(neev-tool:*)",
-        "Bash(tvashter:*)",
       );
       if (this.mcpUrl) {
         args.push(

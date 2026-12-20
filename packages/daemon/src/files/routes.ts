@@ -1,10 +1,22 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, extname } from "node:path";
 import { inferViewportKindFromUrl } from "@neev/core";
 import type { CustomAppPlatform } from "../apps/runtime.ts";
+import type { NeevStore } from "../store.ts";
+import { annotateOrFillPdf, listPdfFormFields, type PdfAnnotationOp } from "../tools/pdf.ts";
 import { assertNotSecretFile, DriveError, type NeevDrive } from "./drive.ts";
-import { extractFileQuickMeta, isOfficeExt, readOfficeDocument } from "./office.ts";
+import {
+  extractFileQuickMeta,
+  isOfficeExt,
+  readOfficeDocument,
+  writeDocxDocument,
+  writeDocxFromMarkdown,
+  writePptxPresentation,
+  writeXlsxWorkbook,
+  type DocxBlock,
+  type SlideDraft,
+} from "./office.ts";
 import {
   isTextViewerExt,
   renderCustomAppTabHtml,
@@ -15,6 +27,7 @@ import {
 export interface DriveRouteContext {
   drive: NeevDrive;
   apps?: CustomAppPlatform;
+  store?: NeevStore;
   theme?: string;
   listenUrl?: string;
   searchContent?: (query: string, opts?: { rootId?: string; limit?: number }) => Promise<{
@@ -28,7 +41,7 @@ export interface DriveRouteContext {
   }[]>;
   readJson: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, data: unknown) => void;
-  notifyChanged: (rootId?: string) => void;
+  notifyChanged: (rootId?: string, relPath?: string, mtimeMs?: number) => void;
 }
 
 function sendHtml(res: ServerResponse, status: number, html: string): void {
@@ -267,13 +280,318 @@ export async function handleDriveRoutes(
       const rootId = String(body.rootId ?? body.root ?? "workspace");
       const relPath = String(body.relPath ?? body.path ?? "");
       const content = String(body.content ?? "");
+      const baseMtimeMs = typeof body.baseMtimeMs === "number" && Number.isFinite(body.baseMtimeMs) ? body.baseMtimeMs : undefined;
+      const force = body.force === true;
       if (!relPath.trim()) {
         ctx.sendJson(res, 400, { ok: false, error: "relPath is required" });
         return true;
       }
+      const resolved = ctx.drive.resolvePath(rootId, relPath, true);
+      assertNotSecretFile(resolved.rel);
+      const existed = existsSync(resolved.abs);
+      if (!force && baseMtimeMs !== undefined && existed) {
+        const curMtime = statSync(resolved.abs).mtimeMs;
+        if (Math.abs(curMtime - baseMtimeMs) > 5) {
+          ctx.sendJson(res, 409, {
+            ok: false,
+            code: "CONFLICT",
+            error: "File was updated since you opened it. Reload or save again to overwrite.",
+            currentMtimeMs: curMtime,
+          });
+          return true;
+        }
+      }
+      if (ctx.store) {
+        const prevText = existed ? readFileSync(resolved.abs, "utf8").slice(0, 512_000) : null;
+        ctx.store.createUndoSnapshot({
+          kind: "drive_write",
+          target: `${resolved.rootId}/${resolved.rel}`,
+          label: `Edit ${basename(resolved.abs)}`,
+          beforeJson: JSON.stringify({ rootId: resolved.rootId, relPath: resolved.rel, existed, content: prevText, encoding: "utf8" }),
+        });
+      }
       const entry = ctx.drive.writeFileText(rootId, relPath, content);
-      ctx.notifyChanged(rootId);
-      ctx.sendJson(res, 200, { ok: true, entry });
+      ctx.notifyChanged(rootId, entry.relPath, entry.mtimeMs);
+      ctx.sendJson(res, 200, { ok: true, entry, mtimeMs: entry.mtimeMs });
+    } catch (err) {
+      handleApiError(res, ctx, err);
+    }
+    return true;
+  }
+
+  if (p === "/api/files/create" && method === "POST") {
+    try {
+      const body = await ctx.readJson(req);
+      const rootId = String(body.rootId ?? body.root ?? "workspace");
+      const rawRel = String(body.relPath ?? body.path ?? "").trim();
+      const kind = String(body.kind ?? "md").toLowerCase();
+      const title = String(body.title ?? "").trim();
+      if (!rawRel) {
+        ctx.sendJson(res, 400, { ok: false, error: "relPath is required" });
+        return true;
+      }
+      const extMap: Record<string, string> = {
+        md: ".md",
+        csv: ".csv",
+        xlsx: ".xlsx",
+        docx: ".docx",
+        pptx: ".pptx",
+        mmd: ".mmd",
+      };
+      const wantExt = extMap[kind] ?? ".md";
+      const targetRel = rawRel.toLowerCase().endsWith(wantExt) ? rawRel : `${rawRel}${wantExt}`;
+      const resolved = ctx.drive.resolvePath(rootId, targetRel, true);
+      assertNotSecretFile(resolved.rel);
+      const docTitle = title || basename(resolved.abs, wantExt).replace(/[-_]+/g, " ");
+
+      if (kind === "xlsx") {
+        writeXlsxWorkbook(resolved.abs, [
+          {
+            name: "Sheet1",
+            rows: [
+              ["Item", "Qty", "Unit Cost", "Total"],
+              ["Sample Item", 10, 100, "=B2*C2"],
+              ["Total", "", "", "=SUM(D2:D2)"],
+            ],
+          },
+        ]);
+      } else if (kind === "docx") {
+        await writeDocxFromMarkdown(resolved.abs, `# ${docTitle}\n\nStart writing here...\n`);
+      } else if (kind === "pptx") {
+        await writePptxPresentation(resolved.abs, [
+          { title: docTitle, body: "Subtitle or key takeaway", notes: "" },
+          { title: "Agenda", body: "- Problem & Opportunity\n- Key Plan\n- Next Steps", notes: "" },
+        ]);
+      } else if (kind === "csv") {
+        ctx.drive.writeFileText(resolved.rootId, resolved.rel, "Name,Category,Value,Notes\nItem 1,General,0,\n");
+      } else if (kind === "mmd") {
+        ctx.drive.writeFileText(
+          resolved.rootId,
+          resolved.rel,
+          `flowchart LR\n  A[${docTitle}] --> B[Step 1]\n  B --> C[Step 2]\n`,
+        );
+      } else {
+        ctx.drive.writeFileText(resolved.rootId, resolved.rel, `# ${docTitle}\n\nWrite your notes here...\n`);
+      }
+
+      const st = statSync(resolved.abs);
+      ctx.notifyChanged(resolved.rootId, resolved.rel, st.mtimeMs);
+      const encodedRel = resolved.rel
+        .split("/")
+        .map((s) => encodeURIComponent(s))
+        .join("/");
+      ctx.sendJson(res, 201, {
+        ok: true,
+        rootId: resolved.rootId,
+        relPath: resolved.rel,
+        name: basename(resolved.abs),
+        mtimeMs: st.mtimeMs,
+        viewUrl: `/view/${encodeURIComponent(resolved.rootId)}/${encodedRel}`,
+      });
+    } catch (err) {
+      handleApiError(res, ctx, err);
+    }
+    return true;
+  }
+
+  if (p === "/api/files/office/xlsx" && method === "PUT") {
+    try {
+      const body = await ctx.readJson(req);
+      const rootId = String(body.rootId ?? body.root ?? "workspace");
+      const relPath = String(body.relPath ?? body.path ?? "");
+      const sheets = Array.isArray(body.sheets)
+        ? (body.sheets as { name: string; rows: (string | number | boolean | null)[][] }[])
+        : [];
+      const preserveUntouchedSheets = body.preserveUntouchedSheets !== false;
+      const baseMtimeMs = typeof body.baseMtimeMs === "number" && Number.isFinite(body.baseMtimeMs) ? body.baseMtimeMs : undefined;
+      const force = body.force === true;
+      if (!relPath.trim() || sheets.length === 0) {
+        ctx.sendJson(res, 400, { ok: false, error: "relPath and non-empty sheets array are required" });
+        return true;
+      }
+      const resolved = ctx.drive.resolvePath(rootId, relPath, true);
+      assertNotSecretFile(resolved.rel);
+      const existed = existsSync(resolved.abs);
+      if (!force && baseMtimeMs !== undefined && existed) {
+        const curMtime = statSync(resolved.abs).mtimeMs;
+        if (Math.abs(curMtime - baseMtimeMs) > 5) {
+          ctx.sendJson(res, 409, {
+            ok: false,
+            code: "CONFLICT",
+            error: "Workbook was modified externally since you opened it. Reload or confirm overwrite.",
+            currentMtimeMs: curMtime,
+          });
+          return true;
+        }
+      }
+      let undoId: string | undefined;
+      if (ctx.store) {
+        const prevB64 = existed && statSync(resolved.abs).size <= 5 * 1024 * 1024 ? readFileSync(resolved.abs).toString("base64") : null;
+        undoId = ctx.store.createUndoSnapshot({
+          kind: "drive_write",
+          target: `${resolved.rootId}/${resolved.rel}`,
+          label: `Edit Excel ${basename(resolved.abs)}`,
+          beforeJson: JSON.stringify({ rootId: resolved.rootId, relPath: resolved.rel, existed, content: prevB64, encoding: "base64" }),
+        }).id;
+      }
+      const out = writeXlsxWorkbook(resolved.abs, sheets, { preserveUntouchedSheets });
+      const mtimeMs = statSync(resolved.abs).mtimeMs;
+      ctx.notifyChanged(resolved.rootId, resolved.rel, mtimeMs);
+      ctx.sendJson(res, 200, { ok: true, ...out, mtimeMs, ...(undoId ? { undoId } : {}) });
+    } catch (err) {
+      handleApiError(res, ctx, err);
+    }
+    return true;
+  }
+
+  if (p === "/api/files/office/docx" && method === "PUT") {
+    try {
+      const body = await ctx.readJson(req);
+      const rootId = String(body.rootId ?? body.root ?? "workspace");
+      const relPath = String(body.relPath ?? body.path ?? "");
+      const blocks = Array.isArray(body.blocks) ? (body.blocks as DocxBlock[]) : null;
+      const markdown = typeof body.markdown === "string" ? body.markdown : null;
+      const baseMtimeMs = typeof body.baseMtimeMs === "number" && Number.isFinite(body.baseMtimeMs) ? body.baseMtimeMs : undefined;
+      const force = body.force === true;
+      if (!relPath.trim() || (!blocks && markdown === null)) {
+        ctx.sendJson(res, 400, { ok: false, error: "relPath and blocks or markdown are required" });
+        return true;
+      }
+      const resolved = ctx.drive.resolvePath(rootId, relPath, true);
+      assertNotSecretFile(resolved.rel);
+      const existed = existsSync(resolved.abs);
+      if (!force && baseMtimeMs !== undefined && existed) {
+        const curMtime = statSync(resolved.abs).mtimeMs;
+        if (Math.abs(curMtime - baseMtimeMs) > 5) {
+          ctx.sendJson(res, 409, {
+            ok: false,
+            code: "CONFLICT",
+            error: "Document was modified externally since you opened it.",
+            currentMtimeMs: curMtime,
+          });
+          return true;
+        }
+      }
+      let undoId: string | undefined;
+      if (ctx.store) {
+        const prevB64 = existed && statSync(resolved.abs).size <= 5 * 1024 * 1024 ? readFileSync(resolved.abs).toString("base64") : null;
+        undoId = ctx.store.createUndoSnapshot({
+          kind: "drive_write",
+          target: `${resolved.rootId}/${resolved.rel}`,
+          label: `Edit Word ${basename(resolved.abs)}`,
+          beforeJson: JSON.stringify({ rootId: resolved.rootId, relPath: resolved.rel, existed, content: prevB64, encoding: "base64" }),
+        }).id;
+      }
+      const out = blocks ? await writeDocxDocument(resolved.abs, blocks) : await writeDocxFromMarkdown(resolved.abs, markdown ?? "");
+      const mtimeMs = statSync(resolved.abs).mtimeMs;
+      ctx.notifyChanged(resolved.rootId, resolved.rel, mtimeMs);
+      ctx.sendJson(res, 200, { ok: true, ...out, mtimeMs, ...(undoId ? { undoId } : {}) });
+    } catch (err) {
+      handleApiError(res, ctx, err);
+    }
+    return true;
+  }
+
+  if (p === "/api/files/office/pptx" && method === "PUT") {
+    try {
+      const body = await ctx.readJson(req);
+      const rootId = String(body.rootId ?? body.root ?? "workspace");
+      const relPath = String(body.relPath ?? body.path ?? "");
+      const slides = Array.isArray(body.slides) ? (body.slides as SlideDraft[]) : null;
+      const baseMtimeMs = typeof body.baseMtimeMs === "number" && Number.isFinite(body.baseMtimeMs) ? body.baseMtimeMs : undefined;
+      const force = body.force === true;
+      if (!relPath.trim() || !slides) {
+        ctx.sendJson(res, 400, { ok: false, error: "relPath and slides array are required" });
+        return true;
+      }
+      const resolved = ctx.drive.resolvePath(rootId, relPath, true);
+      assertNotSecretFile(resolved.rel);
+      const existed = existsSync(resolved.abs);
+      if (!force && baseMtimeMs !== undefined && existed) {
+        const curMtime = statSync(resolved.abs).mtimeMs;
+        if (Math.abs(curMtime - baseMtimeMs) > 5) {
+          ctx.sendJson(res, 409, {
+            ok: false,
+            code: "CONFLICT",
+            error: "Presentation was modified externally since you opened it.",
+            currentMtimeMs: curMtime,
+          });
+          return true;
+        }
+      }
+      let undoId: string | undefined;
+      if (ctx.store) {
+        const prevB64 = existed && statSync(resolved.abs).size <= 5 * 1024 * 1024 ? readFileSync(resolved.abs).toString("base64") : null;
+        undoId = ctx.store.createUndoSnapshot({
+          kind: "drive_write",
+          target: `${resolved.rootId}/${resolved.rel}`,
+          label: `Edit Slides ${basename(resolved.abs)}`,
+          beforeJson: JSON.stringify({ rootId: resolved.rootId, relPath: resolved.rel, existed, content: prevB64, encoding: "base64" }),
+        }).id;
+      }
+      const out = await writePptxPresentation(resolved.abs, slides);
+      const mtimeMs = statSync(resolved.abs).mtimeMs;
+      ctx.notifyChanged(resolved.rootId, resolved.rel, mtimeMs);
+      ctx.sendJson(res, 200, { ok: true, ...out, mtimeMs, ...(undoId ? { undoId } : {}) });
+    } catch (err) {
+      handleApiError(res, ctx, err);
+    }
+    return true;
+  }
+
+  if (p === "/api/files/pdf/fields" && method === "GET") {
+    try {
+      const rootId = url.searchParams.get("root") || "workspace";
+      const relPath = url.searchParams.get("path") ?? "";
+      const resolved = ctx.drive.resolvePath(rootId, relPath, false);
+      assertNotSecretFile(resolved.rel);
+      if (!existsSync(resolved.abs)) {
+        ctx.sendJson(res, 404, { ok: false, error: "PDF not found" });
+        return true;
+      }
+      const info = await listPdfFormFields(resolved.abs);
+      ctx.sendJson(res, 200, { ok: true, ...info });
+    } catch (err) {
+      handleApiError(res, ctx, err);
+    }
+    return true;
+  }
+
+  if (p === "/api/files/pdf/annotate" && method === "POST") {
+    try {
+      const body = await ctx.readJson(req);
+      const rootId = String(body.rootId ?? body.root ?? "workspace");
+      const relPath = String(body.relPath ?? body.path ?? "");
+      const ops = Array.isArray(body.operations) ? (body.operations as PdfAnnotationOp[]) : [];
+      if (!relPath.trim() || ops.length === 0) {
+        ctx.sendJson(res, 400, { ok: false, error: "relPath and non-empty operations array are required" });
+        return true;
+      }
+      const resolved = ctx.drive.resolvePath(rootId, relPath, true);
+      assertNotSecretFile(resolved.rel);
+      if (!existsSync(resolved.abs)) {
+        ctx.sendJson(res, 404, { ok: false, error: "PDF not found" });
+        return true;
+      }
+      let undoId: string | undefined;
+      if (ctx.store && statSync(resolved.abs).size <= 8 * 1024 * 1024) {
+        undoId = ctx.store.createUndoSnapshot({
+          kind: "drive_write",
+          target: `${resolved.rootId}/${resolved.rel}`,
+          label: `Annotate PDF ${basename(resolved.abs)}`,
+          beforeJson: JSON.stringify({
+            rootId: resolved.rootId,
+            relPath: resolved.rel,
+            existed: true,
+            content: readFileSync(resolved.abs).toString("base64"),
+            encoding: "base64",
+          }),
+        }).id;
+      }
+      const out = await annotateOrFillPdf(resolved.abs, resolved.abs, ops);
+      const mtimeMs = statSync(resolved.abs).mtimeMs;
+      ctx.notifyChanged(resolved.rootId, resolved.rel, mtimeMs);
+      ctx.sendJson(res, 200, { ok: true, ...out, mtimeMs, ...(undoId ? { undoId } : {}) });
     } catch (err) {
       handleApiError(res, ctx, err);
     }
@@ -295,7 +613,7 @@ export async function handleDriveRoutes(
       }
       const entry = ctx.drive.uploadBase64(rootId, relPath, body.dataBase64);
       const quickMeta = await extractFileQuickMeta(entry.path).catch(() => null);
-      ctx.notifyChanged(rootId);
+      ctx.notifyChanged(rootId, entry.relPath, entry.mtimeMs);
       ctx.sendJson(res, 201, { ok: true, entry, ...(quickMeta ? { meta: quickMeta } : {}) });
     } catch (err) {
       handleApiError(res, ctx, err);
@@ -445,6 +763,7 @@ export async function handleDriveRoutes(
         saveApiUrl: "/api/files/content",
         textContent,
         officeData,
+        mtimeMs: st.mtimeMs,
         theme: effectiveTheme,
       });
       sendHtml(res, 200, html);
