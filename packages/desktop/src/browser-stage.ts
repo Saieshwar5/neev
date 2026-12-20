@@ -21,6 +21,23 @@ import { basename, join, parse } from "node:path";
 import { session, WebContentsView, type BrowserWindow, type DownloadItem, type Event } from "electron";
 
 export const STAGE_PARTITION = "persist:neev-browser";
+export const MAX_LIVE_STAGE_TABS = 6;
+
+function isHeavyWebGlUrl(url: string): boolean {
+  return /\.(?:stl|obj|glb|gltf)(?:[?#]|$)/i.test(url) || /:7421(?:\/|$)/.test(url);
+}
+
+function dedupeUrlKey(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed === "about:blank") return trimmed;
+  try {
+    const u = new URL(trimmed);
+    const normalizedPath = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, "") : u.pathname;
+    return `${u.origin}${normalizedPath}${u.search}${u.hash}`.toLowerCase();
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
 
 export interface StageBounds {
   x: number;
@@ -66,6 +83,7 @@ interface StageTabRecord {
   url: string;
   title: string;
   loading: boolean;
+  lastAccessedAt: number;
 }
 
 function defaultDownloadsDir(): string {
@@ -566,8 +584,46 @@ export class ElectronBrowserStage {
     this.win.webContents.send("stage:chip", chip);
   }
 
+  private evictExcessTabs(maxTabs = MAX_LIVE_STAGE_TABS, incomingIsHeavy3d = false): void {
+    // Never pile up multiple hidden WebGL 3D viewers on Wayland GPU memory
+    if (incomingIsHeavy3d) {
+      for (const [tabId, rec] of Array.from(this.tabs.entries())) {
+        if (tabId === this.activeTabId) continue;
+        if (isHeavyWebGlUrl(rec.url)) {
+          this.closeTab(tabId);
+        }
+      }
+    }
+    while (this.tabs.size > maxTabs) {
+      const candidates = Array.from(this.tabs.values()).filter((r) => r.id !== this.activeTabId);
+      if (candidates.length === 0) break;
+      candidates.sort((a, b) => {
+        const aHeavy = isHeavyWebGlUrl(a.url) ? 0 : 1;
+        const bHeavy = isHeavyWebGlUrl(b.url) ? 0 : 1;
+        if (aHeavy !== bHeavy) return aHeavy - bHeavy;
+        return a.lastAccessedAt - b.lastAccessedAt;
+      });
+      this.closeTab(candidates[0]!.id);
+    }
+  }
+
   openTab(url?: string): StageTabInfo {
     const targetUrl = normalizeUrl(url);
+    const targetKey = dedupeUrlKey(targetUrl);
+
+    // Deduplicate: reuse an existing live tab already pointing at this exact URL
+    if (targetUrl !== "about:blank") {
+      for (const existing of this.tabs.values()) {
+        if (!existing.view.webContents.isDestroyed() && dedupeUrlKey(existing.url) === targetKey) {
+          existing.lastAccessedAt = Date.now();
+          this.activeTabId = existing.id;
+          this.syncViewAttachment();
+          this.emitTabs();
+          return this.toTabInfo(existing);
+        }
+      }
+    }
+
     const id = `stage-tab-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 
     const view = new WebContentsView({
@@ -588,9 +644,23 @@ export class ElectronBrowserStage {
       url: targetUrl,
       title: targetUrl === "about:blank" ? "New Tab" : targetUrl,
       loading: targetUrl !== "about:blank",
+      lastAccessedAt: Date.now(),
     };
     this.tabs.set(id, rec);
     this.activeTabId = id;
+    this.evictExcessTabs(MAX_LIVE_STAGE_TABS, isHeavyWebGlUrl(targetUrl));
+
+    wc.on("render-process-gone", (_ev, details) => {
+      if (details.reason === "clean-exit") return;
+      rec.loading = false;
+      if (this.activeTabId === id && !wc.isDestroyed() && rec.url && rec.url !== "about:blank") {
+        setTimeout(() => {
+          if (!wc.isDestroyed()) void wc.loadURL(rec.url).catch(() => {});
+        }, 600);
+      } else {
+        this.closeTab(id);
+      }
+    });
 
     wc.setWindowOpenHandler(({ url: popupUrl }) => {
       if (popupUrl.startsWith("http://") || popupUrl.startsWith("https://")) {
@@ -662,6 +732,7 @@ export class ElectronBrowserStage {
   selectTab(id: string): StageTabInfo | null {
     const rec = this.tabs.get(id);
     if (!rec) return null;
+    rec.lastAccessedAt = Date.now();
     this.activeTabId = id;
     this.syncViewAttachment();
     this.emitTabs();
@@ -704,6 +775,7 @@ export class ElectronBrowserStage {
     const targetUrl = normalizeUrl(url);
     rec.url = targetUrl;
     rec.loading = true;
+    rec.lastAccessedAt = Date.now();
     void rec.view.webContents.loadURL(targetUrl).catch(() => {
       rec.loading = false;
       this.emitTabs();

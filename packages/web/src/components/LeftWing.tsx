@@ -1326,7 +1326,16 @@ export function LeftWing(props: Props) {
               })();
               const runningAgentTasks = (props.agentTasks ?? []).filter((t) => t.status === "running");
 
-              return props.chatEvents.map((ev, evIdx) => {
+              const visibleChatEvents = props.chatEvents.filter((ev) => {
+                if (ev.role === "assistant") {
+                  const lines = ev.content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                  if (lines.length > 0 && lines.every((l) => /^[\s`*_"'[\](-]*NO_ACTION\b[^\n]{0,80}$/i.test(l))) {
+                    return false;
+                  }
+                }
+                return true;
+              });
+              return visibleChatEvents.map((ev, evIdx) => {
                 let dateDivider: React.ReactNode = null;
                 const dayKey = getDayKey(ev.createdAt);
                 if (dayKey !== lastDayKey) {

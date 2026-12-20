@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRfc2822Message, guessAttachmentMimeType } from "../src/connectors/google.ts";
+import { isNoActionReply } from "../src/engine/task-engine.ts";
 import { EventBroker } from "../src/events-bus.ts";
 import { ActionGate, BURST_CAP_PER_TURN } from "../src/gate.ts";
 import { bootstrapNeevHome, resolvePaths } from "../src/paths.ts";
@@ -118,5 +119,81 @@ describe("Gmail MIME Multipart Attachments & Read-Only Burst Guard Fix", () => {
     } finally {
       store.close();
     }
+  });
+
+  it("deduplicates identical waiting approvals, sweeps zombies on startup, and maps human-readable Needs Me items", () => {
+    const home = join(tmpDir, "neev-home-approvals");
+    const paths = resolvePaths(home);
+    bootstrapNeevHome(paths);
+    const store = new NeevStore(paths.dbPath);
+    const broker = new EventBroker();
+    const gate = new ActionGate(store, broker);
+
+    try {
+      const first = gate.hold({
+        origin: "interactive",
+        toolName: "gmail_send",
+        actionKind: "send",
+        summary: 'Send Gmail to partner@example.com: "Vessel 750"',
+        payload: { to: "partner@example.com", subject: "Vessel 750", body: "Attached files." },
+        reason: "Sending an email requires your approval before it goes out.",
+        taskTitle: "Send Vessel 750 package",
+      });
+      assert.ok(!first.deduplicated);
+
+      // Retrying the exact same call reuses the waiting approval instead of spawning a duplicate card
+      const dup = gate.hold({
+        origin: "interactive",
+        toolName: "gmail_send",
+        actionKind: "send",
+        summary: 'Send Gmail to partner@example.com: "Vessel 750"',
+        payload: { to: "partner@example.com", subject: "Vessel 750", body: "Attached files." },
+      });
+      assert.equal(dup.id, first.id);
+      assert.equal(dup.deduplicated, true);
+
+      const items = store.listNeedsMeItems();
+      assert.equal(items.length, 1);
+      assert.equal(items[0]!.category, "blocked_job");
+      assert.equal(items[0]!.kind, "action_approval");
+      assert.equal(items[0]!.primaryLabel, "Send Email");
+      assert.match(items[0]!.impact, /Send Vessel 750 package/);
+      assert.doesNotMatch(items[0]!.impact, /Gated by ActionGate/);
+
+      // Money approvals still map to money_commitment / money_approval
+      gate.hold({
+        origin: "interactive",
+        toolName: "stripe_refund",
+        actionKind: "money",
+        summary: "Refund $49 to customer",
+        payload: { amount: 49, currency: "USD" },
+      });
+      const moneyItem = store.listNeedsMeItems().find((i) => i.toolName === "stripe_refund");
+      assert.ok(moneyItem);
+      assert.equal(moneyItem.category, "money_commitment");
+      assert.equal(moneyItem.kind, "money_approval");
+      assert.equal(moneyItem.primaryLabel, "Approve Payment");
+
+      // Startup sweep expires all orphaned waiting approvals from a prior daemon run
+      const swept = gate.expireOrphanedOnStartup();
+      assert.equal(swept, 2);
+      assert.equal(store.listNeedsMeItems().length, 0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("suppresses single-line, multi-line, repeated, and markdown-wrapped NO_ACTION replies without hiding real prose", () => {
+    assert.equal(isNoActionReply("NO_ACTION"), true);
+    assert.equal(isNoActionReply("NO_ACTION\n\nNO_ACTION"), true);
+    assert.equal(isNoActionReply("`NO_ACTION`"), true);
+    assert.equal(isNoActionReply("**NO_ACTION** — automated newsletter"), true);
+    assert.equal(isNoActionReply("  no_action  \n  NO_ACTION.  "), true);
+    assert.equal(isNoActionReply(""), false);
+    assert.equal(isNoActionReply("Done! Everything is uploaded and sent."), false);
+    assert.equal(
+      isNoActionReply("NO_ACTION\n\nActually, Alice asked for updated pricing before 5 PM."),
+      false,
+    );
   });
 });

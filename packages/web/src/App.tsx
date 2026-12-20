@@ -107,6 +107,12 @@ function buildDriveViewerUrl(rootId: string, relPath: string): string {
 export function App() {
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const dataRef = useRef<BootstrapPayload | null>(null);
+  const initialBuildIdRef = useRef<string | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  dataRef.current = data;
 
   // Selected 3D Companion Avatar (5 real-time CC0 VRM companions)
   const [avatarId, setAvatarId] = useState<AgentAvatarId>(() => getStoredAvatarId());
@@ -237,14 +243,37 @@ export function App() {
         boot.chatEvents = filtered.events;
       }
       if (seq !== reloadSeqRef.current) return; // drop stale overlapping response
+      if (boot.webBuildId) {
+        if (!initialBuildIdRef.current) {
+          initialBuildIdRef.current = boot.webBuildId;
+        } else if (boot.webBuildId !== initialBuildIdRef.current) {
+          setUpdateAvailable(true);
+        }
+      }
       setData(boot);
       if (boot.lockedUiElements) {
         setLockedElements(boot.lockedUiElements);
       }
       setLoadError(null);
+      setReconnecting(false);
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
     } catch (e) {
       if (seq === reloadSeqRef.current) {
-        setLoadError(e instanceof Error ? e.message : String(e));
+        // Never wipe an already-mounted UI on a transient daemon restart — keep chat intact and auto-reconnect!
+        if (dataRef.current) {
+          setReconnecting(true);
+        } else {
+          setLoadError(e instanceof Error ? e.message : String(e));
+        }
+        if (!reconnectTimerRef.current) {
+          reconnectTimerRef.current = setTimeout(() => {
+            reconnectTimerRef.current = null;
+            void reload();
+          }, 1500);
+        }
       }
     }
   }, []);
@@ -265,6 +294,7 @@ export function App() {
   useEffect(() => {
     return () => {
       if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     };
   }, []);
 
@@ -293,7 +323,8 @@ export function App() {
 
   // Live SSE stream handling
   useEffect(() => {
-    return subscribeStream((notice: ServerNotice) => {
+    return subscribeStream(
+      (notice: ServerNotice) => {
       if (notice.type === "turn_started") {
         setData((prev) => (prev ? { ...prev, activeTurn: notice.turn } : prev));
       } else if (notice.type === "turn_delta") {
@@ -516,7 +547,19 @@ export function App() {
       ) {
         scheduleReload();
       }
-    });
+      },
+      {
+        onOpen: () => {
+          setReconnecting(false);
+          scheduleReload();
+        },
+        onError: () => {
+          if (dataRef.current) {
+            setReconnecting(true);
+          }
+        },
+      },
+    );
   }, [scheduleReload]);
 
   // Listen to Tvashter 3D Studio postMessage pin events
@@ -884,13 +927,28 @@ export function App() {
     }
   }, [data, reload]);
 
-  if (loadError) {
+  if (loadError && !data) {
     return (
-      <div style={{ padding: 36, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 12 }}>
-        <h2 style={{ margin: 0 }}>Cannot connect to neevd (127.0.0.1:4747)</h2>
-        <p className="tabular" style={{ margin: 0, color: "var(--ink-muted)" }}>{loadError}</p>
+      <div
+        style={{
+          minHeight: "100vh",
+          background: "var(--bg-ground)",
+          color: "var(--ink-primary)",
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: 36,
+          gap: 12,
+          textAlign: "center",
+        }}
+      >
+        <h2 style={{ margin: 0, fontSize: 18 }}>Reconnecting to Neev daemon…</h2>
+        <p className="tabular" style={{ margin: 0, color: "var(--ink-muted)", fontSize: 13, maxWidth: 420 }}>
+          Waiting for <code>127.0.0.1:4747</code> ({loadError}). This page reconnects automatically once neevd is ready.
+        </p>
         <button className="neev-btn neev-btn-accent" onClick={() => void reload()}>
-          Retry Connection
+          Retry Now
         </button>
       </div>
     );
@@ -1071,6 +1129,34 @@ export function App() {
                 />
               </div>
             </>
+          )}
+
+          {reconnecting && (
+            <div className="shell-toast-banner" role="status">
+              <span>Reconnecting to Neev daemon…</span>
+              <button type="button" className="micro-action-btn" onClick={() => void reload()}>
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!reconnecting && updateAvailable && (
+            <div className="shell-toast-banner" role="status">
+              <span>A newer Neev UI build is ready</span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="neev-btn neev-btn-accent"
+                  style={{ padding: "3px 10px", fontSize: 11.5 }}
+                  onClick={() => window.location.reload()}
+                >
+                  Refresh
+                </button>
+                <button type="button" className="micro-action-btn" onClick={() => setUpdateAvailable(false)}>
+                  ✕
+                </button>
+              </div>
+            </div>
           )}
 
           {shellToast && (

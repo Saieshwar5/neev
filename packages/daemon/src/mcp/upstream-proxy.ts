@@ -999,6 +999,7 @@ export class UpstreamMcpProxy {
           actionKind: effectiveActionKind,
           summary,
           payload: rawArgs,
+          reason: check.reason,
           turnId: opts.turnId,
           jobId: opts.jobId,
         });

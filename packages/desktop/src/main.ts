@@ -189,7 +189,57 @@ async function createMainWindow(): Promise<void> {
   browserStage?.destroy();
   browserStage = new ElectronBrowserStage(win, { daemonPort: PORT });
 
+  let recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  let recoveryAttempts = 0;
+
+  const scheduleRecoveryReload = () => {
+    if (win.isDestroyed() || recoveryTimer) return;
+    const delayMs = Math.min(4_000, 600 + recoveryAttempts * 500);
+    recoveryAttempts += 1;
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null;
+      if (win.isDestroyed()) return;
+      void ensureDaemon()
+        .catch(() => {
+          // keep retrying if neevd is mid-restart
+        })
+        .then(() => {
+          if (!win.isDestroyed()) {
+            void win.loadURL(ORIGIN).catch(() => {
+              scheduleRecoveryReload();
+            });
+          }
+        });
+    }, delayMs);
+  };
+
+  win.webContents.on("did-finish-load", () => {
+    recoveryAttempts = 0;
+    if (recoveryTimer) {
+      clearTimeout(recoveryTimer);
+      recoveryTimer = null;
+    }
+  });
+
+  // Never drop onto Chromium's dark ERR_CONNECTION_REFUSED dead screen when neevd restarts
+  win.webContents.on("did-fail-load", (_ev, errorCode, _desc, validatedUrl, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    if (!validatedUrl || validatedUrl.startsWith(ORIGIN) || validatedUrl.startsWith("chrome-error://")) {
+      scheduleRecoveryReload();
+    }
+  });
+
+  // Auto-recover if the renderer crashes or hits GPU/OOM instead of staying permanently black
+  win.webContents.on("render-process-gone", (_ev, details) => {
+    if (details.reason === "clean-exit") return;
+    scheduleRecoveryReload();
+  });
+
   win.on("closed", () => {
+    if (recoveryTimer) {
+      clearTimeout(recoveryTimer);
+      recoveryTimer = null;
+    }
     browserStage?.destroy();
     browserStage = null;
     if (mainWindow === win) mainWindow = null;

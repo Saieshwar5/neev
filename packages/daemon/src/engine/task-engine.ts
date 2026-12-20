@@ -84,7 +84,17 @@ const PARKED_TTL_MS = 15 * 60_000;
 const MAX_PARKED = 4;
 const MAX_ATTEMPTS = 3;
 const NEEDS_INPUT_RE = /(?:^|\n)\s*NEEDS_INPUT:\s*(.+)\s*$/i;
-const NO_ACTION_RE = /^\s*NO_ACTION\b[^\n]*$/i;
+const NO_ACTION_LINE_RE = /^[\s`*_"'[\](-]*NO_ACTION\b[^\n]{0,80}$/i;
+
+/** Returns true when a proactive/autonomous reply consists solely of `NO_ACTION` silence marker(s). */
+export function isNoActionReply(text: string): boolean {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  return lines.every((line) => NO_ACTION_LINE_RE.test(line));
+}
 const PROGRESS_PCT_RE = /\[progress\s+(\d{1,3})%\]|PROGRESS:\s*(\d{1,3})%/gi;
 const PROGRESS_LINE_RE = /^\s*(?:\[progress\s+(\d{1,3})%\]|PROGRESS:\s*(\d{1,3})%)\s*(.*)$/i;
 const LIVE_PROGRESS_COOLDOWN_MS = 20_000;
@@ -866,7 +876,7 @@ export class TaskEngine {
     const cleanText = stripProgressMarkers(withoutNeeds, run?.emittedProgressLines);
 
     // Silent NO_ACTION escape hatch for proactive/autonomous wake-ups when nothing truly needs the founder's attention!
-    if (status === "done" && cur.origin !== "interactive" && NO_ACTION_RE.test(cleanText)) {
+    if (status === "done" && cur.origin !== "interactive" && isNoActionReply(cleanText)) {
       const silentTask = this.deps.store.updateAgentTask(taskId, {
         status: "done",
         finishedAt: Date.now(),

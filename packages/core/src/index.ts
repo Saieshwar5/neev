@@ -39,6 +39,8 @@ export interface ApprovalCard {
   payloadHash: string;
   status: "waiting" | "approved" | "declined" | "expired";
   resultSummary?: string | null;
+  reason?: string | null;
+  taskTitle?: string | null;
   turnId?: string | null;
   jobId?: string | null;
   createdAt: number;
@@ -835,6 +837,9 @@ export interface NeedsMePayload {
     instructions?: string;
   };
   toolArgsPreview?: Record<string, unknown>;
+  actionKind?: ActionKind;
+  reason?: string;
+  taskTitle?: string;
 }
 
 export type NeedsMeCallbackSpec =

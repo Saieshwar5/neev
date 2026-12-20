@@ -199,6 +199,7 @@ export interface BeforeAfterPairPayload {
 
 export interface BootstrapPayload {
   version: string;
+  webBuildId?: string | null;
   safeMode: boolean;
   replayMode: boolean;
   neevHome: string;
@@ -1312,8 +1313,17 @@ export const api = {
     }),
 };
 
-export function subscribeStream(onNotice: (n: ServerNotice) => void): () => void {
+export function subscribeStream(
+  onNotice: (n: ServerNotice) => void,
+  opts?: { onOpen?: () => void; onError?: () => void },
+): () => void {
   const es = new EventSource("/api/stream");
+  es.onopen = () => {
+    opts?.onOpen?.();
+  };
+  es.onerror = () => {
+    opts?.onError?.();
+  };
   es.onmessage = (ev) => {
     try {
       onNotice(JSON.parse(ev.data) as ServerNotice);

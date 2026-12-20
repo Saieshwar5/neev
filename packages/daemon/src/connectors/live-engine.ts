@@ -115,20 +115,26 @@ export class LiveConnectorEngine {
             }
             if (delta.addedMessageIds.length > 0) {
               await this.hub.sync("gmail");
-              const latestMsg = this.hub.getMailData().messages[0];
-              emitted.push(
-                this.emitEvent({
-                  source: "gmail",
-                  kind: "gmail.message.received",
-                  resourceUri: "neev://gmail/inbox",
-                  title:
-                    delta.addedMessageIds.length === 1 && latestMsg
-                      ? `New email: ${latestMsg.subject}`
-                      : `${delta.addedMessageIds.length} new Gmail messages`,
-                  summary: latestMsg ? `From ${latestMsg.from} — ${latestMsg.snippet.slice(0, 120)}` : "Inbox updated",
-                  payload: { messageIds: delta.addedMessageIds },
-                }),
-              );
+              const addedSet = new Set(delta.addedMessageIds);
+              const inboxMsgs = this.hub.getMailData().messages;
+              const matchedMsgs = inboxMsgs.filter((m) => addedSet.has(m.id));
+              // Ignore history ticks whose added messages aren't actually in INBOX (e.g. our own drafts/sent replies)
+              if (matchedMsgs.length > 0) {
+                const latestMsg = matchedMsgs[0]!;
+                emitted.push(
+                  this.emitEvent({
+                    source: "gmail",
+                    kind: "gmail.message.received",
+                    resourceUri: "neev://gmail/inbox",
+                    title:
+                      matchedMsgs.length === 1
+                        ? `New email: ${latestMsg.subject}`
+                        : `${matchedMsgs.length} new Gmail messages`,
+                    summary: `From ${latestMsg.from} — ${latestMsg.snippet.slice(0, 120)}`,
+                    payload: { messageIds: matchedMsgs.map((m) => m.id) },
+                  }),
+                );
+              }
             }
           }
         } catch {

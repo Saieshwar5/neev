@@ -1399,6 +1399,20 @@ export class NeevDaemon {
     return false;
   }
 
+  private getWebBuildId(): string | null {
+    if (!this.webDistDir) return null;
+    try {
+      const htmlPath = join(this.webDistDir, "index.html");
+      if (!existsSync(htmlPath)) return null;
+      const html = readFileSync(htmlPath, "utf8");
+      const match = /src="\/assets\/(index-[^"]+\.js)"/.exec(html);
+      if (match?.[1]) return match[1];
+      return `${html.length}`;
+    } catch {
+      return null;
+    }
+  }
+
   private serveStatic(res: ServerResponse, pathname: string): boolean {
     if (!this.webDistDir || !existsSync(this.webDistDir)) return false;
     const cleanPath = pathname === "/" ? "/index.html" : pathname;
@@ -1711,6 +1725,7 @@ export class NeevDaemon {
               : hasHistory;
         sendJson(res, 200, {
           version: "0.1.0-m2",
+          webBuildId: this.getWebBuildId(),
           safeMode: this.safeMode,
           replayMode: this.replayMode,
           neevHome: this.paths.home,
@@ -4824,6 +4839,10 @@ export class NeevDaemon {
         // Non-fatal fallback: HTTP loopback still works
       }
     }
+
+    // Sweep any orphaned waiting ActionGate approvals left from a previous daemon run
+    // (their in-memory waiters died on shutdown/restart so they would otherwise linger as zombies).
+    this.gate.expireOrphanedOnStartup();
 
     // Warm Doctor + Connectors asynchronously after listen so startup is instant
     void this.refreshNodeCapabilities();

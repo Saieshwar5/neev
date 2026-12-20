@@ -33,10 +33,60 @@ function formatPastShort(ts: number): string {
   return `${Math.floor(hr / 24)}d ago`;
 }
 
+function badgeForItem(item: NeedsMeItem, kind: NeedsMeKind): { icon: string; label: string } {
+  if (kind === "action_approval") {
+    if (item.toolName === "gmail_send" || item.toolName === "gmail_create_draft") {
+      return { icon: "✉️", label: item.toolName === "gmail_send" ? "Send Email" : "Email Draft" };
+    }
+    if (item.payload?.actionKind === "delete" || /delete|trash|remove/i.test(item.toolName ?? "")) {
+      return { icon: "🗑️", label: "Confirm Delete" };
+    }
+    if (item.payload?.actionKind === "send" || /send|post|publish|reply/i.test(item.toolName ?? "")) {
+      return { icon: "📤", label: "Send Action" };
+    }
+    if (item.payload?.actionKind === "shell_external") {
+      return { icon: "⚡", label: "External Command" };
+    }
+  }
+  return KIND_META[kind] ?? KIND_META.alert_escalation;
+}
+
+function prettyArgLabel(key: string): string {
+  const known: Record<string, string> = {
+    to: "To",
+    cc: "Cc",
+    bcc: "Bcc",
+    subject: "Subject",
+    body: "Message",
+    attachments: "Attachments",
+    path: "Path",
+    relPath: "File",
+    url: "URL",
+    query: "Query",
+    q: "Query",
+    command: "Command",
+    repo: "Repository",
+    title: "Title",
+    message: "Message",
+    threadId: "Thread",
+    messageId: "Message ID",
+  };
+  if (known[key]) return known[key]!;
+  return key
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/_/g, " ")
+    .replace(/^./, (c) => c.toUpperCase());
+}
+
+function basenameFromPath(p: string): string {
+  const clean = p.replace(/\\/g, "/");
+  return clean.split("/").pop() || clean;
+}
+
 export function NeedsMeCard(props: NeedsMeCardProps) {
   const { item } = props;
   const kind: NeedsMeKind = item.kind ?? "alert_escalation";
-  const meta = KIND_META[kind] ?? KIND_META.alert_escalation;
+  const meta = badgeForItem(item, kind);
 
   const [busy, setBusy] = useState(false);
   const [editedBody, setEditedBody] = useState(item.payload?.draft?.body ?? item.payload?.content?.body ?? "");
@@ -298,15 +348,126 @@ export function NeedsMeCard(props: NeedsMeCardProps) {
         </div>
       )}
 
-      {/* 6. ACTION APPROVAL — Tool Args Preview */}
-      {kind === "action_approval" && toolPreview && (
-        <details style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-          <summary style={{ cursor: "pointer" }}>Inspect tool arguments ({item.toolName || "tool"})</summary>
-          <pre style={{ marginTop: 6, padding: 8, borderRadius: 8, background: "var(--surface-2)", overflowX: "auto", fontSize: 11 }}>
-            {JSON.stringify(toolPreview, null, 2).slice(0, 1200)}
-          </pre>
-        </details>
-      )}
+      {/* 6. ACTION APPROVAL — Human-Readable Envelope / Key-Value Preview */}
+      {kind === "action_approval" && toolPreview && (() => {
+        const isEmail = item.toolName === "gmail_send" || item.toolName === "gmail_create_draft";
+        const emailTo = typeof toolPreview.to === "string" ? toolPreview.to : "";
+        const emailCc = typeof toolPreview.cc === "string" ? toolPreview.cc : "";
+        const emailSubject = typeof toolPreview.subject === "string" ? toolPreview.subject : "";
+        const emailBody = typeof toolPreview.body === "string" ? toolPreview.body : "";
+        const emailAttachments = Array.isArray(toolPreview.attachments)
+          ? toolPreview.attachments.map((a) => basenameFromPath(String(a))).filter(Boolean)
+          : [];
+        const visibleEntries = Object.entries(toolPreview).filter(([k, v]) => {
+          if (v === undefined || v === null || v === "") return false;
+          if (k === "inReplyTo" || k === "references") return false;
+          return true;
+        });
+
+        return (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {isEmail && (emailTo || emailSubject || emailBody) ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  background: "var(--surface-2)",
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  fontSize: 12,
+                }}
+              >
+                {emailTo && (
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <span style={{ color: "var(--ink-muted)", minWidth: 58, fontWeight: 600 }}>To</span>
+                    <span style={{ fontWeight: 600, wordBreak: "break-word" }}>{emailTo}</span>
+                  </div>
+                )}
+                {emailCc && (
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <span style={{ color: "var(--ink-muted)", minWidth: 58, fontWeight: 600 }}>Cc</span>
+                    <span style={{ wordBreak: "break-word" }}>{emailCc}</span>
+                  </div>
+                )}
+                {emailSubject && (
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <span style={{ color: "var(--ink-muted)", minWidth: 58, fontWeight: 600 }}>Subject</span>
+                    <span style={{ fontWeight: 620 }}>{emailSubject}</span>
+                  </div>
+                )}
+                {emailBody && (
+                  <div
+                    style={{
+                      marginTop: 2,
+                      paddingTop: 7,
+                      borderTop: "1px solid var(--border-subtle)",
+                      whiteSpace: "pre-wrap",
+                      lineHeight: 1.48,
+                      maxHeight: 180,
+                      overflowY: "auto",
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    {emailBody}
+                  </div>
+                )}
+                {emailAttachments.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5, paddingTop: 4 }}>
+                    {emailAttachments.map((name, idx) => (
+                      <span
+                        key={`${name}-${idx}`}
+                        className="neev-badge"
+                        style={{ fontSize: 11, padding: "2px 8px" }}
+                      >
+                        📎 {name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : visibleEntries.length > 0 ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 5,
+                  background: "var(--surface-2)",
+                  padding: "9px 11px",
+                  borderRadius: 10,
+                  fontSize: 12,
+                }}
+              >
+                {visibleEntries.slice(0, 6).map(([k, v]) => {
+                  const valText =
+                    typeof v === "string"
+                      ? v
+                      : Array.isArray(v)
+                        ? v.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(", ")
+                        : JSON.stringify(v);
+                  return (
+                    <div key={k} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                      <span style={{ color: "var(--ink-muted)", minWidth: 76, fontWeight: 600, flexShrink: 0 }}>
+                        {prettyArgLabel(k)}
+                      </span>
+                      <span style={{ wordBreak: "break-word", whiteSpace: "pre-wrap", flex: 1 }}>
+                        {valText.length > 260 ? `${valText.slice(0, 260)}…` : valText}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            <details style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+              <summary style={{ cursor: "pointer" }}>Technical details ({item.toolName || "tool"})</summary>
+              <pre style={{ marginTop: 6, padding: 8, borderRadius: 8, background: "var(--surface-2)", overflowX: "auto", fontSize: 11 }}>
+                {JSON.stringify(toolPreview, null, 2).slice(0, 1200)}
+              </pre>
+            </details>
+          </div>
+        );
+      })()}
 
       {/* 7. HUMAN HANDOFF — Wall / Instructions */}
       {kind === "human_handoff" && handoff?.instructions && (

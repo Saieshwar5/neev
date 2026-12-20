@@ -181,17 +181,25 @@ export class GoogleSuiteConnector {
         "history",
         "list",
         "--params",
-        JSON.stringify({ userId: "me", startHistoryId, historyTypes: ["messageAdded"] }),
+        JSON.stringify({ userId: "me", startHistoryId, labelId: "INBOX", historyTypes: ["messageAdded"] }),
       ],
       10_000,
     )) as {
       historyId?: string;
-      history?: { messagesAdded?: { message?: { id?: string } }[] }[];
+      history?: { messagesAdded?: { message?: { id?: string; labelIds?: string[] } }[] }[];
     };
     const added: string[] = [];
     for (const h of obj.history ?? []) {
       for (const ma of h.messagesAdded ?? []) {
-        if (ma.message?.id) added.push(String(ma.message.id));
+        const msg = ma.message;
+        if (!msg?.id) continue;
+        const labels = Array.isArray(msg.labelIds) ? msg.labelIds : null;
+        // Skip drafts, spam, trash, and pure outbound Sent messages that aren't in INBOX
+        if (labels) {
+          if (labels.includes("DRAFT") || labels.includes("SPAM") || labels.includes("TRASH")) continue;
+          if (labels.includes("SENT") && !labels.includes("INBOX")) continue;
+        }
+        added.push(String(msg.id));
       }
     }
     const latestHistoryId = String(obj.historyId ?? startHistoryId);

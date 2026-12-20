@@ -3649,29 +3649,39 @@ export class ToolRegistry {
     if (!opts.bypassGateApprovalId) {
       const check = this.deps.gate.requiresApproval(def.actionKind, turnKey);
       if (check.needs) {
+        let taskTitle: string | null = null;
+        if (opts.jobId) {
+          const linkedTask = this.deps.store.getAgentTask(opts.jobId);
+          if (linkedTask?.title) taskTitle = linkedTask.title;
+        }
         const card = this.deps.gate.hold({
           origin: opts.origin,
           toolName: name,
           actionKind: def.actionKind,
           summary,
           payload: args,
+          reason: check.reason,
+          taskTitle,
           turnId: opts.turnId,
           jobId: opts.jobId,
         });
 
-        this.deps.store.appendEvent({
-          origin: opts.origin,
-          role: "approval",
-          content: summary,
-          meta: {
-            approvalId: card.id,
-            toolName: name,
-            actionKind: def.actionKind,
-            payloadHash: card.payloadHash,
-            reason: check.reason,
-          },
-        });
-        this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+        if (!card.deduplicated) {
+          this.deps.store.appendEvent({
+            origin: opts.origin,
+            role: "approval",
+            content: summary,
+            meta: {
+              approvalId: card.id,
+              toolName: name,
+              actionKind: def.actionKind,
+              payloadHash: card.payloadHash,
+              reason: check.reason,
+              ...(taskTitle ? { taskTitle } : {}),
+            },
+          });
+          this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+        }
 
         if (!opts.waitForApproval) {
           return {

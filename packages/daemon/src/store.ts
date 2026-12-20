@@ -731,6 +731,12 @@ export class NeevStore {
     if (!this.hasColumn("needs_me_items", "expires_at")) {
       this.db.exec("ALTER TABLE needs_me_items ADD COLUMN expires_at INTEGER");
     }
+    if (!this.hasColumn("approvals", "reason")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN reason TEXT");
+    }
+    if (!this.hasColumn("approvals", "task_title")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN task_title TEXT");
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS trigger_runs (
         id TEXT PRIMARY KEY,
@@ -1653,6 +1659,8 @@ export class NeevStore {
     summary: string;
     payloadJson: string;
     payloadHash: string;
+    reason?: string | null;
+    taskTitle?: string | null;
     turnId?: string | null;
     jobId?: string | null;
   }): ApprovalCard {
@@ -1660,8 +1668,8 @@ export class NeevStore {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO approvals (id, origin, tool_name, action_kind, summary, payload_json, payload_hash, status, turn_id, job_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)`,
+        `INSERT INTO approvals (id, origin, tool_name, action_kind, summary, payload_json, payload_hash, status, reason, task_title, turn_id, job_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1671,11 +1679,38 @@ export class NeevStore {
         redactSecrets(input.summary),
         redactSecrets(input.payloadJson),
         input.payloadHash,
+        input.reason ? redactSecrets(input.reason) : null,
+        input.taskTitle ? redactSecrets(input.taskTitle) : null,
         input.turnId ?? null,
         input.jobId ?? null,
         now,
       );
     return this.getApproval(id)!;
+  }
+
+  findWaitingApprovalByHash(toolName: string, payloadHash: string, maxAgeMs = 5 * 60_000): ApprovalCard | null {
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    const r = this.db
+      .prepare(
+        `SELECT * FROM approvals
+         WHERE status = 'waiting' AND tool_name = ? AND payload_hash = ? AND created_at > ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(toolName, payloadHash, cutoff) as Record<string, unknown> | undefined;
+    return r ? this.hydrateApproval(r) : null;
+  }
+
+  expireStaleApprovals(maxAgeMs = 5 * 60_000, reason = "Approval timed out"): number {
+    const now = Date.now();
+    const cutoff = maxAgeMs <= 0 ? now + 1 : now - maxAgeMs;
+    const info = this.db
+      .prepare(
+        `UPDATE approvals
+         SET status = 'expired', result_summary = COALESCE(result_summary, ?), decided_at = ?
+         WHERE status = 'waiting' AND created_at < ?`,
+      )
+      .run(reason, now, cutoff);
+    return Number(info.changes ?? 0);
   }
 
   private hydrateApproval(r: Record<string, unknown>): ApprovalCard {
@@ -1689,6 +1724,8 @@ export class NeevStore {
       payloadHash: String(r.payload_hash),
       status: r.status as ApprovalCard["status"],
       resultSummary: r.result_summary ? String(r.result_summary) : null,
+      reason: r.reason ? String(r.reason) : null,
+      taskTitle: r.task_title ? String(r.task_title) : null,
       turnId: r.turn_id ? String(r.turn_id) : null,
       jobId: r.job_id ? String(r.job_id) : null,
       createdAt: Number(r.created_at),
@@ -1702,6 +1739,9 @@ export class NeevStore {
   }
 
   listApprovals(opts: { origin?: EventOrigin; status?: ApprovalCard["status"]; limit?: number } = {}): ApprovalCard[] {
+    if (!opts.status || opts.status === "waiting") {
+      this.expireStaleApprovals(5 * 60_000, "Approval timed out");
+    }
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (opts.origin) {
@@ -3316,6 +3356,8 @@ export class NeevStore {
     const customItems: NeedsMeItem[] = customRows.map((r) => this.mapNeedsMeRow(r));
 
     // Merge live waiting ActionGate approvals as top-priority Needs Me items!
+    // Auto-expire any stale approvals older than 5 minutes so zombies never linger.
+    this.expireStaleApprovals(5 * 60_000, "Approval timed out");
     const waitingApprovals = this.listApprovals({ status: "waiting", limit: 25 });
     const approvalItems: NeedsMeItem[] = waitingApprovals.map((a) => {
       let argsPreview: Record<string, unknown> | undefined;
@@ -3328,23 +3370,53 @@ export class NeevStore {
         argsPreview = undefined;
       }
       const isMoney = a.actionKind === "money" || /pay|refund|charge|invoice|transfer|purchase|stripe/i.test(a.toolName);
+      const isEmailSend = a.toolName === "gmail_send";
+      const isDelete = a.actionKind === "delete";
+      const humanReason = a.reason?.trim()
+        ? a.reason.trim()
+        : isEmailSend
+          ? "Sending an email requires your approval before it goes out."
+          : isMoney
+            ? "Financial or billing actions always pause for your explicit sign-off."
+            : isDelete
+              ? "Deleting files or records requires your confirmation."
+              : a.actionKind === "send"
+                ? "External messages always pause for your sign-off before sending."
+                : "Paused for your confirmation before running.";
+      const contextPrefix = a.taskTitle
+        ? `Requested during "${a.taskTitle}". `
+        : a.origin === "autonomous"
+          ? "Triggered by background monitoring. "
+          : "";
+      const primaryLabel = isEmailSend
+        ? "Send Email"
+        : isMoney
+          ? "Approve Payment"
+          : isDelete
+            ? "Approve & Delete"
+            : "Approve & Run";
       return {
         id: a.id,
         source: "approval",
-        category: "money_commitment",
+        category: isMoney ? "money_commitment" : "blocked_job",
         severity: "high",
         kind: isMoney ? "money_approval" : "action_approval",
         urgency: isMoney ? "urgent" : "high",
         title: a.summary,
-        impact: `${a.toolName} (${a.actionKind}) · Origin: ${a.origin} · Gated by ActionGate`,
-        recommendation: `Paused waiting for your sign-off before executing ${a.toolName}.`,
-        primaryLabel: "Approve & Execute",
+        impact: `${contextPrefix}${humanReason}`,
+        recommendation: humanReason,
+        primaryLabel,
         secondaryLabel: "Decline",
         status: "open",
         snoozedUntil: null,
         approvalId: a.id,
         toolName: a.toolName,
-        payload: argsPreview ? { toolArgsPreview: argsPreview } : null,
+        payload: {
+          ...(argsPreview ? { toolArgsPreview: argsPreview } : {}),
+          actionKind: a.actionKind,
+          reason: humanReason,
+          ...(a.taskTitle ? { taskTitle: a.taskTitle } : {}),
+        },
         createdAt: a.createdAt,
         updatedAt: a.createdAt,
       };
