@@ -1,7 +1,7 @@
 # 09 — Neev v6: Living Autonomous Missions & Self-Scheduling Architecture
 
-> **Status:** Live Implemented Architecture (`v6` — commit `79aaa94`)  
-> **Primary Modules:** `packages/core/src/index.ts`, `packages/daemon/src/store.ts`, `packages/daemon/src/autonomy/cron.ts`, `packages/daemon/src/engine/nl-cron.ts`, `packages/daemon/src/autonomy/engine.ts`, `packages/daemon/src/tools/registry.ts`, `packages/daemon/src/engine/task-engine.ts`, `packages/web/src/components/AgentOsModal.tsx`
+> **Status:** Live Implemented Architecture (`v6` — commit `79aaa94`, refined in `3e6b590` / `4304a43` / `a0c7bf9`)  
+> **Primary Modules:** `packages/core/src/index.ts`, `packages/daemon/src/store.ts`, `packages/daemon/src/autonomy/cron.ts`, `packages/daemon/src/engine/nl-cron.ts`, `packages/daemon/src/autonomy/engine.ts`, `packages/daemon/src/tools/registry.ts`, `packages/daemon/src/engine/task-engine.ts`, `packages/web/src/components/RoutinesStudio.tsx`
 
 ---
 
@@ -100,16 +100,20 @@ When the task finishes in `TaskEngine.finish()`, `onScheduleTaskFinished` logs `
 
 ---
 
-## 6. Visual Builder UI & REST API Reference
+## 6. Calendar-Grade Manual Routines UI & REST API Reference
 
-### Automations → `⏰ Missions & Routines` (`AgentOsModal.tsx`)
-- **Dual Creator Toggle:** **`🎛 Visual Builder`** (Title, Prompt, Mission Type pills, Interval selector with `Su–Sa` day chips, `Every N hrs`, `datetime-local`, `✨ Agent Decides`, Lifespan selector, Stop Condition, Delivery & Escalation policy) | **`✨ Quick English`** (live debounced parse preview).
-- **Mission Cards:** Filter tabs (`Active` · `Paused / Snoozed` · `Resolved / History`), kind/lifespan/diff-only badges, 1-click **`Run now`**, **`Snooze 24h`**, **`✓ Resolve`**, toggle switch, delete, and expandable **State & Run Ledger**.
+### Automations → `Routines · On a Schedule` (`RoutinesStudio.tsx`)
+Because natural-language routine creation already happens effortlessly in **Chat**, the Automations UI stays strictly calm and manual (with zero sub-tabs and no raw cron syntax):
+- **Pure Manual 3-Step Visual Builder (`+ New Routine` / `Edit`):**
+  1. *What should the agent do?* (Title + Instructions)
+  2. *When should the agent wake up?* (`Once` with quick date chips + date/time picker, `Every N Hours`, `Daily` with Weekdays-only toggle, `Weekly` with circular **S M T W T F S** buttons + presets, `Monthly` with interactive **1–28 calendar grid**, or `✨ Agent Decides`, plus a **Live Proof Bar** displaying the human sentence and **exact Next 3 Wake-Ups** in local time)
+  3. *How should the agent report back?* (`💬 Message me in chat`, `🤫 Quiet unless changed`, `✉️ Draft & ask first` + expandable `When to stop & quiet hours`).
+- **List-First Routine Cards:** Filter tabs (`Active` · `Paused` · `History`), human-readable schedule sentences, delivery/lifespan badges, 1-click **`▶ Run`**, full in-place **`Edit`** (`PATCH /api/autonomy/schedules/:id`), **`+1d` snooze**, **`✓ Done`**, toggle switch, delete, and expandable **Recent Wake-Ups & State Ledger**.
 
 ### REST Endpoints
 - `POST /api/autonomy/schedules/parse` — Deterministic NL mission & lifespan parser preview
 - `POST /api/autonomy/schedules` — Create/upsert Living Mission (accepts `intervalSpec`, `when`, `cronExpr`, `kind`, `runAt`, `expiresAt`, `expiresInDays`, `maxRuns`, `stopCondition`, `deliveryMode`, `escalationPolicy`, `stateJson`, `autoMatchKeywords`)
-- `PATCH /api/autonomy/schedules/:id` · `DELETE /api/autonomy/schedules/:id`
+- `PATCH /api/autonomy/schedules/:id` — Full visual editing of `name`, `prompt`, `intervalSpec`, `runAt`, ISO/epoch `expiresAt`, `maxRuns`, `stopCondition`, `deliveryMode`, `escalationPolicy`, `respectQuietHours`, and `enabled` (recomputes `cronExpr` and `nextRunAt` automatically) · `DELETE /api/autonomy/schedules/:id`
 - `POST /api/autonomy/schedules/:id/run` — Execute immediately (honors guardrails unless `{ force: true }`)
 - `POST /api/autonomy/schedules/:id/snooze` — Snooze for `{ hours }` or until `{ untilMs }` (auto-resumes on `tick()`)
 - `POST /api/autonomy/schedules/:id/resolve` — Mark resolved & persist outcome to v5 Memory + Episodes
