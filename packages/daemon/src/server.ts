@@ -4376,14 +4376,27 @@ export class NeevDaemon {
             sendJson(res, 404, { error: "Schedule not found" });
             return;
           }
-          const nextSpec =
+          const parseOptionalTs = (v: unknown): number | null => {
+            if (v === null || v === "") return null;
+            if (typeof v === "number" && Number.isFinite(v)) return v;
+            if (typeof v === "string" && v.trim() && Number.isFinite(Date.parse(v))) return Date.parse(v);
+            return null;
+          };
+
+          let nextSpec: ScheduleIntervalSpec | null =
             body.intervalSpec !== undefined
               ? (body.intervalSpec as ScheduleIntervalSpec | null)
               : existing.intervalSpec ?? null;
+          if (body.runAt !== undefined) {
+            const parsedRunAt = parseOptionalTs(body.runAt);
+            if (parsedRunAt !== null) {
+              nextSpec = { mode: "once", runAt: parsedRunAt };
+            }
+          }
           const nextCron =
             typeof body.cronExpr === "string" && body.cronExpr.trim()
               ? body.cronExpr.trim()
-              : body.intervalSpec && nextSpec
+              : (body.intervalSpec !== undefined || body.runAt !== undefined) && nextSpec
                 ? intervalSpecToCron(nextSpec)
                 : existing.cronExpr;
           const check = validateCronExpr(nextCron);
@@ -4392,11 +4405,13 @@ export class NeevDaemon {
             return;
           }
           const nextEnabled = typeof body.enabled === "boolean" ? body.enabled : existing.enabled;
+          const timingChanged =
+            body.intervalSpec !== undefined || body.runAt !== undefined || typeof body.cronExpr === "string";
           const schedule = this.store.updateSchedule(id, {
-            ...(typeof body.name === "string" ? { name: body.name } : {}),
+            ...(typeof body.name === "string" ? { name: body.name.trim() || existing.name } : {}),
             ...(typeof body.description === "string" ? { description: body.description } : {}),
             cronExpr: nextCron,
-            ...(body.intervalSpec !== undefined ? { intervalSpec: nextSpec } : {}),
+            ...(body.intervalSpec !== undefined || body.runAt !== undefined ? { intervalSpec: nextSpec } : {}),
             ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
             enabled: nextEnabled,
             ...(body.status === "active" ||
@@ -4412,9 +4427,20 @@ export class NeevDaemon {
             body.kind === "once"
               ? { kind: body.kind }
               : {}),
-            ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt === null ? null : Number(body.expiresAt) } : {}),
-            ...(body.maxRuns !== undefined ? { maxRuns: body.maxRuns === null ? null : Number(body.maxRuns) } : {}),
-            ...(body.stopCondition !== undefined ? { stopCondition: body.stopCondition ? String(body.stopCondition) : null } : {}),
+            ...(body.expiresAt !== undefined ? { expiresAt: parseOptionalTs(body.expiresAt) } : {}),
+            ...(body.maxRuns !== undefined
+              ? {
+                  maxRuns:
+                    body.maxRuns === null || body.maxRuns === ""
+                      ? null
+                      : Number.isFinite(Number(body.maxRuns)) && Number(body.maxRuns) > 0
+                        ? Math.floor(Number(body.maxRuns))
+                        : null,
+                }
+              : {}),
+            ...(body.stopCondition !== undefined
+              ? { stopCondition: typeof body.stopCondition === "string" && body.stopCondition.trim() ? body.stopCondition.trim() : null }
+              : {}),
             ...(body.deliveryMode === "always_chat" ||
             body.deliveryMode === "diff_only" ||
             body.deliveryMode === "draft_and_ask" ||
@@ -4431,11 +4457,11 @@ export class NeevDaemon {
               ? { autoMatchKeywords: body.autoMatchKeywords.map((x: unknown) => String(x).trim()).filter(Boolean) }
               : {}),
             ...(typeof body.respectQuietHours === "boolean" ? { respectQuietHours: body.respectQuietHours } : {}),
-            ...(nextEnabled ? { snoozedUntil: null } : {}),
+            ...(nextEnabled || timingChanged ? { snoozedUntil: null } : {}),
             nextRunAt:
               typeof body.nextRunAt === "number"
                 ? body.nextRunAt
-                : nextEnabled
+                : nextEnabled || timingChanged
                   ? computeNextRunFromSpec(nextSpec, nextCron, Date.now())
                   : existing.nextRunAt,
           });

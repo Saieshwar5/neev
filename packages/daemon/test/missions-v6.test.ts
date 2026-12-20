@@ -304,6 +304,35 @@ describe("Neev v6 Living Autonomous Missions & Self-Scheduling Architecture", ()
     assert.equal(resumed.enabled, true);
     assert.equal(resumed.snoozedUntil, null);
 
+    // Edit routine visually via PATCH (intervalSpec weekly -> monthly + ISO expiresAt + deliveryMode + stopCondition)
+    const patchRes = await fetch(`${baseUrl}/api/autonomy/schedules/daily_founder_brief`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Monthly Founder Brief",
+        prompt: "Summarize monthly KPIs and runway.",
+        intervalSpec: { mode: "monthly", dayOfMonth: 15, hour: 10, minute: 30 },
+        deliveryMode: "diff_only",
+        expiresAt: "2027-06-30T23:59:59Z",
+        stopCondition: "Series A closed",
+        maxRuns: 12,
+        respectQuietHours: false,
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchedBody = (await patchRes.json()) as { ok: boolean; schedule: ScheduleRule };
+    assert.equal(patchedBody.ok, true);
+    assert.equal(patchedBody.schedule.name, "Monthly Founder Brief");
+    assert.equal(patchedBody.schedule.cronExpr, "30 10 15 * *");
+    assert.equal(patchedBody.schedule.intervalSpec?.mode, "monthly");
+    assert.equal(patchedBody.schedule.intervalSpec?.dayOfMonth, 15);
+    assert.equal(patchedBody.schedule.deliveryMode, "diff_only");
+    assert.equal(patchedBody.schedule.stopCondition, "Series A closed");
+    assert.equal(patchedBody.schedule.maxRuns, 12);
+    assert.equal(patchedBody.schedule.respectQuietHours, false);
+    assert.equal(patchedBody.schedule.expiresAt, Date.parse("2027-06-30T23:59:59Z"));
+    assert.ok(patchedBody.schedule.nextRunAt && patchedBody.schedule.nextRunAt > Date.now());
+
     // REST resolve + delete
     const resolveRes = await fetch(`${baseUrl}/api/autonomy/schedules/daily_founder_brief/resolve`, {
       method: "POST",

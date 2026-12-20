@@ -24,22 +24,16 @@ import type {
   ProspectiveMemory,
   RunnerHealth,
   RunnerId,
-  ScheduleDeliveryMode,
-  ScheduleEscalationPolicy,
-  ScheduleIntervalMode,
-  ScheduleIntervalSpec,
-  ScheduleKind,
-  ScheduleRule,
   VaultStatus,
   VoiceEngineStatus,
 } from "@neev/core";
 import { api, type CredentialStatus, type DriveRootPayload, type EngineStatus } from "../api.ts";
 import { AGENT_AVATARS, type AgentAvatarId } from "../avatars/catalog.ts";
 import { AgentAvatar3D, warmAllAvatarSnapshots, type AgentPresenceState } from "./AgentAvatar3D.tsx";
-import { AutonomyPanel } from "./AutonomyPanel.tsx";
 import { FileDrawer } from "./FileDrawer.tsx";
 import { IntegrationsStudio } from "./IntegrationsStudio.tsx";
 import { NeedsMeCard } from "./NeedsMeCard.tsx";
+import { QuietHoursAndLogPanel, RoutinesStudio } from "./RoutinesStudio.tsx";
 import { TriggersHubPanel } from "./TriggersHubPanel.tsx";
 
 export type AgentStudioView = "home" | "files" | "memory" | "automations" | "integrations" | "preferences";
@@ -124,26 +118,6 @@ function normalizeTab(raw: AgentOsTab): { view: AgentStudioView; pref?: PrefSubT
   return { view: "preferences" };
 }
 
-function formatNextRun(ts: number | null): string {
-  if (!ts) return "Not scheduled";
-  const d = new Date(ts);
-  const now = new Date();
-  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `Today ${time}`;
-  const tmrw = new Date(now);
-  tmrw.setDate(now.getDate() + 1);
-  const isTmrw =
-    d.getFullYear() === tmrw.getFullYear() &&
-    d.getMonth() === tmrw.getMonth() &&
-    d.getDate() === tmrw.getDate();
-  if (isTmrw) return `Tomorrow ${time}`;
-  return `${d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })} ${time}`;
-}
-
 function formatPastShort(ts: number | null): string {
   if (!ts) return "just now";
   const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
@@ -172,28 +146,6 @@ function iconForFile(ext: string, kind: "file" | "dir", relPath: string): string
   return "📄";
 }
 
-function classifyNeed(item: NeedsMeItem): { icon: string; label: string } {
-  const s = `${item.title} ${item.impact ?? ""}`.toLowerCase();
-  if (/sign in|login|cookie|captcha|session|oauth|auth/.test(s)) return { icon: "🔑", label: "Sign in" };
-  if (/question|\?|clarif|travel|prefer/.test(s)) return { icon: "💬", label: "Question" };
-  if (item.category === "money_commitment") return { icon: "💳", label: "Confirm" };
-  if (item.category === "proactive_move") return { icon: "✨", label: "Review" };
-  return { icon: "✉️", label: "Approval" };
-}
-
-async function scheduleApi(path: string, method: "POST" | "PATCH", body: Record<string, unknown>) {
-  const res = await fetch(`/api/autonomy${path}`, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const txt = await res.text();
-    throw new Error(txt || `HTTP ${res.status}`);
-  }
-  return res.json();
-}
-
 export function AgentOsModal(props: AgentOsModalProps) {
   const [mounted, setMounted] = useState(props.open);
   const [phase, setPhase] = useState<"entering" | "open" | "closing">(props.open ? "open" : "entering");
@@ -209,8 +161,9 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [taskMenuId, setTaskMenuId] = useState<string | null>(null);
   const [needsFilter, setNeedsFilter] = useState<"all" | "drafts" | "decisions" | "approvals">("all");
 
-  // Automations sub-tab
-  const [autoSubTab, setAutoSubTab] = useState<"missions" | "triggers">("missions");
+  // Automations sub-tab (3 clean tabs: Routines · Event Triggers · Quiet Hours & Log)
+  const [autoSubTab, setAutoSubTab] = useState<"missions" | "triggers" | "settings">("missions");
+  const [pendingRoutineDraft, setPendingRoutineDraft] = useState<string | null>(null);
 
   // Files view state
   const [filesFilter, setFilesFilter] = useState<FilesFilter>("all");
@@ -221,44 +174,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
   >([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [showFullFileManager, setShowFullFileManager] = useState(false);
-
-  // Automations state (v6 Visual Builder + Quick English + Mission filters)
-  const [schedMode, setSchedMode] = useState<"visual" | "english">("visual");
-  const [schedInput, setSchedInput] = useState("");
-  const [schedPreview, setSchedPreview] = useState<{
-    cronExpr: string;
-    description: string;
-    nextRunAt: number | null;
-    kind?: ScheduleKind;
-    deliveryMode?: ScheduleDeliveryMode;
-  } | null>(null);
-  const [schedBusy, setSchedBusy] = useState(false);
-  const [missionFilter, setMissionFilter] = useState<"active" | "paused" | "history">("active");
-
-  // Visual Builder fields
-  const [vbName, setVbName] = useState("");
-  const [vbPrompt, setVbPrompt] = useState("");
-  const [vbKind, setVbKind] = useState<ScheduleKind>("recurring");
-  const [vbIntervalMode, setVbIntervalMode] = useState<ScheduleIntervalMode>("daily");
-  const [vbEveryN, setVbEveryN] = useState(4);
-  const [vbTime, setVbTime] = useState("09:00");
-  const [vbWeekdays, setVbWeekdays] = useState<number[]>([1, 3, 5]);
-  const [vbDayOfMonth, setVbDayOfMonth] = useState(1);
-  const [vbOnceAt, setVbOnceAt] = useState(() => {
-    const d = new Date(Date.now() + 24 * 3_600_000);
-    d.setMinutes(0, 0, 0);
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:00`;
-  });
-  const [vbLifespan, setVbLifespan] = useState<"forever" | "until_date" | "max_runs">("forever");
-  const [vbExpiresDate, setVbExpiresDate] = useState(() => {
-    const d = new Date(Date.now() + 7 * 24 * 3_600_000);
-    return d.toISOString().slice(0, 10);
-  });
-  const [vbMaxRuns, setVbMaxRuns] = useState(4);
-  const [vbStopCondition, setVbStopCondition] = useState("");
-  const [vbDelivery, setVbDelivery] = useState<ScheduleDeliveryMode>("always_chat");
-  const [vbEscalation, setVbEscalation] = useState<ScheduleEscalationPolicy>("auto_expire_silent");
 
   // Memory state
   const [memInput, setMemInput] = useState("");
@@ -504,32 +419,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
     };
   }, [props.open, view, filesFilter, filesSearch, props.filesRefreshSeq, showFullFileManager]);
 
-  // Debounced natural-language schedule preview
-  useEffect(() => {
-    const raw = schedInput.trim();
-    if (!props.open || view !== "automations" || raw.length < 4) {
-      setSchedPreview(null);
-      return;
-    }
-    const t = window.setTimeout(() => {
-      void api
-        .parseSchedule(raw)
-        .then((res) => {
-          if (res.ok) {
-            setSchedPreview({
-              cronExpr: res.cronExpr,
-              description: res.description,
-              nextRunAt: res.nextRunAt,
-              kind: res.kind,
-              deliveryMode: res.deliveryMode,
-            });
-          }
-        })
-        .catch(() => setSchedPreview(null));
-    }, 260);
-    return () => window.clearTimeout(t);
-  }, [props.open, view, schedInput]);
-
   if (!mounted) return null;
 
   const runningTasks = props.agentTasks.filter((t) => t.status === "running");
@@ -589,115 +478,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
   async function flash(msg: string) {
     setNotice(msg);
     props.onRefresh();
-  }
-
-  function selectVisualMissionKind(kind: ScheduleKind) {
-    setVbKind(kind);
-    if (kind === "strategic_monitor") {
-      setVbIntervalMode("agent_adaptive");
-      setVbDelivery("diff_only");
-      setVbLifespan("forever");
-      setVbEscalation("auto_expire_silent");
-    } else if (kind === "until_resolved") {
-      if (vbIntervalMode === "once" || vbIntervalMode === "agent_adaptive") setVbIntervalMode("daily");
-      setVbLifespan("max_runs");
-      setVbDelivery("always_chat");
-      setVbEscalation("escalate_needs_me");
-    } else if (kind === "once") {
-      setVbIntervalMode("once");
-      setVbLifespan("forever");
-      setVbDelivery("always_chat");
-      setVbEscalation("auto_expire_silent");
-    } else {
-      if (vbIntervalMode === "once" || vbIntervalMode === "agent_adaptive") setVbIntervalMode("daily");
-      setVbLifespan("forever");
-      setVbDelivery("always_chat");
-      setVbEscalation("auto_expire_silent");
-    }
-  }
-
-  function buildVisualIntervalSpec(): ScheduleIntervalSpec {
-    const [hh, mm] = vbTime.split(":").map((x) => Number(x));
-    const hour = typeof hh === "number" && Number.isFinite(hh) ? Math.max(0, Math.min(23, hh)) : 9;
-    const minute = typeof mm === "number" && Number.isFinite(mm) ? Math.max(0, Math.min(59, mm)) : 0;
-    if (vbIntervalMode === "once") {
-      const parsed = Date.parse(vbOnceAt);
-      return { mode: "once", runAt: Number.isFinite(parsed) ? parsed : Date.now() + 3_600_000 };
-    }
-    if (vbIntervalMode === "every_hours") {
-      return { mode: "every_hours", everyN: Math.max(1, Math.min(336, vbEveryN)), minute: 0 };
-    }
-    if (vbIntervalMode === "weekly") {
-      return { mode: "weekly", weekdays: vbWeekdays.length > 0 ? vbWeekdays : [1], hour, minute };
-    }
-    if (vbIntervalMode === "monthly") {
-      return { mode: "monthly", dayOfMonth: Math.max(1, Math.min(28, vbDayOfMonth)), hour, minute };
-    }
-    if (vbIntervalMode === "agent_adaptive") {
-      return { mode: "agent_adaptive", hour, minute, cronExpr: `${minute} ${hour} * * 1` };
-    }
-    return { mode: vbIntervalMode, hour, minute };
-  }
-
-  async function handleCreateVisualMission(e: React.FormEvent) {
-    e.preventDefault();
-    const name = vbName.trim();
-    const prompt = vbPrompt.trim() || name;
-    if (!name || schedBusy) return;
-    setSchedBusy(true);
-    try {
-      const intervalSpec = buildVisualIntervalSpec();
-      const expiresAt =
-        vbKind !== "once" && vbLifespan === "until_date" && vbExpiresDate
-          ? Date.parse(`${vbExpiresDate}T23:59:59`)
-          : null;
-      const maxRuns = vbKind !== "once" && vbLifespan === "max_runs" ? Math.max(1, Math.min(100, vbMaxRuns)) : null;
-      await api.createMission({
-        name,
-        prompt,
-        kind: vbKind,
-        intervalSpec,
-        ...(expiresAt && Number.isFinite(expiresAt) ? { expiresAt } : {}),
-        ...(maxRuns ? { maxRuns } : {}),
-        ...(vbStopCondition.trim() ? { stopCondition: vbStopCondition.trim() } : {}),
-        deliveryMode: vbDelivery,
-        escalationPolicy: vbEscalation,
-        enabled: true,
-      });
-      setVbName("");
-      setVbPrompt("");
-      setVbStopCondition("");
-      setMissionFilter("active");
-      await flash(`Created mission "${name}".`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSchedBusy(false);
-    }
-  }
-
-  async function handleCreateSchedule(e: React.FormEvent) {
-    e.preventDefault();
-    const raw = schedInput.trim();
-    if (!raw || schedBusy) return;
-    setSchedBusy(true);
-    try {
-      const title = raw.length > 46 ? `${raw.slice(0, 45)}…` : raw;
-      await api.createScheduleNl({
-        name: title.charAt(0).toUpperCase() + title.slice(1),
-        prompt: raw,
-        when: raw,
-        enabled: true,
-      });
-      setSchedInput("");
-      setSchedPreview(null);
-      setMissionFilter("active");
-      await flash(`Created mission "${title}".`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSchedBusy(false);
-    }
   }
 
   async function moveFallback(id: RunnerId, dir: -1 | 1) {
@@ -908,8 +688,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                 }
                               }}
                               onOpenScheduleDraft={(title) => {
-                                setSchedMode("english");
-                                setSchedInput(title);
+                                setPendingRoutineDraft(title);
                                 setView("automations");
                                 setAutoSubTab("missions");
                               }}
@@ -1988,7 +1767,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                 </>
               )}
 
-              {/* ═══ 4. AUTOMATIONS ═══ */}
+              {/* ═══ 4. AUTOMATIONS (CLEAN 3-TAB STUDIO) ═══ */}
               {view === "automations" && (
                 <>
                   <div className="studio-pill-bar">
@@ -1997,14 +1776,21 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       className={`studio-pill ${autoSubTab === "missions" ? "is-active" : ""}`}
                       onClick={() => setAutoSubTab("missions")}
                     >
-                      ⏰ Missions &amp; Routines ({props.autonomy.schedules.length})
+                      ⏰ Routines ({props.autonomy.schedules.length})
                     </button>
                     <button
                       type="button"
                       className={`studio-pill ${autoSubTab === "triggers" ? "is-active" : ""}`}
                       onClick={() => setAutoSubTab("triggers")}
                     >
-                      ⚡ Triggers, Webhooks &amp; MCP Watchers ({props.autonomy.triggers.length + (props.autonomy.webhooks?.length ?? 0) + (props.autonomy.mcpWatchers?.length ?? 0)})
+                      ⚡ Event Triggers ({props.autonomy.triggers.length + (props.autonomy.webhooks?.length ?? 0) + (props.autonomy.mcpWatchers?.length ?? 0)})
+                    </button>
+                    <button
+                      type="button"
+                      className={`studio-pill ${autoSubTab === "settings" ? "is-active" : ""}`}
+                      onClick={() => setAutoSubTab("settings")}
+                    >
+                      🌙 Quiet Hours &amp; Log
                     </button>
                   </div>
 
@@ -2016,722 +1802,25 @@ export function AgentOsModal(props: AgentOsModalProps) {
                       onFlash={flash}
                       onRefresh={props.onRefresh}
                     />
+                  ) : autoSubTab === "settings" ? (
+                    <QuietHoursAndLogPanel
+                      agentName={props.identity.name}
+                      autonomy={props.autonomy}
+                      autonomousPaused={props.config.autonomousPaused}
+                      onFlash={flash}
+                      onRefresh={props.onRefresh}
+                    />
                   ) : (
-                    <>
-                  {/* PROACTIVE WAKE-UP TRIAGE (DRAFT & ASK) */}
-                  {(() => {
-                    const hb = props.autonomy.heartbeat;
-                    const triageOn = hb.proactiveTriageEnabled !== false;
-                    const activeSources = new Set(hb.proactiveSources ?? ["gmail", "calendar", "github"]);
-                    const sourceDefs: { id: "gmail" | "calendar" | "github"; label: string }[] = [
-                      { id: "gmail", label: "Gmail" },
-                      { id: "calendar", label: "Calendar" },
-                      { id: "github", label: "GitHub" },
-                    ];
-                    const toggleSource = async (src: "gmail" | "calendar" | "github") => {
-                      const next = new Set(activeSources);
-                      if (next.has(src)) {
-                        if (next.size <= 1) return;
-                        next.delete(src);
-                      } else {
-                        next.add(src);
-                      }
-                      await scheduleApi("/heartbeat", "PATCH", { proactiveSources: Array.from(next) });
-                      props.onRefresh();
-                    };
-                    return (
-                      <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                              <span style={{ fontSize: 14, fontWeight: 700 }}>⚡ Proactive Wake-Up (Draft &amp; Ask)</span>
-                              <span className="neev-badge" style={{ color: triageOn ? "var(--pigment-emerald)" : "var(--ink-muted)" }}>
-                                {triageOn ? "Draft-only · Safe" : "Off"}
-                              </span>
-                            </div>
-                            <div style={{ fontSize: 12.25, color: "var(--ink-secondary)", lineHeight: 1.45, marginTop: 3 }}>
-                              {props.identity.name} filters out promos &amp; newsletters automatically, wakes up on actionable emails or events, saves Gmail drafts or preps answers, and asks you in chat before sending anything.
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={triageOn}
-                            className={`os-switch ${triageOn ? "is-on" : ""}`}
-                            onClick={async () => {
-                              await scheduleApi("/heartbeat", "PATCH", { proactiveTriageEnabled: !triageOn });
-                              props.onRefresh();
-                              await flash(!triageOn ? `Proactive Wake-Up enabled for ${props.identity.name}.` : "Proactive Wake-Up paused.");
-                            }}
-                            title={triageOn ? "Pause Proactive Wake-Up" : "Enable Proactive Wake-Up"}
-                          >
-                            <i />
-                          </button>
-                        </div>
-
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            {sourceDefs.map((s) => {
-                              const on = activeSources.has(s.id);
-                              return (
-                                <button
-                                  key={s.id}
-                                  type="button"
-                                  className={`studio-pill ${on && triageOn ? "is-active" : ""}`}
-                                  style={{ padding: "4px 10px", fontSize: 11.5, opacity: triageOn ? 1 : 0.55 }}
-                                  disabled={!triageOn}
-                                  onClick={() => void toggleSource(s.id)}
-                                >
-                                  {on ? "✓ " : ""}{s.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                            <label className="tabular" style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--ink-muted)" }}>
-                              <span>Quiet (away):</span>
-                              <select
-                                className="neev-input"
-                                style={{ padding: "2px 6px", fontSize: 11.5, width: "auto" }}
-                                value={hb.quietStartHour === hb.quietEndHour ? "off" : `${hb.quietStartHour}-${hb.quietEndHour}`}
-                                onChange={async (e) => {
-                                  const v = e.target.value;
-                                  const [start, end] = v === "off" ? [0, 0] : v.split("-").map(Number);
-                                  await scheduleApi("/heartbeat", "PATCH", { quietStartHour: start, quietEndHour: end });
-                                  props.onRefresh();
-                                }}
-                              >
-                                <option value="22-7">22:00–07:00</option>
-                                <option value="23-7">23:00–07:00</option>
-                                <option value="0-7">00:00–07:00</option>
-                                <option value="1-8">01:00–08:00</option>
-                                <option value="off">Off (24/7)</option>
-                              </select>
-                            </label>
-                            <button
-                              type="button"
-                              className="neev-btn"
-                              style={{ padding: "4px 10px", fontSize: 11.5 }}
-                              disabled={!triageOn}
-                              onClick={async () => {
-                                const res = (await scheduleApi("/proactive/check-now", "POST", {})) as {
-                                  woken?: boolean;
-                                  note?: string;
-                                };
-                                props.onRefresh();
-                                await flash(res.woken ? `${props.identity.name} woke up on new signals!` : res.note || "All clear right now.");
-                              }}
-                            >
-                              Check now
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          Stays awake while you&apos;re using Neev · holds overnight signals until morning{hb.proactiveLastSummary ? ` · ${hb.proactiveLastSummary}` : ""}
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                      <div>
-                        <div style={{ fontSize: 13.5, fontWeight: 680 }}>Schedule a wake-up or autonomous mission</div>
-                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                          Pick an interval visually, let {props.identity.name} adapt cadence, or describe it in plain English (or right in chat).
-                        </div>
-                      </div>
-                      <div style={{ display: "inline-flex", gap: 4, background: "var(--surface-2)", padding: 3, borderRadius: 10 }}>
-                        <button
-                          type="button"
-                          className={`studio-pill ${schedMode === "visual" ? "is-active" : ""}`}
-                          style={{ padding: "4px 10px", fontSize: 11.5 }}
-                          onClick={() => setSchedMode("visual")}
-                        >
-                          🎛 Visual Builder
-                        </button>
-                        <button
-                          type="button"
-                          className={`studio-pill ${schedMode === "english" ? "is-active" : ""}`}
-                          style={{ padding: "4px 10px", fontSize: 11.5 }}
-                          onClick={() => setSchedMode("english")}
-                        >
-                          ✨ Quick English
-                        </button>
-                      </div>
-                    </div>
-
-                    {schedMode === "visual" ? (
-                      <form style={{ display: "flex", flexDirection: "column", gap: 11 }} onSubmit={(e) => void handleCreateVisualMission(e)}>
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr", gap: 8 }}>
-                          <input
-                            className="neev-input"
-                            placeholder='Mission title (e.g. "Follow up on next week events" or "Competitor pricing radar")'
-                            value={vbName}
-                            onChange={(e) => setVbName(e.target.value)}
-                          />
-                          <textarea
-                            className="neev-input"
-                            rows={2}
-                            style={{ resize: "vertical", minHeight: 54 }}
-                            placeholder={`What should ${props.identity.name} do on each wake-up? (e.g. "Ask me which event to attend until I pick one" or "Check top 3 competitors and only notify if pricing changed")`}
-                            value={vbPrompt}
-                            onChange={(e) => setVbPrompt(e.target.value)}
-                          />
-                        </div>
-
-                        {/* Mission Type */}
-                        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                          <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                            Mission type
-                          </div>
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                            {(
-                              [
-                                { id: "recurring", label: "🔁 Recurring" },
-                                { id: "until_resolved", label: "⏳ Until Resolved" },
-                                { id: "strategic_monitor", label: "🔭 Strategic Monitor" },
-                                { id: "once", label: "⏰ One-Time" },
-                              ] as const
-                            ).map((item) => (
-                              <button
-                                key={item.id}
-                                type="button"
-                                className={`studio-pill ${vbKind === item.id ? "is-active" : ""}`}
-                                style={{ padding: "5px 10px", fontSize: 12 }}
-                                onClick={() => selectVisualMissionKind(item.id)}
-                              >
-                                {item.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Wake-Up Interval Selector */}
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                            Wake-up interval
-                          </div>
-                          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                            {(
-                              [
-                                { id: "every_hours", label: "Every N hrs" },
-                                { id: "daily", label: "Daily" },
-                                { id: "weekdays", label: "Weekdays" },
-                                { id: "weekly", label: "Weekly" },
-                                { id: "monthly", label: "Monthly" },
-                                { id: "once", label: "One-Time" },
-                                { id: "agent_adaptive", label: "✨ Agent Decides" },
-                              ] as const
-                            ).map((iv) => (
-                              <button
-                                key={iv.id}
-                                type="button"
-                                className={`studio-pill ${vbIntervalMode === iv.id ? "is-active" : ""}`}
-                                style={{ padding: "4px 9px", fontSize: 11.5 }}
-                                onClick={() => {
-                                  setVbIntervalMode(iv.id);
-                                  if (iv.id === "once") setVbKind("once");
-                                  else if (vbKind === "once") setVbKind("recurring");
-                                }}
-                              >
-                                {iv.label}
-                              </button>
-                            ))}
-                          </div>
-
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
-                            {vbIntervalMode === "every_hours" && (
-                              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                                <span style={{ color: "var(--ink-muted)" }}>Every</span>
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={336}
-                                  className="neev-input"
-                                  style={{ width: 72, padding: "4px 8px" }}
-                                  value={vbEveryN}
-                                  onChange={(e) => setVbEveryN(Math.max(1, Number(e.target.value) || 1))}
-                                />
-                                <span style={{ color: "var(--ink-muted)" }}>
-                                  hour(s){vbEveryN >= 24 && vbEveryN % 24 === 0 ? ` (${vbEveryN / 24}d)` : ""}
-                                </span>
-                              </label>
-                            )}
-
-                            {(vbIntervalMode === "daily" ||
-                              vbIntervalMode === "weekdays" ||
-                              vbIntervalMode === "weekly" ||
-                              vbIntervalMode === "monthly") && (
-                              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                                <span style={{ color: "var(--ink-muted)" }}>At</span>
-                                <input
-                                  type="time"
-                                  className="neev-input"
-                                  style={{ width: 112, padding: "4px 8px" }}
-                                  value={vbTime}
-                                  onChange={(e) => setVbTime(e.target.value)}
-                                />
-                              </label>
-                            )}
-
-                            {vbIntervalMode === "weekly" && (
-                              <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap" }}>
-                                {(
-                                  [
-                                    [0, "Su"],
-                                    [1, "Mo"],
-                                    [2, "Tu"],
-                                    [3, "We"],
-                                    [4, "Th"],
-                                    [5, "Fr"],
-                                    [6, "Sa"],
-                                  ] as const
-                                ).map(([dow, label]) => {
-                                  const on = vbWeekdays.includes(dow);
-                                  return (
-                                    <button
-                                      key={dow}
-                                      type="button"
-                                      className={`studio-pill ${on ? "is-active" : ""}`}
-                                      style={{ padding: "3px 7px", fontSize: 11 }}
-                                      onClick={() => {
-                                        const next = on ? vbWeekdays.filter((d) => d !== dow) : [...vbWeekdays, dow].sort((a, b) => a - b);
-                                        setVbWeekdays(next.length > 0 ? next : [dow]);
-                                      }}
-                                    >
-                                      {label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-
-                            {vbIntervalMode === "monthly" && (
-                              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                                <span style={{ color: "var(--ink-muted)" }}>Day of month</span>
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={28}
-                                  className="neev-input"
-                                  style={{ width: 64, padding: "4px 8px" }}
-                                  value={vbDayOfMonth}
-                                  onChange={(e) => setVbDayOfMonth(Math.max(1, Math.min(28, Number(e.target.value) || 1)))}
-                                />
-                              </label>
-                            )}
-
-                            {vbIntervalMode === "once" && (
-                              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                                <span style={{ color: "var(--ink-muted)" }}>Wake on</span>
-                                <input
-                                  type="datetime-local"
-                                  className="neev-input"
-                                  style={{ width: 205, padding: "4px 8px" }}
-                                  value={vbOnceAt}
-                                  onChange={(e) => setVbOnceAt(e.target.value)}
-                                />
-                              </label>
-                            )}
-
-                            {vbIntervalMode === "agent_adaptive" && (
-                              <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                                Starts weekly and lets {props.identity.name} speed up or slow down wake-ups dynamically based on what changes.
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Lifespan & Delivery Row */}
-                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
-                          {vbKind !== "once" && (
-                            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                              <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                                Lifespan
-                              </div>
-                              <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
-                                {(
-                                  [
-                                    { id: "forever", label: "♾️ Forever" },
-                                    { id: "until_date", label: "📅 Until Date" },
-                                    { id: "max_runs", label: "🔢 Max Runs" },
-                                  ] as const
-                                ).map((ls) => (
-                                  <button
-                                    key={ls.id}
-                                    type="button"
-                                    className={`studio-pill ${vbLifespan === ls.id ? "is-active" : ""}`}
-                                    style={{ padding: "4px 8px", fontSize: 11.5 }}
-                                    onClick={() => setVbLifespan(ls.id)}
-                                  >
-                                    {ls.label}
-                                  </button>
-                                ))}
-                                {vbLifespan === "until_date" && (
-                                  <input
-                                    type="date"
-                                    className="neev-input"
-                                    style={{ width: 145, padding: "3px 7px", fontSize: 12 }}
-                                    value={vbExpiresDate}
-                                    onChange={(e) => setVbExpiresDate(e.target.value)}
-                                  />
-                                )}
-                                {vbLifespan === "max_runs" && (
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    max={100}
-                                    className="neev-input"
-                                    style={{ width: 64, padding: "3px 7px", fontSize: 12 }}
-                                    value={vbMaxRuns}
-                                    onChange={(e) => setVbMaxRuns(Math.max(1, Number(e.target.value) || 1))}
-                                  />
-                                )}
-                              </div>
-                            </div>
-                          )}
-
-                          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                            <div style={{ fontSize: 11, fontWeight: 650, color: "var(--ink-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                              Delivery
-                            </div>
-                            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                              {(
-                                [
-                                  { id: "always_chat", label: "💬 Chat" },
-                                  { id: "diff_only", label: "🤫 Only if Changed" },
-                                  { id: "draft_and_ask", label: "✉️ Draft & Ask" },
-                                ] as const
-                              ).map((dl) => (
-                                <button
-                                  key={dl.id}
-                                  type="button"
-                                  className={`studio-pill ${vbDelivery === dl.id ? "is-active" : ""}`}
-                                  style={{ padding: "4px 8px", fontSize: 11.5 }}
-                                  onClick={() => setVbDelivery(dl.id)}
-                                >
-                                  {dl.label}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-
-                        {vbKind !== "once" && (
-                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                            <input
-                              className="neev-input"
-                              style={{ flex: 1, minWidth: 200, fontSize: 12 }}
-                              placeholder='Optional stop condition (e.g. "I pick an event" or "Client pays Invoice #1042")'
-                              value={vbStopCondition}
-                              onChange={(e) => setVbStopCondition(e.target.value)}
-                            />
-                            {(vbLifespan !== "forever" || vbKind === "until_resolved") && (
-                              <select
-                                className="neev-input"
-                                style={{ width: "auto", fontSize: 12, padding: "6px 10px" }}
-                                value={vbEscalation}
-                                onChange={(e) => setVbEscalation(e.target.value as ScheduleEscalationPolicy)}
-                                title="What happens if deadline or max runs is reached without resolution"
-                              >
-                                <option value="auto_expire_silent">When limit hits: Auto-close silently</option>
-                                <option value="escalate_needs_me">When limit hits: Escalate to Needs Me</option>
-                                <option value="summary_in_chat">When limit hits: Post wrap-up in chat</option>
-                              </select>
-                            )}
-                          </div>
-                        )}
-
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, paddingTop: 2 }}>
-                          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                            External emails &amp; irreversible actions stay Draft &amp; Ask behind ActionGate.
-                          </span>
-                          <button type="submit" className="neev-btn neev-btn-accent" disabled={schedBusy || !vbName.trim()}>
-                            {schedBusy ? "Creating…" : "Create Mission"}
-                          </button>
-                        </div>
-                      </form>
-                    ) : (
-                      <form style={{ display: "flex", flexDirection: "column", gap: 9 }} onSubmit={(e) => void handleCreateSchedule(e)}>
-                        <div style={{ display: "flex", gap: 8 }}>
-                          <input
-                            className="neev-input"
-                            style={{ flex: 1 }}
-                            placeholder='e.g. "Ask me every day at 10am until Friday about next week events" or "Every 3 days max 4 times until Invoice #1042 is paid"'
-                            value={schedInput}
-                            onChange={(e) => setSchedInput(e.target.value)}
-                          />
-                          <button type="submit" className="neev-btn neev-btn-accent" disabled={schedBusy || !schedInput.trim()}>
-                            {schedBusy ? "Saving…" : "Create"}
-                          </button>
-                        </div>
-                        {schedPreview && (
-                          <div style={{ fontSize: 12, color: "var(--pigment-emerald)", fontWeight: 500 }}>
-                            {schedPreview.kind ? `[${schedPreview.kind.replace("_", " ")}] ` : ""}
-                            {schedPreview.description} · Next wake: {formatNextRun(schedPreview.nextRunAt)}
-                          </div>
-                        )}
-                      </form>
-                    )}
-                  </div>
-
-                  {(() => {
-                    const allSchedules = props.autonomy.schedules;
-                    const statusOf = (s: ScheduleRule) => s.status ?? (s.enabled ? "active" : "paused");
-                    const activeList = allSchedules.filter((s) => s.enabled && statusOf(s) === "active");
-                    const pausedList = allSchedules.filter((s) => !s.enabled && statusOf(s) !== "resolved" && statusOf(s) !== "expired");
-                    const historyList = allSchedules.filter((s) => statusOf(s) === "resolved" || statusOf(s) === "expired");
-                    const visibleList =
-                      missionFilter === "active" ? activeList : missionFilter === "paused" ? pausedList : historyList;
-
-                    const kindMeta = (k?: ScheduleKind): { icon: string; label: string } => {
-                      if (k === "until_resolved") return { icon: "⏳", label: "Follow-Up" };
-                      if (k === "strategic_monitor") return { icon: "🔭", label: "Monitor" };
-                      if (k === "once") return { icon: "⏰", label: "One-Time" };
-                      return { icon: "🔁", label: "Recurring" };
-                    };
-
-                    return (
-                      <section className="os-section">
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
-                          <h3 className="os-section-title" style={{ marginBottom: 0 }}>Your missions &amp; routines</h3>
-                          <div style={{ display: "flex", gap: 5 }}>
-                            {(
-                              [
-                                { id: "active", label: `Active (${activeList.length})` },
-                                { id: "paused", label: `Paused / Snoozed (${pausedList.length})` },
-                                { id: "history", label: `Resolved / History (${historyList.length})` },
-                              ] as const
-                            ).map((tab) => (
-                              <button
-                                key={tab.id}
-                                type="button"
-                                className={`studio-pill ${missionFilter === tab.id ? "is-active" : ""}`}
-                                style={{ padding: "3px 9px", fontSize: 11.5 }}
-                                onClick={() => setMissionFilter(tab.id)}
-                              >
-                                {tab.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {visibleList.length === 0 ? (
-                          <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                            {missionFilter === "active"
-                              ? `No active missions yet. Build one above or ask ${props.identity.name} in chat.`
-                              : missionFilter === "paused"
-                                ? "No paused or snoozed missions."
-                                : "No resolved or expired missions yet."}
-                          </div>
-                        ) : (
-                          visibleList.map((s: ScheduleRule) => {
-                            const isAgent = s.createdBy === "agent";
-                            const isBuiltin = Boolean(s.builtinAction);
-                            const st = statusOf(s);
-                            const km = kindMeta(s.kind);
-                            const runs = s.recentRuns ?? [];
-                            const stateEntries = s.stateJson ? Object.entries(s.stateJson) : [];
-                            const canResolve = !isBuiltin && st === "active" && s.kind !== "recurring";
-
-                            return (
-                              <div key={s.id} className="os-card" style={{ display: "flex", flexDirection: "column", gap: 9 }}>
-                                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                                  <div style={{ minWidth: 0, flex: 1 }}>
-                                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                      <span style={{ fontSize: 14, fontWeight: 660 }}>{s.name}</span>
-                                      <span className="neev-badge" style={{ fontSize: 10.5 }}>
-                                        {km.icon} {km.label}
-                                      </span>
-                                      {isAgent && (
-                                        <span className="neev-badge" style={{ color: "var(--agent-accent)", fontSize: 10.5 }}>
-                                          ✦ by {props.identity.name}
-                                        </span>
-                                      )}
-                                      {s.deliveryMode === "diff_only" && (
-                                        <span className="neev-badge" style={{ fontSize: 10.5 }}>
-                                          🤫 Diff-only
-                                        </span>
-                                      )}
-                                      {s.deliveryMode === "draft_and_ask" && (
-                                        <span className="neev-badge" style={{ fontSize: 10.5 }}>
-                                          ✉️ Draft &amp; Ask
-                                        </span>
-                                      )}
-                                      {s.maxRuns != null && (
-                                        <span className="neev-badge tabular" style={{ fontSize: 10.5 }}>
-                                          {s.runCount}/{s.maxRuns} runs
-                                        </span>
-                                      )}
-                                      {s.expiresAt != null && st === "active" && (
-                                        <span className="neev-badge tabular" style={{ fontSize: 10.5 }}>
-                                          until {new Date(s.expiresAt).toISOString().slice(0, 10)}
-                                        </span>
-                                      )}
-                                      {st === "snoozed" && s.snoozedUntil != null && (
-                                        <span className="neev-badge tabular" style={{ fontSize: 10.5, color: "var(--pigment-amber)" }}>
-                                          Snoozed until {formatNextRun(s.snoozedUntil)}
-                                        </span>
-                                      )}
-                                      {st === "resolved" && (
-                                        <span className="neev-badge" style={{ fontSize: 10.5, color: "var(--pigment-emerald)" }}>
-                                          ✓ Resolved
-                                        </span>
-                                      )}
-                                      {st === "expired" && (
-                                        <span className="neev-badge" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                                          Ended
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="tabular" style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
-                                      {st === "resolved"
-                                        ? s.resolvedNote || "Resolved cleanly."
-                                        : st === "expired"
-                                          ? s.lastNote || "Lifespan ended."
-                                          : s.enabled && !props.config.autonomousPaused
-                                            ? `Next: ${formatNextRun(s.nextRunAt)}`
-                                            : st === "snoozed"
-                                              ? "Snoozed"
-                                              : "Paused"}
-                                      {s.description ? ` · ${s.description}` : ""}
-                                    </div>
-                                    {s.stopCondition && st !== "resolved" && (
-                                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                                        Stop when: <em>{s.stopCondition}</em>
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                                    {st !== "resolved" && st !== "expired" && (
-                                      <button
-                                        type="button"
-                                        className="neev-btn"
-                                        style={{ padding: "4px 10px", fontSize: 11.5 }}
-                                        onClick={async () => {
-                                          await scheduleApi(`/schedules/${encodeURIComponent(s.id)}/run`, "POST", { force: true });
-                                          await flash(`Running "${s.name}" now.`);
-                                        }}
-                                      >
-                                        Run now
-                                      </button>
-                                    )}
-                                    {!isBuiltin && st === "active" && (
-                                      <button
-                                        type="button"
-                                        className="neev-btn"
-                                        style={{ padding: "4px 9px", fontSize: 11.5 }}
-                                        onClick={async () => {
-                                          await api.snoozeSchedule(s.id, 24);
-                                          await flash(`Snoozed "${s.name}" for 24h.`);
-                                        }}
-                                      >
-                                        Snooze 24h
-                                      </button>
-                                    )}
-                                    {canResolve && (
-                                      <button
-                                        type="button"
-                                        className="neev-btn"
-                                        style={{ padding: "4px 9px", fontSize: 11.5, color: "var(--pigment-emerald)" }}
-                                        onClick={async () => {
-                                          await api.resolveSchedule(s.id, "Marked resolved in Automations.");
-                                          await flash(`Resolved "${s.name}" and saved outcome to Memory.`);
-                                        }}
-                                      >
-                                        ✓ Resolve
-                                      </button>
-                                    )}
-                                    {st !== "resolved" && st !== "expired" && (
-                                      <button
-                                        type="button"
-                                        role="switch"
-                                        aria-checked={s.enabled}
-                                        className={`os-switch ${s.enabled ? "is-on" : ""}`}
-                                        onClick={async () => {
-                                          await scheduleApi(`/schedules/${encodeURIComponent(s.id)}`, "PATCH", { enabled: !s.enabled });
-                                          props.onRefresh();
-                                        }}
-                                        title={s.enabled ? "Pause mission" : "Resume mission"}
-                                      >
-                                        <i />
-                                      </button>
-                                    )}
-                                    {!isBuiltin && (
-                                      <button
-                                        type="button"
-                                        className="neev-btn"
-                                        style={{ padding: "4px 8px", fontSize: 11.5, color: "var(--ink-muted)" }}
-                                        title="Delete mission"
-                                        onClick={async () => {
-                                          await api.deleteSchedule(s.id);
-                                          await flash(`Deleted "${s.name}".`);
-                                        }}
-                                      >
-                                        ✕
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-
-                                {(stateEntries.length > 0 || runs.length > 0) && (
-                                  <details style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                    <summary style={{ cursor: "pointer", userSelect: "none", fontWeight: 550 }}>
-                                      State &amp; run ledger ({runs.length} run{runs.length === 1 ? "" : "s"}
-                                      {stateEntries.length > 0 ? ` · ${stateEntries.length} state key${stateEntries.length === 1 ? "" : "s"}` : ""})
-                                    </summary>
-                                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 7, paddingTop: 7, borderTop: "1px solid var(--border-subtle)" }}>
-                                      {stateEntries.length > 0 && (
-                                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                          {stateEntries.slice(0, 6).map(([k, v]) => (
-                                            <span key={k} className="neev-badge tabular" style={{ fontSize: 10.5 }}>
-                                              {k}: {typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v).slice(0, 48) : JSON.stringify(v).slice(0, 48)}
-                                            </span>
-                                          ))}
-                                        </div>
-                                      )}
-                                      {runs.slice(0, 5).map((r) => (
-                                        <div key={r.id} className="tabular" style={{ display: "flex", gap: 8, alignItems: "baseline", fontSize: 11.5 }}>
-                                          <span style={{ opacity: 0.7, flexShrink: 0 }}>
-                                            {new Date(r.ranAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
-                                          </span>
-                                          <span className="neev-badge" style={{ fontSize: 10 }}>
-                                            {r.outcome}
-                                          </span>
-                                          <span style={{ color: "var(--ink-main)", overflow: "hidden", textOverflow: "ellipsis" }}>
-                                            {r.summary}
-                                          </span>
-                                        </div>
-                                      ))}
-                                    </div>
-                                  </details>
-                                )}
-                              </div>
-                            );
-                          })
-                        )}
-                      </section>
-                    );
-                  })()}
-
-                  <details className="studio-disclosure">
-                    <summary>Quiet hours &amp; advanced autonomy panel</summary>
-                    <div style={{ marginTop: 12 }}>
-                      <AutonomyPanel
-                        autonomy={props.autonomy}
-                        autonomousPaused={props.config.autonomousPaused}
-                        onDraftToChat={(prompt) => {
-                          props.onDraftToChat(prompt);
-                          props.onClose();
-                        }}
-                        onRefresh={props.onRefresh}
-                      />
-                    </div>
-                  </details>
-                    </>
+                    <RoutinesStudio
+                      agentName={props.identity.name}
+                      autonomy={props.autonomy}
+                      autonomousPaused={props.config.autonomousPaused}
+                      initialDraftTitle={pendingRoutineDraft}
+                      onConsumedDraftTitle={() => setPendingRoutineDraft(null)}
+                      onOpenSettingsTab={() => setAutoSubTab("settings")}
+                      onFlash={flash}
+                      onRefresh={props.onRefresh}
+                    />
                   )}
                 </>
               )}
