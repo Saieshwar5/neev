@@ -74,9 +74,113 @@ function siteLabel(url: string): string {
   }
 }
 
-export function buildHandoffPrompt(url: string, wall: ChallengeWall, reason: string): string {
+export interface OAuthContext {
+  strict: boolean;
+  provider?: "google" | "apple" | "microsoft" | "github" | "oauth";
+  scopes: string[];
+  clientId?: string;
+  appDomain?: string;
+  canOpenCleanChrome?: boolean;
+  isConsent?: boolean;
+}
+
+const OAUTH_CONSENT_PATH_RE =
+  /\/(login\/oauth\/authorize|oauth2?\/(?:v\d+\/)?(?:authorize|auth|consent)|signin\/oauth|o\/oauth2)\b/i;
+
+const SENSITIVE_PAYMENT_URL_RE =
+  /(?:stripe\.com\/pay\b|(?:checkout|buy|billing)\.stripe\.com|\brazorpay\b|\bnetbanking\b|\bhdfcbank\b|\bicicibank\b|(?:^|[./-])(?:online)?sbi(?:card)?(?:[./-]|$)|\b(?:axisbank|kotak|indusind|yesbank|idfcfirstbank|federalbank)\b|\b(?:paypal\.com\/checkout|cashfree|payu\.in|billdesk|ccavenue|juspay|phonepe|instamojo)\b|\/(?:billing\/pay|upi|3ds|acs)\b)/i;
+
+/**
+ * Returns true if `rawUrl` is a banking/payment checkout/authorization screen
+ * where automated agent clicking/typing MUST be hard-blocked and handed to the human.
+ */
+export function isSensitivePaymentUrl(rawUrl: string): boolean {
+  const s = (rawUrl ?? "").trim();
+  if (!s || s.startsWith("http://127.0.0.1:") || s.startsWith("http://localhost:")) return false;
+  return SENSITIVE_PAYMENT_URL_RE.test(s);
+}
+
+/**
+ * Parse OAuth provider, requested scopes, app redirect domain, and consent context from a URL.
+ */
+export function parseOAuthContext(rawUrl: string): OAuthContext {
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    const path = u.pathname;
+    const rawScopes = (u.searchParams.get("scope") ?? "").trim();
+    const scopes = rawScopes
+      ? rawScopes
+          .split(/[\s,+]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .map((s) => (s.includes("/auth/") ? s.split("/auth/").pop() || s : s))
+          .slice(0, 12)
+      : [];
+    const clientId = u.searchParams.get("client_id") ?? undefined;
+    const rawRedirect = (u.searchParams.get("redirect_uri") ?? "").trim();
+    let appDomain: string | undefined;
+    if (rawRedirect) {
+      try {
+        appDomain = new URL(rawRedirect).hostname.toLowerCase();
+      } catch {
+        // ignore invalid redirect_uri
+      }
+    }
+    const isConsent = OAUTH_CONSENT_PATH_RE.test(path) || scopes.length > 0;
+
+    if (h === "accounts.google.com" || h === "accounts.youtube.com") {
+      return { strict: true, provider: "google", scopes, clientId, appDomain, canOpenCleanChrome: true, isConsent };
+    }
+    if (h === "appleid.apple.com") {
+      return { strict: true, provider: "apple", scopes, clientId, appDomain, canOpenCleanChrome: true, isConsent };
+    }
+    if (h === "login.microsoftonline.com" || h === "login.live.com") {
+      return { strict: true, provider: "microsoft", scopes, clientId, appDomain, canOpenCleanChrome: true, isConsent };
+    }
+    if (h === "github.com" && /\/login\/oauth\/authorize\b/i.test(path)) {
+      return { strict: true, provider: "github", scopes, clientId, appDomain, canOpenCleanChrome: true, isConsent: true };
+    }
+    if (OAUTH_CONSENT_PATH_RE.test(path) && (clientId || scopes.length > 0)) {
+      return { strict: true, provider: "oauth", scopes, clientId, appDomain, canOpenCleanChrome: true, isConsent: true };
+    }
+    return { strict: false, scopes, ...(appDomain ? { appDomain } : {}) };
+  } catch {
+    return { strict: false, scopes: [] };
+  }
+}
+
+/**
+ * Returns true for strict IdP / OAuth consent URLs (Google, Apple, Microsoft,
+ * GitHub OAuth authorize, generic OAuth consent screens) where automated agent
+ * input is hard-blocked and clean-Chrome handoff should be used.
+ */
+export function isStrictOAuthUrl(rawUrl: string): boolean {
+  return parseOAuthContext(rawUrl).strict;
+}
+
+export function buildHandoffPrompt(
+  url: string,
+  wall: ChallengeWall,
+  reason: string,
+  opts?: { oauthProvider?: ChallengeSignal["oauthProvider"]; scopes?: string[] },
+): string {
   const site = siteLabel(url);
   switch (wall) {
+    case "oauth": {
+      const prov =
+        opts?.oauthProvider === "google"
+          ? "Google"
+          : opts?.oauthProvider === "apple"
+            ? "Apple"
+            : opts?.oauthProvider === "microsoft"
+              ? "Microsoft"
+              : opts?.oauthProvider === "github"
+                ? "GitHub"
+                : "OAuth";
+      const scopeHint = opts?.scopes?.length ? ` Requested scopes: ${opts.scopes.slice(0, 5).join(", ")}.` : "";
+      return `${site} requires ${prov} OAuth sign-in (${reason}).${scopeHint} Open clean Chrome to sign in safely — Neev will auto-resume once you close Chrome.`;
+    }
     case "captcha":
       return `${site} needs you to complete a human check (${reason}). Take over in the browser and hand back when done.`;
     case "otp":
@@ -100,6 +204,37 @@ export function classifyChallenge(input: {
   const url = input.url ?? "";
   const title = input.title ?? "";
   const text = (input.text ?? "").slice(0, 4_000);
+
+  // 0. Strict OAuth / IdP consent pages MUST always hand off to human (and offer clean Chrome)
+  const oauth = parseOAuthContext(url);
+  if (oauth.strict) {
+    const provLabel =
+      oauth.provider === "google"
+        ? "Google OAuth"
+        : oauth.provider === "apple"
+          ? "Apple ID"
+          : oauth.provider === "microsoft"
+            ? "Microsoft SSO"
+            : oauth.provider === "github"
+              ? "GitHub OAuth"
+              : "OAuth consent";
+    const reason = oauth.isConsent
+      ? `${provLabel} authorization / consent screen`
+      : `${provLabel} sign-in screen`;
+    return {
+      detected: true,
+      wall: "oauth",
+      vendor: oauth.provider ?? "oauth",
+      oauthProvider: oauth.provider ?? "oauth",
+      ...(oauth.scopes.length > 0 ? { scopes: oauth.scopes } : {}),
+      canOpenCleanChrome: true,
+      reason,
+      handoffPrompt: buildHandoffPrompt(url, "oauth", reason, {
+        oauthProvider: oauth.provider,
+        scopes: oauth.scopes,
+      }),
+    };
+  }
 
   let pathname = url;
   try {
@@ -189,6 +324,7 @@ interface DomChallengeProbe {
   captchaVendor?: string;
   hasOtpInput?: boolean;
   hasSigninWall?: boolean;
+  oauthProvider?: "google" | "apple" | "microsoft" | "github";
   bodyText?: string;
 }
 
@@ -236,16 +372,47 @@ const DOM_CHALLENGE_PROBE = String.raw`(() => {
     return { hasOtpInput: true };
   }
 
+  const bodyText = ((document.body && document.body.innerText) || "").replace(/\s+/g, " ").trim().slice(0, 3500);
+  const path = (location.pathname || "").toLowerCase();
+  const isAuthPath = /\/(login|signin|sign-in|log-in|auth|oauth|sso|session|accounts|signup|sign-up|register)\b/.test(path);
+  const headingText = [
+    document.title || "",
+    ...[...document.querySelectorAll("h1, h2")].slice(0, 4).map((h) => h.innerText || ""),
+  ].join(" ");
+  const isAuthHeading = /\b(sign\s*in|log\s*in|welcome\s+back|create\s+(?:your\s+)?account|continue\s+to\s+your\s+account)\b/i.test(headingText);
+
+  // 2b. Visible OAuth / SSO sign-in buttons ("Continue with Google", etc.) on auth pages, login headings, or modals
+  const buttons = [...document.querySelectorAll('button, a, [role="button"]')].filter(visible);
+  let oauthProvider;
+  for (const btn of buttons) {
+    const txt = (btn.innerText || btn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+    const inModal = Boolean(btn.closest('dialog[open], [role="dialog"], [aria-modal="true"]'));
+    if (!(isAuthPath || inModal || isAuthHeading)) continue;
+    if (/^(continue|sign\s*in|log\s*in|sign\s*up)\s+with\s+google$/i.test(txt)) {
+      oauthProvider = "google";
+      break;
+    }
+    if (/^(continue|sign\s*in|log\s*in)\s+with\s+apple$/i.test(txt)) {
+      oauthProvider = "apple";
+      break;
+    }
+    if (/^(continue|sign\s*in|log\s*in)\s+with\s+microsoft$/i.test(txt)) {
+      oauthProvider = "microsoft";
+      break;
+    }
+  }
+
   // 3. Dedicated sign-in wall (visible password input on login/signin page or minimal modal)
   const pw = [...document.querySelectorAll('input[type="password"]')].find(visible);
-  const bodyText = ((document.body && document.body.innerText) || "").replace(/\s+/g, " ").trim().slice(0, 3500);
   if (pw) {
-    const path = (location.pathname || "").toLowerCase();
-    const isAuthPath = /\/(login|signin|sign-in|log-in|auth|oauth|sso|session|accounts)\b/.test(path);
     const inModal = Boolean(pw.closest('dialog[open], [role="dialog"], [aria-modal="true"]'));
     if (isAuthPath || inModal || bodyText.length < 1200) {
-      return { hasSigninWall: true, bodyText };
+      return { hasSigninWall: true, ...(oauthProvider ? { oauthProvider } : {}), bodyText };
     }
+  }
+
+  if (oauthProvider) {
+    return { oauthProvider, bodyText };
   }
 
   return { bodyText };
@@ -253,8 +420,8 @@ const DOM_CHALLENGE_PROBE = String.raw`(() => {
 
 /**
  * Detect CAPTCHA (Cloudflare Turnstile, reCAPTCHA, hCaptcha, etc.), 2FA/OTP
- * prompts, and sign-in walls on the current page so Neev can immediately hand
- * control to the human via `Needs Me`.
+ * prompts, Google/SSO OAuth gates, and sign-in walls on the current page so
+ * Neev can immediately hand control to the human via `Needs Me`.
  */
 export async function detectChallenge(
   cdp: CdpClient,
@@ -296,19 +463,44 @@ export async function detectChallenge(
       };
     }
 
+    if (probe.oauthProvider && !probe.hasSigninWall) {
+      const reason = `SSO sign-in wall (${probe.oauthProvider === "google" ? "Continue with Google" : probe.oauthProvider})`;
+      return {
+        detected: true,
+        wall: "oauth",
+        vendor: probe.oauthProvider,
+        oauthProvider: probe.oauthProvider,
+        canOpenCleanChrome: true,
+        reason,
+        handoffPrompt: buildHandoffPrompt(url, "oauth", reason, { oauthProvider: probe.oauthProvider }),
+      };
+    }
+
     const fromText = classifyChallenge({
       url,
       title,
       text: probe.bodyText ?? opts.text,
       status: opts.status,
     });
-    if (fromText.detected) return fromText;
+    if (fromText.detected) {
+      if (probe.oauthProvider && fromText.wall === "signin") {
+        return {
+          ...fromText,
+          oauthProvider: probe.oauthProvider,
+          canOpenCleanChrome: true,
+        };
+      }
+      return fromText;
+    }
 
     if (probe.hasSigninWall) {
-      const reason = "visible sign-in password form";
+      const reason = probe.oauthProvider
+        ? `sign-in page (supports ${probe.oauthProvider === "google" ? "Google OAuth" : probe.oauthProvider} or password)`
+        : "visible sign-in password form";
       return {
         detected: true,
         wall: "signin",
+        ...(probe.oauthProvider ? { oauthProvider: probe.oauthProvider, canOpenCleanChrome: true } : {}),
         reason,
         handoffPrompt: buildHandoffPrompt(url, "signin", reason),
       };

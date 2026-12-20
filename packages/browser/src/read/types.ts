@@ -189,13 +189,16 @@ export interface NetLogEntry {
   headers: Record<string, string>;
 }
 
-export type ChallengeWall = "captcha" | "otp" | "signin" | "rate" | "blocked";
+export type ChallengeWall = "captcha" | "otp" | "signin" | "oauth" | "rate" | "blocked";
 
 export interface ChallengeSignal {
   detected: boolean;
   wall?: ChallengeWall;
   reason?: string;
   vendor?: string;
+  oauthProvider?: "google" | "apple" | "microsoft" | "github" | "oauth";
+  scopes?: string[];
+  canOpenCleanChrome?: boolean;
   handoffPrompt?: string;
 }
 

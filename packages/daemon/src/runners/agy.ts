@@ -133,9 +133,7 @@ export class AgyRunner implements RunnerAdapter {
         allow: [
           "command(neev-browser*)",
           "command(neev-view*)",
-          "command(neev-studio*)",
           "command(neev-tool*)",
-          "command(tvashter*)",
         ],
       },
     });

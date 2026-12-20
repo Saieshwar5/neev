@@ -24,7 +24,7 @@ export const STAGE_PARTITION = "persist:neev-browser";
 export const MAX_LIVE_STAGE_TABS = 6;
 
 function isHeavyWebGlUrl(url: string): boolean {
-  return /\.(?:stl|obj|glb|gltf)(?:[?#]|$)/i.test(url) || /:7421(?:\/|$)/.test(url);
+  return /\.(?:stl|obj|glb|gltf|3mf)(?:[?#]|$)/i.test(url);
 }
 
 function dedupeUrlKey(url: string): string {

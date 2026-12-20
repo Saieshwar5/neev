@@ -1,12 +1,23 @@
 /**
  * Real PDF Workbench Engine for Neev (`pdf-lib` + `pdfjs-dist`).
  *
- * Powers Kiran's PDF tools (`pdf_read_pages`, `pdf_annotate_or_fill`, `pdf_merge_split`)
- * and STUDIO's multi-page PDF inspection & editing inside `~/neev/files/`.
+ * Powers Kiran's PDF tools (`pdf_read_pages`, `pdf_list_fields`, `pdf_annotate_or_fill`,
+ * `pdf_merge_split`, `pdf_create`) and interactive PDF form/annotation editing inside the Viewport.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import {
+  PDFCheckBox,
+  PDFDocument,
+  PDFDropdown,
+  PDFOptionList,
+  PDFRadioGroup,
+  PDFTextField,
+  StandardFonts,
+  rgb,
+  type PDFFont,
+} from "pdf-lib";
 
 export interface PdfPageText {
   page: number;
@@ -16,6 +27,44 @@ export interface PdfPageText {
 export interface PdfReadResult {
   pageCount: number;
   pages: PdfPageText[];
+}
+
+export interface PdfFormFieldInfo {
+  name: string;
+  type: "text" | "checkbox" | "dropdown" | "radio" | "option_list" | "other";
+  value: string | boolean | string[];
+  options?: string[];
+}
+
+/**
+ * Safely maps common Unicode business symbols (₹, smart quotes, dashes, arrows, bullets)
+ * into WinAnsi-compatible text so `StandardFonts.Helvetica` never throws on real-world docs.
+ */
+export function sanitizePdfText(input: string): string {
+  return String(input ?? "")
+    .replace(/₹/g, "Rs.")
+    .replace(/€/g, "EUR ")
+    .replace(/£/g, "GBP ")
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/—/g, "--")
+    .replace(/–/g, "-")
+    .replace(/…/g, "...")
+    .replace(/•|▪|◦/g, "-")
+    .replace(/→/g, "->")
+    .replace(/←/g, "<-")
+    .replace(/↔/g, "<->")
+    .replace(/×/g, "x")
+    .replace(/✓|✔|☑/g, "[x]")
+    .replace(/☐/g, "[ ]")
+    .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, "");
+}
+
+function atomicWritePdf(outputAbs: string, bytes: Uint8Array): void {
+  mkdirSync(dirname(outputAbs), { recursive: true });
+  const tmp = `${outputAbs}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, bytes);
+  renameSync(tmp, outputAbs);
 }
 
 export async function readPdfPages(
@@ -74,6 +123,33 @@ export async function readPdfPages(
   }
 }
 
+export async function listPdfFormFields(absPath: string): Promise<{ pageCount: number; fields: PdfFormFieldInfo[] }> {
+  const doc = await PDFDocument.load(readFileSync(absPath), { ignoreEncryption: true });
+  const fields: PdfFormFieldInfo[] = [];
+  try {
+    const form = doc.getForm();
+    for (const field of form.getFields()) {
+      const name = field.getName();
+      if (field instanceof PDFTextField) {
+        fields.push({ name, type: "text", value: field.getText() ?? "" });
+      } else if (field instanceof PDFCheckBox) {
+        fields.push({ name, type: "checkbox", value: field.isChecked() });
+      } else if (field instanceof PDFDropdown) {
+        fields.push({ name, type: "dropdown", value: field.getSelected(), options: field.getOptions() });
+      } else if (field instanceof PDFRadioGroup) {
+        fields.push({ name, type: "radio", value: field.getSelected() ?? "", options: field.getOptions() });
+      } else if (field instanceof PDFOptionList) {
+        fields.push({ name, type: "option_list", value: field.getSelected(), options: field.getOptions() });
+      } else {
+        fields.push({ name, type: "other", value: "" });
+      }
+    }
+  } catch {
+    // PDF has no AcroForm dictionary
+  }
+  return { pageCount: doc.getPageCount(), fields };
+}
+
 export interface PdfAnnotationOp {
   kind: "text" | "highlight" | "form_field";
   /** 1-based page number (required for text & highlight) */
@@ -87,7 +163,7 @@ export interface PdfAnnotationOp {
   fontSize?: number;
   color?: "terracotta" | "ink" | "emerald" | "yellow" | "red";
   fieldName?: string;
-  value?: string;
+  value?: string | boolean;
 }
 
 function pickColor(name?: PdfAnnotationOp["color"]) {
@@ -111,20 +187,36 @@ export async function annotateOrFillPdf(
   outputAbs: string,
   ops: PdfAnnotationOp[],
 ): Promise<{ pageCount: number; applied: number }> {
-  const doc = await PDFDocument.load(readFileSync(inputAbs));
+  const doc = await PDFDocument.load(readFileSync(inputAbs), { ignoreEncryption: true });
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const pages = doc.getPages();
   let applied = 0;
 
   for (const op of ops) {
     if (op.kind === "form_field" && op.fieldName) {
-      const form = doc.getForm();
       try {
-        const tf = form.getTextField(op.fieldName);
-        tf.setText(op.value ?? "");
-        applied++;
+        const form = doc.getForm();
+        const field = form.getField(op.fieldName);
+        if (field instanceof PDFTextField) {
+          field.setText(sanitizePdfText(String(op.value ?? "")));
+          applied++;
+        } else if (field instanceof PDFCheckBox) {
+          const checked =
+            typeof op.value === "boolean"
+              ? op.value
+              : /^(true|1|yes|on|checked|x)$/i.test(String(op.value ?? "").trim());
+          if (checked) field.check();
+          else field.uncheck();
+          applied++;
+        } else if (field instanceof PDFDropdown || field instanceof PDFOptionList) {
+          field.select(String(op.value ?? ""));
+          applied++;
+        } else if (field instanceof PDFRadioGroup) {
+          field.select(String(op.value ?? ""));
+          applied++;
+        }
       } catch {
-        // fallback skip missing field
+        // skip missing or incompatible field
       }
       continue;
     }
@@ -143,7 +235,7 @@ export async function annotateOrFillPdf(
     if (op.kind === "text" && op.text) {
       const size = op.fontSize ?? 11;
       const py = Math.max(12, ph - pyTop - size);
-      page.drawText(op.text, {
+      page.drawText(sanitizePdfText(op.text), {
         x: px,
         y: py,
         size,
@@ -172,8 +264,7 @@ export async function annotateOrFillPdf(
     }
   }
 
-  mkdirSync(dirname(outputAbs), { recursive: true });
-  writeFileSync(outputAbs, await doc.save());
+  atomicWritePdf(outputAbs, await doc.save());
   return { pageCount: pages.length, applied };
 }
 
@@ -184,7 +275,7 @@ export async function mergeOrSplitPdf(
 ): Promise<{ pageCount: number }> {
   const outDoc = await PDFDocument.create();
   if (inputPaths.length === 1 && pageNumbers && pageNumbers.length > 0) {
-    const src = await PDFDocument.load(readFileSync(inputPaths[0]!));
+    const src = await PDFDocument.load(readFileSync(inputPaths[0]!), { ignoreEncryption: true });
     const indices = pageNumbers
       .map((p) => p - 1)
       .filter((i) => i >= 0 && i < src.getPageCount());
@@ -192,14 +283,46 @@ export async function mergeOrSplitPdf(
     for (const p of copied) outDoc.addPage(p);
   } else {
     for (const filePath of inputPaths) {
-      const src = await PDFDocument.load(readFileSync(filePath));
+      const src = await PDFDocument.load(readFileSync(filePath), { ignoreEncryption: true });
       const copied = await outDoc.copyPages(src, src.getPageIndices());
       for (const p of copied) outDoc.addPage(p);
     }
   }
-  mkdirSync(dirname(outputAbs), { recursive: true });
-  writeFileSync(outputAbs, await outDoc.save());
+  atomicWritePdf(outputAbs, await outDoc.save());
   return { pageCount: outDoc.getPageCount() };
+}
+
+function wrapTextToWidth(text: string, font: PDFFont, fontSize: number, maxWidth: number): string[] {
+  const clean = sanitizePdfText(text);
+  if (!clean.trim()) return [""];
+  const words = clean.split(/\s+/);
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
+      current = candidate;
+    } else {
+      if (current) lines.push(current);
+      // Break super-long unspaced tokens cleanly
+      if (font.widthOfTextAtSize(word, fontSize) > maxWidth) {
+        let chunk = "";
+        for (const ch of word) {
+          if (font.widthOfTextAtSize(chunk + ch, fontSize) > maxWidth && chunk) {
+            lines.push(chunk);
+            chunk = ch;
+          } else {
+            chunk += ch;
+          }
+        }
+        current = chunk;
+      } else {
+        current = word;
+      }
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
 }
 
 export async function createPdfFromText(
@@ -211,31 +334,89 @@ export async function createPdfFromText(
   const fontBold = await doc.embedFont(StandardFonts.HelveticaBold);
   const font = await doc.embedFont(StandardFonts.Helvetica);
 
-  for (let i = 0; i < Math.max(1, pagesText.length); i++) {
-    const page = doc.addPage([595, 842]); // A4
-    const { height } = page.getSize();
-    if (i === 0) {
-      page.drawText(title, { x: 48, y: height - 64, size: 18, font: fontBold, color: rgb(0.1, 0.09, 0.08) });
-      page.drawLine({ start: { x: 48, y: height - 76 }, end: { x: 547, y: height - 76 }, thickness: 1.5, color: rgb(0.85, 0.36, 0.14) });
+  const pageWidth = 595; // A4
+  const pageHeight = 842;
+  const marginX = 48;
+  const maxWidth = pageWidth - marginX * 2;
+  const bottomLimit = 56;
+
+  const sections = pagesText.length > 0 ? pagesText : [""];
+  let isFirstPageOverall = true;
+
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    let page = doc.addPage([pageWidth, pageHeight]);
+    let y = pageHeight - 58;
+
+    if (isFirstPageOverall) {
+      const titleLines = wrapTextToWidth(title, fontBold, 18, maxWidth);
+      for (const tl of titleLines) {
+        page.drawText(tl, { x: marginX, y, size: 18, font: fontBold, color: rgb(0.1, 0.09, 0.08) });
+        y -= 24;
+      }
+      page.drawLine({
+        start: { x: marginX, y: y + 8 },
+        end: { x: pageWidth - marginX, y: y + 8 },
+        thickness: 1.5,
+        color: rgb(0.85, 0.36, 0.14),
+      });
+      y -= 14;
+      isFirstPageOverall = false;
     }
-    const body = pagesText[i] ?? "";
-    const lines = body.split(/\r?\n/);
-    let y = i === 0 ? height - 104 : height - 64;
-    for (const line of lines) {
-      if (y < 52) break;
-      page.drawText(line.slice(0, 96), { x: 48, y, size: 11, font, color: rgb(0.15, 0.14, 0.13) });
-      y -= 17;
+
+    const rawLines = (sections[sIdx] ?? "").replace(/\r\n/g, "\n").split("\n");
+    for (const rawLine of rawLines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        y -= 10;
+        if (y < bottomLimit) {
+          page = doc.addPage([pageWidth, pageHeight]);
+          y = pageHeight - 58;
+        }
+        continue;
+      }
+
+      const h1 = /^#\s+(.+)$/.exec(trimmed);
+      const h2 = /^#{2,3}\s+(.+)$/.exec(trimmed);
+      const isBullet = /^[-*+]\s+(.+)$/.exec(trimmed);
+      const useFont = h1 || h2 ? fontBold : font;
+      const fontSize = h1 ? 15 : h2 ? 12.5 : 10.8;
+      const lineStep = h1 ? 21 : h2 ? 18 : 15.5;
+      const indent = isBullet ? 14 : 0;
+      const textBody = h1 ? h1[1]! : h2 ? h2[1]! : isBullet ? `- ${isBullet[1]!}` : trimmed;
+      const textColor = h2 ? rgb(0.85, 0.36, 0.14) : h1 ? rgb(0.1, 0.09, 0.08) : rgb(0.16, 0.15, 0.14);
+
+      if (h1 || h2) y -= 4;
+      const wrapped = wrapTextToWidth(textBody, useFont, fontSize, maxWidth - indent);
+      for (const wl of wrapped) {
+        if (y < bottomLimit) {
+          page = doc.addPage([pageWidth, pageHeight]);
+          y = pageHeight - 58;
+        }
+        page.drawText(wl, {
+          x: marginX + indent,
+          y,
+          size: fontSize,
+          font: useFont,
+          color: textColor,
+        });
+        y -= lineStep;
+      }
     }
-    page.drawText(`Page ${i + 1} of ${Math.max(1, pagesText.length)}`, {
-      x: 48,
-      y: 28,
+  }
+
+  // Stamp consistent page numbers after automatic pagination
+  const allPages = doc.getPages();
+  const totalPages = allPages.length;
+  for (let i = 0; i < totalPages; i++) {
+    allPages[i]!.drawText(`Page ${i + 1} of ${totalPages}`, {
+      x: marginX,
+      y: 26,
       size: 9,
       font,
       color: rgb(0.45, 0.42, 0.39),
     });
   }
 
-  mkdirSync(dirname(outputAbs), { recursive: true });
-  writeFileSync(outputAbs, await doc.save());
-  return { pageCount: doc.getPageCount() };
+  atomicWritePdf(outputAbs, await doc.save());
+  return { pageCount: totalPages };
 }

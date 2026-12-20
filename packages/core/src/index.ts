@@ -835,6 +835,22 @@ export interface NeedsMePayload {
     wall?: string;
     url?: string;
     instructions?: string;
+    authMethod?:
+      | VaultAuthMethod
+      | "oauth"
+      | "captcha"
+      | "otp"
+      | "banking"
+      | "login"
+      | "signin"
+      | "rate"
+      | "blocked"
+      | "verification";
+    appName?: string;
+    domain?: string;
+    scopes?: string[];
+    tabId?: string;
+    canOpenCleanChrome?: boolean;
   };
   toolArgsPreview?: Record<string, unknown>;
   actionKind?: ActionKind;
@@ -1145,12 +1161,16 @@ export interface DriveFileEntry {
 
 export type VaultTrustTier = "auto" | "ask" | "human_only";
 
+export type VaultAuthMethod = "password" | "google_oauth" | "github_oauth" | "microsoft_oauth" | "apple_oauth" | "passkey";
+
 export interface VaultCredentialSummary {
   id: string;
   domain: string;
   label: string;
   username: string;
   trustTier: VaultTrustTier;
+  authMethod?: VaultAuthMethod;
+  linkedAccount?: string;
   hasTotp: boolean;
   notes: string;
   lastUsedAt: number | null;
@@ -1174,14 +1194,14 @@ export type UiFeedbackKind =
   | "move_ghost"
   | "style_tweak"
   | "lock"
-  | "tvashter_3d";
+  | "doc_selection";
 
 export interface UiFeedbackChip {
   id: string;
   badge: number;
   kind: UiFeedbackKind;
   label: string;
-  source: "browser" | "tvashter";
+  source: "browser" | "document";
   tabId?: string;
   url?: string;
   note?: string;
@@ -1192,8 +1212,9 @@ export interface UiFeedbackChip {
   targetRect?: { x: number; y: number; width: number; height: number };
   styleDiff?: Record<string, { before: string; after: string }>;
   imageRelPath?: string;
-  partId?: string;
-  pointMm?: [number, number, number];
+  filePath?: string;
+  rangeLabel?: string;
+  selectionText?: string;
   createdAt: number;
 }
 
@@ -1203,19 +1224,6 @@ export interface LockedUiElement {
   selector: string;
   label: string;
   createdAt: number;
-}
-
-export interface TvashterStatus {
-  installed: boolean;
-  running: boolean;
-  port: number;
-  url: string;
-  embedUrl: string;
-  mcpUrl: string;
-  repoDir: string | null;
-  activeProject: string | null;
-  projects: string[];
-  error?: string;
 }
 
 export type ServerNotice =
@@ -1243,9 +1251,8 @@ export type ServerNotice =
   | { type: "panels_changed"; panelId?: string; updatedBy?: "kiran" | "founder" | "system" }
   | { type: "needs_me_changed"; itemId?: string }
   | { type: "autonomy_changed" }
-  | { type: "files_changed"; rootId?: string }
+  | { type: "files_changed"; rootId?: string; relPath?: string; mtimeMs?: number }
   | { type: "vault_changed" }
-  | { type: "tvashter_changed" }
   | { type: "ui_feedback_chip"; chip: UiFeedbackChip }
   | {
       type: "browser_open_requested";
@@ -1259,6 +1266,8 @@ export type ServerNotice =
       beforeUrl?: string;
       undoId?: string;
       isUpdate?: boolean;
+      needsMeId?: string;
+      authMethod?: string;
     }
   | { type: "task_created"; task: AgentTask; eventId?: string }
   | { type: "task_updated"; task: AgentTask }
@@ -1274,12 +1283,7 @@ export function inferViewportKindFromUrl(url?: string, opts?: { handoffToUser?: 
   if (opts?.handoffToUser) return "handoff";
   const raw = (url ?? "").trim();
   const clean = raw.split("?")[0]!.split("#")[0]!.toLowerCase();
-  if (
-    clean.includes("127.0.0.1:7421") ||
-    clean.includes("localhost:7421") ||
-    clean.includes("/products/") ||
-    /\.(stl|obj|step|stp|glb|gltf|fcstd)$/.test(clean)
-  ) {
+  if (/\.(stl|obj|glb|gltf|3mf)$/.test(clean)) {
     return "product";
   }
   if (/\.(png|jpe?g|webp|gif|svg|bmp|avif)$/.test(clean)) {
@@ -1287,7 +1291,7 @@ export function inferViewportKindFromUrl(url?: string, opts?: { handoffToUser?: 
   }
   if (
     clean.includes("/view/") &&
-    (/\.(pdf|docx?|xlsx?|csv|tsv|md|markdown|txt|json|jsonl|ya?ml|toml|py|ts|tsx|js|jsx|css|sql|log|sh)$/.test(clean) ||
+    (/\.(pdf|docx?|xlsx?|ods|pptx?|csv|tsv|md|markdown|mmd|txt|json|jsonl|ya?ml|toml|py|ts|tsx|js|jsx|css|sql|log|sh)$/.test(clean) ||
       !/\.(html?|htm)$/.test(clean))
   ) {
     return "document";

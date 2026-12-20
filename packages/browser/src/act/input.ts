@@ -713,3 +713,122 @@ export async function scrollSmooth(
     await sleep(tick.after);
   }
 }
+
+/**
+ * Smoothly moves the pointer along a Bézier curve to hover over `box` without clicking.
+ */
+export async function moveHover(
+  cdp: PipeConnection,
+  sessionId: string,
+  from: Point,
+  box: Box,
+  opts: { pace?: Pace; random?: Random } = {},
+): Promise<Point> {
+  const pace = opts.pace ?? "natural";
+  const r = opts.random ?? Math.random;
+  const target = landingPoint(box, r);
+  const targetSize = Math.max(8, Math.min(box.width || 24, box.height || 24));
+  const steps = curvedPath(from, target, targetSize, pace, r);
+
+  for (const step of steps) {
+    await cdp.send(
+      "Input.dispatchMouseEvent",
+      {
+        type: "mouseMoved",
+        x: Math.round(step.x * 10) / 10,
+        y: Math.round(step.y * 10) / 10,
+      },
+      sessionId,
+    );
+    await sleep(step.after);
+  }
+  await sleep(Math.min(120, settleMs(pace, r)));
+  return target;
+}
+
+const KEY_ALIASES: Record<string, string> = {
+  esc: "Escape",
+  escape: "Escape",
+  enter: "Enter",
+  return: "Enter",
+  tab: "Tab",
+  space: "Space",
+  backspace: "Backspace",
+  del: "Delete",
+  delete: "Delete",
+  up: "ArrowUp",
+  arrowup: "ArrowUp",
+  down: "ArrowDown",
+  arrowdown: "ArrowDown",
+  left: "ArrowLeft",
+  arrowleft: "ArrowLeft",
+  right: "ArrowRight",
+  arrowright: "ArrowRight",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pgup: "PageUp",
+  pagedown: "PageDown",
+  pgdn: "PageDown",
+};
+
+/**
+ * Dispatches a key or shortcut combo like `"Escape"`, `"Tab"`, `"Cmd+K"`,
+ * `"Ctrl+A"`, `"Shift+Tab"`, or `"Alt+ArrowLeft"` via CDP.
+ */
+export async function pressKeyCombo(
+  cdp: PipeConnection,
+  sessionId: string,
+  combo: string,
+  pace: Pace = "natural",
+): Promise<string> {
+  const parts = combo
+    .split("+")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("press requires a key or combo (e.g. Escape, Enter, Tab, Cmd+K, Ctrl+A).");
+  }
+
+  let modifiers = 0; // Alt=1, Ctrl=2, Meta=4, Shift=8
+  const rawKey = parts[parts.length - 1]!;
+  for (const mod of parts.slice(0, -1)) {
+    const lower = mod.toLowerCase();
+    if (lower === "alt" || lower === "option") modifiers |= 1;
+    else if (lower === "ctrl" || lower === "control") modifiers |= 2;
+    else if (lower === "cmd" || lower === "meta" || lower === "super" || lower === "command") {
+      modifiers |= process.platform === "darwin" ? 4 : 2;
+    } else if (lower === "shift") modifiers |= 8;
+  }
+
+  const alias = KEY_ALIASES[rawKey.toLowerCase()];
+  const hold = pace === "fast" ? 18 : pace === "careful" ? 50 : 30;
+  if (alias && NAMED_KEYS[alias]) {
+    await pressKey(cdp, sessionId, alias, { modifiers, holdMs: hold });
+    return parts.length > 1 ? `${parts.slice(0, -1).join("+")}+${alias}` : alias;
+  }
+
+  if (rawKey.length === 1) {
+    const mapped = keyFor(rawKey);
+    const effectiveMods = modifiers | (mapped.shift ? 8 : 0);
+    const isCtrlOrMeta = (effectiveMods & 2) !== 0 || (effectiveMods & 4) !== 0;
+    const commands: string[] = [];
+    if (isCtrlOrMeta && rawKey.toLowerCase() === "a") commands.push("selectAll");
+    else if (isCtrlOrMeta && rawKey.toLowerCase() === "c") commands.push("copy");
+    else if (isCtrlOrMeta && rawKey.toLowerCase() === "v") commands.push("paste");
+    else if (isCtrlOrMeta && rawKey.toLowerCase() === "z") commands.push((effectiveMods & 8) ? "redo" : "undo");
+
+    await pressKey(cdp, sessionId, mapped.key, {
+      code: mapped.code,
+      vk: mapped.vk,
+      text: isCtrlOrMeta ? undefined : mapped.text,
+      modifiers: effectiveMods,
+      commands: commands.length ? commands : undefined,
+      holdMs: hold,
+    });
+    return combo;
+  }
+
+  await pressKey(cdp, sessionId, rawKey, { modifiers, holdMs: hold });
+  return combo;
+}

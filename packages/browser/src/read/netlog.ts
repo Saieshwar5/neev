@@ -141,9 +141,21 @@ export class NetLog {
   private readonly capacity: number;
   private rows: NetLogEntry[] = [];
   private byId = new Map<string, NetLogEntry>();
+  private activeDataIds = new Set<string>();
+  private lastActivityMs = 0;
 
   constructor(capacity = DEFAULT_NETLOG_CAPACITY) {
     this.capacity = Math.max(1, capacity);
+  }
+
+  /** Number of currently in-flight XHR/Fetch/Document API requests. */
+  get inFlightCount(): number {
+    return this.activeDataIds.size;
+  }
+
+  /** Timestamp (ms) of the most recent network start/finish event. */
+  get lastActivityAt(): number {
+    return this.lastActivityMs;
   }
 
   recordRequest(entry: {
@@ -155,19 +167,27 @@ export class NetLog {
     headers?: Record<string, unknown>;
   }): void {
     if (!isInterestingRequest(entry.url, entry.resourceType)) return;
+    const now = entry.startedAt ?? Date.now();
+    this.lastActivityMs = Math.max(this.lastActivityMs, now);
     const row: NetLogEntry = {
       requestId: entry.requestId,
       method: entry.method.toUpperCase(),
       url: entry.url,
       resourceType: entry.resourceType,
-      startedAt: entry.startedAt ?? Date.now(),
+      startedAt: now,
       headers: sanitizeHeaders(entry.headers),
     };
+    if (isDataRequest(row) || row.resourceType === "Document") {
+      this.activeDataIds.add(row.requestId);
+    }
     this.rows.push(row);
     this.byId.set(row.requestId, row);
     while (this.rows.length > this.capacity) {
       const oldest = this.rows.shift();
-      if (oldest) this.byId.delete(oldest.requestId);
+      if (oldest) {
+        this.byId.delete(oldest.requestId);
+        this.activeDataIds.delete(oldest.requestId);
+      }
     }
   }
 
@@ -176,12 +196,15 @@ export class NetLog {
     if (!row) return;
     row.status = status;
     if (mimeType) row.mimeType = mimeType;
+    this.lastActivityMs = Date.now();
   }
 
   recordFinished(requestId: string, encodedDataLength?: number): void {
+    this.activeDataIds.delete(requestId);
     const row = this.byId.get(requestId);
     if (!row) return;
     row.finishedAt = Date.now();
+    this.lastActivityMs = row.finishedAt;
     row.durationMs = Math.max(0, row.finishedAt - row.startedAt);
     if (encodedDataLength !== undefined && encodedDataLength > 0) {
       row.encodedDataLength = encodedDataLength;
@@ -189,9 +212,11 @@ export class NetLog {
   }
 
   recordFailed(requestId: string, errorText: string): void {
+    this.activeDataIds.delete(requestId);
     const row = this.byId.get(requestId);
     if (!row) return;
     row.finishedAt = Date.now();
+    this.lastActivityMs = row.finishedAt;
     row.durationMs = Math.max(0, row.finishedAt - row.startedAt);
     row.errorText = errorText || "failed";
   }
@@ -260,10 +285,34 @@ export class NetLog {
   clear(): void {
     this.rows = [];
     this.byId.clear();
+    this.activeDataIds.clear();
   }
 
   entries(): NetLogEntry[] {
     return this.rows.slice();
+  }
+
+  /** Return formatted mutating HTTP requests (POST/PUT/PATCH/DELETE) started at or after `sinceMs`. */
+  recentMutatingRequests(sinceMs: number): string[] {
+    const out: string[] = [];
+    for (const row of this.rows) {
+      if (row.startedAt < sinceMs) continue;
+      if (row.method === "GET" || row.method === "HEAD" || row.method === "OPTIONS") continue;
+      let hostPath = row.url.slice(0, 72);
+      try {
+        const u = new URL(row.url);
+        hostPath = `${u.host}${u.pathname}`;
+      } catch {
+        // fallback
+      }
+      const statusSuffix = row.errorText
+        ? ` -> ERR (${row.errorText.slice(0, 28)})`
+        : row.status !== undefined
+          ? ` -> ${row.status}`
+          : " (pending)";
+      out.push(`${row.method} ${hostPath}${statusSuffix}`);
+    }
+    return out;
   }
 
   renderNetLog(limit = 25, opts: { all?: boolean } = {}): string {

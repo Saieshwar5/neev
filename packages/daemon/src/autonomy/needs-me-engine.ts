@@ -248,10 +248,22 @@ export class NeedsMeEngine {
         }
         const inv = await this.deps.tools.invoke(cb.toolName, args, {
           origin: "interactive",
+          jobId: item.taskId ?? null,
           bypassGateApprovalId: item.id,
         });
         toolResult = { ok: inv.ok, toolName: cb.toolName, summary: inv.summary };
         summary = inv.ok ? `Executed ${cb.toolName}: ${inv.summary}` : `${cb.toolName} failed: ${inv.error ?? inv.summary}`;
+        if (item.taskId) {
+          const linked = this.deps.store.getAgentTask(item.taskId);
+          if (linked && (linked.status === "waiting_on_you" || linked.status === "running" || linked.status === "queued")) {
+            const delivered = this.deps.tasks.deliverNote(
+              item.taskId,
+              `[Needs Me Approved & Executed] ${summary}${note ? `\nFounder note: ${note}` : ""}`,
+              null,
+            );
+            if (delivered) resumedTaskId = delivered.id;
+          }
+        }
       } else if (cb?.mode === "resume_task") {
         const delivered = this.deps.tasks.deliverNote(cb.taskId, noteBody, null);
         if (delivered) {

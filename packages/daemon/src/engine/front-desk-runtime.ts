@@ -242,13 +242,14 @@ export class FrontDeskRuntime {
         topicId: msg.userEvent.topicId,
         sourceEventId: msg.userEvent.id,
         announce: false,
+        feedbackChips: msg.feedbackChips,
       });
       const d: TaskRouteDecision = { ...decision, taskId: task.id, title: task.title };
       this.recordRoute(msg, d);
       return { decision: d };
     }
     if (decision.kind === "route_to_task" && decision.taskId) {
-      const task = this.deps.tasks.deliverNote(decision.taskId, body, msg.userEvent.id);
+      const task = this.deps.tasks.deliverNote(decision.taskId, body, msg.userEvent.id, msg.feedbackChips);
       if (task) {
         const d: TaskRouteDecision = { ...decision, title: task.title };
         this.recordRoute(msg, d);

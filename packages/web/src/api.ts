@@ -72,12 +72,12 @@ import type {
   WebhookAuthMode,
   WebhookEndpointRule,
   TopicOrganizationSummary,
-  TvashterStatus,
   UiFeedbackChip,
   UpstreamMcpAuthSource,
   UpstreamMcpPolicy,
   UpstreamMcpServerStatus,
   UpstreamMcpTransport,
+  VaultAuthMethod,
   VaultCredentialSummary,
   VaultStatus,
   VaultTrustTier,
@@ -253,7 +253,6 @@ export interface BootstrapPayload {
   driveRoots?: DriveRootPayload[];
   mounts?: FolderMount[];
   vaultStatus?: VaultStatus;
-  tvashter?: TvashterStatus;
   lockedUiElements?: LockedUiElement[];
 }
 
@@ -279,6 +278,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      "X-Neev-UI": "1",
       ...(init?.headers ?? {}),
     },
   });
@@ -1204,15 +1204,27 @@ export const api = {
   vaultAdd: (payload: {
     domain: string;
     label?: string;
-    username: string;
-    password: string;
+    username?: string;
+    password?: string;
     totpSecret?: string;
     trustTier?: VaultTrustTier;
+    authMethod?: VaultAuthMethod;
+    linkedAccount?: string;
     notes?: string;
   }) => req<{ ok: boolean; credential: VaultCredentialSummary }>("/api/vault/credentials", { method: "POST", body: JSON.stringify(payload) }),
   vaultUpdate: (
     id: string,
-    patch: Partial<{ domain: string; label: string; username: string; password: string; totpSecret: string; trustTier: VaultTrustTier; notes: string }>,
+    patch: Partial<{
+      domain: string;
+      label: string;
+      username: string;
+      password: string;
+      totpSecret: string;
+      trustTier: VaultTrustTier;
+      authMethod: VaultAuthMethod;
+      linkedAccount: string;
+      notes: string;
+    }>,
   ) =>
     req<{ ok: boolean; credential: VaultCredentialSummary }>(`/api/vault/credentials/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -1220,24 +1232,22 @@ export const api = {
     }),
   vaultDelete: (id: string) =>
     req<{ ok: boolean }>(`/api/vault/credentials/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  vaultBlindFill: (payload: { credentialId?: string; submit?: boolean; approvedByHuman?: boolean } = {}) =>
+  vaultBlindFill: (payload: { credentialId?: string; tabId?: string; submit?: boolean; approvedByHuman?: boolean } = {}) =>
     req<{ ok: boolean; action: string; message: string; filledFields?: string[]; needsMeId?: string }>("/api/vault/blind-fill", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
-  // Agent-First V2: Tvashter Physical Product Studio
-  tvashterStatus: () => req<{ ok: boolean; tvashter: TvashterStatus }>("/api/tvashter/status"),
-  tvashterStart: (payload: { project?: string; port?: number } = {}) =>
-    req<{ ok: boolean; tvashter: TvashterStatus; error?: string }>("/api/tvashter/start", {
+  // Document Creation
+  driveCreateDocument: (payload: {
+    rootId?: string;
+    relPath: string;
+    kind: "md" | "csv" | "xlsx" | "docx" | "pptx" | "mmd";
+    title?: string;
+  }) =>
+    req<{ ok: boolean; rootId: string; relPath: string; viewUrl: string; name: string }>("/api/files/create", {
       method: "POST",
       body: JSON.stringify(payload),
-    }),
-  tvashterStop: () => req<{ ok: boolean; tvashter: TvashterStatus }>("/api/tvashter/stop", { method: "POST" }),
-  tvashterCreateProject: (name: string, template?: string) =>
-    req<{ ok: boolean; project: { name: string; dir: string }; tvashter: TvashterStatus }>("/api/tvashter/projects", {
-      method: "POST",
-      body: JSON.stringify({ name, ...(template ? { template } : {}) }),
     }),
 
   // Agent-First V2: 8-Tool Universal Co-Design APIs
@@ -1311,6 +1321,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+  browserHandoffComplete: (tabId?: string, note?: string) =>
+    req<{ ok: boolean; resolvedCount: number; resumedTaskIds: string[]; browser: BrowserStatusPayload; message: string }>(
+      "/api/browser/handoff-complete",
+      {
+        method: "POST",
+        body: JSON.stringify({ ...(tabId ? { tabId } : {}), ...(note ? { note } : {}) }),
+      },
+    ),
 };
 
 export function subscribeStream(

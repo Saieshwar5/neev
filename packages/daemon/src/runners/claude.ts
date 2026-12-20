@@ -158,9 +158,7 @@ export class ClaudeRunner implements RunnerAdapter {
         "mcp__neev__*",
         "Bash(neev-browser:*)",
         "Bash(neev-view:*)",
-        "Bash(neev-studio:*)",
         "Bash(neev-tool:*)",
-        "Bash(tvashter:*)",
       );
       if (apiBase) {
         args.push(

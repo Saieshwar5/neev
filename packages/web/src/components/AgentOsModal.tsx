@@ -40,7 +40,7 @@ export type AgentStudioView = "home" | "files" | "memory" | "automations" | "int
 export type AgentOsTab = AgentStudioView | "now" | "schedules" | "connections" | "tony";
 
 type PrefSubTab = "persona" | "brain" | "voice" | "safety";
-type FilesFilter = "all" | "inbox" | "docs" | "products" | "downloads";
+type FilesFilter = "all" | "inbox" | "docs" | "downloads";
 
 export interface AgentOsModalProps {
   open: boolean;
@@ -77,8 +77,6 @@ export interface AgentOsModalProps {
   onAttachFileToChat: (entry: DriveFileEntry) => void;
   onOpenRightTarget: (target: NonNullable<NeedsMeItem["rightTarget"]>) => void;
   onOpenSearch: () => void;
-  onOpenTvashter: () => void;
-  tvashterStarting: boolean;
   onDraftToChat: (prompt: string) => void;
   onToggleTheme: () => void;
   onOpenSetupWizard?: () => void;
@@ -393,13 +391,12 @@ export function AgentOsModal(props: AgentOsModalProps) {
         } else {
           setContentHits([]);
           if (filesFilter === "all") {
-            const [docs, inbox, prods, dl] = await Promise.all([
+            const [docs, inbox, dl] = await Promise.all([
               api.driveList({ root: "workspace", path: "docs" }).catch(() => ({ entries: [] })),
               api.driveList({ root: "workspace", path: "inbox" }).catch(() => ({ entries: [] })),
-              api.driveList({ root: "workspace", path: "products" }).catch(() => ({ entries: [] })),
               api.driveList({ root: "workspace", path: "downloads" }).catch(() => ({ entries: [] })),
             ]);
-            const merged = [...inbox.entries, ...docs.entries, ...prods.entries, ...dl.entries].sort(
+            const merged = [...inbox.entries, ...docs.entries, ...dl.entries].sort(
               (a, b) => b.mtimeMs - a.mtimeMs,
             );
             if (!cancelled) setDriveEntries(merged.slice(0, 30));
@@ -921,7 +918,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             { id: "all", label: "Recent" },
                             { id: "inbox", label: "Inbox" },
                             { id: "docs", label: "Docs" },
-                            { id: "products", label: "Products (3D)" },
                             { id: "downloads", label: "Downloads" },
                           ] as const
                         ).map((f) => (
@@ -937,20 +933,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
                             {f.label}
                           </button>
                         ))}
-                        {filesFilter === "products" && (
-                          <button
-                            type="button"
-                            className="neev-btn neev-btn-accent"
-                            style={{ marginLeft: "auto", padding: "5px 12px", fontSize: 11.5 }}
-                            disabled={props.tvashterStarting}
-                            onClick={() => {
-                              props.onClose();
-                              props.onOpenTvashter();
-                            }}
-                          >
-                            🧊 {props.tvashterStarting ? "Starting 3D Studio…" : "Open 3D Studio"}
-                          </button>
-                        )}
                       </div>
 
                       {contentHits.length > 0 && (
@@ -1002,7 +984,6 @@ export function AgentOsModal(props: AgentOsModalProps) {
                           </div>
                         ) : (
                           driveEntries.map((entry) => {
-                            const isProductDir = entry.kind === "dir" && entry.relPath.startsWith("products");
                             return (
                               <div key={`${entry.rootId}:${entry.relPath}`} className="studio-file-row">
                                 <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
@@ -1019,19 +1000,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                   </div>
                                 </div>
                                 <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                                  {isProductDir ? (
-                                    <button
-                                      type="button"
-                                      className="neev-btn neev-btn-accent"
-                                      style={{ padding: "5px 11px", fontSize: 12 }}
-                                      onClick={() => {
-                                        props.onClose();
-                                        props.onOpenTvashter();
-                                      }}
-                                    >
-                                      Open 3D Studio
-                                    </button>
-                                  ) : entry.kind === "file" ? (
+                                  {entry.kind === "file" ? (
                                     <>
                                       <button
                                         type="button"

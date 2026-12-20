@@ -53,6 +53,8 @@ import {
   buildMoveGhostDescriptor,
   createStubBrowserDevice,
   RealChromiumBrowserDevice,
+  type BrowserCommandRequest,
+  type BrowserCommandResult,
   type BrowserDevice,
 } from "@neev/browser";
 import { CustomAppPlatform } from "./apps/runtime.ts";
@@ -132,9 +134,7 @@ import { TaskEngine } from "./engine/task-engine.ts";
 import { InProcessNodeTransport } from "./sandbox.ts";
 import { NeevStore } from "./store.ts";
 import { ToolRegistry } from "./tools/registry.ts";
-import { TvashterManager } from "./tvashter/manager.ts";
-import { handleTvashterRoutes } from "./tvashter/routes.ts";
-import { blindFillActiveTab, createCdpBlindInjector, type BlindFillDeps } from "./vault/blind-fill.ts";
+import { blindFillActiveTab, createTrustedCdpBlindInjector, type BlindFillDeps } from "./vault/blind-fill.ts";
 import { handleVaultRoutes } from "./vault/routes.ts";
 import { NeevPasswordVault } from "./vault/vault.ts";
 
@@ -254,7 +254,6 @@ export class NeevDaemon {
   readonly drive: NeevDrive;
   readonly fileIndex: NeevFileIndexer;
   readonly vault: NeevPasswordVault;
-  readonly tvashter: TvashterManager;
   readonly beforeAfter = new BeforeAfterStore();
   private lockedUiElements: LockedUiElement[] = [];
   readonly safeMode: boolean;
@@ -295,6 +294,10 @@ export class NeevDaemon {
     updatedAt: Date.now(),
   };
   private lastInteractiveAt = Date.now();
+  private activeBrowserHandoffs = new Map<
+    string,
+    { needsMeId: string; taskId?: string | null; url: string; authMethod?: string; appName?: string }
+  >();
   readonly sessions: SessionManager;
   readonly tasks: TaskEngine;
   readonly frontDesk: FrontDeskRuntime;
@@ -328,6 +331,7 @@ export class NeevDaemon {
           filesRootDir: this.paths.filesDir,
           downloadDir: this.paths.downloadsDir,
           onStateChange: () => this.broker.publish({ type: "browser_changed" }),
+          onSignInResumed: (info) => this.handleCleanSignInResumed(info),
           onAgentAction: (ev) =>
             this.broker.publish({
               type: "browser_action",
@@ -342,11 +346,6 @@ export class NeevDaemon {
     this.drive = new NeevDrive(this.paths);
     this.fileIndex = new NeevFileIndexer(this.drive, this.store);
     this.vault = new NeevPasswordVault(this.paths.vaultPath);
-    this.tvashter = new TvashterManager({
-      paths: this.paths,
-      onStatusChange: () => this.broker.publish({ type: "tvashter_changed" }),
-      onPinChip: (chip) => this.broker.publish({ type: "ui_feedback_chip", chip }),
-    });
     this.tools = new ToolRegistry({
       paths: this.paths,
       store: this.store,
@@ -355,11 +354,11 @@ export class NeevDaemon {
       nodeTransport: this.nodeTransport,
       connectors: this.connectors,
       browser: this.browser,
+      runBrowserCommand: (req) => this.runAgentBrowserCommand(req),
       apps: this.apps,
       drive: this.drive,
       searchDriveContent: (q, opts) => this.fileIndex.search(q, opts),
       vault: this.vault,
-      tvashter: this.tvashter,
       blindFill: (opts) => blindFillActiveTab(this.buildBlindFillDeps(), opts),
       getListenUrl: () => this.listenUrl,
     });
@@ -484,6 +483,8 @@ export class NeevDaemon {
       getIdentity: () => this.identity,
       getToolGuide: () => this.tools.renderCliGuide(),
       getMemories: () => this.store.listMemories({ limit: 14 }),
+      getRightWingContext: () => this.rightWingContext,
+      getLockedUi: () => this.lockedUiElements,
       getDoctor: doctor,
       isUserAway: () => this.broker.clientCount === 0 || Date.now() - this.lastInteractiveAt > 10 * 60_000,
       raiseNeedsMe: (input) => {
@@ -652,7 +653,7 @@ export class NeevDaemon {
       ...(this.socketPath ? { NEEV_SOCKET_PATH: this.socketPath } : {}),
       NEEV_ORIGIN: origin,
       ...(turnId ? { NEEV_TURN_ID: turnId } : {}),
-      ...(jobId ? { NEEV_JOB_ID: jobId } : {}),
+      ...(jobId ? { NEEV_JOB_ID: jobId, NEEV_TASK_ID: jobId } : {}),
     };
   }
 
@@ -1005,19 +1006,324 @@ export class NeevDaemon {
       turnId: this.frontDesk.activeState?.turnId ?? null,
     });
   }
+  private resolveActiveTaskId(explicitTaskId?: string | null): string | null {
+    if (explicitTaskId && explicitTaskId.trim()) return explicitTaskId.trim();
+    try {
+      const running = this.store.listAgentTasks({ statuses: ["running"], limit: 2 });
+      if (running.length === 1) return running[0]!.id;
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  private verifyHumanRequest(req: IncomingMessage): boolean {
+    const callerHdr = String(req.headers["x-neev-caller"] ?? "").toLowerCase();
+    if (callerHdr === "agent") return false;
+    if (String(req.headers["x-neev-ui"] ?? "") === "1") return true;
+    const origin = String(req.headers.origin ?? "");
+    const referer = String(req.headers.referer ?? "");
+    const check = origin || referer;
+    if (!check) return false;
+    return (
+      check.startsWith(this.listenUrl) ||
+      check.startsWith("http://127.0.0.1:") ||
+      check.startsWith("http://localhost:") ||
+      check.startsWith("app://") ||
+      check.startsWith("file://")
+    );
+  }
+
+  private extractSafeDomain(rawUrl?: string): string | undefined {
+    if (!rawUrl) return undefined;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+      return u.hostname.toLowerCase();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async runAgentBrowserCommand(
+    req: BrowserCommandRequest & { bypassRiskGuard?: boolean },
+  ): Promise<BrowserCommandResult> {
+    const taskId = this.resolveActiveTaskId(req.taskId) ?? undefined;
+    const caller = req.caller === "user" ? "user" : "agent";
+    let safeArgs = req.args ? { ...req.args } : {};
+    // Prevent untrusted agent callers from forging `confirmed: true` to bypass pre-click risk gates
+    if (caller !== "user" && !req.bypassRiskGuard && safeArgs.confirmed === true) {
+      delete safeArgs.confirmed;
+    }
+
+    const out = await this.browser.execCommand({
+      verb: req.verb,
+      args: safeArgs,
+      tabId: req.tabId,
+      taskId,
+      caller,
+    });
+
+    const activeTabObj = this.browser.status().tabs.find((t) => t.id === out.tabId);
+
+    // 1. Pre-click safety guard (money/checkout/delete/send) -> Needs Me action_approval with executable onApprove
+    if (out.riskyAction) {
+      const item = this.store.createNeedsMeItem({
+        category: out.riskyAction.kind === "money" ? "money_commitment" : "blocked_job",
+        severity: "high",
+        kind: "action_approval",
+        title: `Approve browser action: ${out.riskyAction.label}`,
+        impact: out.riskyAction.reason,
+        recommendation:
+          "Review the highlighted page in WEB. Click Approve to perform this single click, or Decline to cancel.",
+        primaryLabel: "Approve & Click",
+        secondaryLabel: "Decline",
+        taskId: taskId ?? null,
+        onApprove: {
+          mode: "invoke_tool",
+          toolName: "browser_cmd",
+          args: {
+            verb: req.verb,
+            args: { ...safeArgs, confirmed: true },
+            ...(out.tabId ? { tabId: out.tabId } : {}),
+          },
+        },
+        rightTarget: {
+          app: "browser",
+          label: "Inspect in Browser",
+          ...(out.riskyAction.url ? { pathOrUrl: out.riskyAction.url } : {}),
+        },
+      });
+      this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+      this.broker.publish({
+        type: "browser_open_requested",
+        reason: out.riskyAction.reason,
+        ...(out.riskyAction.url ? { url: out.riskyAction.url } : {}),
+        tabId: out.tabId,
+        handoffToUser: false,
+        interactive: true,
+        viewportKind: "handoff",
+        title: activeTabObj?.title || undefined,
+        needsMeId: item.id,
+      });
+      out.data = { ...(out.data ?? {}), needsMeId: item.id };
+      return out;
+    }
+
+    // 2. Automatic Human Handoff (CAPTCHA / 2FA / Sign-in / Google OAuth / request-auth)
+    if (out.challenge?.detected) {
+      const authMethod =
+        out.challenge.oauthProvider === "google"
+          ? "google_oauth"
+          : out.challenge.oauthProvider === "microsoft"
+            ? "microsoft_oauth"
+            : out.challenge.oauthProvider === "apple"
+              ? "apple_oauth"
+              : out.challenge.oauthProvider === "github"
+                ? "github_oauth"
+                : out.challenge.wall === "oauth"
+                  ? "google_oauth"
+                  : out.challenge.wall ?? "login";
+      const pageUrl = activeTabObj?.url || "";
+      const domain = this.extractSafeDomain(pageUrl);
+      const appName =
+        (typeof out.data?.appName === "string" && out.data.appName.trim()) ||
+        activeTabObj?.title ||
+        domain ||
+        "Website";
+      const canOpenCleanChrome = Boolean(
+        out.challenge.canOpenCleanChrome ||
+          authMethod === "google_oauth" ||
+          authMethod === "microsoft_oauth" ||
+          authMethod === "apple_oauth",
+      );
+
+      const item = this.store.createNeedsMeItem({
+        category: "blocked_job",
+        severity: "high",
+        kind: "human_handoff",
+        title: `Browser needs you (${(out.challenge.wall ?? "verification").toUpperCase()}): ${out.challenge.reason}`,
+        impact: "Kiran paused browser automation and switched the tab to You Driving.",
+        recommendation:
+          out.challenge.handoffPrompt ||
+          "Complete sign-in or verification in the Right Browser, then click Done — Hand Back.",
+        primaryLabel: "Done — Resume Kiran",
+        secondaryLabel: "Dismiss",
+        taskId: taskId ?? null,
+        payload: {
+          handoff: {
+            wall: out.challenge.wall ?? "verification",
+            url: pageUrl,
+            instructions: out.challenge.handoffPrompt || out.challenge.reason,
+            authMethod,
+            appName,
+            ...(domain ? { domain } : {}),
+            ...(out.challenge.scopes?.length ? { scopes: out.challenge.scopes } : {}),
+            ...(out.tabId ? { tabId: out.tabId } : {}),
+            canOpenCleanChrome,
+          },
+        },
+        onApprove: taskId ? { mode: "resume_task", taskId } : { mode: "notify_only" },
+        rightTarget: {
+          app: "browser",
+          label: "Open Browser",
+          ...(pageUrl ? { pathOrUrl: pageUrl } : {}),
+        },
+      });
+      this.activeBrowserHandoffs.set(out.tabId || "active", {
+        needsMeId: item.id,
+        taskId,
+        url: pageUrl,
+        authMethod,
+        appName,
+      });
+      this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+      this.broker.publish({ type: "browser_changed" });
+      this.broker.publish({
+        type: "browser_open_requested",
+        reason: out.challenge.reason || "Human verification needed",
+        ...(pageUrl ? { url: pageUrl } : {}),
+        tabId: out.tabId,
+        handoffToUser: true,
+        interactive: true,
+        viewportKind: "handoff",
+        title: activeTabObj?.title || undefined,
+        needsMeId: item.id,
+        authMethod,
+      });
+      out.data = { ...(out.data ?? {}), needsMeId: item.id, authMethod };
+      return out;
+    }
+
+    // 3. Normal agent browsing runs silently in background unless `show: true` was requested
+    if (
+      out.ok &&
+      ["open", "click", "type", "fill", "press", "hover", "select", "scroll", "upload", "dismiss", "back", "forward", "reload"].includes(
+        req.verb,
+      )
+    ) {
+      this.broker.publish({
+        type: "browser_open_requested",
+        reason: `${activeTabObj?.title ? activeTabObj.title.slice(0, 48) : `Browsing (${req.verb})`}`,
+        ...(activeTabObj?.url ? { url: activeTabObj.url } : {}),
+        tabId: out.tabId,
+        interactive: safeArgs.show === true,
+        viewportKind: "peek",
+        title: activeTabObj?.title || undefined,
+      });
+    }
+
+    return out;
+  }
+
+  private completeBrowserHandoff(
+    tabId?: string,
+    opts: { note?: string; viaCleanChrome?: boolean; restoredUrl?: string } = {},
+  ): { resolvedCount: number; resumedTaskIds: string[] } {
+    const matchedKeys: string[] = [];
+    for (const [key] of this.activeBrowserHandoffs) {
+      if (!tabId || opts.viaCleanChrome || key === tabId || key === "active") {
+        matchedKeys.push(key);
+      }
+    }
+
+    // Hand control back to agent on the target tab (or active tab after Clean Chrome resume)
+    const targetTabId = tabId || this.browser.status().activeTabId || undefined;
+    if (targetTabId) {
+      try {
+        this.browser.setDriver(targetTabId, "agent");
+      } catch {
+        // tab may already be closed or restarted
+      }
+    }
+
+    let resolvedCount = 0;
+    const resumedTaskIds: string[] = [];
+
+    for (const key of matchedKeys) {
+      const entry = this.activeBrowserHandoffs.get(key);
+      this.activeBrowserHandoffs.delete(key);
+      if (!entry) continue;
+
+      try {
+        this.store.decideNeedsMeItem(entry.needsMeId, "resolved", 0, {
+          action: "handoff_done",
+          ...(opts.note ? { note: opts.note } : {}),
+        });
+        this.broker.publish({ type: "needs_me_changed", itemId: entry.needsMeId });
+        resolvedCount += 1;
+      } catch {
+        // already decided
+      }
+
+      // Record OAuth app metadata quietly in Vault if unlocked so future turns know it's an OAuth app
+      const oauthMethods = new Set(["google_oauth", "github_oauth", "microsoft_oauth", "apple_oauth", "passkey"]);
+      const effectiveUrl = opts.restoredUrl || entry.url;
+      const domain = this.extractSafeDomain(effectiveUrl);
+      if (
+        domain &&
+        domain !== "accounts.google.com" &&
+        domain !== "login.microsoftonline.com" &&
+        domain !== "appleid.apple.com" &&
+        (opts.viaCleanChrome || (entry.authMethod && oauthMethods.has(entry.authMethod)))
+      ) {
+        try {
+          const method = (entry.authMethod && oauthMethods.has(entry.authMethod)
+            ? entry.authMethod
+            : "google_oauth") as "google_oauth" | "github_oauth" | "microsoft_oauth" | "apple_oauth" | "passkey";
+          this.vault.recordOAuthApp({
+            domain,
+            label: entry.appName || domain,
+            authMethod: method,
+          });
+          this.broker.publish({ type: "vault_changed" });
+        } catch {
+          // non-fatal if vault is locked or domain invalid
+        }
+      }
+
+      if (entry.taskId) {
+        const task = this.store.getAgentTask(entry.taskId);
+        if (task && (task.status === "waiting_on_you" || task.status === "running" || task.status === "queued")) {
+          const resumeMsg = opts.viaCleanChrome
+            ? `[Browser Sign-In Complete] Founder finished signing in via Clean Chrome${effectiveUrl ? ` (${effectiveUrl})` : ""} and returned browser control to you. Run \`neev-browser read\` and continue your task.`
+            : `[Browser Handoff Complete] Founder completed the requested browser action${effectiveUrl ? ` on ${effectiveUrl}` : ""} and handed control back to you.${opts.note ? ` Note: ${opts.note}` : ""} Run \`neev-browser read\` and continue.`;
+          const delivered = this.tasks.deliverNote(entry.taskId, resumeMsg, null);
+          if (delivered) resumedTaskIds.push(delivered.id);
+        }
+      }
+    }
+
+    this.broker.publish({ type: "browser_changed" });
+    return { resolvedCount, resumedTaskIds };
+  }
+
+  private handleCleanSignInResumed(info: { restoredUrl?: string; activeTabId: string | null }): void {
+    this.completeBrowserHandoff(info.activeTabId ?? undefined, {
+      viaCleanChrome: true,
+      restoredUrl: info.restoredUrl,
+    });
+  }
+
   private buildBlindFillDeps(): BlindFillDeps {
-    const injectCredentialsIntoTab = createCdpBlindInjector(async (tabId, method, params) => {
+    const injectCredentialsIntoTab = createTrustedCdpBlindInjector(async (tabId, method, params) => {
+      if (this.browser.sendCdpToTab) {
+        return await this.browser.sendCdpToTab(tabId, method, params, "vault");
+      }
       if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
-        const value = await this.browser.evalInTab(tabId, params.expression, "agent");
+        const value = await this.browser.evalInTab(tabId, params.expression, "vault");
         return { result: { value } };
       }
       return {};
     });
     return {
       vault: this.vault,
-      getActiveTab: () => {
+      getActiveTab: (requestedTabId?: string) => {
         const st = this.browser.status();
-        const active = st.tabs.find((t) => t.active) ?? st.tabs[0];
+        const active =
+          (requestedTabId ? st.tabs.find((t) => t.id === requestedTabId) : null) ??
+          st.tabs.find((t) => t.active) ??
+          st.tabs[0];
         if (!active) return null;
         return { id: active.id, url: active.url, title: active.title, private: active.private };
       },
@@ -1038,20 +1344,70 @@ export class NeevDaemon {
           ...(opts.url ? { url: opts.url } : {}),
           handoffToUser: opts.handoffToUser,
           interactive: true,
-          viewportKind: opts.handoffToUser ? "handoff" : inferViewportKindFromUrl(opts.url, { handoffToUser: opts.handoffToUser }),
+          viewportKind: opts.handoffToUser
+            ? "handoff"
+            : inferViewportKindFromUrl(opts.url, { handoffToUser: opts.handoffToUser }),
+          ...(opts.needsMeId ? { needsMeId: opts.needsMeId } : {}),
+          ...(opts.authMethod ? { authMethod: opts.authMethod } : {}),
         });
       },
       raiseNeedsMe: (input) => {
+        const taskId = this.resolveActiveTaskId(input.taskId);
+        const isAskApproval = input.kind === "action_approval" && Boolean(input.credentialId);
+
         const item = this.store.createNeedsMeItem({
           category: input.category,
           severity: input.severity,
+          kind: isAskApproval ? "action_approval" : "human_handoff",
           title: input.title,
           impact: input.impact,
           recommendation: input.recommendation,
-          primaryLabel: "Done — Resume Kiran",
-          secondaryLabel: "Dismiss",
-          rightTarget: { app: "browser", label: "Open Browser", ...(input.url ? { pathOrUrl: input.url } : {}) },
+          primaryLabel: isAskApproval ? "Approve Blind Fill" : "Done — Resume Kiran",
+          secondaryLabel: isAskApproval ? "Decline" : "Dismiss",
+          taskId,
+          ...(isAskApproval
+            ? {
+                onApprove: {
+                  mode: "invoke_tool",
+                  toolName: "vault_blind_fill",
+                  args: {
+                    credentialId: input.credentialId,
+                    submit: input.submit === true,
+                    ...(input.tabId ? { tabId: input.tabId } : {}),
+                  },
+                },
+              }
+            : {
+                payload: {
+                  handoff: {
+                    wall: input.authMethod && input.authMethod !== "password" ? "oauth" : "login",
+                    url: input.url ?? "",
+                    instructions: input.recommendation,
+                    ...(input.authMethod ? { authMethod: input.authMethod } : {}),
+                    ...(input.label ? { appName: input.label } : {}),
+                    ...(input.domain ? { domain: input.domain } : {}),
+                    ...(input.tabId ? { tabId: input.tabId } : {}),
+                    ...(input.canOpenCleanChrome ? { canOpenCleanChrome: true } : {}),
+                  },
+                },
+                onApprove: taskId ? { mode: "resume_task", taskId } : { mode: "notify_only" },
+              }),
+          rightTarget: {
+            app: "browser",
+            label: "Open Browser",
+            ...(input.url ? { pathOrUrl: input.url } : {}),
+          },
         });
+
+        if (!isAskApproval) {
+          this.activeBrowserHandoffs.set(input.tabId || "active", {
+            needsMeId: item.id,
+            taskId,
+            url: input.url ?? "",
+            authMethod: input.authMethod,
+            appName: input.label,
+          });
+        }
         this.broker.publish({ type: "needs_me_changed", itemId: item.id });
         return item.id;
       },
@@ -1777,7 +2133,6 @@ export class NeevDaemon {
           driveRoots: this.drive.listRoots(),
           mounts: this.drive.listMounts(),
           vaultStatus: this.vault.status(),
-          tvashter: this.tvashter.status(),
           lockedUiElements: this.lockedUiElements,
         });
         return;
@@ -2761,7 +3116,6 @@ export class NeevDaemon {
           driveRoots: this.drive.listRoots(),
           mounts: this.drive.listMounts(),
           vaultStatus: this.vault.status(),
-          tvashter: this.tvashter.status(),
           lockedUiElements: this.lockedUiElements,
         });
         return;
@@ -3391,7 +3745,11 @@ export class NeevDaemon {
             return;
           }
           if (action === "driver") {
-            const tab = this.browser.setDriver(tabId, body.driver === "agent" ? "agent" : "user");
+            const nextDriver = body.driver === "agent" ? "agent" : "user";
+            const tab = this.browser.setDriver(tabId, nextDriver);
+            if (nextDriver === "agent") {
+              this.completeBrowserHandoff(tabId);
+            }
             sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
             return;
           }
@@ -3636,50 +3994,24 @@ export class NeevDaemon {
         const verb = String(body.verb ?? "").trim();
         const args = body.args && typeof body.args === "object" ? (body.args as Record<string, unknown>) : {};
         const tabId = typeof body.tabId === "string" ? body.tabId : undefined;
-        const caller = body.caller === "user" ? "user" : "agent";
-        const out = await this.browser.execCommand({ verb, args, tabId, caller });
+        const headerTaskId = req.headers["x-neev-task-id"];
+        const taskId =
+          typeof body.taskId === "string" && body.taskId.trim()
+            ? body.taskId.trim()
+            : typeof headerTaskId === "string" && headerTaskId.trim()
+              ? headerTaskId.trim()
+              : undefined;
+        const caller = body.caller === "user" && this.verifyHumanRequest(req) ? "user" : "agent";
+        const out = await this.runAgentBrowserCommand({
+          verb,
+          args,
+          tabId,
+          taskId,
+          caller,
+          bypassRiskGuard: caller === "user",
+        });
 
-        // Automatic Human Handoff: if a CAPTCHA / 2FA / Sign-in wall is detected, raise a Needs Me card & auto-open browser!
-        if (out.challenge?.detected) {
-          const item = this.store.createNeedsMeItem({
-            category: "blocked_job",
-            severity: "high",
-            title: `Browser needs you (${(out.challenge.wall ?? "verification").toUpperCase()}): ${out.challenge.reason}`,
-            impact: "Kiran paused browser automation and switched the tab to You Driving.",
-            recommendation: out.challenge.handoffPrompt || "Complete sign-in or verification in the Right Browser, then click Hand to Kiran.",
-            primaryLabel: "Done — Resume Kiran",
-            secondaryLabel: "Dismiss",
-            rightTarget: { app: "browser", label: "Open Browser" },
-          });
-          this.broker.publish({ type: "needs_me_changed", itemId: item.id });
-          this.broker.publish({ type: "browser_changed" });
-          const activeTabObj = this.browser.status().tabs.find((t) => t.id === out.tabId);
-          this.broker.publish({
-            type: "browser_open_requested",
-            reason: out.challenge.reason || "Human verification needed",
-            ...(activeTabObj?.url ? { url: activeTabObj.url } : {}),
-            tabId: out.tabId,
-            handoffToUser: true,
-            interactive: true,
-            viewportKind: "handoff",
-            title: activeTabObj?.title || undefined,
-          });
-        } else if (out.ok && ["open", "click", "type", "select", "scroll", "upload", "dismiss", "back", "forward", "reload"].includes(verb)) {
-          // Agent-First Principle: normal agent browsing runs invisibly in background (`interactive: false`).
-          // The user can optionally click "Peek live" without ever being interrupted!
-          const activeTabObj = this.browser.status().tabs.find((t) => t.id === out.tabId);
-          this.broker.publish({
-            type: "browser_open_requested",
-            reason: `${activeTabObj?.title ? activeTabObj.title.slice(0, 48) : `Browsing (${verb})`}`,
-            ...(activeTabObj?.url ? { url: activeTabObj.url } : {}),
-            tabId: out.tabId,
-            interactive: args.show === true,
-            viewportKind: "peek",
-            title: activeTabObj?.title || undefined,
-          });
-        }
-
-        sendJson(res, out.ok ? 200 : 400, out);
+        sendJson(res, out.ok || out.challenge?.detected || out.riskyAction ? 200 : 400, out);
         return;
       }
 
@@ -3702,8 +4034,7 @@ export class NeevDaemon {
         const isLocalInteractiveUrl =
           Boolean(targetUrl) &&
           (targetUrl!.startsWith(`${this.listenUrl}/view/`) ||
-            targetUrl!.startsWith(`${this.listenUrl}/app/`) ||
-            targetUrl!.startsWith("http://127.0.0.1:7421/"));
+            targetUrl!.startsWith(`${this.listenUrl}/app/`));
         if (targetUrl && !isLocalInteractiveUrl) {
           try {
             const tab = await this.browser.openTab(targetUrl, { driver: handoffToUser ? "user" : "agent" });
@@ -3758,7 +4089,24 @@ export class NeevDaemon {
         return;
       }
 
-      // ─── Agent-First V2: Neev Drive, Vault, Tvashter & 8-Tool Co-Design APIs ───
+      if (p === "/api/browser/handoff-complete" && method === "POST") {
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+        const tabId = typeof body.tabId === "string" && body.tabId.trim() ? body.tabId.trim() : undefined;
+        const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
+        const outcome = this.completeBrowserHandoff(tabId, { note });
+        sendJson(res, 200, {
+          ok: true,
+          ...outcome,
+          browser: this.browser.status(),
+          message:
+            outcome.resumedTaskIds.length > 0
+              ? `Handed browser back to Kiran and resumed ${outcome.resumedTaskIds.length} waiting task(s).`
+              : "Handed browser back to Kiran.",
+        });
+        return;
+      }
+
+      // ─── Agent-First V2: Neev Drive, Vault & 8-Tool Co-Design APIs ───
       if (p === "/api/files/notify-download" && method === "POST") {
         this.broker.publish({ type: "files_changed", rootId: "workspace" });
         sendJson(res, 200, { ok: true });
@@ -3769,14 +4117,24 @@ export class NeevDaemon {
         await handleDriveRoutes(req, res, url, {
           drive: this.drive,
           apps: this.apps,
+          store: this.store,
           theme: this.config.theme,
           listenUrl: this.listenUrl,
           searchContent: (q, opts) => this.fileIndex.search(q, opts),
           readJson: readJsonBody,
           sendJson,
-          notifyChanged: (rootId) => {
-            this.broker.publish({ type: "files_changed", ...(rootId ? { rootId } : {}) });
-            void this.fileIndex.syncAll().catch(() => {});
+          notifyChanged: (rootId, relPath, mtimeMs) => {
+            this.broker.publish({
+              type: "files_changed",
+              ...(rootId ? { rootId } : {}),
+              ...(relPath ? { relPath } : {}),
+              ...(mtimeMs ? { mtimeMs } : {}),
+            });
+            if (rootId && relPath) {
+              void this.fileIndex.indexSingleFile(rootId, relPath).catch(() => {});
+            } else {
+              void this.fileIndex.syncAll().catch(() => {});
+            }
           },
         })
       ) {
@@ -3791,27 +4149,9 @@ export class NeevDaemon {
             const { vault: _v, ...rest } = this.buildBlindFillDeps();
             return rest;
           },
+          verifyHumanApproval: (r) => this.verifyHumanRequest(r),
           readJsonBody,
           sendJson,
-        })
-      ) {
-        return;
-      }
-
-      if (
-        await handleTvashterRoutes(req, res, url, {
-          tvashter: this.tvashter,
-          broker: this.broker,
-          readJsonBody,
-          sendJson,
-          onStarted: async (st) => {
-            this.broker.publish({
-              type: "browser_open_requested",
-              reason: `Tvashter 3D Studio (${st.activeProject ?? "product"})`,
-              url: st.embedUrl,
-              interactive: true,
-            });
-          },
         })
       ) {
         return;
@@ -4841,7 +5181,7 @@ export class NeevDaemon {
     });
 
     // Also listen on a local Unix Domain Socket (`~/neev/neevd.sock`) so local CLIs
-    // (`neev-browser`, `neev-view`, `neev-studio`, `neev-tool`) work seamlessly even
+    // (`neev-browser`, `neev-view`, `neev-tool`) work seamlessly even
     // inside network-sandboxed runner shells where loopback IP access is restricted.
     const candidateSock = join(this.paths.home, "neevd.sock");
     if (process.platform !== "win32" && candidateSock.length < 100 && !this.replayMode) {
@@ -4869,6 +5209,18 @@ export class NeevDaemon {
     // Sweep any orphaned waiting ActionGate approvals left from a previous daemon run
     // (their in-memory waiters died on shutdown/restart so they would otherwise linger as zombies).
     this.gate.expireOrphanedOnStartup();
+
+    // Auto-unlock local Password Vault quietly if the master password was saved in the OS keyring
+    if (!this.replayMode) {
+      try {
+        const unlocked = this.vault.tryAutoUnlockFromKeyring();
+        if (unlocked?.unlocked) {
+          this.broker.publish({ type: "vault_changed" });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
 
     // Warm Doctor + Connectors asynchronously after listen so startup is instant
     void this.refreshNodeCapabilities();
@@ -5043,7 +5395,6 @@ export class NeevDaemon {
     this.voice.dispose();
     this.jobs.killAll();
     this.nodeTransport.reapAll();
-    await this.tvashter.stop();
     await this.browser.closeAll();
     this.broker.close();
     if (this.socketServer) {

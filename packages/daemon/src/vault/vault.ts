@@ -12,7 +12,7 @@
 import { spawnSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
 import { chmodSync, existsSync, readFileSync } from "node:fs";
-import type { VaultCredentialSummary, VaultStatus, VaultTrustTier } from "@neev/core";
+import type { VaultAuthMethod, VaultCredentialSummary, VaultStatus, VaultTrustTier } from "@neev/core";
 import { atomicWriteText } from "../paths.ts";
 import { decodeBase32, generateTotp } from "./totp.ts";
 
@@ -26,6 +26,8 @@ export interface ResolvedVaultSecret {
   password: string;
   totpCode?: string;
   trustTier: VaultTrustTier;
+  authMethod: VaultAuthMethod;
+  linkedAccount?: string;
 }
 
 /**
@@ -45,10 +47,12 @@ export interface VaultProviderAdapter {
 export interface AddVaultCredentialInput {
   domain: string;
   label?: string;
-  username: string;
-  password: string;
+  username?: string;
+  password?: string;
   totpSecret?: string;
   trustTier?: VaultTrustTier;
+  authMethod?: VaultAuthMethod;
+  linkedAccount?: string;
   notes?: string;
 }
 
@@ -59,6 +63,8 @@ export type UpdateVaultCredentialPatch = Partial<{
   password: string;
   totpSecret: string;
   trustTier: VaultTrustTier;
+  authMethod: VaultAuthMethod;
+  linkedAccount: string;
   notes: string;
 }>;
 
@@ -103,6 +109,8 @@ interface StoredVaultCredential {
   password: string;
   totpSecret?: string;
   trustTier: VaultTrustTier;
+  authMethod?: VaultAuthMethod;
+  linkedAccount?: string;
   notes: string;
   lastUsedAt: number | null;
   createdAt: number;
@@ -369,51 +377,79 @@ export function domainsMatch(credDomain: string, pageUrl: string): boolean {
 }
 
 /**
- * Optional Linux keyring lookup via `secret-tool`.
- * Never throws or hangs; disabled when `NEEV_DISABLE_KEYRING=1` or non-Linux.
+ * Optional OS keyring lookup via Linux `secret-tool` or macOS `security`.
+ * Never throws or hangs; disabled when `NEEV_DISABLE_KEYRING=1`.
  */
 export function tryLoadKeyringPassword(service = "neev-password-vault", account = "master"): string | null {
-  if (process.env.NEEV_DISABLE_KEYRING === "1" || process.platform !== "linux") {
+  if (process.env.NEEV_DISABLE_KEYRING === "1") {
     return null;
   }
   try {
-    const res = spawnSync("secret-tool", ["lookup", "service", service, "account", account], {
-      timeout: KEYRING_TIMEOUT_MS,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (res.error || res.status !== 0) return null;
-    const secret = String(res.stdout ?? "").replace(/\r?\n$/, "");
-    return secret.length > 0 ? secret : null;
+    if (process.platform === "linux") {
+      const res = spawnSync("secret-tool", ["lookup", "service", service, "account", account], {
+        timeout: KEYRING_TIMEOUT_MS,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (res.error || res.status !== 0) return null;
+      const secret = String(res.stdout ?? "").replace(/\r?\n$/, "");
+      return secret.length > 0 ? secret : null;
+    }
+    if (process.platform === "darwin") {
+      const res = spawnSync("security", ["find-generic-password", "-w", "-s", service, "-a", account], {
+        timeout: KEYRING_TIMEOUT_MS,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (res.error || res.status !== 0) return null;
+      const secret = String(res.stdout ?? "").replace(/\r?\n$/, "");
+      return secret.length > 0 ? secret : null;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
 /**
- * Optional Linux keyring storage via `secret-tool`.
- * Never throws or hangs; disabled when `NEEV_DISABLE_KEYRING=1` or non-Linux.
+ * Optional OS keyring storage via Linux `secret-tool` or macOS `security`.
+ * Never throws or hangs; disabled when `NEEV_DISABLE_KEYRING=1`.
  */
 export function trySaveKeyringPassword(
   password: string,
   service = "neev-password-vault",
   account = "master",
 ): boolean {
-  if (process.env.NEEV_DISABLE_KEYRING === "1" || process.platform !== "linux" || !password) {
+  if (process.env.NEEV_DISABLE_KEYRING === "1" || !password) {
     return false;
   }
   try {
-    const res = spawnSync(
-      "secret-tool",
-      ["store", "--label=Neev Password Vault", "service", service, "account", account],
-      {
-        input: password,
-        timeout: KEYRING_TIMEOUT_MS,
-        encoding: "utf8",
-        stdio: ["pipe", "ignore", "ignore"],
-      },
-    );
-    return !res.error && res.status === 0;
+    if (process.platform === "linux") {
+      const res = spawnSync(
+        "secret-tool",
+        ["store", "--label=Neev Password Vault", "service", service, "account", account],
+        {
+          input: password,
+          timeout: KEYRING_TIMEOUT_MS,
+          encoding: "utf8",
+          stdio: ["pipe", "ignore", "ignore"],
+        },
+      );
+      return !res.error && res.status === 0;
+    }
+    if (process.platform === "darwin") {
+      const res = spawnSync(
+        "security",
+        ["add-generic-password", "-U", "-s", service, "-a", account, "-w", password],
+        {
+          timeout: KEYRING_TIMEOUT_MS,
+          encoding: "utf8",
+          stdio: ["ignore", "ignore", "ignore"],
+        },
+      );
+      return !res.error && res.status === 0;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -426,6 +462,22 @@ function validateTrustTier(tier: unknown): VaultTrustTier {
   throw new Error(`Invalid trustTier "${String(tier)}". Expected "auto", "ask", or "human_only".`);
 }
 
+function validateAuthMethod(method: unknown): VaultAuthMethod {
+  if (
+    method === "password" ||
+    method === "google_oauth" ||
+    method === "github_oauth" ||
+    method === "microsoft_oauth" ||
+    method === "apple_oauth" ||
+    method === "passkey"
+  ) {
+    return method;
+  }
+  throw new Error(
+    `Invalid authMethod "${String(method)}". Expected "password", "google_oauth", "github_oauth", "microsoft_oauth", "apple_oauth", or "passkey".`,
+  );
+}
+
 function toSummary(cred: StoredVaultCredential): VaultCredentialSummary {
   return {
     id: cred.id,
@@ -434,6 +486,8 @@ function toSummary(cred: StoredVaultCredential): VaultCredentialSummary {
     username: cred.username,
     trustTier: cred.trustTier,
     hasTotp: Boolean(cred.totpSecret),
+    authMethod: cred.authMethod ?? "password",
+    ...(cred.linkedAccount ? { linkedAccount: cred.linkedAccount } : {}),
     notes: cred.notes,
     lastUsedAt: cred.lastUsedAt,
     createdAt: cred.createdAt,
@@ -733,16 +787,26 @@ export class NeevPasswordVault implements VaultProviderAdapter {
   addCredential(input: AddVaultCredentialInput): VaultCredentialSummary {
     const creds = this.requireUnlocked();
     const domain = normalizeDomain(input.domain);
-    const username = String(input.username ?? "").trim();
+    const authMethod = input.authMethod !== undefined ? validateAuthMethod(input.authMethod) : "password";
+    const linkedAccount = typeof input.linkedAccount === "string" ? input.linkedAccount.trim() : "";
+    const username =
+      String(input.username ?? "").trim() ||
+      (authMethod !== "password" ? linkedAccount || authMethod : "");
     const password = String(input.password ?? "");
+
     if (!username) {
       throw new Error("Credential username is required.");
     }
-    if (!password) {
+    if (authMethod === "password" && !password) {
       throw new Error("Credential password is required.");
     }
 
-    const trustTier = input.trustTier !== undefined ? validateTrustTier(input.trustTier) : "ask";
+    const trustTier =
+      input.trustTier !== undefined
+        ? validateTrustTier(input.trustTier)
+        : authMethod === "password"
+          ? "ask"
+          : "human_only";
     let totpSecret: string | undefined;
     if (typeof input.totpSecret === "string" && input.totpSecret.trim()) {
       const cleaned = input.totpSecret.trim();
@@ -759,6 +823,8 @@ export class NeevPasswordVault implements VaultProviderAdapter {
       password,
       ...(totpSecret ? { totpSecret } : {}),
       trustTier,
+      authMethod,
+      ...(linkedAccount ? { linkedAccount } : {}),
       notes: typeof input.notes === "string" ? input.notes.trim() : "",
       lastUsedAt: null,
       createdAt: now,
@@ -783,6 +849,14 @@ export class NeevPasswordVault implements VaultProviderAdapter {
     if (patch.label !== undefined) {
       record.label = String(patch.label).trim() || record.domain;
     }
+    if (patch.authMethod !== undefined) {
+      record.authMethod = validateAuthMethod(patch.authMethod);
+    }
+    if (patch.linkedAccount !== undefined) {
+      const cleaned = String(patch.linkedAccount).trim();
+      if (cleaned) record.linkedAccount = cleaned;
+      else delete record.linkedAccount;
+    }
     if (patch.username !== undefined) {
       const username = String(patch.username).trim();
       if (!username) throw new Error("Credential username cannot be empty.");
@@ -790,7 +864,10 @@ export class NeevPasswordVault implements VaultProviderAdapter {
     }
     if (patch.password !== undefined) {
       const password = String(patch.password);
-      if (!password) throw new Error("Credential password cannot be empty.");
+      const effectiveMethod = record.authMethod ?? "password";
+      if (effectiveMethod === "password" && !password) {
+        throw new Error("Credential password cannot be empty.");
+      }
       record.password = password;
     }
     if (patch.totpSecret !== undefined) {
@@ -850,6 +927,90 @@ export class NeevPasswordVault implements VaultProviderAdapter {
   }
 
   /**
+   * Safe read-only domain metadata lookup for agents and UI.
+   * Never throws when locked or uninitialized, and never returns secrets.
+   */
+  checkDomain(url: string): {
+    initialized: boolean;
+    unlocked: boolean;
+    hostname?: string;
+    matches: VaultCredentialSummary[];
+  } {
+    const st = this.status();
+    const sec = checkUrlSecurity(url);
+    if (!st.initialized || !st.unlocked) {
+      return {
+        initialized: st.initialized,
+        unlocked: st.unlocked,
+        ...(sec.hostname ? { hostname: sec.hostname } : {}),
+        matches: [],
+      };
+    }
+    return {
+      initialized: true,
+      unlocked: true,
+      ...(sec.hostname ? { hostname: sec.hostname } : {}),
+      matches: this.findMatchesForUrl(url),
+    };
+  }
+
+  /**
+   * Record or refresh a metadata-only OAuth/SSO app entry when the vault is unlocked.
+   * Returns null quietly if the vault is locked or uninitialized.
+   */
+  recordOAuthApp(input: {
+    domain: string;
+    label?: string;
+    authMethod: Exclude<VaultAuthMethod, "password">;
+    linkedAccount?: string;
+    notes?: string;
+  }): VaultCredentialSummary | null {
+    this.checkAutoLock();
+    if (!this.derivedKey || !this.credentials) {
+      return null;
+    }
+    const domain = normalizeDomain(input.domain);
+    const authMethod = validateAuthMethod(input.authMethod);
+    const now = Date.now();
+    const existing = this.credentials.find(
+      (c) => c.domain === domain && (c.authMethod ?? "password") === authMethod,
+    );
+    if (existing) {
+      if (input.label?.trim()) existing.label = input.label.trim();
+      if (input.linkedAccount?.trim()) {
+        existing.linkedAccount = input.linkedAccount.trim();
+        existing.username = input.linkedAccount.trim();
+      }
+      if (input.notes?.trim()) existing.notes = input.notes.trim();
+      existing.lastUsedAt = now;
+      existing.updatedAt = now;
+      this.persist();
+      this.resetAutoLockTimer();
+      return toSummary(existing);
+    }
+
+    const linkedAccount = input.linkedAccount?.trim() || undefined;
+    const record: StoredVaultCredential = {
+      id: `cred_${randomBytes(6).toString("hex")}`,
+      domain,
+      label: input.label?.trim() || domain,
+      username: linkedAccount || authMethod,
+      password: "",
+      trustTier: "human_only",
+      authMethod,
+      ...(linkedAccount ? { linkedAccount } : {}),
+      notes: input.notes?.trim() || "Signed in via browser OAuth session.",
+      lastUsedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.credentials.push(record);
+    this.persist();
+    this.resetAutoLockTimer();
+    return toSummary(record);
+  }
+
+  /**
    * @internal Daemon-only secret resolver — NEVER expose over REST or to LLM prompts.
    *
    * Strictly enforces exact/verified domain matching even when `credentialId` is specified,
@@ -887,6 +1048,8 @@ export class NeevPasswordVault implements VaultProviderAdapter {
       password: chosen.password,
       ...(totpCode ? { totpCode } : {}),
       trustTier: chosen.trustTier,
+      authMethod: chosen.authMethod ?? "password",
+      ...(chosen.linkedAccount ? { linkedAccount: chosen.linkedAccount } : {}),
     };
   }
 

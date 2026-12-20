@@ -474,7 +474,7 @@ export async function runSmartSleepConsolidation(
     "- NEVER store greetings, pasted emails, temporary chatter, or noisy quotes.",
     "- If a new fact updates or contradicts an EXISTING memory, put its id in `supersede`.",
     "- Use `lifecycle` to `promote` repeatedly useful short/medium facts to longer permanence, `reinforce` active ones, or `archive` obsolete ones.",
-    "- Extract crisp entity-relationship triplets in `edges` (e.g. `{src:'Vessel 750', relation:'designed_in', dst:'Tvashter'}`).",
+    "- Extract crisp entity-relationship triplets in `edges` (e.g. `{src:'Q4 Pricing Sheet', relation:'shared_with', dst:'Acme Suppliers'}`).",
     "- If the user mentioned a future conditional reminder ('next time we talk about X, remind me Y'), add it to `prospective`.",
     "- From RECENT TASK TRAJECTORIES (especially failures or tricky wins), distill 1-line reusable workflow lessons into `knowhowLessons`.",
     "- Put concise 1-line user profile/style updates in `profileBullets`, current active project/domain focus in `companyBullets`, major choices in `decisionBullets`.",

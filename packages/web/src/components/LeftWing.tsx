@@ -84,8 +84,8 @@ function formatChipKindLabel(chip: UiFeedbackChip): string {
       return `🎛️ Tweak`;
     case "lock":
       return `🔒 Lock`;
-    case "tvashter_3d":
-      return `🧊 3D Pin`;
+    case "doc_selection":
+      return `📄 Selection`;
     default:
       return `#${chip.badge}`;
   }
@@ -2130,7 +2130,8 @@ export function LeftWing(props: Props) {
                       `${kindLabel}${chip.label ? `: ${chip.label}` : ""}`,
                       chip.note ? `Note: ${chip.note}` : "",
                       chip.selector ? `Selector: ${chip.selector}` : "",
-                      chip.partId ? `Part: ${chip.partId}` : "",
+                      chip.filePath ? `File: ${chip.filePath}` : "",
+                      chip.rangeLabel ? `Range: ${chip.rangeLabel}` : "",
                     ]
                       .filter(Boolean)
                       .join("\n");

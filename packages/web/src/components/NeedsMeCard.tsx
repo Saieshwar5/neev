@@ -469,11 +469,89 @@ export function NeedsMeCard(props: NeedsMeCardProps) {
         );
       })()}
 
-      {/* 7. HUMAN HANDOFF — Wall / Instructions */}
-      {kind === "human_handoff" && handoff?.instructions && (
-        <div style={{ fontSize: 12, background: "var(--surface-2)", padding: "8px 10px", borderRadius: 9 }}>
-          {handoff.wall && <strong style={{ marginRight: 6 }}>[{handoff.wall}]</strong>}
-          {handoff.instructions}
+      {/* 7. HUMAN HANDOFF — Wall / OAuth Context / Clean Chrome CTA */}
+      {kind === "human_handoff" && handoff && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 7,
+            fontSize: 12,
+            background: "var(--surface-2)",
+            padding: "9px 11px",
+            borderRadius: 10,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {handoff.wall && (
+              <span className="neev-badge" style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase" }}>
+                {handoff.wall}
+              </span>
+            )}
+            {handoff.appName && (
+              <span style={{ fontWeight: 700, color: "var(--ink-primary)" }}>{handoff.appName}</span>
+            )}
+            {handoff.domain && handoff.domain !== handoff.appName && (
+              <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                ({handoff.domain})
+              </span>
+            )}
+            {handoff.authMethod && (
+              <span className="neev-badge" style={{ fontSize: 10.5, color: "var(--agent-accent)" }}>
+                {handoff.authMethod === "google_oauth"
+                  ? "Google OAuth"
+                  : handoff.authMethod === "microsoft_oauth"
+                    ? "Microsoft OAuth"
+                    : handoff.authMethod === "apple_oauth"
+                      ? "Apple Sign-In"
+                      : handoff.authMethod === "github_oauth"
+                        ? "GitHub OAuth"
+                        : handoff.authMethod}
+              </span>
+            )}
+          </div>
+          {handoff.instructions && (
+            <div style={{ color: "var(--ink-secondary)", lineHeight: 1.45 }}>{handoff.instructions}</div>
+          )}
+          {Array.isArray(handoff.scopes) && handoff.scopes.length > 0 && (
+            <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 10.5, color: "var(--ink-muted)", fontWeight: 600 }}>Requested access:</span>
+              {handoff.scopes.slice(0, 6).map((scope) => (
+                <span key={scope} className="neev-badge" style={{ fontSize: 10.5, padding: "1px 6px" }}>
+                  {scope}
+                </span>
+              ))}
+            </div>
+          )}
+          {(handoff.canOpenCleanChrome ||
+            handoff.wall === "oauth" ||
+            handoff.authMethod === "google_oauth" ||
+            handoff.authMethod === "microsoft_oauth" ||
+            handoff.authMethod === "apple_oauth") && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 2, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="neev-btn neev-btn-accent"
+                style={{ padding: "5px 11px", fontSize: 11.5 }}
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const targetUrl = handoff.url || item.rightTarget?.pathOrUrl || undefined;
+                    await api.browserSignInChrome(targetUrl);
+                    props.onRefresh();
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                🔑 Open Chrome &amp; Sign In
+              </button>
+              <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                Sign in cleanly in real Chrome — closes &amp; auto-resumes {props.agentName}.
+              </span>
+            </div>
+          )}
         </div>
       )}
 

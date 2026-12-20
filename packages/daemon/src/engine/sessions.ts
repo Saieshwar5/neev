@@ -128,7 +128,7 @@ export class SpawnSession implements AgentSession {
 
 // ─── ACP ─────────────────────────────────────────────────────────────────────
 
-const NEEV_CMD_ALLOW = /^\s*(?:[\w./-]*\/)?(neev-(?:browser|view|studio|tool)|tvashter)\b/;
+const NEEV_CMD_ALLOW = /^\s*(?:[\w./-]*\/)?neev-(?:browser|view|tool)\b/;
 const SAFE_READ_CMD = /^\s*(ls|cat|head|tail|wc|pwd|date|echo|grep|rg|find|stat|file|which|tree|du|df|jq|sort|uniq|cut|diff)\b[^;&|`$<>]*$/;
 const CATASTROPHIC_CMD = /\b(rm\s+-rf\s+\/(?:\s|$)|mkfs\.|dd\s+if=|shutdown|reboot|poweroff)\b/;
 
