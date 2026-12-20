@@ -3456,6 +3456,42 @@ export class NeevStore {
     return { ok: true, title: existing.title, item: updated };
   }
 
+  /**
+   * Auto-resolves away-mode chat catch-up notifications once the user returns and
+   * interacts in Chat. Structured action/decision cards (approvals, drafts, choices,
+   * handoffs, etc.) are intentionally left untouched until explicitly decided.
+   */
+  resolveChatCatchupNeedsMe(beforeMs = Date.now()): number {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE needs_me_items
+         SET status = 'resolved', snoozed_until = NULL, updated_at = ?
+         WHERE status IN ('open', 'snoozed')
+           AND created_at <= ?
+           AND (dedupe_key LIKE 'chat_catchup:%' OR primary_label = 'Answer in chat')`,
+      )
+      .run(now, beforeMs);
+    return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Auto-resolves any open/snoozed Needs Me cards linked to a specific task once
+   * the founder answers, resumes, or cancels that task.
+   */
+  resolveNeedsMeByTaskId(taskId: string): number {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE needs_me_items
+         SET status = 'resolved', snoozed_until = NULL, updated_at = ?
+         WHERE status IN ('open', 'snoozed')
+           AND task_id = ?`,
+      )
+      .run(now, taskId);
+    return Number(res.changes ?? 0);
+  }
+
   // ─── Pass 6 / v6: Living Autonomous Missions & Self-Scheduling ───────────
   private mapScheduleRow(r: Record<string, unknown>, includeRuns = false): ScheduleRule {
     let intervalSpec: ScheduleIntervalSpec | null = null;

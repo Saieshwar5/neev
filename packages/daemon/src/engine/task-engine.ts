@@ -278,6 +278,9 @@ export class TaskEngine {
   deliverNote(taskId: string, text: string, eventId: string | null, feedbackChips?: UiFeedbackChip[]): AgentTask | null {
     const task = this.deps.store.getAgentTask(taskId);
     if (!task) return null;
+    if (this.deps.store.resolveNeedsMeByTaskId(task.id) > 0) {
+      this.deps.broker.publish({ type: "needs_me_changed" });
+    }
     const chipsBlock =
       feedbackChips && feedbackChips.length > 0 ? formatFeedbackChipsForPrompt(feedbackChips, []) : "";
     const noteText = chipsBlock ? `${chipsBlock}\n\n${text}` : text;
@@ -316,6 +319,9 @@ export class TaskEngine {
       finishedAt: Date.now(),
       lastProgress: "Cancelled by founder",
     });
+    if (this.deps.store.resolveNeedsMeByTaskId(task.id) > 0) {
+      this.deps.broker.publish({ type: "needs_me_changed" });
+    }
     this.dropParked(task.id);
     if (updated) {
       this.deps.broker.publish({ type: "task_updated", task: updated });

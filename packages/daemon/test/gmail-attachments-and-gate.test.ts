@@ -196,4 +196,76 @@ describe("Gmail MIME Multipart Attachments & Read-Only Burst Guard Fix", () => {
       false,
     );
   });
+
+  it("auto-resolves away-mode chat catch-up and task-linked Needs Me cards without clearing structured approvals", () => {
+    const dir = mkdtempSync(join(tmpdir(), "neev-needs-me-sync-"));
+    const store = new NeevStore(join(dir, "index.sqlite"));
+    try {
+      // 1) New away-mode chat catch-up card (tagged with chat_catchup:<taskId> + 6h TTL)
+      const catchup = store.createNeedsMeItem({
+        category: "blocked_job",
+        severity: "high",
+        kind: "alert_escalation",
+        title: "Starting in 10m: Train to MANCHIRYAL (MCI)",
+        impact: "Quick heads-up — departs in 10 minutes.",
+        primaryLabel: "Answer in chat",
+        secondaryLabel: "Dismiss",
+        taskId: "task_train_1",
+        dedupeKey: "chat_catchup:task_train_1",
+        expiresAt: Date.now() + 6 * 3_600_000,
+      });
+
+      // 2) Legacy away-mode card (no dedupe_key or task_id, only primaryLabel = "Answer in chat")
+      const legacyCatchup = store.createNeedsMeItem({
+        category: "blocked_job",
+        severity: "high",
+        title: "Legacy away alert",
+        primaryLabel: "Answer in chat",
+        secondaryLabel: "Dismiss",
+      });
+
+      // 3) Structured draft_review card (must NOT be cleared by unrelated chat turns)
+      const draftCard = store.createNeedsMeItem({
+        severity: "high",
+        kind: "draft_review",
+        title: "Review email reply to Alice",
+        primaryLabel: "Send Draft",
+        secondaryLabel: "Discard",
+        taskId: "task_draft_1",
+      });
+
+      // 4) Already-expired catch-up card (TTL passed)
+      store.createNeedsMeItem({
+        category: "blocked_job",
+        severity: "high",
+        kind: "alert_escalation",
+        title: "Old flight reminder",
+        primaryLabel: "Answer in chat",
+        dedupeKey: "chat_catchup:task_old",
+        expiresAt: Date.now() - 1000,
+      });
+
+      // Listing auto-resolves the expired card, leaving 3 open
+      const beforeChat = store.listNeedsMeItems();
+      assert.equal(beforeChat.length, 3);
+
+      // User returns and interacts in chat → clears both catch-up cards, preserves draft_review
+      const resolvedByChat = store.resolveChatCatchupNeedsMe(Date.now() + 1000);
+      assert.equal(resolvedByChat, 2);
+      assert.equal(store.getNeedsMeItem(catchup.id)?.status, "resolved");
+      assert.equal(store.getNeedsMeItem(legacyCatchup.id)?.status, "resolved");
+      assert.equal(store.getNeedsMeItem(draftCard.id)?.status, "open");
+
+      const afterChat = store.listNeedsMeItems();
+      assert.equal(afterChat.length, 1);
+      assert.equal(afterChat[0]!.id, draftCard.id);
+
+      // Delivering a note / cancelling task_draft_1 resolves its linked card
+      const resolvedByTask = store.resolveNeedsMeByTaskId("task_draft_1");
+      assert.equal(resolvedByTask, 1);
+      assert.equal(store.listNeedsMeItems().length, 0);
+    } finally {
+      store.close();
+    }
+  });
 });
