@@ -2166,6 +2166,263 @@ export class ToolRegistry {
       },
     });
 
+    // ─── Universal Chat-Native UI Primitives (Browser-as-Backend) ───
+    this.register({
+      name: "show_cards",
+      description:
+        "Render a visual grid of interactive cards right inside Chat (with real product/event images, prices, discounts, ratings, store/match badges, quick filter pills, and 1-tap 'Choose This' / 'Apply' / 'RSVP' buttons). ALWAYS use this instead of write_article or raw bullet lists for live online shopping (Amazon/Flipkart/Myntra), job shortlists, events, restaurants, hotels, or vendor comparisons!",
+      actionKind: "write",
+      schema: z.object({
+        title: z.string().min(2).max(160),
+        subtitle: z.string().max(260).optional(),
+        kind: z.enum(["shopping", "jobs", "events", "dining", "general"]).optional(),
+        filters: z.array(z.string().max(40)).max(6).optional(),
+        summary: z.string().max(400).optional(),
+        items: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(80),
+              title: z.string().min(1).max(180),
+              brand: z.string().max(80).optional(),
+              imageUrl: z.string().max(1000).optional(),
+              price: z.string().max(60).optional(),
+              mrp: z.string().max(60).optional(),
+              discount: z.string().max(40).optional(),
+              rating: z.string().max(40).optional(),
+              store: z.string().max(60).optional(),
+              badge: z.string().max(50).optional(),
+              badgeTone: z.enum(["accent", "sage", "ochre"]).optional(),
+              meta: z.string().max(120).optional(),
+              why: z.string().max(260).optional(),
+              url: z.string().max(1200).optional(),
+              recommended: z.boolean().optional(),
+              actionLabel: z.string().max(40).optional(),
+            }),
+          )
+          .min(1)
+          .max(12),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["title", "items"],
+        properties: {
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          kind: { type: "string", enum: ["shopping", "jobs", "events", "dining", "general"] },
+          filters: { type: "array", items: { type: "string" } },
+          summary: { type: "string" },
+          items: { type: "array", items: { type: "object" } },
+        },
+      },
+      summarize: (a) => `Show ${a.items.length} interactive cards: "${a.title}"`,
+      execute: async (args, ctx) => {
+        const primitive = {
+          kind: "cards" as const,
+          cardKind: args.kind ?? "general",
+          title: args.title.trim(),
+          subtitle: args.subtitle?.trim() || undefined,
+          filters: args.filters?.filter(Boolean) ?? [],
+          items: args.items,
+        };
+        const content = args.summary?.trim() || `Here are ${args.items.length} options for "${args.title}".`;
+        const ev = ctx.store.appendEvent({
+          origin: ctx.origin ?? "interactive",
+          role: "assistant",
+          content,
+          offRecord: false,
+          meta: { chatPrimitive: primitive },
+        });
+        ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        return { data: { eventId: ev.id, count: args.items.length }, summary: `Rendered ${args.items.length} interactive cards in Chat.` };
+      },
+    });
+
+    this.register({
+      name: "show_itinerary",
+      description:
+        "Render clean interactive timeline & slot cards right inside Chat for trains, flights, buses, movie showtimes, or appointments (with Depart → Arrive bar, duration, all-in price, and 1-tap clickable class/time pills).",
+      actionKind: "write",
+      schema: z.object({
+        title: z.string().min(2).max(160),
+        subtitle: z.string().max(260).optional(),
+        summary: z.string().max(400).optional(),
+        items: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(80),
+              title: z.string().min(1).max(160),
+              badge: z.string().max(50).optional(),
+              badgeTone: z.enum(["accent", "sage", "ochre"]).optional(),
+              departTime: z.string().max(40).optional(),
+              departPlace: z.string().max(80).optional(),
+              arriveTime: z.string().max(40).optional(),
+              arrivePlace: z.string().max(80).optional(),
+              duration: z.string().max(60).optional(),
+              price: z.string().max(60).optional(),
+              availability: z.string().max(60).optional(),
+              slots: z.array(z.object({ label: z.string().max(60), value: z.string().max(120) })).max(8).optional(),
+              url: z.string().max(1200).optional(),
+              actionLabel: z.string().max(40).optional(),
+            }),
+          )
+          .min(1)
+          .max(10),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["title", "items"],
+        properties: {
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          summary: { type: "string" },
+          items: { type: "array", items: { type: "object" } },
+        },
+      },
+      summarize: (a) => `Show ${a.items.length} itinerary options: "${a.title}"`,
+      execute: async (args, ctx) => {
+        const primitive = {
+          kind: "itinerary" as const,
+          title: args.title.trim(),
+          subtitle: args.subtitle?.trim() || undefined,
+          items: args.items,
+        };
+        const content = args.summary?.trim() || `Here are ${args.items.length} schedule options for "${args.title}".`;
+        const ev = ctx.store.appendEvent({
+          origin: ctx.origin ?? "interactive",
+          role: "assistant",
+          content,
+          offRecord: false,
+          meta: { chatPrimitive: primitive },
+        });
+        ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        return { data: { eventId: ev.id, count: args.items.length }, summary: `Rendered ${args.items.length} itinerary options in Chat.` };
+      },
+    });
+
+    this.register({
+      name: "show_form",
+      description:
+        "Render a compact interactive Missing-Fields Form Card right inside Chat (for job screening questions, multi-step web forms, travel details, or preferences) showing what was already pre-filled from Memory and asking ONLY for the 1–5 missing fields.",
+      actionKind: "write",
+      schema: z.object({
+        title: z.string().min(2).max(160),
+        subtitle: z.string().max(260).optional(),
+        prefilledSummary: z.string().max(260).optional(),
+        saveToMemoryDefault: z.boolean().optional(),
+        submitLabel: z.string().max(50).optional(),
+        summary: z.string().max(400).optional(),
+        fields: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(60),
+              label: z.string().min(1).max(120),
+              placeholder: z.string().max(120).optional(),
+              defaultValue: z.string().max(200).optional(),
+              type: z.enum(["text", "number", "email", "select"]).optional(),
+              options: z.array(z.string().max(80)).max(12).optional(),
+            }),
+          )
+          .min(1)
+          .max(6),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["title", "fields"],
+        properties: {
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          prefilledSummary: { type: "string" },
+          saveToMemoryDefault: { type: "boolean" },
+          submitLabel: { type: "string" },
+          summary: { type: "string" },
+          fields: { type: "array", items: { type: "object" } },
+        },
+      },
+      summarize: (a) => `Show interactive form: "${a.title}" (${a.fields.length} fields)`,
+      execute: async (args, ctx) => {
+        const primitive = {
+          kind: "form" as const,
+          title: args.title.trim(),
+          subtitle: args.subtitle?.trim() || undefined,
+          prefilledSummary: args.prefilledSummary?.trim() || undefined,
+          saveToMemoryDefault: args.saveToMemoryDefault !== false,
+          submitLabel: args.submitLabel?.trim() || "Submit & Continue",
+          fields: args.fields,
+        };
+        const content = args.summary?.trim() || `Quick form: "${args.title}".`;
+        const ev = ctx.store.appendEvent({
+          origin: ctx.origin ?? "interactive",
+          role: "assistant",
+          content,
+          offRecord: false,
+          meta: { chatPrimitive: primitive },
+        });
+        ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        return { data: { eventId: ev.id, fieldCount: args.fields.length }, summary: `Rendered interactive form "${args.title}" in Chat.` };
+      },
+    });
+
+    this.register({
+      name: "show_tracker",
+      description:
+        "Render live visual progress steppers & bill/order status cards right inside Chat (for Amazon/Flipkart orders, Train PNR/running status, Flights, or Utility Bills with 1-tap action buttons).",
+      actionKind: "write",
+      schema: z.object({
+        title: z.string().min(2).max(160),
+        subtitle: z.string().max(260).optional(),
+        summary: z.string().max(400).optional(),
+        items: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(80),
+              title: z.string().min(1).max(160),
+              subtitle: z.string().max(180).optional(),
+              statusBadge: z.string().max(60).optional(),
+              badgeTone: z.enum(["accent", "sage", "ochre"]).optional(),
+              steps: z
+                .array(z.object({ label: z.string().max(40), state: z.enum(["done", "active", "pending"]) }))
+                .max(6)
+                .optional(),
+              actions: z
+                .array(z.object({ label: z.string().max(40), prompt: z.string().max(240), primary: z.boolean().optional() }))
+                .max(3)
+                .optional(),
+            }),
+          )
+          .min(1)
+          .max(8),
+      }),
+      jsonSchema: {
+        type: "object",
+        required: ["title", "items"],
+        properties: {
+          title: { type: "string" },
+          subtitle: { type: "string" },
+          summary: { type: "string" },
+          items: { type: "array", items: { type: "object" } },
+        },
+      },
+      summarize: (a) => `Show live tracker: "${a.title}" (${a.items.length} items)`,
+      execute: async (args, ctx) => {
+        const primitive = {
+          kind: "tracker" as const,
+          title: args.title.trim(),
+          subtitle: args.subtitle?.trim() || undefined,
+          items: args.items,
+        };
+        const content = args.summary?.trim() || `Live status snapshot: "${args.title}".`;
+        const ev = ctx.store.appendEvent({
+          origin: ctx.origin ?? "interactive",
+          role: "assistant",
+          content,
+          offRecord: false,
+          meta: { chatPrimitive: primitive },
+        });
+        ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        return { data: { eventId: ev.id, count: args.items.length }, summary: `Rendered live tracker "${args.title}" in Chat.` };
+      },
+    });
+
     this.register({
       name: "update_article",
       description: "Update an existing Neev visual article in place by id (revising HTML, title, subtitle, or coverSvg).",
@@ -4087,6 +4344,11 @@ export class ToolRegistry {
       "   neev-browser check-login [url]                  # Check Vault metadata (password vs Google OAuth) safely",
       "   neev-browser fill-login [--submit]              # Zero-Leak Blind Autofill from Neev Password Vault",
       "   neev-browser request-auth \"<reason>\" --method google_oauth --app \"<App>\"  # Pause & hand off OAuth/login cleanly",
+      "   CHAT-NATIVE UI PRIMITIVES (use instead of raw text walls for shopping, jobs, travel, forms & tracking):",
+      "   neev-tool show_cards '{...}'      # Visual Product / Job / Event / Dining cards with real imageUrl + 1-tap Choose",
+      "   neev-tool show_itinerary '{...}'  # Train / Flight / Movie timeline cards with clickable time/class slots",
+      "   neev-tool show_form '{...}'       # Compact missing-fields form card in Chat (with Memory auto-save)",
+      "   neev-tool show_tracker '{...}'    # Live order delivery, Train PNR, flight & bill stepper cards",
       "",
       "BROWSER & AUTHENTICATION PLAYBOOK (FOLLOW THIS ORDER):",
       "- 1. Prefer connected MCP/API tools before opening a browser when an official integration is already connected.",
