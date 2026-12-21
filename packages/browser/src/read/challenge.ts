@@ -296,6 +296,16 @@ export function classifyChallenge(input: {
     };
   }
 
+  // Transient upstream server errors (e.g. Amazon 503 Service Unavailable) are NOT human verification walls.
+  if (
+    input.status === 502 ||
+    input.status === 503 ||
+    input.status === 504 ||
+    /^\s*(?:502|503|504)\b|service unavailable|bad gateway|gateway timeout/i.test(title.trim())
+  ) {
+    return { detected: false };
+  }
+
   for (const rule of TEXT_RULES) {
     if (rule.re.test(title) || rule.re.test(text)) {
       return {

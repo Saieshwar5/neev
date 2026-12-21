@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatBrowserHandoffCard, type ChatBrowserHandoffMeta } from "./ChatBrowserHandoffCard.tsx";
+import { ChatPrimitiveCard, type ChatPrimitivePayload } from "./ChatPrimitiveCard.tsx";
 import type {
   ActiveTurnState,
   AgentIdentity,
@@ -1382,6 +1383,25 @@ export function LeftWing(props: Props) {
                               handoff={browserHandoff}
                               agentName={props.identity.name || "Kiran"}
                               isActive={isActiveHandoff}
+                            />
+                          </div>
+                        </div>
+                      </React.Fragment>
+                    );
+                  }
+                  const chatPrimitive =
+                    ev.meta?.chatPrimitive && typeof ev.meta.chatPrimitive === "object"
+                      ? (ev.meta.chatPrimitive as ChatPrimitivePayload)
+                      : null;
+                  if (chatPrimitive) {
+                    return (
+                      <React.Fragment key={ev.id}>
+                        {chapterBanner}
+                        <div data-event-id={ev.id} className={`msg-row is-assistant ${grouped ? "is-grouped" : ""}`}>
+                          <div className="msg-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <ChatPrimitiveCard
+                              primitive={chatPrimitive}
+                              onSendAction={(prompt) => void handleDirectActionPrompt(prompt)}
                             />
                           </div>
                         </div>
