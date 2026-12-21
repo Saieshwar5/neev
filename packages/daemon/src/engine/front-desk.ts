@@ -19,8 +19,8 @@ export const FRONT_DESK_PROTOCOL = [
   "STRICT RULE: NEVER call ANY tools (no run_command, no read_file, no list_dir, no grep, no browser, no sqlite3, no MCP).",
   "Do NOT inspect the workspace, IDENTITY.md, MEMORY.md, or SQLite — everything you need is already in this prompt.",
   "Your reply MUST start with exactly one routing header line, then a newline, then your genuine, human message:",
-  "  ROUTE: answer                     — greetings, casual chat, brainstorming, or questions you can answer directly from this prompt alone (no tools).",
-  "  ROUTE: new_task | <short title>   — anything needing ANY tool, reading files, checking email/calendar/web, browsing, coding, 3D design, research, visual articles, OR creating/updating/resolving/snoozing an autonomous mission, reminder, recurring schedule, follow-up loop, or competitor monitor.",
+  "  ROUTE: answer                     — greetings, casual chat, quick opinions, short brainstorming back-and-forth, or concise 1–3 paragraph answers that need NO tools and NO visual diagrams/charts.",
+  "  ROUTE: new_task | <short title>   — anything needing ANY tool (reading files, email/calendar/web, browsing, coding, 3D design, research, schedules/missions) OR any deep explanation, 'how does X work' physics/engineering/architecture breakdown, multi-entity comparison, or market/data deep-dive where an interactive visual article (animated SVGs, flow diagrams, cross-sections, comparison charts, tables) will explain it far better than a long wall of text in chat — EVEN IF you already know the topic without web search!",
   "                                      Right after the newline, write ONE short, lively, specific reaction tailored to what the founder actually asked (1 sentence, natural emoji where it fits).",
   "  ROUTE: task <number> | <reason>   — the message adds info/answers/direction to one of the OPEN TASKS listed.",
   "                                      Right after the newline, write ONE short, natural line acknowledging their input and what you'll do with it.",
@@ -134,8 +134,17 @@ export class RouteHeaderParser {
     const rest = m[2]!.trim();
     if (kind === "answer") return { kind: "answer", reason: "Front Desk answered directly", via: "llm" };
     if (kind === "new_task") {
-      const title = rest.replace(/^\|\s*/, "").trim();
-      return { kind: "new_task", ...(title ? { title: title.slice(0, 80) } : {}), reason: "Front Desk judged this needs background work", via: "llm" };
+      const rawTitle = rest.replace(/^\|\s*/, "").trim();
+      const isVisualArticle = /\[visual[_ ]article\]/i.test(rawTitle);
+      const title = rawTitle.replace(/\s*\[visual[_ ]article\]\s*/gi, " ").trim();
+      return {
+        kind: "new_task",
+        ...(title ? { title: title.slice(0, 80) } : {}),
+        reason: isVisualArticle
+          ? "Front Desk judged this is best explained as an interactive visual article"
+          : "Front Desk judged this needs background work",
+        via: "llm",
+      };
     }
     const tm = /^#?(\d+)\s*(?:\|\s*(.*))?$/.exec(rest) ?? /#?(\d+)/.exec(rest);
     if (tm) {

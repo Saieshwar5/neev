@@ -215,8 +215,10 @@ export class GeminiDecisionClient {
     if (!this.isReady()) return null;
 
     const criteria: Record<string, string> = {
-      answer: "Greeting, casual chat, quick opinion, or question answerable directly without tools, file edits, web browsing, or writing a visual article.",
-      new_task: "Requires tools, shell commands, reading/writing files, browsing websites, checking email/calendar/GitHub, coding, research, or authoring a visual article/guide.",
+      answer:
+        "Greeting, casual chat, quick opinion, short brainstorming back-and-forth, or concise 1-3 paragraph answer needing no tools and no visual diagrams/charts.",
+      new_task:
+        "Requires tools (shell, files, web browsing, email/calendar/GitHub, coding, 3D design, research, schedules/missions) OR asks for a deep explanation, technical/physics/engineering breakdown, multi-entity comparison, or market/data analysis that is far clearer as an interactive visual article (animated SVGs, flow diagrams, comparison charts, tables) than a long chat text wall.",
     };
     for (const t of openTasks.slice(0, 6)) {
       criteria[`task_${t.number}`] = `Follow-up, clarification, correction, or answer specifically for active work: "${t.title}" (${t.status}).`;
