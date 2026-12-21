@@ -138,6 +138,60 @@ describe("Browser Handoff Blocking Wait & Connector-First Guardrail", () => {
         { id: "tab_1", driver: "agent" },
         { id: "tab_2", driver: "agent" },
       ]);
+
+      // 5) Chat-Native Zero-Leak Login & OTP endpoints wake paused handoffs without leaking passwords to events
+      (daemon.browser as { execCommand: typeof daemon.browser.execCommand }).execCommand = async () => ({
+        ok: true,
+        verb: "open",
+        tabId: "tab_login_1",
+        text: "Login required on naukri.com",
+        challenge: {
+          detected: true,
+          wall: "signin",
+          reason: "Sign in to naukri.com",
+          handoffPrompt: "Enter your Naukri login.",
+        },
+        data: { appName: "Naukri" },
+      });
+      const loginWait = fetch(`${url}/api/browser/cmd`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ verb: "open", caller: "agent", args: { url: "https://naukri.com/login" } }),
+      }).then((r) => r.json() as Promise<{ ok: boolean; data?: Record<string, unknown> }>);
+
+      await new Promise((r) => setTimeout(r, 120));
+      const stLogin = await fetch(`${url}/api/browser/status`).then(
+        (r) => r.json() as Promise<{ browser: { activeHandoff?: { handoffMode?: string } | null } }>,
+      );
+      assert.equal(stLogin.browser.activeHandoff?.handoffMode, "password");
+
+      const secretPw = "SuperSecretNaukriPass_99!";
+      const submitLoginRes = await fetch(`${url}/api/browser/handoff/submit-login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tabId: "tab_login_1", domain: "naukri.com", username: "sai@example.com", password: secretPw }),
+      }).then((r) => r.json() as Promise<{ ok: boolean; resolvedCount: number }>);
+      assert.equal(submitLoginRes.ok, true);
+      assert.equal(submitLoginRes.resolvedCount, 1);
+
+      const wokeLogin = await loginWait;
+      assert.equal(wokeLogin.ok, true);
+      assert.equal(wokeLogin.data?.handoffCompleted, true);
+      // Zero-Leak verification: password MUST NEVER appear in any timeline event
+      const recentEvents = daemon.store.listEvents({ limit: 30 });
+      assert.ok(recentEvents.some((e) => e.meta && typeof e.meta.browserHandoff === "object"), "expected chat-native browserHandoff card event");
+      assert.ok(
+        recentEvents.every((e) => !e.content.includes(secretPw) && !JSON.stringify(e.meta ?? {}).includes(secretPw)),
+        "password must never leak into chat events",
+      );
+
+      // 6) Inline OTP endpoint wakes paused 2FA handoff
+      const otpRes = await fetch(`${url}/api/browser/handoff/submit-otp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tabId: "tab_login_1", code: "482916" }),
+      }).then((r) => r.json() as Promise<{ ok: boolean }>);
+      assert.equal(otpRes.ok, true);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

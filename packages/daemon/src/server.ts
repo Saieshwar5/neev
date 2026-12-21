@@ -307,10 +307,12 @@ export class NeevDaemon {
       tabId?: string;
       url: string;
       reason: string;
+      handoffMode: "oauth" | "password" | "otp" | "guided";
       authMethod?: string;
       appName?: string;
       startedAt: number;
       expiresAt: number;
+      autoWatcher?: ReturnType<typeof setInterval>;
       waiters: Array<(res: { completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean }) => void>;
     }
   >();
@@ -1092,6 +1094,7 @@ export class NeevDaemon {
             tabId: first.tabId ?? null,
             reason: first.reason,
             url: first.url,
+            handoffMode: first.handoffMode,
             authMethod: first.authMethod ?? null,
             appName: first.appName ?? null,
             startedAt: first.startedAt,
@@ -1099,6 +1102,60 @@ export class NeevDaemon {
           }
         : null,
     };
+  }
+
+  private classifyHandoffMode(
+    wall: string | undefined,
+    authMethod: string | undefined,
+    canOpenCleanChrome: boolean,
+  ): "oauth" | "password" | "otp" | "guided" {
+    if (canOpenCleanChrome || wall === "oauth" || (authMethod && /_oauth$/i.test(authMethod))) return "oauth";
+    if (wall === "2fa") return "otp";
+    if (wall === "signin" || wall === "login") return "password";
+    return "guided";
+  }
+
+  private startGuidedAutoCloseWatcher(handoffKey: string, tabId: string | undefined, initialUrl: string): ReturnType<typeof setInterval> | undefined {
+    if (!tabId || this.replayMode) return undefined;
+    let cleanStreak = 0;
+    const timer = setInterval(() => {
+      const entry = this.activeBrowserHandoffs.get(handoffKey);
+      if (!entry) {
+        clearInterval(timer);
+        return;
+      }
+      const tab = this.browser.status().tabs.find((t) => t.id === tabId);
+      if (!tab) return;
+      // Fast check: did URL navigate away from a challenge/login/captcha screen, OR did captcha/challenge clear?
+      void this.browser
+        .evalInTab<{ cleared: boolean }>(
+          tabId,
+          `(() => {
+            const href = location.href || "";
+            const text = (document.body?.innerText || "").slice(0, 2500);
+            const hasCaptcha = Boolean(
+              document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], #cf-challenge-running, .g-recaptcha')
+            ) || /verify you are human|i'm not a robot|security check|just a moment/i.test(text);
+            const urlChanged = ${JSON.stringify(initialUrl)} && href !== ${JSON.stringify(initialUrl)} && !/captcha|challenge|checkpoint|verify/i.test(href);
+            return { cleared: Boolean(urlChanged || !hasCaptcha) };
+          })()`,
+          "vault",
+        )
+        .then((res) => {
+          if (res?.cleared) {
+            cleanStreak++;
+            if (cleanStreak >= 2 && this.activeBrowserHandoffs.has(handoffKey)) {
+              clearInterval(timer);
+              this.completeBrowserHandoff(tabId, { note: "Verification passed — auto-closed cleanly" });
+            }
+          } else {
+            cleanStreak = 0;
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    timer.unref?.();
+    return timer;
   }
 
   private checkConnectorFirstBlock(
@@ -1274,6 +1331,7 @@ export class NeevDaemon {
           ...(pageUrl ? { pathOrUrl: pageUrl } : {}),
         },
       });
+      const handoffMode = this.classifyHandoffMode(out.challenge.wall, authMethod, canOpenCleanChrome);
       const waitMs =
         safeArgs.noWait === true
           ? 0
@@ -1283,34 +1341,73 @@ export class NeevDaemon {
       const startedAt = Date.now();
       const handoffKey = out.tabId || "active";
       const existingHandoff = this.activeBrowserHandoffs.get(handoffKey);
+      if (existingHandoff?.autoWatcher) clearInterval(existingHandoff.autoWatcher);
+      const handoffReason = out.challenge.handoffPrompt || out.challenge.reason || "Quick human step needed";
       const handoffEntry = {
         needsMeId: item.id,
         taskId,
         tabId: out.tabId,
         url: pageUrl,
-        reason: out.challenge.handoffPrompt || out.challenge.reason || "Human verification needed",
+        reason: handoffReason,
+        handoffMode,
         authMethod,
         appName,
         startedAt,
         expiresAt: startedAt + Math.max(waitMs, 60_000),
+        autoWatcher: handoffMode === "guided" ? this.startGuidedAutoCloseWatcher(handoffKey, out.tabId, pageUrl) : undefined,
         waiters: existingHandoff?.waiters ?? [],
       };
       this.activeBrowserHandoffs.set(handoffKey, handoffEntry);
+
+      // Post a compact Chat-Native Handoff Card right into the timeline (Zero-Leak Password / OTP / 1-Click OAuth / Guided)
+      const chatCardCopy =
+        handoffMode === "password"
+          ? `Need a quick sign-in on ${domain || appName} — drop your login below (encrypted straight to Vault, browser stays hidden).`
+          : handoffMode === "otp"
+            ? `Need the verification code for ${domain || appName} — enter it below and I'll continue in the background.`
+            : handoffMode === "oauth"
+              ? `${appName} uses quick sign-in — tap below to authenticate in 1 click (browser stays hidden).`
+              : `Quick human check on ${domain || appName} — opened a focused action sheet on the right (auto-closes when done).`;
+      this.store.appendEvent({
+        origin: "interactive",
+        role: "assistant",
+        content: chatCardCopy,
+        offRecord: false,
+        meta: {
+          browserHandoff: {
+            needsMeId: item.id,
+            mode: handoffMode,
+            tabId: out.tabId ?? null,
+            domain: domain ?? appName,
+            appName,
+            url: pageUrl,
+            reason: handoffReason,
+            authMethod,
+            canOpenCleanChrome,
+          },
+        },
+      });
+      this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
       this.broker.publish({ type: "needs_me_changed", itemId: item.id });
       this.broker.publish({ type: "browser_changed" });
-      this.broker.publish({
-        type: "browser_open_requested",
-        reason: out.challenge.reason || "Human verification needed",
-        ...(pageUrl ? { url: pageUrl } : {}),
-        tabId: out.tabId,
-        handoffToUser: true,
-        interactive: true,
-        viewportKind: "handoff",
-        title: activeTabObj?.title || undefined,
-        needsMeId: item.id,
-        authMethod,
-      });
-      out.data = { ...(out.data ?? {}), needsMeId: item.id, authMethod };
+
+      // Invisible-Browser Principle: ONLY open the right Guided Action Sheet for visual human-only steps ("guided").
+      // Password, OTP, and 1-Click Google OAuth are handled cleanly right inside Chat without opening the heavy browser!
+      if (handoffMode === "guided") {
+        this.broker.publish({
+          type: "browser_open_requested",
+          reason: handoffReason,
+          ...(pageUrl ? { url: pageUrl } : {}),
+          tabId: out.tabId,
+          handoffToUser: true,
+          interactive: true,
+          viewportKind: "handoff",
+          title: activeTabObj?.title || undefined,
+          needsMeId: item.id,
+          authMethod,
+        });
+      }
+      out.data = { ...(out.data ?? {}), needsMeId: item.id, authMethod, handoffMode };
 
       // True server-side blocking pause: freeze the agent tool call while the founder drives
       // so the agent cannot fight for control, and resume immediately inside this same turn
@@ -1399,6 +1496,10 @@ export class NeevDaemon {
       const entry = this.activeBrowserHandoffs.get(key);
       this.activeBrowserHandoffs.delete(key);
       if (!entry) continue;
+      if (entry.autoWatcher) {
+        clearInterval(entry.autoWatcher);
+        entry.autoWatcher = undefined;
+      }
 
       // Immediately wake any in-flight blocking handoff waiter(s) so the paused agent continues in-place!
       const hadLiveWaiters = entry.waiters.length > 0;
@@ -1589,6 +1690,7 @@ export class NeevDaemon {
             tabId: input.tabId,
             url: input.url ?? "",
             reason: input.impact || input.title || "Complete sign-in in Browser, then click Done — Hand Back.",
+            handoffMode: this.classifyHandoffMode(undefined, input.authMethod, input.authMethod === "google_oauth"),
             authMethod: input.authMethod,
             appName: input.label,
             startedAt: Date.now(),
@@ -4297,6 +4399,110 @@ export class NeevDaemon {
         return;
       }
 
+      if (p === "/api/browser/handoff/submit-login" && method === "POST") {
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+        const tabId = typeof body.tabId === "string" && body.tabId.trim() ? body.tabId.trim() : this.browser.status().activeTabId || undefined;
+        const domain = typeof body.domain === "string" ? body.domain.trim() : "";
+        const username = typeof body.username === "string" ? body.username.trim() : "";
+        const password = typeof body.password === "string" ? body.password : "";
+        const saveToVault = body.saveToVault !== false;
+        if (!username || !password) {
+          sendJson(res, 400, { ok: false, error: "Username and password are required." });
+          return;
+        }
+        // 1. Optional encrypted save to local AES-256-GCM Vault (never logged or passed to LLM)
+        let savedToVault = false;
+        if (saveToVault && domain && this.vault.isAvailable()) {
+          try {
+            this.vault.addCredential({
+              label: domain,
+              domain,
+              username,
+              password,
+              trustTier: "auto",
+              authMethod: "password",
+            });
+            savedToVault = true;
+            this.broker.publish({ type: "vault_changed" });
+          } catch {
+            // Non-fatal if vault is locked or domain already saved
+          }
+        }
+        // 2. Zero-Leak CDP Blind-Fill directly into the hidden browser tab (LLM never sees password!)
+        let injected = false;
+        if (tabId) {
+          try {
+            const deps = this.buildBlindFillDeps();
+            const resFill = await deps.injectCredentialsIntoTab(tabId, { username, password, submit: true });
+            injected = resFill.filledFields.length > 0;
+          } catch {
+            // Tab may be stubbed or closed
+          }
+        }
+        const outcome = this.completeBrowserHandoff(tabId, {
+          note: "Founder signed in via Zero-Leak Chat Login Card",
+        });
+        sendJson(res, 200, {
+          ok: true,
+          injected,
+          savedToVault,
+          ...outcome,
+          browser: this.getBrowserStatusWithHandoff(),
+        });
+        return;
+      }
+
+      if (p === "/api/browser/handoff/submit-otp" && method === "POST") {
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+        const tabId = typeof body.tabId === "string" && body.tabId.trim() ? body.tabId.trim() : this.browser.status().activeTabId || undefined;
+        const code = typeof body.code === "string" ? body.code.replace(/\s+/g, "").trim() : "";
+        if (!code || code.length < 4 || code.length > 12) {
+          sendJson(res, 400, { ok: false, error: "A valid 4–12 digit verification code is required." });
+          return;
+        }
+        let injected = false;
+        if (tabId) {
+          try {
+            const expr = `((otp) => {
+              const setVal = (el, val) => {
+                const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                if (proto) proto.call(el, val); else el.value = val;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              };
+              const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+              const inputs = Array.from(document.querySelectorAll('input')).filter(visible);
+              const singleCharBoxes = inputs.filter((el) => el.maxLength === 1 && (!el.type || el.type === 'text' || el.type === 'tel' || el.type === 'number'));
+              if (singleCharBoxes.length >= otp.length) {
+                for (let i = 0; i < otp.length; i++) setVal(singleCharBoxes[i], otp[i]);
+              } else {
+                const target = inputs.find((el) => /otp|code|verify|token|pin/i.test((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' + (el.autocomplete || '')))
+                  || inputs.find((el) => el.type === 'tel' || el.type === 'number' || el.type === 'text');
+                if (!target) return false;
+                target.focus();
+                setVal(target, otp);
+              }
+              const btn = Array.from(document.querySelectorAll('button, input[type="submit"]')).find((b) => visible(b) && /verify|submit|continue|confirm|next/i.test((b.innerText || b.value || '')));
+              if (btn) btn.click();
+              return true;
+            })(${JSON.stringify(code)})`;
+            injected = Boolean(await this.browser.evalInTab<boolean>(tabId, expr, "vault"));
+          } catch {
+            // Non-fatal
+          }
+        }
+        const outcome = this.completeBrowserHandoff(tabId, {
+          note: "Founder entered verification code via Chat OTP Card",
+        });
+        sendJson(res, 200, {
+          ok: true,
+          injected,
+          ...outcome,
+          browser: this.getBrowserStatusWithHandoff(),
+        });
+        return;
+      }
+
       // ─── Agent-First V2: Neev Drive, Vault & 8-Tool Co-Design APIs ───
       if (p === "/api/files/notify-download" && method === "POST") {
         this.broker.publish({ type: "files_changed", rootId: "workspace" });
@@ -5590,8 +5796,9 @@ export class NeevDaemon {
     this.voice.dispose();
     this.jobs.killAll();
     this.nodeTransport.reapAll();
-    // Unblock any pending browser handoff waiters cleanly on shutdown
+    // Unblock any pending browser handoff waiters & stop auto-close watchers cleanly on shutdown
     for (const entry of this.activeBrowserHandoffs.values()) {
+      if (entry.autoWatcher) clearInterval(entry.autoWatcher);
       while (entry.waiters.length > 0) {
         entry.waiters.shift()!({ completed: false, timedOut: true });
       }

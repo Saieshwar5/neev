@@ -120,6 +120,7 @@ export interface BrowserStatusPayload {
     tabId: string | null;
     reason: string;
     url: string;
+    handoffMode?: "oauth" | "password" | "otp" | "guided";
     authMethod: string | null;
     appName: string | null;
     startedAt: number;
@@ -1337,6 +1338,28 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ ...(tabId ? { tabId } : {}), ...(note ? { note } : {}) }),
+      },
+    ),
+  browserHandoffSubmitLogin: (payload: {
+    tabId?: string;
+    domain: string;
+    username: string;
+    password: string;
+    saveToVault?: boolean;
+  }) =>
+    req<{ ok: boolean; injected: boolean; savedToVault: boolean; resolvedCount: number; resumedTaskIds: string[] }>(
+      "/api/browser/handoff/submit-login",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  browserHandoffSubmitOtp: (payload: { tabId?: string; code: string }) =>
+    req<{ ok: boolean; injected: boolean; resolvedCount: number; resumedTaskIds: string[] }>(
+      "/api/browser/handoff/submit-otp",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
       },
     ),
 };
