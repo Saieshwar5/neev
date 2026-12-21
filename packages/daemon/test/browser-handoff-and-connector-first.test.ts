@@ -110,6 +110,34 @@ describe("Browser Handoff Blocking Wait & Connector-First Guardrail", () => {
       }).then((r) => r.json() as Promise<{ ok: boolean; resumedTaskIds: string[] }>);
       assert.equal(fallbackRes.ok, true);
       assert.ok(fallbackRes.resumedTaskIds.includes(waitingTask.id), "expected waiting_on_you browser task to resume");
+
+      // 4) Hand Back unlocks ALL non-private user tabs (not just activeTabId) while respecting private tabs
+      const driverCalls: Array<{ id: string; driver: string }> = [];
+      (daemon.browser as { status: typeof daemon.browser.status }).status = () => ({
+        running: true,
+        available: true,
+        binaryPath: null,
+        activeTabId: "tab_1",
+        viewport: { width: 1280, height: 800 },
+        tabs: [
+          { id: "tab_1", url: "https://linkedin.com/jobs/1", title: "Adept Global", driver: "user", private: false, active: true },
+          { id: "tab_2", url: "https://linkedin.com/jobs/2", title: "Scoutit", driver: "user", private: false, active: false },
+          { id: "tab_priv", url: "https://bank.example", title: "Bank", driver: "user", private: true, active: false },
+        ],
+      });
+      (daemon.browser as { setDriver: typeof daemon.browser.setDriver }).setDriver = (id, driver) => {
+        driverCalls.push({ id, driver });
+        return { id, url: "", title: "", driver, private: false, active: id === "tab_1" };
+      };
+      await fetch(`${url}/api/browser/handoff-complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tabId: "tab_1" }),
+      });
+      assert.deepEqual(driverCalls, [
+        { id: "tab_1", driver: "agent" },
+        { id: "tab_2", driver: "agent" },
+      ]);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

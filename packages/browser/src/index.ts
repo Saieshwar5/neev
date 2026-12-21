@@ -361,7 +361,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     }
     if (this.launched && !this.launched.cdp.closed) {
       if (this.tabs.size === 0 && !opts.skipDefaultTab) {
-        await this.openTab("https://github.com", { driver: "user" });
+        await this.openTab("about:blank", { driver: "agent" });
       }
       return this.status();
     }
@@ -542,10 +542,12 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     );
     const firstPage = (targetInfos ?? []).find((t) => t.type === "page");
     if (firstPage) {
-      await this.attachTarget(firstPage.targetId, firstPage.url, firstPage.title, "user", false);
+      const initialDriver: "agent" | "user" =
+        isStrictOAuthUrl(firstPage.url) || isSensitivePaymentUrl(firstPage.url) ? "user" : "agent";
+      await this.attachTarget(firstPage.targetId, firstPage.url, firstPage.title, initialDriver, false);
       this.activeTabId = firstPage.targetId;
     } else {
-      await this.openTab("about:blank", { driver: "user" });
+      await this.openTab("about:blank", { driver: "agent" });
     }
     // Transparent wake: if Chromium hibernated silently, restore the last external URL seamlessly.
     const restoreUrl = this.hibernatedUrl;
@@ -553,7 +555,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     if (restoreUrl && this.activeTabId) {
       const tab = this.tabs.get(this.activeTabId);
       if (tab && (!tab.url || tab.url === "about:blank")) {
-        void this.navigate(this.activeTabId, restoreUrl, "user").catch(() => {});
+        const wakeDriver: "agent" | "user" =
+          isStrictOAuthUrl(restoreUrl) || isSensitivePaymentUrl(restoreUrl) ? "user" : "agent";
+        tab.driver = wakeDriver;
+        void this.navigate(this.activeTabId, restoreUrl, wakeDriver).catch(() => {});
       }
     }
     this.emitChange();
@@ -740,7 +745,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     const effectiveDriver: "user" | "agent" =
       isStrictOAuthUrl(targetUrl) || isSensitivePaymentUrl(targetUrl)
         ? "user"
-        : (opts.driver ?? "user");
+        : (opts.driver ?? "agent");
     const rec = await this.attachTarget(targetId, targetUrl, targetUrl, effectiveDriver, Boolean(opts.private));
     if (opts.taskId) {
       this.taskTabs.set(opts.taskId, targetId);
@@ -798,7 +803,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     }
     await this.launched.cdp.send("Target.closeTarget", { targetId: tabId }).catch(() => {});
     if (this.tabs.size === 0) {
-      await this.openTab("about:blank", { driver: "user" });
+      await this.openTab("about:blank", { driver: "agent" });
     } else {
       await this.syncScreencasts();
       this.emitChange();
@@ -1383,9 +1388,11 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       this.signInRestoreUrls = [];
       if (restoreUrl && this.activeTabId) {
         try {
-          // If the saved URL was raw accounts.google.com, stay or open it cleanly;
-          // otherwise restore the original site (e.g. LinkedIn) which is now authenticated!
-          await this.navigate(this.activeTabId, restoreUrl, "user");
+          // Restore the authenticated site and hand it right back to the agent (unless it's a strict OAuth/payment URL)
+          const postDriver: "agent" | "user" =
+            isStrictOAuthUrl(restoreUrl) || isSensitivePaymentUrl(restoreUrl) ? "user" : "agent";
+          this.setDriver(this.activeTabId, postDriver);
+          await this.navigate(this.activeTabId, restoreUrl, postDriver);
         } catch {
           // non-fatal
         }
