@@ -190,11 +190,20 @@ export interface BrowserDevice {
   execCommand(req: BrowserCommandRequest): Promise<BrowserCommandResult>;
   openCleanSignInWindow(url?: string): Promise<BrowserStatus>;
   resumeAfterCleanSignIn(): Promise<BrowserStatus>;
+  /** Root PID of the managed Chromium process (null when sleeping). */
+  getChromiumPid?(): number | null;
+  /** Schedule automatic cleanup of an agent-leased tab when its task completes or cancels. */
+  releaseTaskTab?(taskId: string, graceMs?: number): void;
+  /** Proactively shed background tabs, caches, and trigger Chrome GC under memory pressure. */
+  relieveMemoryPressure?(level: "moderate" | "critical"): Promise<{ evictedTabs: number }>;
+  /** Silently hibernate/recycle Chromium when idle and not user-driven, preserving active URL & cookies. */
+  recycleIfIdle?(): Promise<boolean>;
   closeAll(): Promise<void>;
 }
 
 interface TabRecord extends DriverTabRuntime {
   screencastActive: boolean;
+  lastUsedAt: number;
   detachNetLog?: () => void;
 }
 
@@ -230,9 +239,15 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
   private resumingSignIn = false;
   private lastActivityAt = 0;
   private idleTimeoutMs: number;
+  private maxTabs: number;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private sleepingIdle = false;
+  private inFlightCommands = 0;
+  private hibernatedUrl: string | null = null;
+  private lastFrameEmitAt = 0;
+  private pendingTaskReleases = new Map<string, ReturnType<typeof setTimeout>>();
   private onStateChange?: () => void;
+  private onTabClosed?: (tabId: string) => void;
   private onAgentAction?: (ev: BrowserCommandActionEvent) => void;
   private onSignInResumed?: (info: { restoredUrl?: string; activeTabId: string | null }) => void;
 
@@ -240,9 +255,12 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     profileDir: string;
     filesRootDir?: string;
     downloadDir?: string;
-    /** Auto-sleep headless Chromium after this many ms of zero agent/user activity (default 3 min). */
+    /** Auto-sleep headless Chromium after this many ms of zero real agent/user activity (default 3 min). */
     idleTimeoutMs?: number;
+    /** Hard cap on simultaneous open Chromium tabs with LRU eviction (default 4). */
+    maxTabs?: number;
     onStateChange?: () => void;
+    onTabClosed?: (tabId: string) => void;
     onAgentAction?: (ev: BrowserCommandActionEvent) => void;
     onSignInResumed?: (info: { restoredUrl?: string; activeTabId: string | null }) => void;
   }) {
@@ -250,13 +268,22 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     this.filesRootDir = opts.filesRootDir ?? join(opts.profileDir, "..", "files");
     this.downloadDir = opts.downloadDir ?? null;
     this.idleTimeoutMs = opts.idleTimeoutMs ?? 3 * 60_000;
+    this.maxTabs = Math.max(2, opts.maxTabs ?? 4);
     this.onStateChange = opts.onStateChange;
+    this.onTabClosed = opts.onTabClosed;
     this.onAgentAction = opts.onAgentAction;
     this.onSignInResumed = opts.onSignInResumed;
   }
 
   private touchActivity(): void {
     this.lastActivityAt = Date.now();
+  }
+
+  getChromiumPid(): number | null {
+    if (!this.launched || this.launched.cdp.closed || this.launched.proc.killed || this.launched.proc.exitCode !== null) {
+      return null;
+    }
+    return this.launched.proc.pid ?? null;
   }
 
   private startIdleWatcher(): void {
@@ -267,12 +294,16 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         !this.launched ||
         this.launched.cdp.closed ||
         this.signInSession?.active ||
-        this.frameListeners.size > 0
+        this.inFlightCommands > 0
       ) {
         return;
       }
       if (Date.now() - this.lastActivityAt >= this.idleTimeoutMs) {
         this.sleepingIdle = true;
+        const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+        if (active?.url && /^https?:\/\//i.test(active.url)) {
+          this.hibernatedUrl = active.url;
+        }
         void this.closeAutomatedOnly()
           .then(() => this.emitChange())
           .catch(() => {})
@@ -373,6 +404,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         timestamp: Date.now(),
       };
       this.lastFrameByTab.set(tab.targetId, frame);
+      // Throttle SSE fan-out to ~7 FPS (140ms) so Neev's UI and Node JSON serializer stay cool
+      const now = Date.now();
+      if (now - this.lastFrameEmitAt < 140) return;
+      this.lastFrameEmitAt = now;
       for (const fn of this.frameListeners) {
         try {
           fn(frame);
@@ -451,7 +486,8 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
           : (opener?.driver ?? "agent");
       this.pendingAttachTargets.add(tid);
       void this.attachTarget(tid, rawUrl || "about:blank", info?.title || rawUrl || "New Tab", inheritedDriver, false)
-        .then(() => {
+        .then(async () => {
+          await this.evictExcessTabs(tid);
           this.emitChange();
         })
         .catch(() => {})
@@ -483,6 +519,12 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         old.detachNetLog?.();
         old.dialogs.detach();
         this.tabs.delete(tid);
+        this.lastFrameByTab.delete(tid);
+        try {
+          this.onTabClosed?.(tid);
+        } catch {
+          // ignore
+        }
         for (const [k, leasedId] of this.taskTabs.entries()) {
           if (leasedId === tid) this.taskTabs.delete(k);
         }
@@ -504,6 +546,15 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       this.activeTabId = firstPage.targetId;
     } else {
       await this.openTab("about:blank", { driver: "user" });
+    }
+    // Transparent wake: if Chromium hibernated silently, restore the last external URL seamlessly.
+    const restoreUrl = this.hibernatedUrl;
+    this.hibernatedUrl = null;
+    if (restoreUrl && this.activeTabId) {
+      const tab = this.tabs.get(this.activeTabId);
+      if (tab && (!tab.url || tab.url === "about:blank")) {
+        void this.navigate(this.activeTabId, restoreUrl, "user").catch(() => {});
+      }
     }
     this.emitChange();
   }
@@ -532,6 +583,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       driver,
       private: isPrivate,
       screencastActive: false,
+      lastUsedAt: Date.now(),
       memory: createSnapshotMemory(),
       pointer: { x: 140, y: 140 },
       netLog,
@@ -546,7 +598,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       cdp.send("Runtime.enable", {}, sessionId),
       cdp.send("DOM.enable", {}, sessionId).catch(() => {}),
       cdp.send("Accessibility.enable", {}, sessionId).catch(() => {}),
-      cdp.send("Network.enable", {}, sessionId).catch(() => {}),
+      // Bound CDP network response buffer to 1 MB total / 256 KB per resource to prevent C++ RAM spikes
+      cdp
+        .send("Network.enable", { maxTotalBufferSize: 1_048_576, maxResourceBufferSize: 262_144 }, sessionId)
+        .catch(() => {}),
       cdp
         .send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId)
         .catch(() => {}),
@@ -597,10 +652,10 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
             "Page.startScreencast",
             {
               format: "jpeg",
-              quality: 74,
+              quality: 58,
               maxWidth: this.viewport.width,
               maxHeight: this.viewport.height,
-              everyNthFrame: 1,
+              everyNthFrame: 3,
             },
             tab.sessionId,
           );
@@ -622,7 +677,28 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     if (!id) throw new Error("No open browser tab.");
     const tab = this.tabs.get(id);
     if (!tab) throw new Error(`Unknown browser tab: ${id}`);
+    tab.lastUsedAt = Date.now();
     return tab;
+  }
+
+  /** LRU eviction: keep open tabs within `this.maxTabs`, preferring inactive agent tabs first. */
+  private async evictExcessTabs(protectTabId?: string): Promise<number> {
+    if (!this.launched || this.launched.cdp.closed) return 0;
+    let evicted = 0;
+    while (this.tabs.size > this.maxTabs) {
+      const candidates = [...this.tabs.values()]
+        .filter((t) => t.targetId !== this.activeTabId && t.targetId !== protectTabId && !t.private)
+        .sort((a, b) => {
+          // Prefer evicting agent-driven tabs before user-driven tabs, then oldest first
+          if (a.driver !== b.driver) return a.driver === "agent" ? -1 : 1;
+          return a.lastUsedAt - b.lastUsedAt;
+        });
+      const victim = candidates[0];
+      if (!victim) break;
+      await this.closeTab(victim.targetId).catch(() => {});
+      evicted++;
+    }
+    return evicted;
   }
 
   private assertCallerAllowed(tab: TabRecord, caller: "user" | "agent" | "vault", action: string): void {
@@ -671,6 +747,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     }
     this.activeTabId = targetId;
     await this.launched!.cdp.send("Target.activateTarget", { targetId });
+    await this.evictExcessTabs(targetId);
     await this.syncScreencasts();
     this.emitChange();
     return {
@@ -708,6 +785,11 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     tab.dialogs.detach();
     this.tabs.delete(tabId);
     this.lastFrameByTab.delete(tabId);
+    try {
+      this.onTabClosed?.(tabId);
+    } catch {
+      // ignore
+    }
     for (const [k, leasedId] of this.taskTabs.entries()) {
       if (leasedId === tabId) this.taskTabs.delete(k);
     }
@@ -1150,12 +1232,82 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
         }
       },
     };
+    this.inFlightCommands++;
     try {
       return await executeBrowserCommand(host, req);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return { ok: false, verb: req.verb, text: msg, error: msg };
+    } finally {
+      this.inFlightCommands = Math.max(0, this.inFlightCommands - 1);
+      this.touchActivity();
     }
+  }
+
+  releaseTaskTab(taskId: string, graceMs = 15_000): void {
+    const existingTimer = this.pendingTaskReleases.get(taskId);
+    if (existingTimer) clearTimeout(existingTimer);
+    const tabId = this.taskTabs.get(taskId);
+    if (!tabId) return;
+    const timer = setTimeout(() => {
+      this.pendingTaskReleases.delete(taskId);
+      const leasedId = this.taskTabs.get(taskId);
+      if (!leasedId) return;
+      this.taskTabs.delete(taskId);
+      // Do not close if another active task is still leasing this exact tab
+      const stillLeased = [...this.taskTabs.values()].includes(leasedId);
+      if (stillLeased) return;
+      const tab = this.tabs.get(leasedId);
+      if (!tab || tab.private || tab.driver !== "agent") return;
+      // Keep the last single tab alive (3-min idle hibernator will sleep Chromium cleanly)
+      if (this.tabs.size <= 1) return;
+      // Don't rip away a tab the user is actively watching in the live browser pane
+      if (this.frameListeners.size > 0 && this.activeTabId === leasedId) return;
+      void this.closeTab(leasedId).catch(() => {});
+    }, Math.max(0, graceMs));
+    timer.unref?.();
+    this.pendingTaskReleases.set(taskId, timer);
+  }
+
+  async relieveMemoryPressure(level: "moderate" | "critical"): Promise<{ evictedTabs: number }> {
+    if (!this.launched || this.launched.cdp.closed) return { evictedTabs: 0 };
+    let evictedTabs = 0;
+    const victims = [...this.tabs.values()]
+      .filter((t) => t.targetId !== this.activeTabId && !t.private && (level === "critical" || t.driver === "agent" || t.url === "about:blank"))
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    for (const v of victims) {
+      await this.closeTab(v.targetId).catch(() => {});
+      evictedTabs++;
+    }
+    // Trim cached frames & network logs on all non-active tabs
+    for (const [tid] of this.lastFrameByTab) {
+      if (tid !== this.activeTabId) this.lastFrameByTab.delete(tid);
+    }
+    for (const t of this.tabs.values()) {
+      if (t.targetId !== this.activeTabId) t.netLog.clear();
+    }
+    // Ask Chromium to run immediate V8 + Blink GC under simulated memory pressure
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : this.tabs.values().next().value;
+    if (active) {
+      await this.launched.cdp
+        .send("Memory.simulatePressureNotification", { level }, active.sessionId)
+        .catch(() => {});
+    }
+    return { evictedTabs };
+  }
+
+  async recycleIfIdle(): Promise<boolean> {
+    if (!this.launched || this.launched.cdp.closed) return false;
+    if (this.inFlightCommands > 0 || this.signInSession?.active) return false;
+    const hasUserDriving = [...this.tabs.values()].some((t) => t.driver === "user" || t.private);
+    if (hasUserDriving && this.frameListeners.size > 0) return false;
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    if (active?.url && /^https?:\/\//i.test(active.url)) {
+      this.hibernatedUrl = active.url;
+    }
+    await this.closeAutomatedOnly();
+    this.emitChange();
+    return true;
   }
 
   /**
@@ -1252,11 +1404,18 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
 
   private async closeAutomatedOnly(): Promise<void> {
     this.stopIdleWatcher();
+    for (const t of this.pendingTaskReleases.values()) clearTimeout(t);
+    this.pendingTaskReleases.clear();
     const cur = this.launched;
     this.launched = null;
     for (const tab of this.tabs.values()) {
       tab.detachNetLog?.();
       tab.dialogs.detach();
+      try {
+        this.onTabClosed?.(tab.targetId);
+      } catch {
+        // ignore
+      }
     }
     this.downloads?.detach();
     this.downloads = null;

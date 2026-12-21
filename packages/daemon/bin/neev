@@ -137,7 +137,10 @@ async function cmdStatus() {
   console.log(`  URL:       ${ORIGIN}`);
   console.log(`  PID:       ${h.pid ?? "?"} · Uptime: ${formatUptime(h.uptimeSec)} · RAM: ${h.rssMb ?? "?"} MB`);
   console.log(`  Clients:   ${h.clients ?? 0} open window(s) · Tasks: ${h.runningTasks ?? 0} running, ${h.queuedTasks ?? 0} queued`);
-  console.log(`  Browser:   ${h.browser?.running ? `running (${h.browser.tabs?.length ?? 0} tab(s))` : "sleeping (0% CPU)"}`);
+  const browserLabel = h.browser?.running
+    ? `running (${h.browser.tabs?.length ?? 0} tab(s)${h.browserRssMb ? ` · ${h.browserRssMb} MB` : ""})`
+    : "sleeping (0% CPU)";
+  console.log(`  Browser:   ${browserLabel}`);
   console.log(`  Service:   ${svc.active} (autostart on login: ${svc.enabled})`);
   console.log(`  Home:      ${h.neevHome ?? NEEV_HOME}`);
 }

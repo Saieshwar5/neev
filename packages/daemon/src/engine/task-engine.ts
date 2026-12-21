@@ -61,6 +61,8 @@ export interface TaskEngineDeps {
     scheduleId: string,
     info: { outcome: "ok" | "no_change" | "error"; summary: string; diffDetected?: boolean },
   ) => void;
+  /** Called when a task finishes (`done`/`failed`) or is `cancelled` so leased browser tabs can auto-close. */
+  onTaskSettled?: (taskId: string) => void;
 }
 
 interface RunningTask {
@@ -86,8 +88,8 @@ interface ParkedSession {
 
 const DEFAULT_MAX_PARALLEL = 3;
 const DEFAULT_TASK_TIMEOUT_MS = 30 * 60_000;
-const PARKED_TTL_MS = 15 * 60_000;
-const MAX_PARKED = 4;
+const PARKED_TTL_MS = 10 * 60_000;
+const MAX_PARKED = 2;
 const MAX_ATTEMPTS = 3;
 const NEEDS_INPUT_RE = /(?:^|\n)\s*NEEDS_INPUT:\s*(.+)\s*$/i;
 const NO_ACTION_LINE_RE = /^[\s`*_"'[\](-]*NO_ACTION\b[^\n]{0,80}$/i;
@@ -330,6 +332,7 @@ export class TaskEngine {
     if (this.deps.store.resolveNeedsMeByTaskId(task.id) > 0) {
       this.deps.broker.publish({ type: "needs_me_changed" });
     }
+    this.deps.onTaskSettled?.(task.id);
     this.dropParked(task.id);
     if (updated) {
       this.deps.broker.publish({ type: "task_updated", task: updated });
@@ -926,6 +929,7 @@ export class TaskEngine {
       }
       this.deps.broker.publish({ type: "task_updated", task: silentTask });
       this.deps.broker.publish({ type: "task_finished", task: silentTask });
+      this.deps.onTaskSettled?.(taskId);
       return;
     }
 
@@ -942,6 +946,9 @@ export class TaskEngine {
       lastProgress:
         status === "done" ? "Done" : status === "failed" ? `Failed: ${truncate(out.error ?? "error", 100)}` : `Waiting on you: ${truncate(out.question ?? "", 100)}`,
     })!;
+    if (status !== "waiting_on_you") {
+      this.deps.onTaskSettled?.(taskId);
+    }
 
     // Pure-LLM chat messages ONLY: never fabricate deterministic assistant prose on empty/error paths.
     let ev: TimelineEvent | null = null;
