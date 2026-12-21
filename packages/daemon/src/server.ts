@@ -1378,13 +1378,17 @@ export class NeevDaemon {
       }
     }
 
-    // Hand control back to agent on the target tab (or active tab after Clean Chrome resume)
-    const targetTabId = tabId || this.browser.status().activeTabId || undefined;
-    if (targetTabId) {
-      try {
-        this.browser.setDriver(targetTabId, "agent");
-      } catch {
-        // tab may already be closed or restarted
+    // Hand control back to agent on ALL non-private tabs (not just activeTabId) so no background
+    // or task-leased tab remains silently locked in "user" mode after the founder clicks Hand Back.
+    const openTabs = this.browser.status().tabs;
+    for (const t of openTabs) {
+      if (t.private) continue;
+      if (t.driver === "user" || (tabId && t.id === tabId)) {
+        try {
+          this.browser.setDriver(t.id, "agent");
+        } catch {
+          // tab may already be closed or restarted
+        }
       }
     }
 
