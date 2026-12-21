@@ -147,6 +147,8 @@ export interface NeevDaemonOptions {
   safeMode?: boolean;
   replayMode?: boolean;
   enableRealBrowser?: boolean;
+  /** Blocking wait duration (ms) when browser hands off to user (default 5 min live, 0 in replayMode). */
+  browserHandoffWaitMs?: number;
 }
 
 const MIME: Record<string, string> = {
@@ -296,9 +298,21 @@ export class NeevDaemon {
     updatedAt: Date.now(),
   };
   private lastInteractiveAt = Date.now();
+  private browserHandoffWaitMs: number;
   private activeBrowserHandoffs = new Map<
     string,
-    { needsMeId: string; taskId?: string | null; url: string; authMethod?: string; appName?: string }
+    {
+      needsMeId: string;
+      taskId?: string | null;
+      tabId?: string;
+      url: string;
+      reason: string;
+      authMethod?: string;
+      appName?: string;
+      startedAt: number;
+      expiresAt: number;
+      waiters: Array<(res: { completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean }) => void>;
+    }
   >();
   readonly sessions: SessionManager;
   readonly tasks: TaskEngine;
@@ -312,6 +326,7 @@ export class NeevDaemon {
     bootstrapNeevHome(this.paths);
     this.safeMode = Boolean(opts.safeMode);
     this.replayMode = Boolean(opts.replayMode || process.env.NEEV_REPLAY === "1");
+    this.browserHandoffWaitMs = opts.browserHandoffWaitMs ?? (this.replayMode ? 0 : 5 * 60_000);
     this.webDistDir = opts.webDistDir ?? null;
     this.binDir = resolve(dirname(fileURLToPath(import.meta.url)), "../bin");
     this.store = new NeevStore(this.paths.dbPath);
@@ -1066,6 +1081,68 @@ export class NeevDaemon {
     }
   }
 
+  private getBrowserStatusWithHandoff() {
+    const base = this.browser.status();
+    const first = [...this.activeBrowserHandoffs.values()][0];
+    return {
+      ...base,
+      activeHandoff: first
+        ? {
+            needsMeId: first.needsMeId,
+            tabId: first.tabId ?? null,
+            reason: first.reason,
+            url: first.url,
+            authMethod: first.authMethod ?? null,
+            appName: first.appName ?? null,
+            startedAt: first.startedAt,
+            expiresAt: first.expiresAt,
+          }
+        : null,
+    };
+  }
+
+  private checkConnectorFirstBlock(
+    req: BrowserCommandRequest,
+    safeArgs: Record<string, unknown>,
+  ): BrowserCommandResult | null {
+    if (req.verb !== "open" || safeArgs.forceBrowser === true) return null;
+    const rawUrl = String(safeArgs.url ?? safeArgs.target ?? "").trim();
+    const domain = this.extractSafeDomain(rawUrl);
+    if (!domain) return null;
+
+    if (domain === "mail.google.com" || domain === "inbox.google.com") {
+      const enabled = this.connectors.isPackEnabled("google-mail");
+      const connected =
+        this.connectors.hasGoogleScope("gmail") ||
+        (this.connectors.getMailData().messages?.length ?? 0) > 0;
+      if (enabled && connected) {
+        return {
+          ok: false,
+          verb: req.verb,
+          error: "Blocked: Gmail is connected via native connector.",
+          text: "Blocked: Gmail is already connected via Neev's native Gmail connector. Use `gmail_list`, `gmail_read`, `gmail_send` (supports native MIME attachments), `gmail_create_draft`, or `gmail_modify` instead of opening mail.google.com in the browser.",
+        };
+      }
+    }
+
+    if (domain === "calendar.google.com") {
+      const enabled = this.connectors.isPackEnabled("google-calendar");
+      const connected =
+        this.connectors.hasGoogleScope("calendar") ||
+        (this.connectors.getCalendarData().events?.length ?? 0) > 0;
+      if (enabled && connected) {
+        return {
+          ok: false,
+          verb: req.verb,
+          error: "Blocked: Google Calendar is connected via native connector.",
+          text: "Blocked: Google Calendar is already connected via Neev's native Calendar connector. Use `calendar_list`, `calendar_create`, or `calendar_update` instead of opening calendar.google.com in the browser.",
+        };
+      }
+    }
+
+    return null;
+  }
+
   private async runAgentBrowserCommand(
     req: BrowserCommandRequest & { bypassRiskGuard?: boolean },
   ): Promise<BrowserCommandResult> {
@@ -1075,6 +1152,12 @@ export class NeevDaemon {
     // Prevent untrusted agent callers from forging `confirmed: true` to bypass pre-click risk gates
     if (caller !== "user" && !req.bypassRiskGuard && safeArgs.confirmed === true) {
       delete safeArgs.confirmed;
+    }
+
+    // 0. Connector-First Guardrail: block agents from opening Gmail/Calendar in Chromium when native connectors are active
+    if (caller === "agent") {
+      const blocked = this.checkConnectorFirstBlock(req, safeArgs);
+      if (blocked) return blocked;
     }
 
     const out = await this.browser.execCommand({
@@ -1191,13 +1274,28 @@ export class NeevDaemon {
           ...(pageUrl ? { pathOrUrl: pageUrl } : {}),
         },
       });
-      this.activeBrowserHandoffs.set(out.tabId || "active", {
+      const waitMs =
+        safeArgs.noWait === true
+          ? 0
+          : typeof safeArgs.waitMs === "number" && Number.isFinite(safeArgs.waitMs)
+            ? Math.max(0, Math.min(10 * 60_000, safeArgs.waitMs))
+            : this.browserHandoffWaitMs;
+      const startedAt = Date.now();
+      const handoffKey = out.tabId || "active";
+      const existingHandoff = this.activeBrowserHandoffs.get(handoffKey);
+      const handoffEntry = {
         needsMeId: item.id,
         taskId,
+        tabId: out.tabId,
         url: pageUrl,
+        reason: out.challenge.handoffPrompt || out.challenge.reason || "Human verification needed",
         authMethod,
         appName,
-      });
+        startedAt,
+        expiresAt: startedAt + Math.max(waitMs, 60_000),
+        waiters: existingHandoff?.waiters ?? [],
+      };
+      this.activeBrowserHandoffs.set(handoffKey, handoffEntry);
       this.broker.publish({ type: "needs_me_changed", itemId: item.id });
       this.broker.publish({ type: "browser_changed" });
       this.broker.publish({
@@ -1213,6 +1311,38 @@ export class NeevDaemon {
         authMethod,
       });
       out.data = { ...(out.data ?? {}), needsMeId: item.id, authMethod };
+
+      // True server-side blocking pause: freeze the agent tool call while the founder drives
+      // so the agent cannot fight for control, and resume immediately inside this same turn
+      // once the founder clicks "Done — Hand Back" (or closes Clean Chrome Sign-In).
+      if (waitMs > 0) {
+        const waited = await new Promise<{ completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean }>(
+          (resolveWait) => {
+            const timer = setTimeout(() => {
+              const idx = handoffEntry.waiters.indexOf(onDone);
+              if (idx >= 0) handoffEntry.waiters.splice(idx, 1);
+              resolveWait({ completed: false, timedOut: true });
+            }, waitMs);
+            timer.unref?.();
+            const onDone = (res: { completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean }) => {
+              clearTimeout(timer);
+              resolveWait(res);
+            };
+            handoffEntry.waiters.push(onDone);
+          },
+        );
+        if (waited.completed) {
+          out.ok = true;
+          out.challenge = undefined;
+          out.data = { ...(out.data ?? {}), handoffCompleted: true, viaCleanChrome: Boolean(waited.viaCleanChrome) };
+          out.text = waited.viaCleanChrome
+            ? `[Browser Sign-In Complete] Founder finished signing in via Clean Chrome and handed browser control back to you. Run \`neev-browser read\` now and continue your task immediately.`
+            : `[Browser Handoff Complete] Founder completed the requested step and handed browser control back to you.${waited.note ? ` Founder note: "${waited.note}".` : ""} Run \`neev-browser read\` now and continue your task immediately.`;
+          return out;
+        }
+        out.data = { ...(out.data ?? {}), handoffTimedOut: true };
+        out.text = `${out.text}\n\n[Handoff wait timed out after ${Math.round(waitMs / 1000)}s — founder has not handed back yet. Stop making browser calls and end your reply with NEEDS_INPUT: explaining what you need so you resume cleanly when they return.]`;
+      }
       return out;
     }
 
@@ -1266,6 +1396,17 @@ export class NeevDaemon {
       this.activeBrowserHandoffs.delete(key);
       if (!entry) continue;
 
+      // Immediately wake any in-flight blocking handoff waiter(s) so the paused agent continues in-place!
+      const hadLiveWaiters = entry.waiters.length > 0;
+      while (entry.waiters.length > 0) {
+        const wake = entry.waiters.shift()!;
+        try {
+          wake({ completed: true, note: opts.note, viaCleanChrome: opts.viaCleanChrome });
+        } catch {
+          // ignore
+        }
+      }
+
       try {
         this.store.decideNeedsMeItem(entry.needsMeId, "resolved", 0, {
           action: "handoff_done",
@@ -1303,13 +1444,30 @@ export class NeevDaemon {
         }
       }
 
-      if (entry.taskId) {
+      // Only deliver a separate resume note if there was NO live in-flight waiter (e.g. wait timed out into waiting_on_you)
+      if (entry.taskId && !hadLiveWaiters) {
         const task = this.store.getAgentTask(entry.taskId);
         if (task && (task.status === "waiting_on_you" || task.status === "running" || task.status === "queued")) {
           const resumeMsg = opts.viaCleanChrome
             ? `[Browser Sign-In Complete] Founder finished signing in via Clean Chrome${effectiveUrl ? ` (${effectiveUrl})` : ""} and returned browser control to you. Run \`neev-browser read\` and continue your task.`
             : `[Browser Handoff Complete] Founder completed the requested browser action${effectiveUrl ? ` on ${effectiveUrl}` : ""} and handed control back to you.${opts.note ? ` Note: ${opts.note}` : ""} Run \`neev-browser read\` and continue.`;
           const delivered = this.tasks.deliverNote(entry.taskId, resumeMsg, null);
+          if (delivered) resumedTaskIds.push(delivered.id);
+        }
+      } else if (entry.taskId && hadLiveWaiters) {
+        resumedTaskIds.push(entry.taskId);
+      }
+    }
+
+    // Fallback: if the founder manually took over a tab and a task paused in `waiting_on_you`
+    // waiting for "Hand Back" / browser control (without an activeBrowserHandoffs entry), resume it too!
+    if (resumedTaskIds.length === 0) {
+      const waitingTasks = this.store.listAgentTasks({ statuses: ["waiting_on_you"], limit: 5 });
+      for (const wt of waitingTasks) {
+        const hint = `${wt.question ?? ""} ${wt.lastProgress ?? ""}`;
+        if (/hand\s*back|browser|take\s*over|sign\s*in|captcha|verification|you\s*driving/i.test(hint)) {
+          const resumeMsg = `[Browser Handoff Complete] Founder handed browser control back to you.${opts.note ? ` Note: ${opts.note}` : ""} Run \`neev-browser read\` and continue your task.`;
+          const delivered = this.tasks.deliverNote(wt.id, resumeMsg, null);
           if (delivered) resumedTaskIds.push(delivered.id);
         }
       }
@@ -1424,9 +1582,14 @@ export class NeevDaemon {
           this.activeBrowserHandoffs.set(input.tabId || "active", {
             needsMeId: item.id,
             taskId,
+            tabId: input.tabId,
             url: input.url ?? "",
+            reason: input.impact || input.title || "Complete sign-in in Browser, then click Done — Hand Back.",
             authMethod: input.authMethod,
             appName: input.label,
+            startedAt: Date.now(),
+            expiresAt: Date.now() + 5 * 60_000,
+            waiters: [],
           });
         }
         this.broker.publish({ type: "needs_me_changed", itemId: item.id });
@@ -1857,7 +2020,7 @@ export class NeevDaemon {
           autonomousPaused: this.config.autonomousPaused,
           neevHome: this.paths.home,
           node: this.nodeTransport.describe(),
-          browser: this.browser.status(),
+          browser: this.getBrowserStatusWithHandoff(),
           tailscaleUser: req.headers["tailscale-user-login"] ?? null,
         });
         return;
@@ -2118,7 +2281,7 @@ export class NeevDaemon {
             readyBrainCount,
           },
           node: this.nodeTransport.describe(),
-          browser: this.browser.status(),
+          browser: this.getBrowserStatusWithHandoff(),
           spend: this.store.getDailySpend(this.config.dailyApiSpendCapUsd),
           credentials: this.creds.status(KNOWN_SECRET_KEYS),
           topics: this.store.listTopics(500),
@@ -3651,7 +3814,7 @@ export class NeevDaemon {
 
       // ─── Pass 3B: Shared Real Chromium Browser (`WEB` Tab) ───
       if (p === "/api/browser/status" && method === "GET") {
-        sendJson(res, 200, { ok: true, browser: this.browser.status() });
+        sendJson(res, 200, { ok: true, browser: this.getBrowserStatusWithHandoff() });
         return;
       }
 
@@ -3745,12 +3908,12 @@ export class NeevDaemon {
           const body = await readJsonBody(req);
           if (action === "select") {
             const tab = await this.browser.selectTab(tabId);
-            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            sendJson(res, 200, { ok: true, tab, browser: this.getBrowserStatusWithHandoff() });
             return;
           }
           if (action === "navigate") {
             const tab = await this.browser.navigate(tabId, String(body.url ?? ""), "user");
-            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            sendJson(res, 200, { ok: true, tab, browser: this.getBrowserStatusWithHandoff() });
             return;
           }
           if (action === "back") {
@@ -3774,12 +3937,12 @@ export class NeevDaemon {
             if (nextDriver === "agent") {
               this.completeBrowserHandoff(tabId);
             }
-            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            sendJson(res, 200, { ok: true, tab, browser: this.getBrowserStatusWithHandoff() });
             return;
           }
           if (action === "private") {
             const tab = this.browser.setPrivate(tabId, Boolean(body.private));
-            sendJson(res, 200, { ok: true, tab, browser: this.browser.status() });
+            sendJson(res, 200, { ok: true, tab, browser: this.getBrowserStatusWithHandoff() });
             return;
           }
           if (action === "mouse") {
@@ -4121,7 +4284,7 @@ export class NeevDaemon {
         sendJson(res, 200, {
           ok: true,
           ...outcome,
-          browser: this.browser.status(),
+          browser: this.getBrowserStatusWithHandoff(),
           message:
             outcome.resumedTaskIds.length > 0
               ? `Handed browser back to Kiran and resumed ${outcome.resumedTaskIds.length} waiting task(s).`
@@ -5423,6 +5586,13 @@ export class NeevDaemon {
     this.voice.dispose();
     this.jobs.killAll();
     this.nodeTransport.reapAll();
+    // Unblock any pending browser handoff waiters cleanly on shutdown
+    for (const entry of this.activeBrowserHandoffs.values()) {
+      while (entry.waiters.length > 0) {
+        entry.waiters.shift()!({ completed: false, timedOut: true });
+      }
+    }
+    this.activeBrowserHandoffs.clear();
     await this.browser.closeAll();
     this.broker.close();
     if (this.socketServer) {

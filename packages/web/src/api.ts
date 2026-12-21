@@ -115,6 +115,16 @@ export interface BrowserStatusPayload {
     startedAt: number;
     binaryPath: string;
   } | null;
+  activeHandoff?: {
+    needsMeId: string;
+    tabId: string | null;
+    reason: string;
+    url: string;
+    authMethod: string | null;
+    appName: string | null;
+    startedAt: number;
+    expiresAt: number;
+  } | null;
   error?: string;
 }
 

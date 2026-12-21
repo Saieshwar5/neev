@@ -1362,28 +1362,39 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
   const handleToggleDriver = async () => {
     if (!activeTab) return;
     const nextDriver: "agent" | "user" = activeTab.driver === "user" ? "agent" : "user";
+    if (nextDriver === "agent") {
+      // Unified Hand-Back path: always resolves active handoffs & resumes waiting tasks
+      await handleHandBackToKiran();
+      return;
+    }
     if (activeTab.source === "native") {
       setNativeDriver(nextDriver);
-      if (nextDriver === "agent") setHandoffBanner(null);
-      showNotice(nextDriver === "user" ? "You are now driving" : "Handed control to Kiran");
+      showNotice("You are now driving");
       return;
     }
     if (activeTab.source === "local") {
       setLocalTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, driver: nextDriver } : t)));
-      if (nextDriver === "agent") setHandoffBanner(null);
       return;
     }
     try {
       await api.browserSetDriver(activeTab.id, nextDriver);
-      if (nextDriver === "agent") setHandoffBanner(null);
       props.onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     }
   };
 
+  const effectiveHandoff = handoffBanner || (props.browser.activeHandoff
+    ? {
+        reason: props.browser.activeHandoff.reason,
+        tabId: props.browser.activeHandoff.tabId || undefined,
+        needsMeId: props.browser.activeHandoff.needsMeId,
+        authMethod: props.browser.activeHandoff.authMethod || undefined,
+      }
+    : null);
+
   const handleHandBackToKiran = async () => {
-    const handoffTabId = handoffBanner?.tabId || (activeTab?.source === "cdp" ? activeTab.id : undefined);
+    const handoffTabId = effectiveHandoff?.tabId || (activeTab?.source === "cdp" ? activeTab.id : undefined);
     setHandoffBanner(null);
     if (activeTab?.source === "native") {
       setNativeDriver("agent");
@@ -2261,23 +2272,23 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         </div>
       )}
 
-      {/* ─── SINGLE CONTEXTUAL TOP BANNER (Handoff OR OAuth Clean Chrome OR Live Peek — never stacked!) ─── */}
-      {handoffBanner ? (
+      {/* ─── SINGLE CONTEXTUAL TOP BANNER (Handoff OR You Driving OR OAuth Clean Chrome OR Live Peek) ─── */}
+      {effectiveHandoff ? (
         <div className="vp-context-banner is-handoff">
           <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
             <span style={{ fontSize: 12.5, fontWeight: 720, color: "var(--ink-primary)" }}>
-              🔐 {agentName} paused here for your step
+              🔐 {agentName} is paused &amp; waiting for you here
             </span>
             <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-              {handoffBanner.reason || "Complete this action below — once you hand back, your agent resumes automatically."}
+              {effectiveHandoff.reason || "Complete this step below — click Done when ready and your agent resumes automatically."}
             </span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
             {!signInActive &&
               (isOAuthOrSignInPage ||
-                handoffBanner.authMethod === "google_oauth" ||
-                handoffBanner.authMethod === "oauth" ||
-                /google|oauth|sign.?in|log.?in|sso/i.test(handoffBanner.reason || "")) && (
+                effectiveHandoff.authMethod === "google_oauth" ||
+                effectiveHandoff.authMethod === "oauth" ||
+                /google|oauth|sign.?in|log.?in|sso/i.test(effectiveHandoff.reason || "")) && (
                 <button
                   type="button"
                   className="neev-btn"
@@ -2294,7 +2305,41 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
               style={{ padding: "5px 13px", fontSize: 12 }}
               onClick={() => void handleHandBackToKiran()}
             >
-              ✓ Done — Hand Back
+              ✓ Done — Hand Back to {agentName}
+            </button>
+          </div>
+        </div>
+      ) : !signInActive && activeTab?.driver === "user" && isWebViewport ? (
+        <div className="vp-context-banner is-handoff">
+          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 720, color: "var(--ink-primary)" }}>
+              🧑‍💻 You&apos;re driving this tab · {agentName} is paused
+            </span>
+            <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+              {isOAuthOrSignInPage
+                ? "Sign in below (or open Chrome), then hand control back so your agent can continue."
+                : "Finish your step here, then click Hand Back whenever you want your agent to continue."}
+            </span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+            {isOAuthOrSignInPage && (
+              <button
+                type="button"
+                className="neev-btn"
+                disabled={signInBusy}
+                style={{ padding: "5px 11px", fontSize: 11.5 }}
+                onClick={() => void handleOpenCleanSignIn()}
+              >
+                {signInBusy ? "Opening Chrome…" : "🔑 Sign In in Chrome"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="neev-btn neev-btn-accent"
+              style={{ padding: "5px 13px", fontSize: 12 }}
+              onClick={() => void handleHandBackToKiran()}
+            >
+              ✓ Done — Hand Back to {agentName}
             </button>
           </div>
         </div>

@@ -4078,6 +4078,7 @@ export class ToolRegistry {
       "   neev-view handoff \"<reason>\"                    # Hands control to founder (You Driving + Needs Me)",
       "",
       "2) SHARED REAL CHROMIUM BROWSER (`neev-browser`) — Live authenticated Chromium in Right Viewport:",
+      "   RULE: NEVER open `mail.google.com` or `calendar.google.com` in `neev-browser` — ALWAYS use native `gmail_*` / `calendar_*` connector tools instead.",
       "   neev-browser open <url> [--new-tab] | read [--full|--diff] | click <eN|\"label\"> [--dialog accept|dismiss]",
       "   neev-browser type <eN> \"text\" [--enter] | fill '{\"e1\":\"a\",\"e2\":\"b\"}' [--submit-target e3] | press <Escape|Cmd+K>",
       "   neev-browser hover <eN> | select <eN> \"Opt\" | scroll <up|down> | form | find <q> | extract [text|links|tables|markdown]",
