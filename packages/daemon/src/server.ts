@@ -273,6 +273,7 @@ export class NeevDaemon {
   private stopDriveWatcher: (() => void) | null = null;
   private wakeMonitorTimer: ReturnType<typeof setInterval> | null = null;
   private fastTopicTimer: ReturnType<typeof setInterval> | null = null;
+  private sleepRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubNotifyBroker: (() => void) | null = null;
   private setupJobs = new Map<
     string,
@@ -444,13 +445,21 @@ export class NeevDaemon {
       embeddings: this.embeddings,
       safeMode: this.safeMode,
       onRunSleep: async () => {
+        if (this.sleepRetryTimer) {
+          clearTimeout(this.sleepRetryTimer);
+          this.sleepRetryTimer = null;
+        }
         const run = await runSmartSleepConsolidation(this.paths, this.store, {
-          runLlm: this.makeFastLlmRunner(),
+          runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
+          topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
           embeddings: this.embeddings,
           decisionClient: this.decisionModel,
           memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
         });
         this.frontDesk?.invalidateSessions();
+        if (run.notes.startsWith("LLM consolidation failed") && !this.stopping && !this.replayMode) {
+          this.scheduleSleepRecoveryRetry();
+        }
         return run;
       },
     });
@@ -1704,12 +1713,51 @@ export class NeevDaemon {
     };
   }
 
-  private makeFastLlmRunner(): ((prompt: string) => Promise<string>) | undefined {
+  private scheduleSleepRecoveryRetry(): void {
+    if (this.sleepRetryTimer || this.stopping || this.replayMode) return;
+    this.sleepRetryTimer = setTimeout(() => {
+      this.sleepRetryTimer = null;
+      if (this.stopping || this.replayMode) return;
+      console.log("[neevd] Running 30-minute automatic Sleep consolidation recovery retry...");
+      void runSmartSleepConsolidation(this.paths, this.store, {
+        runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
+        topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
+        embeddings: this.embeddings,
+        decisionClient: this.decisionModel,
+        memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
+      })
+        .then(() => {
+          invalidateFrozenSnapshots();
+          this.frontDesk?.invalidateSessions();
+          this.broker.publish({ type: "memory_changed" });
+          this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        })
+        .catch(() => {});
+    }, 30 * 60_000);
+    this.sleepRetryTimer.unref?.();
+  }
+
+  private makeFastLlmRunner(opts?: {
+    tier?: "fast" | "active";
+    timeoutMs?: number;
+  }): ((prompt: string) => Promise<string>) | undefined {
     if (this.replayMode || this.config.activeRunner === "replay") return undefined;
+    const tier = opts?.tier ?? "fast";
+    const timeoutMs = opts?.timeoutMs ?? (tier === "active" ? 90_000 : 45_000);
     return async (prompt: string) => {
       const isApiMode = this.config.activeRunner === "pi";
-      const runnerId = isApiMode ? "pi" : (this.config.tiers?.fast?.runner ?? this.config.activeRunner);
-      const model = isApiMode ? pickFastPiModelId(this.creds) : (this.config.tiers?.fast?.model ?? this.config.activeModel);
+      const runnerId = isApiMode
+        ? "pi"
+        : tier === "active"
+          ? this.config.activeRunner
+          : (this.config.tiers?.fast?.runner ?? this.config.activeRunner);
+      const model = isApiMode
+        ? tier === "active"
+          ? (this.config.activeModel || pickFastPiModelId(this.creds))
+          : pickFastPiModelId(this.creds)
+        : tier === "active"
+          ? this.config.activeModel
+          : (this.config.tiers?.fast?.model ?? this.config.activeModel);
       const sess = await this.sessions.acquire(runnerId, {
         origin: "autonomous",
         model,
@@ -1726,7 +1774,7 @@ export class NeevDaemon {
               slices: [],
             }),
             model,
-            signal: AbortSignal.timeout(45_000),
+            signal: AbortSignal.timeout(timeoutMs),
           },
           { onDelta: () => {} },
         );
@@ -1770,7 +1818,7 @@ export class NeevDaemon {
     this.compactingInFlight = true;
     try {
       const res = await runContextCompaction(this.store, this.paths, this.config.activeModel, {
-        runLlm: this.makeFastLlmRunner(),
+        runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 90_000 }),
         embeddings: this.embeddings,
         decisionClient: this.decisionModel,
         memoryBudgetTokens: capTokens,
@@ -3284,7 +3332,7 @@ export class NeevDaemon {
       if (p === "/api/memory/compact" && method === "POST") {
         const resCmp = await runContextCompaction(this.store, this.paths, this.config.activeModel, {
           force: true,
-          runLlm: this.makeFastLlmRunner(),
+          runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 90_000 }),
           embeddings: this.embeddings,
           decisionClient: this.decisionModel,
           memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
@@ -3325,7 +3373,7 @@ export class NeevDaemon {
 
       if (p === "/api/topics/organize" && method === "POST") {
         const summary = await runDailyTopicOrganization(this.store, {
-          runLlm: this.makeFastLlmRunner(),
+          runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
           embeddings: this.embeddings,
           decisionClient: this.decisionModel,
         });
@@ -3368,8 +3416,13 @@ export class NeevDaemon {
       }
 
       if (p === "/api/sleep/run" && method === "POST") {
+        if (this.sleepRetryTimer) {
+          clearTimeout(this.sleepRetryTimer);
+          this.sleepRetryTimer = null;
+        }
         const run = await runSmartSleepConsolidation(this.paths, this.store, {
-          runLlm: this.makeFastLlmRunner(),
+          runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
+          topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
           embeddings: this.embeddings,
           decisionClient: this.decisionModel,
           memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
@@ -5735,7 +5788,7 @@ export class NeevDaemon {
           if (this.stopping || this.replayMode) return;
           if (this.store.countUnsortedEvents() === 0) return;
           void runDailyTopicOrganization(this.store, {
-            runLlm: this.makeFastLlmRunner(),
+            runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
             embeddings: this.embeddings,
             decisionClient: this.decisionModel,
             onlyClosedBlocks: true,
@@ -5775,6 +5828,10 @@ export class NeevDaemon {
     if (this.fastTopicTimer) {
       clearInterval(this.fastTopicTimer);
       this.fastTopicTimer = null;
+    }
+    if (this.sleepRetryTimer) {
+      clearTimeout(this.sleepRetryTimer);
+      this.sleepRetryTimer = null;
     }
     if (this.unsubNotifyBroker) {
       this.unsubNotifyBroker();
