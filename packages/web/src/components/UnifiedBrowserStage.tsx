@@ -1389,9 +1389,24 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         reason: props.browser.activeHandoff.reason,
         tabId: props.browser.activeHandoff.tabId || undefined,
         needsMeId: props.browser.activeHandoff.needsMeId,
+        handoffMode: props.browser.activeHandoff.handoffMode,
         authMethod: props.browser.activeHandoff.authMethod || undefined,
       }
     : null);
+
+  const wasGuidedOpenRef = useRef(false);
+  useEffect(() => {
+    const active = props.browser.activeHandoff;
+    if (active?.handoffMode === "guided") {
+      wasGuidedOpenRef.current = true;
+    } else if (!active && wasGuidedOpenRef.current) {
+      wasGuidedOpenRef.current = false;
+      setHandoffBanner(null);
+      if (props.visible) {
+        props.onHide();
+      }
+    }
+  }, [props.browser.activeHandoff, props.visible]);
 
   const handleHandBackToKiran = async () => {
     const handoffTabId = effectiveHandoff?.tabId || (activeTab?.source === "cdp" ? activeTab.id : undefined);
@@ -1418,6 +1433,9 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
       showNotice(`✓ Handed control back to ${agentName}`, "ok");
     }
     props.onHandBackComplete?.();
+    if (activeKind === "handoff" || effectiveHandoff) {
+      props.onHide();
+    }
   };
 
   // ─── Clean Real Google Chrome Sign-In Handoff (Google / Apple / Passkeys / 2FA) ──────────────
@@ -2017,7 +2035,8 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
         overflow: "hidden",
       }}
     >
-      {/* ─── AGENT-FIRST ADAPTIVE STUDIO HEADER (Zero browser tabs, zero URL bar!) ─── */}
+      {/* ─── AGENT-FIRST ADAPTIVE STUDIO HEADER (Hidden during Guided Action Sheet for zero browser clutter!) ─── */}
+      {!(effectiveHandoff && (activeKind === "handoff" || (effectiveHandoff as { handoffMode?: string }).handoffMode === "guided")) && (
       <div className="stage-semantic-bar studio-vp-head">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
           <span className={`vp-studio-badge is-${activeKind}`}>
@@ -2113,6 +2132,7 @@ export function UnifiedBrowserStage(props: UnifiedBrowserStageProps) {
           </button>
         </div>
       </div>
+      )}
 
       {/* ─── ZERO-TAB SESSION ASSET SWITCHER POPOVER ─── */}
       {assetMenuOpen && sessionAssets.length >= 2 && (

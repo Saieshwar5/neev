@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ChatBrowserHandoffCard, type ChatBrowserHandoffMeta } from "./ChatBrowserHandoffCard.tsx";
 import type {
   ActiveTurnState,
   AgentIdentity,
@@ -1363,6 +1364,28 @@ export function LeftWing(props: Props) {
                 const chapterBanner = dateDivider;
 
                 if (ev.role === "assistant") {
+                  const browserHandoff =
+                    ev.meta?.browserHandoff && typeof ev.meta.browserHandoff === "object"
+                      ? (ev.meta.browserHandoff as ChatBrowserHandoffMeta)
+                      : null;
+                  if (browserHandoff) {
+                    const isActiveHandoff =
+                      props.needsMe.some((n) => n.id === browserHandoff.needsMeId && n.status === "open");
+                    return (
+                      <React.Fragment key={ev.id}>
+                        {chapterBanner}
+                        <div data-event-id={ev.id} className={`msg-row is-assistant ${grouped ? "is-grouped" : ""}`}>
+                          <div className="msg-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <ChatBrowserHandoffCard
+                              handoff={browserHandoff}
+                              agentName={props.agentName}
+                              isActive={isActiveHandoff}
+                            />
+                          </div>
+                        </div>
+                      </React.Fragment>
+                    );
+                  }
                   const articleId = typeof ev.meta?.articleId === "string" ? ev.meta.articleId : null;
                   if (articleId) {
                     const artTitle = typeof ev.meta?.title === "string" ? ev.meta.title : ev.content;
