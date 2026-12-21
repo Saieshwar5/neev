@@ -113,6 +113,7 @@ import {
 } from "./memory/sleep.ts";
 import { parseTemporalQuery } from "./memory/temporal.ts";
 import { runDailyTopicOrganization } from "./memory/topics.ts";
+import { MemoryWatchdog } from "./memory/watchdog.ts";
 import { invalidateFrozenSnapshots } from "./context.ts";
 import { getRolePreset, resolveActiveRoleId, ROLE_PRESETS } from "./roles.ts";
 import {
@@ -255,6 +256,7 @@ export class NeevDaemon {
   readonly fileIndex: NeevFileIndexer;
   readonly vault: NeevPasswordVault;
   readonly beforeAfter = new BeforeAfterStore();
+  readonly memoryWatchdog: MemoryWatchdog;
   private lockedUiElements: LockedUiElement[] = [];
   readonly safeMode: boolean;
   readonly replayMode: boolean;
@@ -331,6 +333,7 @@ export class NeevDaemon {
           filesRootDir: this.paths.filesDir,
           downloadDir: this.paths.downloadsDir,
           onStateChange: () => this.broker.publish({ type: "browser_changed" }),
+          onTabClosed: (tabId) => this.beforeAfter.clear(tabId),
           onSignInResumed: (info) => this.handleCleanSignInResumed(info),
           onAgentAction: (ev) =>
             this.broker.publish({
@@ -521,6 +524,12 @@ export class NeevDaemon {
       embeddings: this.embeddings,
       onCheckCompaction: () => void this.maybeAutoCompact(),
       onScheduleTaskFinished: (scheduleId, info) => this.autonomy.recordMissionTaskOutcome(scheduleId, info),
+      onTaskSettled: (taskId) => this.browser.releaseTaskTab?.(taskId),
+    });
+    this.memoryWatchdog = new MemoryWatchdog({
+      browser: this.browser,
+      clearBeforeAfter: () => this.beforeAfter.clear(),
+      sleepIdleSessions: () => this.sessions.sleepIdleNow(),
     });
     this.frontDesk = new FrontDeskRuntime({
       store: this.store,
@@ -1829,12 +1838,15 @@ export class NeevDaemon {
     try {
       if (p === "/api/health" && method === "GET") {
         const mem = process.memoryUsage();
+        const wd = this.memoryWatchdog.snapshot();
         sendJson(res, 200, {
           ok: true,
           version: "0.1.0-m1",
           pid: process.pid,
           uptimeSec: Math.round((Date.now() - this.startedAtMs) / 1000),
           rssMb: Math.round(mem.rss / (1024 * 1024)),
+          browserRssMb: wd.browserRssMb,
+          memoryPressure: wd.pressure,
           clients: this.broker.clientCount,
           runningTasks: this.tasks.runningCount,
           queuedTasks: this.store.listQueuedAgentTasks().length,
@@ -5240,6 +5252,9 @@ export class NeevDaemon {
     // Nightly smart sleep runs on a single unified schedule via AutonomyEngine (`sched_nightly_sleep`).
     this.tasks.start();
     this.autonomy.startEventListener();
+    if (!this.replayMode) {
+      this.memoryWatchdog.start();
+    }
     if (!this.replayMode && this.config.warmSessions !== false) {
       setTimeout(() => {
         if (this.stopping) return;
@@ -5403,6 +5418,7 @@ export class NeevDaemon {
     }
     this.frontDesk.stop();
     this.tasks.stop();
+    this.memoryWatchdog.stop();
     this.sessions.stop();
     this.voice.dispose();
     this.jobs.killAll();

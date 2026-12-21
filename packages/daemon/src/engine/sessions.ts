@@ -505,7 +505,8 @@ interface CodexHost {
   activeSessions: Set<CodexAppServerSession>;
 }
 
-const IDLE_ACP_SLEEP_MS = 30 * 60_000;
+/** Sleep idle ACP/Codex hosts after 8 minutes of inactivity to keep laptop RAM lean. */
+const IDLE_ACP_SLEEP_MS = 8 * 60_000;
 
 export interface SessionStatus {
   providerId: RunnerId;
@@ -919,7 +920,7 @@ export class SessionManager {
         if (hasBusy) {
           host.lastUsedAt = now;
         } else if (now - host.lastUsedAt >= IDLE_ACP_SLEEP_MS) {
-          this.deps.log?.(`[acp] sleeping idle ${key} host after 30m inactivity to save RAM/battery`);
+          this.deps.log?.(`[acp] sleeping idle ${key} host after 8m inactivity to save RAM/battery`);
           host.idle = [];
           host.activeSessions.clear();
           host.conn.dispose();
@@ -939,13 +940,40 @@ export class SessionManager {
         if (hasBusy) {
           ch.lastUsedAt = now;
         } else if (now - ch.lastUsedAt >= IDLE_ACP_SLEEP_MS) {
-          this.deps.log?.(`[codex-app-server] sleeping idle ${key} host after 30m inactivity`);
+          this.deps.log?.(`[codex-app-server] sleeping idle ${key} host after 8m inactivity`);
           ch.activeSessions.clear();
           ch.conn.dispose();
           ch.conn = null;
         }
       }
     }
+  }
+
+  /** Immediately sleeps all idle (non-busy) ACP and Codex hosts under high RAM pressure. */
+  sleepIdleNow(): number {
+    let slept = 0;
+    for (const [key, host] of this.hosts) {
+      if (!host.conn?.alive) continue;
+      const hasBusy = [...host.activeSessions].some((s) => s.busy);
+      if (hasBusy) continue;
+      this.deps.log?.(`[acp] high RAM pressure — sleeping idle ${key} host immediately`);
+      host.idle = [];
+      host.activeSessions.clear();
+      host.conn.dispose();
+      host.conn = null;
+      slept++;
+    }
+    for (const [key, ch] of this.codexHosts) {
+      if (!ch.conn?.alive) continue;
+      const hasBusy = [...ch.activeSessions].some((s) => s.busy);
+      if (hasBusy) continue;
+      this.deps.log?.(`[codex-app-server] high RAM pressure — sleeping idle ${key} host immediately`);
+      ch.activeSessions.clear();
+      ch.conn.dispose();
+      ch.conn = null;
+      slept++;
+    }
+    return slept;
   }
 
   status(): SessionStatus[] {
