@@ -85,7 +85,7 @@ export function ChatBrowserHandoffCard(props: {
     setBusy(true);
     setErrMsg(null);
     try {
-      await api.browserSignInStart(handoff.url || undefined);
+      await api.browserSignInChrome(handoff.url || undefined);
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "Could not open Chrome sign-in");
     } finally {

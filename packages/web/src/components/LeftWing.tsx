@@ -458,6 +458,7 @@ interface Props {
   runners: RunnerHealth[];
   topics: TopicChapter[];
   approvals: ApprovalCard[];
+  needsMe?: { id: string; status: string }[];
   jobs: AsyncJob[];
   agentTasks?: AgentTask[];
   voiceStatus?: VoiceEngineStatus;
@@ -1369,8 +1370,9 @@ export function LeftWing(props: Props) {
                       ? (ev.meta.browserHandoff as ChatBrowserHandoffMeta)
                       : null;
                   if (browserHandoff) {
-                    const isActiveHandoff =
-                      props.needsMe.some((n) => n.id === browserHandoff.needsMeId && n.status === "open");
+                    const isActiveHandoff = (props.needsMe ?? []).some(
+                      (n) => n.id === browserHandoff.needsMeId && n.status === "open",
+                    );
                     return (
                       <React.Fragment key={ev.id}>
                         {chapterBanner}
@@ -1378,7 +1380,7 @@ export function LeftWing(props: Props) {
                           <div className="msg-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                             <ChatBrowserHandoffCard
                               handoff={browserHandoff}
-                              agentName={props.agentName}
+                              agentName={props.identity.name || "Kiran"}
                               isActive={isActiveHandoff}
                             />
                           </div>
