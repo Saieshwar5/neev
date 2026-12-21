@@ -2062,7 +2062,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                         props.onRefresh();
                                       }}
                                     >
-                                      {r.models.slice(0, 14).map((m) => (
+                                      {r.models.map((m) => (
                                         <option key={m.id} value={m.id}>{m.label}</option>
                                       ))}
                                     </select>
@@ -2250,6 +2250,103 @@ export function AgentOsModal(props: AgentOsModalProps) {
                           <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
                             Terminal shortcut: <code>neev auth status</code> · <code>neev auth login claude</code> · <code>neev auth switch codex</code>
                           </div>
+
+                          {/* ─── Clear 2-Row Model Assignment (Quick Chat vs Background Workers) ─── */}
+                          {(() => {
+                            const activeRunnerObj = runnerMap.get(props.config.activeRunner);
+                            const availModels = activeRunnerObj?.models ?? [];
+                            if (availModels.length === 0) return null;
+                            const workerModelId = props.config.activeModel || availModels[0]?.id || "";
+                            const workerModelLabel = availModels.find((m) => m.id === workerModelId)?.label ?? workerModelId;
+                            const chatModelOverride = (props.config.frontDeskModel ?? "").trim();
+                            const chatModelLabel = chatModelOverride
+                              ? (availModels.find((m) => m.id === chatModelOverride)?.label ?? chatModelOverride)
+                              : `${workerModelLabel} (Same as Worker)`;
+                            return (
+                              <div
+                                style={{
+                                  marginTop: 4,
+                                  paddingTop: 12,
+                                  borderTop: "1px solid var(--border-subtle)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 10,
+                                }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                  <div className="os-section-title" style={{ margin: 0 }}>
+                                    Active Models ({activeRunnerObj?.label ?? props.config.activeRunner})
+                                  </div>
+                                  <span
+                                    style={{
+                                      fontSize: 11,
+                                      fontWeight: 650,
+                                      padding: "2px 9px",
+                                      borderRadius: 999,
+                                      background: "var(--emerald-soft)",
+                                      color: "var(--pigment-emerald)",
+                                    }}
+                                  >
+                                    Chat: {chatModelLabel} · Workers: {workerModelLabel}
+                                  </span>
+                                </div>
+
+                                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
+                                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                    <span style={{ fontSize: 12, fontWeight: 650, color: "var(--ink-primary)" }}>
+                                      Background Work (Workers)
+                                    </span>
+                                    <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                      Browser, Gmail, research, articles &amp; coding tasks
+                                    </span>
+                                    <select
+                                      className="neev-select"
+                                      style={{ width: "100%", padding: "6px 9px", fontSize: 12 }}
+                                      value={workerModelId}
+                                      onChange={async (e) => {
+                                        await api.updateConfig({ activeModel: e.target.value });
+                                        props.onRefresh();
+                                        await flash(`Worker model set to ${availModels.find((m) => m.id === e.target.value)?.label ?? e.target.value}.`);
+                                      }}
+                                    >
+                                      {availModels.map((m) => (
+                                        <option key={m.id} value={m.id}>{m.label}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+
+                                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                    <span style={{ fontSize: 12, fontWeight: 650, color: "var(--ink-primary)" }}>
+                                      Quick Chat (Front Desk)
+                                    </span>
+                                    <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                                      Instant chat replies &amp; routing (pick a fast model or match Worker)
+                                    </span>
+                                    <select
+                                      className="neev-select"
+                                      style={{ width: "100%", padding: "6px 9px", fontSize: 12 }}
+                                      value={chatModelOverride}
+                                      onChange={async (e) => {
+                                        const val = e.target.value;
+                                        await api.updateConfig({ frontDeskModel: val });
+                                        props.onRefresh();
+                                        await flash(
+                                          val
+                                            ? `Quick Chat (Front Desk) model set to ${availModels.find((m) => m.id === val)?.label ?? val}.`
+                                            : "Quick Chat (Front Desk) now matches your Worker model.",
+                                        );
+                                      }}
+                                    >
+                                      <option value="">Same as Worker ({workerModelLabel})</option>
+                                      {availModels.map((m) => (
+                                        <option key={m.id} value={m.id}>{m.label}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </div>
                       ) : (
                         <div className="os-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

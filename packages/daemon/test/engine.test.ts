@@ -76,7 +76,7 @@ describe("Async Agent Engine — pure helpers", () => {
 
     assert.match(FRONT_DESK_PROTOCOL, /animated SVGs/i);
     assert.match(TASK_WORKER_PROTOCOL, /write_article/);
-    assert.match(TASK_WORKER_PROTOCOL, /Do NOT wait for the founder to say 'write an article'/i);
+    assert.match(TASK_WORKER_PROTOCOL, /Automatically publish a rich visual article via `write_article`/i);
 
     const sampleHtml = `
       <div class="diagram-box"><svg><path class="anim-flow" d="M0 0 L10 10"/></svg></div>
