@@ -4,8 +4,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NeevDaemon } from "../src/server.ts";
-import { RouteHeaderParser, parseExplicitRoute } from "../src/engine/front-desk.ts";
-import { extractProgressLine, stripProgressMarkers } from "../src/engine/task-engine.ts";
+import { FRONT_DESK_PROTOCOL, RouteHeaderParser, parseExplicitRoute } from "../src/engine/front-desk.ts";
+import { TASK_WORKER_PROTOCOL, extractProgressLine, stripProgressMarkers } from "../src/engine/task-engine.ts";
+import { detectHighlights, renderArticleDocument } from "../src/articles.ts";
 import { naturalLanguageToCron } from "../src/engine/nl-cron.ts";
 import { NeevStore } from "../src/store.ts";
 import type { AgentTask, ServerNotice } from "@neev/core";
@@ -64,6 +65,52 @@ describe("Async Agent Engine — pure helpers", () => {
     assert.equal(parseExplicitRoute("#4 also remote-friendly", find)?.decision.taskId, "task_x");
     assert.equal(parseExplicitRoute("#4 also remote-friendly", find)?.body, "also remote-friendly");
     assert.equal(parseExplicitRoute("what's up", find), null);
+  });
+
+  it("supports visual-first article routing, protocol rules, and animated/interactive article helpers", () => {
+    const p = new RouteHeaderParser(() => null);
+    assert.equal(p.feed("ROUTE: new_task | Rail Freight Comparison [visual_article]\nBuilding a visual breakdown!"), "Building a visual breakdown!");
+    assert.equal(p.decision?.kind, "new_task");
+    assert.equal(p.decision?.title, "Rail Freight Comparison");
+    assert.match(p.decision?.reason ?? "", /visual article/i);
+
+    assert.match(FRONT_DESK_PROTOCOL, /animated SVGs/i);
+    assert.match(TASK_WORKER_PROTOCOL, /write_article/);
+    assert.match(TASK_WORKER_PROTOCOL, /Do NOT wait for the founder to say 'write an article'/i);
+
+    const sampleHtml = `
+      <div class="diagram-box"><svg><path class="anim-flow" d="M0 0 L10 10"/></svg></div>
+      <div class="bar-chart"><div class="bar-row"><span class="bar-label">India</span><div class="bar-track"><div class="bar-fill" style="width:60%"></div></div><span class="bar-val">60%</span></div></div>
+      <div class="neev-tabs"><div class="neev-tab-bar"><button class="neev-tab-btn active" data-tab="a">A</button></div><div class="neev-tab-panel active" data-tab-panel="a">Panel A</div></div>
+    `;
+    const highlights = detectHighlights(sampleHtml);
+    assert.match(highlights, /1 diagram/);
+    assert.match(highlights, /charts/);
+    assert.match(highlights, /animated/);
+    assert.match(highlights, /interactive/);
+
+    const doc = renderArticleDocument(
+      {
+        id: "art_test",
+        title: "Double-Decker Rail Freight",
+        subtitle: "India vs China vs USA",
+        category: "Engineering",
+        summary: "Test",
+        highlights,
+        readMinutes: 3,
+        filePath: "/tmp/art_test.html",
+        coverSvg: null,
+        messageEventId: null,
+        taskId: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      sampleHtml,
+    );
+    assert.match(doc, /@keyframes neevDashFlow/);
+    assert.match(doc, /\.compare-grid/);
+    assert.match(doc, /\.bar-chart/);
+    assert.match(doc, /document\.querySelectorAll\('\.neev-tabs'\)/);
   });
 
   it("converts natural-language schedules to cron", () => {

@@ -28,10 +28,14 @@ export function detectHighlights(html: string): string {
   const svgCount = (html.match(/<svg\b/gi) ?? []).length;
   const imgCount = (html.match(/<img\b/gi) ?? []).length;
   const tableCount = (html.match(/<table\b/gi) ?? []).length;
-  const hasInteractive = /<(input|select|button|canvas)\b/i.test(html);
+  const hasBarChart = /class="[^"]*\bbar-chart\b/i.test(html);
+  const hasAnimated = /@keyframes|anim-flow|anim-pulse|anim-float|<animate\b/i.test(html);
+  const hasInteractive = /<(input|select|button|canvas)\b|neev-tabs|data-tab=/i.test(html);
   if (svgCount > 0) parts.push(`${svgCount} diagram${svgCount === 1 ? "" : "s"}`);
+  if (hasBarChart) parts.push("charts");
   if (imgCount > 0) parts.push(`${imgCount} image${imgCount === 1 ? "" : "s"}`);
   if (tableCount > 0) parts.push(`${tableCount} table${tableCount === 1 ? "" : "s"}`);
+  if (hasAnimated) parts.push("animated");
   if (hasInteractive) parts.push("interactive");
   return parts.length > 0 ? parts.join(" · ") : "Visual guide";
 }
@@ -253,6 +257,74 @@ export function renderArticleDocument(
   .stat-label { font-size: 0.72em; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
   .stat-value { font-size: 1.65em; font-weight: 700; color: var(--accent); margin-top: 4px; line-height: 1.15; }
   .stat-sub { font-size: 0.78em; color: var(--muted); margin-top: 3px; }
+  .compare-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+    margin: 20px 0;
+  }
+  .compare-card {
+    background: var(--card);
+    border: 1px solid var(--rim);
+    border-radius: 16px;
+    padding: 15px 16px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.72em;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--well);
+    color: var(--ink2);
+    border: 1px solid var(--rim);
+  }
+  .badge.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .badge.sage { background: var(--sage-soft); color: var(--sage); border-color: transparent; }
+  .badge.ochre { background: var(--ochre-soft); color: var(--ochre); border-color: transparent; }
+  .bar-chart { display: flex; flex-direction: column; gap: 11px; margin: 18px 0; }
+  .bar-row { display: grid; grid-template-columns: minmax(90px, 140px) 1fr auto; align-items: center; gap: 10px; font-size: 0.88em; }
+  .bar-label { color: var(--ink); font-weight: 600; }
+  .bar-track { height: 11px; border-radius: 999px; background: var(--well); border: 1px solid var(--rim); overflow: hidden; }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), var(--ochre));
+    transform-origin: left center;
+    animation: neevBarGrow 750ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .bar-fill.sage { background: linear-gradient(90deg, var(--sage), #499474); }
+  .bar-val { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--ink); font-size: 0.9em; }
+  .neev-tabs { margin: 20px 0; }
+  .neev-tab-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .neev-tab-btn {
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--rim);
+    background: var(--well);
+    color: var(--ink2);
+    font-size: 0.84em;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+  }
+  .neev-tab-btn.active { background: var(--accent); color: #FFFFFF; border-color: var(--accent); }
+  .neev-tab-panel { display: none; }
+  .neev-tab-panel.active { display: block; animation: neevFadeIn 220ms ease both; }
+  .anim-flow { stroke-dasharray: 8 6; animation: neevDashFlow 1.4s linear infinite; }
+  .anim-flow-slow { stroke-dasharray: 10 8; animation: neevDashFlow 2.8s linear infinite; }
+  .anim-pulse { animation: neevPulse 2.2s ease-in-out infinite; }
+  .anim-float { animation: neevFloat 3.4s ease-in-out infinite; }
+  @keyframes neevDashFlow { to { stroke-dashoffset: -28; } }
+  @keyframes neevPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.48; } }
+  @keyframes neevFloat { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(-4px); } }
+  @keyframes neevBarGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+  @keyframes neevFadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+  @media (prefers-reduced-motion: reduce) {
+    .anim-flow, .anim-flow-slow, .anim-pulse, .anim-float, .bar-fill, .neev-tab-panel.active { animation: none !important; }
+  }
   button, input[type="range"], select { font: inherit; }
   @media print {
     html, body { background: #FFFFFF !important; color: #1A1A1A !important; --paper: #FFFFFF; --well: #F6F4F0; --ink: #111111; --ink2: #222222; --muted: #555555; --rim: #DDDDDD; }
@@ -297,6 +369,18 @@ export function renderArticleDocument(
         } else if (e.data.type === 'neev-article-print') {
           window.print();
         }
+      });
+      // Wire built-in .neev-tabs interactive switchers automatically
+      document.querySelectorAll('.neev-tabs').forEach(function(group) {
+        var btns = group.querySelectorAll('[data-tab]');
+        var panels = group.querySelectorAll('[data-tab-panel]');
+        btns.forEach(function(btn) {
+          btn.addEventListener('click', function() {
+            var key = btn.getAttribute('data-tab');
+            btns.forEach(function(b) { b.classList.toggle('active', b === btn); });
+            panels.forEach(function(p) { p.classList.toggle('active', p.getAttribute('data-tab-panel') === key); });
+          });
+        });
       });
     })();
   </script>
