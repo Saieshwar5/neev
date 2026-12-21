@@ -1142,6 +1142,7 @@ export function App() {
             runners={data.runners}
             topics={data.topics}
             approvals={data.approvals}
+            needsMe={data.needsMe ?? []}
             jobs={data.jobs}
             agentTasks={data.agentTasks ?? []}
             voiceStatus={data.voice}
@@ -1309,6 +1310,7 @@ export function App() {
                   runners={data.runners}
                   topics={data.topics}
                   approvals={data.approvals}
+                  needsMe={data.needsMe ?? []}
                   jobs={data.jobs}
                   agentTasks={data.agentTasks ?? []}
                   voiceStatus={data.voice}
