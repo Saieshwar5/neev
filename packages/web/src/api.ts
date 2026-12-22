@@ -600,8 +600,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, originalRunner }),
     }),
-  addMemory: (content: string, permanence: MemoryPermanence = "long", category = "fact") =>
-    req<{ ok: boolean; memory: MemoryFact }>("/api/memory", { method: "POST", body: JSON.stringify({ content, permanence, category }) }),
+  addMemory: (
+    content: string,
+    permanence: MemoryPermanence = "long",
+    category = "fact",
+    opts?: { memoryType?: string; isPrivate?: boolean },
+  ) =>
+    req<{ ok: boolean; memory: MemoryFact }>("/api/memory", {
+      method: "POST",
+      body: JSON.stringify({
+        content,
+        permanence,
+        category,
+        ...(opts?.memoryType ? { memoryType: opts.memoryType } : {}),
+        ...(typeof opts?.isPrivate === "boolean" ? { isPrivate: opts.isPrivate } : {}),
+      }),
+    }),
   updateMemory: (id: string, patch: { content?: string; category?: string; permanence?: MemoryPermanence }) =>
     req<{ ok: boolean; memory: MemoryFact }>(`/api/memory/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -728,6 +742,7 @@ export const api = {
       `/api/memory/commitments/${encodeURIComponent(id)}`,
       { method: "PATCH", body: JSON.stringify(patch) },
     ),
+  memoryQuizRuns: () => req<{ ok: boolean; runs: MemoryQuizRun[] }>("/api/memory/quiz"),
   runMemoryQuiz: () =>
     req<{ ok: boolean; run: MemoryQuizRun; overview: MemoryOverviewSnapshot }>("/api/memory/quiz/run", {
       method: "POST",

@@ -184,12 +184,40 @@ export async function runInstantTurnCapture(
     decisionsSaved += 1;
   }
 
+  const RECURRING_COMMITMENT_RE = /\b(every\s+day|daily|every\s+morning|every\s+evening|every\s+week|weekly)\b/i;
+
   for (const c of classified.data.commitments) {
+    let linkedScheduleId: string | null = null;
+    if (RECURRING_COMMITMENT_RE.test(c.title) || RECURRING_COMMITMENT_RE.test(userEvent.content)) {
+      const isWeekly = /\b(every\s+week|weekly)\b/i.test(`${c.title} ${userEvent.content}`);
+      const existingSched = store
+        .listSchedules()
+        .find((s) => s.enabled && s.name.toLowerCase() === c.title.toLowerCase().slice(0, 80));
+      if (existingSched) {
+        linkedScheduleId = existingSched.id;
+      } else {
+        try {
+          const sched = store.upsertSchedule({
+            name: c.title.slice(0, 80),
+            cronExpr: isWeekly ? "0 10 * * 1" : "0 10 * * *",
+            prompt: `Follow up on recurring commitment: ${c.title}${c.counterparty ? ` (${c.counterparty})` : ""}. Check status and ask the user clearly if they want to decide, act, or close it.`,
+            kind: "recurring",
+            createdBy: "agent",
+            stopCondition: "User decides or completes the commitment.",
+            nextRunAt: now + (isWeekly ? 7 : 1) * 86_400_000,
+          });
+          linkedScheduleId = sched.id;
+        } catch {
+          // non-fatal if schedule table rejects
+        }
+      }
+    }
     store.addCommitment({
       owner: c.owner,
       title: c.title,
       counterparty: c.counterparty ?? "",
       dueAt: c.dueInDays ? now + c.dueInDays * 86_400_000 : null,
+      scheduleId: linkedScheduleId,
       sourceEventId: userEvent.id,
     });
     commitmentsSaved += 1;

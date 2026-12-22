@@ -1166,6 +1166,7 @@ export class AutonomyEngine {
     }
 
     const openTasks = this.deps.store.listTasks("open");
+    const openCommitments = this.deps.store.listCommitments({ status: "open", limit: 30 });
     const topics = this.deps.store.listTopics(20);
     const connectorEvents = this.deps.store.listConnectorEvents(15);
 
@@ -1173,6 +1174,38 @@ export class AutonomyEngine {
     // so snoozed or dismissed suggestions NEVER respawn duplicates!
     const existingTitles = this.deps.store.listRecentNeedsMeTitles(now - HEARTBEAT_DEDUP_WINDOW_MS);
     let suggestionsRaised = 0;
+
+    // 0. Neev Memory v6: Active nudges for due-soon (<= 4h) or overdue open commitments!
+    const dayKey = new Date(now).toISOString().slice(0, 10);
+    const dueCommitments = openCommitments
+      .filter((c) => typeof c.dueAt === "number" && c.dueAt <= now + 4 * 3_600_000)
+      .slice(0, 3);
+    for (const c of dueCommitments) {
+      const overdue = (c.dueAt ?? now) < now;
+      const ownerTag = c.owner === "waiting_on" ? "Waiting on" : c.owner === "agent" ? "Agent commitment" : "Due commitment";
+      const cardTitle = `${overdue ? "Overdue" : "Due soon"}: ${c.title}`;
+      this.deps.store.createNeedsMeItem({
+        category: "proactive_move",
+        severity: overdue ? "high" : "medium",
+        kind: "decision_choice",
+        title: cardTitle,
+        impact: `${ownerTag}${c.counterparty ? ` (${c.counterparty})` : ""} — ${
+          overdue ? "past due" : "due within 4 hours"
+        }.`,
+        recommendation: "Mark done if completed, or handle it now so the commitment doesn't slip.",
+        primaryLabel: "Mark Done",
+        secondaryLabel: "Dismiss",
+        rightTarget: { app: "home", label: "Memory Studio · Commitments" },
+        onApprove: {
+          mode: "invoke_tool",
+          toolName: "memory_manage",
+          args: { action: "commitment_done", id: c.id },
+        },
+        dedupeKey: `commitment_due:${c.id}:${dayKey}`,
+        expiresAt: now + 24 * 3_600_000,
+      });
+      suggestionsRaised += 1;
+    }
 
     // 1. Detect overdue or stale high-priority open tasks, or high-priority pileup (>= 3)
     const highPriorityTasks = openTasks.filter((t) => t.priority === "high");
@@ -1224,6 +1257,7 @@ export class AutonomyEngine {
 
     const parts: string[] = [
       `Checked ${openTasks.length} open task(s) (${highPriorityTasks.length} high-priority)`,
+      `${openCommitments.length} open commitment(s)`,
       `${topics.length} topic(s)`,
       `${connectorEvents.length} live signal(s)`,
     ];

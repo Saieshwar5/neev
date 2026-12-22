@@ -111,6 +111,7 @@ import {
   runSmartSleepConsolidation,
   syncMemoryMarkdown,
 } from "./memory/sleep.ts";
+import { backfillV6StructuredCards } from "./memory/backfill-v6.ts";
 import { runInstantTurnCapture } from "./memory/instant-capture.ts";
 import { buildNowBoard } from "./memory/now-board.ts";
 import { runMemoryQuiz } from "./memory/quiz.ts";
@@ -420,6 +421,11 @@ export class NeevDaemon {
     });
     this.config = loadConfig(this.paths);
     this.identity = loadIdentity(this.paths);
+    try {
+      backfillV6StructuredCards(this.store, this.paths);
+    } catch {
+      // non-fatal one-time backfill
+    }
     this.voice = new NeevVoiceEngine({
       modelsDir: this.paths.voiceModelsDir,
       activeModelId: this.config.voiceModel ?? "parakeet-tdt-0.6b-v3",
@@ -1826,7 +1832,7 @@ export class NeevDaemon {
     };
   }
 
-  /** Phase 4: Surface at most 1 daily Memory Inbox check-in and/or low Memory Quiz score alert via Needs Me. */
+  /** Phase 4: Surface at most 1 daily Memory Inbox check-in (Needs Me + inline Chat card), Weekly Digest note, and/or low Memory Quiz score alert. */
   private publishPostSleepAlerts(): void {
     const dayKey = new Date().toISOString().slice(0, 10);
     const pending = this.store.listPendingInboxMemories(15);
@@ -1849,7 +1855,42 @@ export class NeevDaemon {
         expiresAt: Date.now() + 24 * 3_600_000,
       });
       this.broker.publish({ type: "needs_me_changed" });
+
+      // At most 1 compact 1-tap Memory Inbox card per calendar day in Chat
+      if (this.store.getKv("last_inbox_chat_day") !== dayKey) {
+        this.store.setKv("last_inbox_chat_day", dayKey);
+        this.store.appendEvent({
+          origin: "interactive",
+          role: "assistant",
+          content: `I learned ${pending.length} thing${pending.length === 1 ? "" : "s"} today — look right?`,
+          meta: {
+            memoryInbox: {
+              items: pending.slice(0, 5).map((m) => ({
+                id: m.id,
+                content: m.content,
+                memoryType: m.memoryType ?? m.category,
+                trust: m.trust ?? "inferred",
+              })),
+            },
+          },
+        });
+        this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+      }
     }
+
+    // Post Weekly Reflection digest note into Chat once per weekly run
+    const latestWeekly = this.store.listWeeklyReflections(1)[0];
+    if (latestWeekly && this.store.getKv("last_weekly_chat_id") !== latestWeekly.id) {
+      this.store.setKv("last_weekly_chat_id", latestWeekly.id);
+      this.store.appendEvent({
+        origin: "interactive",
+        role: "assistant",
+        content: `🗓️ **Weekly Memory Reflection**\n\n${latestWeekly.summary}`,
+        meta: { weeklyReflectionId: latestWeekly.id },
+      });
+      this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+    }
+
     const quiz = this.store.listMemoryQuizRuns(1)[0];
     if (quiz && quiz.totalQuestions >= 4 && quiz.scorePct < 75) {
       this.store.createNeedsMeItem({
@@ -3196,16 +3237,36 @@ export class NeevDaemon {
           sendJson(res, 400, { error: "Memory content is required" });
           return;
         }
+        const validTypes = new Set([
+          "identity",
+          "preference",
+          "rule",
+          "current_state",
+          "project",
+          "commitment",
+          "person",
+          "decision",
+          "episode",
+          "playbook",
+          "insight",
+        ]);
+        const reqType = typeof body.memoryType === "string" && validTypes.has(body.memoryType)
+          ? (body.memoryType as import("@neev/core").MemoryType)
+          : undefined;
         const upsert = await upsertMemorySmart(
           this.store,
           this.paths,
           {
             content,
-            category: typeof body.category === "string" ? body.category : "fact",
+            category: typeof body.category === "string" ? body.category : reqType === "rule" ? "constraint" : reqType ?? "fact",
+            ...(reqType ? { memoryType: reqType } : {}),
+            ...(typeof body.isPrivate === "boolean" ? { isPrivate: body.isPrivate } : {}),
             permanence:
               body.permanence === "immutable" || body.permanence === "long" || body.permanence === "medium" || body.permanence === "short"
                 ? body.permanence
                 : "long",
+            trust: body.permanence === "immutable" ? "pinned" : "stated",
+            reviewStatus: "confirmed",
             entities: Array.isArray(body.entities) && body.entities.length > 0 ? body.entities.map(String) : extractEntities(content),
           },
           { embeddings: this.embeddings, decisionClient: this.decisionModel },
@@ -3522,6 +3583,7 @@ export class NeevDaemon {
           }),
         );
         this.frontDesk.invalidateSessions();
+        this.publishPostSleepAlerts();
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 200, { ok: true, run, overview: this.memoryOverview() });
         return;

@@ -20,6 +20,7 @@ import type {
   MemoryEpisode,
   MemoryFact,
   MemoryOverviewSnapshot,
+  MemoryQuizRun,
   NeedsMeItem,
   NeevConfig,
   NodeDescriptor,
@@ -177,7 +178,8 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
   // Memory state
   const [memInput, setMemInput] = useState("");
-  const [memCategory, setMemCategory] = useState<"preference" | "constraint" | "project" | "fact">("preference");
+  const [memCategory, setMemCategory] = useState<"preference" | "rule" | "identity" | "current_state" | "project">("preference");
+  const [memPrivate, setMemPrivate] = useState(false);
   const [memFilter, setMemFilter] = useState<
     "all" | "rules" | "projects" | "people" | "decisions" | "commitments" | "episodes" | "triggers" | "entities" | "archive"
   >("all");
@@ -188,6 +190,16 @@ export function AgentOsModal(props: AgentOsModalProps) {
   const [peopleList, setPeopleList] = useState<PersonCard[]>([]);
   const [decisionList, setDecisionList] = useState<DecisionRecord[]>([]);
   const [commitmentList, setCommitmentList] = useState<CommitmentRecord[]>([]);
+  const [quizRuns, setQuizRuns] = useState<MemoryQuizRun[]>([]);
+  const [showQuizDetails, setShowQuizDetails] = useState(false);
+  const [newPersonName, setNewPersonName] = useState("");
+  const [newPersonMeta, setNewPersonMeta] = useState("");
+  const [newDecTitle, setNewDecTitle] = useState("");
+  const [newDecChoice, setNewDecChoice] = useState("");
+  const [newDecWhy, setNewDecWhy] = useState("");
+  const [newCmtTitle, setNewCmtTitle] = useState("");
+  const [newCmtOwner, setNewCmtOwner] = useState<"user" | "agent" | "waiting_on">("user");
+  const [newCmtDueDays, setNewCmtDueDays] = useState("");
   const [runningQuiz, setRunningQuiz] = useState(false);
   const [runningWeekly, setRunningWeekly] = useState(false);
   const [pmTriggerInput, setPmTriggerInput] = useState("");
@@ -385,7 +397,8 @@ export function AgentOsModal(props: AgentOsModalProps) {
       api.memoryPeople().catch(() => ({ ok: true, people: [] })),
       api.memoryDecisions().catch(() => ({ ok: true, decisions: [] })),
       api.memoryCommitments("open").catch(() => ({ ok: true, commitments: [] })),
-    ]).then(([arch, pm, ent, hist, inbox, ppl, decs, cmts]) => {
+      api.memoryQuizRuns().catch(() => ({ ok: true, runs: [] })),
+    ]).then(([arch, pm, ent, hist, inbox, ppl, decs, cmts, qRuns]) => {
       if (!alive) return;
       setArchivedMemories(arch.memories ?? []);
       setProspectiveList(pm.prospective ?? []);
@@ -395,6 +408,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
       setPeopleList(ppl.people ?? []);
       setDecisionList(decs.decisions ?? []);
       setCommitmentList(cmts.commitments ?? []);
+      setQuizRuns(qRuns.runs ?? []);
     });
     return () => {
       alive = false;
@@ -1103,34 +1117,54 @@ export function AgentOsModal(props: AgentOsModalProps) {
               {view === "memory" && (
                 <>
                   <form
-                    style={{ display: "flex", gap: 8, alignItems: "center" }}
+                    style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
                     onSubmit={async (e) => {
                       e.preventDefault();
                       if (!memInput.trim()) return;
-                      await api.addMemory(memInput.trim(), "immutable", memCategory);
+                      const legacyCat =
+                        memCategory === "rule" ? "constraint" : memCategory === "identity" || memCategory === "current_state" ? "fact" : memCategory;
+                      const perm = memCategory === "rule" || memCategory === "identity" ? "immutable" : memCategory === "current_state" ? "medium" : "long";
+                      await api.addMemory(memInput.trim(), perm, legacyCat, {
+                        memoryType: memCategory,
+                        isPrivate: memPrivate,
+                      });
                       setMemInput("");
-                      await flash("Saved to permanent memory.");
+                      setMemPrivate(false);
+                      props.onRefresh();
+                      await flash(`Saved ${memPrivate ? "🔒 private " : ""}${memCategory.replace("_", " ")} memory.`);
                     }}
                   >
                     <select
                       className="neev-select"
-                      style={{ width: 118, padding: "8px 9px", fontSize: 12 }}
+                      style={{ width: 132, padding: "8px 9px", fontSize: 12 }}
                       value={memCategory}
                       onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
-                      aria-label="Memory category"
+                      aria-label="Memory type"
                     >
                       <option value="preference">Preference</option>
-                      <option value="constraint">Rule</option>
+                      <option value="rule">Rule (∞)</option>
+                      <option value="identity">Identity</option>
+                      <option value="current_state">Current State</option>
                       <option value="project">Project</option>
-                      <option value="fact">Fact</option>
                     </select>
                     <input
                       className="neev-input"
-                      style={{ flex: 1 }}
-                      placeholder={`Teach ${props.identity.name} something to always remember…`}
+                      style={{ flex: "1 1 200px" }}
+                      placeholder={`Teach ${props.identity.name} something to remember…`}
                       value={memInput}
                       onChange={(e) => setMemInput(e.target.value)}
                     />
+                    <label
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--ink-secondary)", cursor: "pointer", userSelect: "none" }}
+                      title="Private tier: never injected into normal prompts; pulled only when needed"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={memPrivate}
+                        onChange={(e) => setMemPrivate(e.target.checked)}
+                      />
+                      🔒 Private
+                    </label>
                     <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "8px 14px", fontSize: 12 }} disabled={!memInput.trim()}>
                       Remember
                     </button>
@@ -1277,6 +1311,44 @@ export function AgentOsModal(props: AgentOsModalProps) {
 
                   {memFilter === "people" ? (
                     <div className="os-section">
+                      <form
+                        className="os-card"
+                        style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: "10px 12px" }}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!newPersonName.trim()) return;
+                          const parts = newPersonMeta.split("·").map((s) => s.trim());
+                          const res = await api.upsertPersonCard({
+                            name: newPersonName.trim(),
+                            role: parts[0] || undefined,
+                            company: parts[1] || undefined,
+                            notes: parts.slice(2).join(" · ") || undefined,
+                          });
+                          setPeopleList((prev) => [res.person, ...prev.filter((x) => x.id !== res.person.id)]);
+                          setNewPersonName("");
+                          setNewPersonMeta("");
+                          props.onRefresh();
+                          await flash(`Saved card for ${res.person.name}.`);
+                        }}
+                      >
+                        <input
+                          className="neev-input"
+                          style={{ flex: "1 1 150px", fontSize: 12 }}
+                          placeholder="Name (e.g. Ben Asfaha)"
+                          value={newPersonName}
+                          onChange={(e) => setNewPersonName(e.target.value)}
+                        />
+                        <input
+                          className="neev-input"
+                          style={{ flex: "2 1 220px", fontSize: 12 }}
+                          placeholder="Role · Company · Notes (separated by ·)"
+                          value={newPersonMeta}
+                          onChange={(e) => setNewPersonMeta(e.target.value)}
+                        />
+                        <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "7px 12px", fontSize: 12 }} disabled={!newPersonName.trim()}>
+                          + Add Person
+                        </button>
+                      </form>
                       {peopleList
                         .filter((p) => {
                           const q = memSearch.trim().toLowerCase();
@@ -1328,6 +1400,55 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     </div>
                   ) : memFilter === "decisions" ? (
                     <div className="os-section">
+                      <form
+                        className="os-card"
+                        style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: "10px 12px" }}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!newDecTitle.trim() || !newDecChoice.trim()) return;
+                          const res = await api.addDecisionRecord({
+                            title: newDecTitle.trim(),
+                            choice: newDecChoice.trim(),
+                            rationale: newDecWhy.trim() || undefined,
+                          });
+                          setDecisionList((prev) => [res.decision, ...prev.filter((x) => x.id !== res.decision.id)]);
+                          setNewDecTitle("");
+                          setNewDecChoice("");
+                          setNewDecWhy("");
+                          props.onRefresh();
+                          await flash(`Logged decision: ${res.decision.title}`);
+                        }}
+                      >
+                        <input
+                          className="neev-input"
+                          style={{ flex: "1 1 140px", fontSize: 12 }}
+                          placeholder="Topic (e.g. Bottle Delivery)"
+                          value={newDecTitle}
+                          onChange={(e) => setNewDecTitle(e.target.value)}
+                        />
+                        <input
+                          className="neev-input"
+                          style={{ flex: "1 1 160px", fontSize: 12 }}
+                          placeholder="Choice (e.g. Google Drive link)"
+                          value={newDecChoice}
+                          onChange={(e) => setNewDecChoice(e.target.value)}
+                        />
+                        <input
+                          className="neev-input"
+                          style={{ flex: "1 1 170px", fontSize: 12 }}
+                          placeholder="Why (optional rationale)"
+                          value={newDecWhy}
+                          onChange={(e) => setNewDecWhy(e.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          className="neev-btn neev-btn-accent"
+                          style={{ padding: "7px 12px", fontSize: 12 }}
+                          disabled={!newDecTitle.trim() || !newDecChoice.trim()}
+                        >
+                          + Log Decision
+                        </button>
+                      </form>
                       {decisionList
                         .filter((d) => {
                           const q = memSearch.trim().toLowerCase();
@@ -1365,6 +1486,57 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     </div>
                   ) : memFilter === "commitments" ? (
                     <div className="os-section">
+                      <form
+                        className="os-card"
+                        style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: "10px 12px" }}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!newCmtTitle.trim()) return;
+                          const days = Number(newCmtDueDays);
+                          const dueAt = Number.isFinite(days) && days > 0 ? Date.now() + days * 86_400_000 : null;
+                          const res = await api.addCommitment({
+                            owner: newCmtOwner,
+                            title: newCmtTitle.trim(),
+                            dueAt,
+                          });
+                          setCommitmentList((prev) => [res.commitment, ...prev.filter((x) => x.id !== res.commitment.id)]);
+                          setNewCmtTitle("");
+                          setNewCmtDueDays("");
+                          props.onRefresh();
+                          await flash(`Tracked commitment: ${res.commitment.title}`);
+                        }}
+                      >
+                        <select
+                          className="neev-select"
+                          style={{ width: 112, padding: "7px 8px", fontSize: 12 }}
+                          value={newCmtOwner}
+                          onChange={(e) => setNewCmtOwner(e.target.value as typeof newCmtOwner)}
+                        >
+                          <option value="user">You owe</option>
+                          <option value="agent">Agent owes</option>
+                          <option value="waiting_on">Waiting on</option>
+                        </select>
+                        <input
+                          className="neev-input"
+                          style={{ flex: "2 1 200px", fontSize: 12 }}
+                          placeholder="Commitment (e.g. Reply to Ben Asfaha)"
+                          value={newCmtTitle}
+                          onChange={(e) => setNewCmtTitle(e.target.value)}
+                        />
+                        <input
+                          className="neev-input"
+                          style={{ width: 92, fontSize: 12 }}
+                          type="number"
+                          min={1}
+                          max={365}
+                          placeholder="Due (days)"
+                          value={newCmtDueDays}
+                          onChange={(e) => setNewCmtDueDays(e.target.value)}
+                        />
+                        <button type="submit" className="neev-btn neev-btn-accent" style={{ padding: "7px 12px", fontSize: 12 }} disabled={!newCmtTitle.trim()}>
+                          + Add
+                        </button>
+                      </form>
                       {commitmentList
                         .filter((c) => {
                           const q = memSearch.trim().toLowerCase();
@@ -1983,6 +2155,16 @@ export function AgentOsModal(props: AgentOsModalProps) {
                               )}
                             </span>
                             <div style={{ display: "flex", gap: 6 }}>
+                              {props.memoryOverview.latestQuiz && props.memoryOverview.latestQuiz.details.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="neev-btn"
+                                  style={{ padding: "3px 9px", fontSize: 11 }}
+                                  onClick={() => setShowQuizDetails((v) => !v)}
+                                >
+                                  {showQuizDetails ? "Hide Qs" : "Inspect Qs"}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="neev-btn"
@@ -1992,6 +2174,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                   setRunningQuiz(true);
                                   try {
                                     const res = await api.runMemoryQuiz();
+                                    setQuizRuns((prev) => [res.run, ...prev.slice(0, 13)]);
                                     props.onRefresh();
                                     await flash(`Memory Quiz: ${res.run.scorePct}% (${res.run.passedCount}/${res.run.totalQuestions} recalled).`);
                                   } finally {
@@ -2021,6 +2204,28 @@ export function AgentOsModal(props: AgentOsModalProps) {
                               </button>
                             </div>
                           </div>
+                          {quizRuns.length > 1 && (
+                            <div className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                              Recent trend:{" "}
+                              {quizRuns
+                                .slice(0, 7)
+                                .reverse()
+                                .map((r) => `${r.scorePct}%`)
+                                .join(" → ")}
+                            </div>
+                          )}
+                          {showQuizDetails && props.memoryOverview.latestQuiz && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4, padding: "6px 8px", borderRadius: 8, background: "var(--bg-muted, rgba(0,0,0,0.03))", fontSize: 11.5 }}>
+                              {props.memoryOverview.latestQuiz.details.map((q, idx) => (
+                                <div key={`${q.memoryId}-${idx}`} style={{ display: "flex", gap: 6, alignItems: "flex-start" }}>
+                                  <span>{q.passed ? "✅" : "❌"}</span>
+                                  <span style={{ flex: 1, color: "var(--ink-secondary)" }}>
+                                    <strong>{q.question}</strong> → expected <em>{q.expected.slice(0, 60)}</em>
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                           {props.memoryOverview.latestWeeklyReflection && (
                             <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
                               <strong>Last weekly reflection:</strong> {props.memoryOverview.latestWeeklyReflection.summary}

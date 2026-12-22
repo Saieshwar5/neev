@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assembleContext, invalidateFrozenSnapshots } from "../src/context.ts";
-import { bootstrapNeevHome, DEFAULT_IDENTITY, resolvePaths } from "../src/paths.ts";
+import { assembleContext, invalidateFrozenSnapshots, trimDynamicLayersToBudget } from "../src/context.ts";
+import { atomicWriteText, bootstrapNeevHome, DEFAULT_IDENTITY, resolvePaths } from "../src/paths.ts";
 import { NeevStore } from "../src/store.ts";
+import { backfillV6StructuredCards } from "../src/memory/backfill-v6.ts";
 import { upsertMemorySmart } from "../src/memory/contradiction.ts";
 import { NeevEmbeddingEngine } from "../src/memory/embeddings.ts";
 import { detectHighValueTurnSignals, runInstantTurnCapture } from "../src/memory/instant-capture.ts";
+import { addKnowHowEntry } from "../src/memory/knowhow.ts";
 import { buildNowBoard } from "../src/memory/now-board.ts";
 import { runMemoryQuiz } from "../src/memory/quiz.ts";
 import { recallForMessageHybrid } from "../src/memory/recall.ts";
@@ -449,6 +451,129 @@ test("Neev Memory v6 Phase 4: Memory Inbox confirm/reject, Weekly Reflection, Ni
         (await invoke({ action: "commitment_add", owner: "agent", title: "Check prices every Monday" })).ok,
         true,
       );
+    } finally {
+      await daemon.stop();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Neev Memory v6 Final Polish: overdue commitment nudges, recurring schedule link, v6 backfill, strict 8-layer token trimmer & multi-step playbooks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neev-v6-complete-"));
+  try {
+    const paths = resolvePaths(dir);
+    bootstrapNeevHome(paths);
+    const store = new NeevStore(paths.dbPath);
+
+    // 1. Strict 8-layer dynamic token budget drop sequence (Layer 8 -> Layer 5 lowest-priority)
+    const trimmed = trimDynamicLayersToBudget(
+      {
+        factsBlock: "Relevant facts:\n- [identity] Founder is Sai Eshwar in Hyderabad.\n- [preference] Shoe size UK 8.",
+        peopleBlock: "Relevant people & organizations:\n- Ben Asfaha (CEO · FillDesk · Germany)",
+        decisionsBlock: "Relevant past decisions:\n- Vessel 750 Delivery: chose Drive link because Gmail is text-only",
+        commitmentsBlock: "Related open commitments:\n- [user] Reply to Ben Asfaha by Friday",
+        playbooksBlock: "Relevant playbooks & lessons:\n- Step 1: Check JD -> Step 2: Tailor resume -> Step 3: Submit",
+        episodesBlock: "Relevant past chapters:\n- Prepared FillDesk interview intro and 100 fundamentals Q&A",
+        insightsBlock: "Inferred patterns (tentative):\n- User frequently compares items under 5000 INR before buying",
+      },
+      75,
+    );
+    assert.equal(trimmed.droppedLayers[0], "inferred_insights", "Layer 8 inferred insights MUST be dropped 1st");
+    assert.equal(trimmed.droppedLayers[1], "episodes", "Layer 8 past episodes MUST be dropped 2nd");
+    assert.equal(trimmed.droppedLayers[2], "playbooks", "Layer 5 playbooks MUST be dropped 3rd");
+    assert.match(trimmed.rendered, /Relevant facts:/, "Core recalled facts must survive tightest dynamic cap");
+
+    // 2. Multi-step Playbooks (>300 chars allowed cleanly up to 650 chars)
+    const multiStep =
+      "Apply to AI Engineer roles on Naukri & LinkedIn: 1) Verify role is Bangalore or remote; " +
+      "2) Tailor intro around Capgemini Airbus experience, ayati-v1, and Neev; " +
+      "3) Answer screening questions positively with 4 years experience and 15 LPA expected CTC; " +
+      "4) Avoid submitting forms with missing phone/email without checking Private Tier first.";
+    assert.ok(multiStep.length > 320);
+    const khRes = addKnowHowEntry(paths, "playbook", multiStep, "founder");
+    assert.equal(khRes.ok, true, "Multi-step playbook >300 chars must save cleanly");
+
+    // 3. One-time Backfill of pre-v6 person memories & DECISIONS.md bullets
+    store.addMemory({
+      content: "Ben Asfaha is the CEO and Co-Founder of PipeLaunch / FillDesk (Germany), who reached out on LinkedIn.",
+      category: "person",
+      memoryType: "person",
+    });
+    atomicWriteText(
+      paths.decisionsMdPath,
+      "# Decisions\n\n- Vessel 750 Delivery: Share files via Google Drive link because Gmail send tool is text-only.\n",
+    );
+    const bf1 = backfillV6StructuredCards(store, paths, { force: true });
+    assert.equal(bf1.peopleCreated, 1);
+    assert.equal(bf1.decisionsCreated, 1);
+    assert.equal(store.listPeopleCards().some((p) => p.name === "Ben Asfaha"), true);
+    assert.equal(store.listDecisions().some((d) => /Vessel 750/.test(d.title)), true);
+    const bf2 = backfillV6StructuredCards(store, paths);
+    assert.equal(bf2.skipped, true, "Backfill must be idempotent and run once");
+
+    // 4. Recurring commitment auto-links a real ScheduleRule
+    const recEv = store.appendEvent({
+      origin: "interactive",
+      role: "user",
+      content: "Ask me every day about Bangalore tech events until I decide which one to attend.",
+    });
+    await runInstantTurnCapture(store, paths, recEv, "Will check in with you daily!", {
+      runLlm: async () =>
+        JSON.stringify({
+          facts: [],
+          decisions: [],
+          commitments: [
+            { owner: "agent", title: "Ask every day about Bangalore tech events", counterparty: "User", dueInDays: 1 },
+          ],
+          people: [],
+        }),
+    });
+    const linkedCmt = store.listCommitments({ status: "open" }).find((c) => /Bangalore tech events/i.test(c.title));
+    assert.ok(linkedCmt?.scheduleId, "Recurring commitment must auto-link a real ScheduleRule");
+
+    // 5. Overdue commitment triggers active Needs Me nudge on heartbeat + POST /api/memory accepts memoryType & isPrivate
+    const overdueCmt = store.addCommitment({
+      owner: "user",
+      title: "Send revised pitch deck to investor",
+      counterparty: "Seed Fund",
+      dueAt: Date.now() - 2 * 3_600_000,
+    });
+    store.close();
+
+    const daemon = new NeevDaemon({ neevHome: dir, replayMode: true });
+    const { url: base } = await daemon.start({ host: "127.0.0.1", port: 0 });
+    try {
+      const hb = (await fetch(`${base}/api/autonomy/heartbeat/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      }).then((r) => r.json())) as { ok: boolean; suggestionsRaised: number };
+      assert.equal(hb.ok, true);
+      assert.ok(hb.suggestionsRaised >= 1, "Heartbeat must raise active Needs Me nudge for overdue commitment");
+
+      const boot = (await fetch(`${base}/api/bootstrap`).then((r) => r.json())) as {
+        needsMe: { title: string; onApprove?: { toolName?: string; args?: { id?: string } } }[];
+      };
+      const dueCard = boot.needsMe.find((n) => /Overdue: Send revised pitch deck/i.test(n.title));
+      assert.ok(dueCard, "Overdue commitment card must appear in Needs Me");
+      assert.equal(dueCard!.onApprove?.toolName, "memory_manage");
+      assert.equal(dueCard!.onApprove?.args?.id, overdueCmt.id);
+
+      // POST /api/memory with explicit v6 memoryType + isPrivate
+      const created = (await fetch(`${base}/api/memory`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: "Currently evaluating two hardware prototypes in Bangalore.",
+          memoryType: "current_state",
+          permanence: "medium",
+          isPrivate: true,
+        }),
+      }).then((r) => r.json())) as { ok: boolean; memory: { memoryType: string; isPrivate: boolean } };
+      assert.equal(created.ok, true);
+      assert.equal(created.memory.memoryType, "current_state");
+      assert.equal(created.memory.isPrivate, true);
     } finally {
       await daemon.stop();
     }
