@@ -285,9 +285,12 @@ export class NeevDaemon {
       logs: string[];
       urls: string[];
       deviceCode?: string;
+      awaitingInput?: boolean;
+      inputPrompt?: string;
       error?: string;
       startedAt: number;
       abort?: AbortController;
+      sendInput?: (value: string) => boolean;
     }
   >();
   private startedAtMs = Date.now();
@@ -2254,9 +2257,12 @@ export class NeevDaemon {
           logs: string[];
           urls: string[];
           deviceCode?: string;
+          awaitingInput?: boolean;
+          inputPrompt?: string;
           error?: string;
           startedAt: number;
           abort?: AbortController;
+          sendInput?: (value: string) => boolean;
         } = {
           id: jobId,
           kind,
@@ -2283,6 +2289,13 @@ export class NeevDaemon {
         const pushDeviceCode = (code: string) => {
           job.deviceCode = code;
         };
+        const pushInputPrompt = (promptLine: string) => {
+          job.awaitingInput = true;
+          job.inputPrompt = promptLine;
+        };
+        const registerStdin = (fn: (value: string) => boolean) => {
+          job.sendInput = fn;
+        };
 
         const runPromise =
           kind === "install"
@@ -2300,12 +2313,16 @@ export class NeevDaemon {
                 onLine: pushLine,
                 onUrl: pushUrl,
                 onDeviceCode: pushDeviceCode,
+                onInputPrompt: pushInputPrompt,
+                onStdinReady: registerStdin,
               });
 
         void runPromise.then(async (outcome) => {
           job.status = outcome.ok ? "done" : "error";
+          job.awaitingInput = false;
           if (outcome.error) job.error = outcome.error;
           delete job.abort;
+          delete job.sendInput;
           if (outcome.ok) {
             await this.handleProviderAuthRestored(runnerId);
           } else {
@@ -2319,7 +2336,36 @@ export class NeevDaemon {
           new Promise((r) => setTimeout(r, 1_200)),
         ]);
 
-        const { abort: _omitAbort, ...publicJob } = job;
+        const { abort: _omitAbort, sendInput: _omitStdin, ...publicJob } = job;
+        sendJson(res, 200, { ok: true, job: publicJob });
+        return;
+      }
+
+      const setupInputMatch = /^\/api\/setup\/action\/([^/]+)\/input$/.exec(p);
+      if (setupInputMatch && method === "POST") {
+        const job = this.setupJobs.get(decodeURIComponent(setupInputMatch[1]!));
+        if (!job) {
+          sendJson(res, 404, { error: "Setup job not found" });
+          return;
+        }
+        if (job.status !== "running" || !job.sendInput) {
+          sendJson(res, 400, { error: "This sign-in process is no longer waiting for input." });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const inputVal = typeof body.input === "string" ? body.input.trim() : "";
+        if (!inputVal) {
+          sendJson(res, 400, { error: "Please paste the authorization code or callback URL." });
+          return;
+        }
+        const wrote = job.sendInput(inputVal);
+        if (!wrote) {
+          sendJson(res, 400, { error: "Could not deliver input — the sign-in process already closed." });
+          return;
+        }
+        job.awaitingInput = false;
+        job.logs.push("> [Submitted authorization code]");
+        const { abort: _omitAbort, sendInput: _omitStdin, ...publicJob } = job;
         sendJson(res, 200, { ok: true, job: publicJob });
         return;
       }
@@ -2333,9 +2379,11 @@ export class NeevDaemon {
         }
         job.abort?.abort();
         job.status = "error";
+        job.awaitingInput = false;
         job.error = "Cancelled by user";
         delete job.abort;
-        const { abort: _omit, ...publicJob } = job;
+        delete job.sendInput;
+        const { abort: _omit, sendInput: _omitStdin, ...publicJob } = job;
         sendJson(res, 200, { ok: true, job: publicJob });
         return;
       }
@@ -2347,7 +2395,7 @@ export class NeevDaemon {
           sendJson(res, 404, { error: "Setup job not found" });
           return;
         }
-        const { abort: _omit, ...publicJob } = job;
+        const { abort: _omit, sendInput: _omitStdin, ...publicJob } = job;
         sendJson(res, 200, { ok: true, job: publicJob });
         return;
       }

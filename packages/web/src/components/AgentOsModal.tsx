@@ -213,8 +213,12 @@ export function AgentOsModal(props: AgentOsModalProps) {
     logs: string[];
     urls: string[];
     deviceCode?: string;
+    awaitingInput?: boolean;
+    inputPrompt?: string;
     error?: string;
   } | null>(null);
+  const [brainAuthCodeInput, setBrainAuthCodeInput] = useState("");
+  const [submittingBrainAuthCode, setSubmittingBrainAuthCode] = useState(false);
 
   useEffect(() => {
     if (!brainAuthJob || brainAuthJob.status !== "running") return;
@@ -241,6 +245,7 @@ export function AgentOsModal(props: AgentOsModalProps) {
     opts?: { deviceAuth?: boolean },
   ) => {
     try {
+      setBrainAuthCodeInput("");
       const res = await api.setupStartAction(kind, runnerId, opts);
       setBrainAuthJob(res.job);
       if (res.job.status === "done") {
@@ -249,6 +254,20 @@ export function AgentOsModal(props: AgentOsModalProps) {
       }
     } catch (e) {
       await flash(`✗ ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const submitBrainAuthCode = async () => {
+    if (!brainAuthJob || !brainAuthCodeInput.trim() || submittingBrainAuthCode) return;
+    setSubmittingBrainAuthCode(true);
+    try {
+      const res = await api.setupSubmitActionInput(brainAuthJob.id, brainAuthCodeInput.trim());
+      setBrainAuthJob(res.job);
+      setBrainAuthCodeInput("");
+    } catch (e) {
+      await flash(`✗ ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSubmittingBrainAuthCode(false);
     }
   };
   const [daemonHealth, setDaemonHealth] = useState<{
@@ -2244,6 +2263,59 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                   <div key={i}>{line}</div>
                                 ))}
                               </div>
+                              {brainAuthJob.status === "running" && brainAuthJob.awaitingInput && (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void submitBrainAuthCode();
+                                  }}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    marginTop: 8,
+                                    paddingTop: 8,
+                                    borderTop: "1px solid rgba(255,255,255,0.14)",
+                                  }}
+                                >
+                                  <input
+                                    type="text"
+                                    value={brainAuthCodeInput}
+                                    onChange={(e) => setBrainAuthCodeInput(e.target.value)}
+                                    placeholder="Paste authorization code or callback URL…"
+                                    autoFocus
+                                    style={{
+                                      flex: 1,
+                                      minWidth: 0,
+                                      padding: "6px 10px",
+                                      borderRadius: 8,
+                                      border: "1px solid rgba(255,255,255,0.22)",
+                                      background: "rgba(255,255,255,0.08)",
+                                      color: "#fff",
+                                      fontSize: 12,
+                                      fontFamily: "inherit",
+                                      outline: "none",
+                                    }}
+                                  />
+                                  <button
+                                    type="submit"
+                                    disabled={!brainAuthCodeInput.trim() || submittingBrainAuthCode}
+                                    style={{
+                                      padding: "6px 12px",
+                                      borderRadius: 8,
+                                      border: "none",
+                                      background: "#B05A3E",
+                                      color: "#fff",
+                                      fontSize: 11.5,
+                                      fontWeight: 600,
+                                      cursor: !brainAuthCodeInput.trim() || submittingBrainAuthCode ? "not-allowed" : "pointer",
+                                      opacity: !brainAuthCodeInput.trim() || submittingBrainAuthCode ? 0.55 : 1,
+                                    }}
+                                  >
+                                    {submittingBrainAuthCode ? "Sending…" : "Submit Code"}
+                                  </button>
+                                </form>
+                              )}
                             </div>
                           )}
 

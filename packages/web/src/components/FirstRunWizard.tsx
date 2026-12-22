@@ -30,6 +30,8 @@ type SetupJobState = {
   logs: string[];
   urls: string[];
   deviceCode?: string;
+  awaitingInput?: boolean;
+  inputPrompt?: string;
   error?: string;
 };
 
@@ -54,6 +56,8 @@ export function FirstRunWizard({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ProviderTestResult>>({});
   const [activeJob, setActiveJob] = useState<SetupJobState | null>(null);
+  const [authCodeInput, setAuthCodeInput] = useState("");
+  const [submittingAuthCode, setSubmittingAuthCode] = useState(false);
   const [apiKeyOpen, setApiKeyOpen] = useState(false);
   const [apiKeyEnv, setApiKeyEnv] = useState("GEMINI_API_KEY");
   const [apiKeyVal, setApiKeyVal] = useState("");
@@ -157,6 +161,7 @@ export function FirstRunWizard({
 
   const handleAction = async (kind: "install" | "login", runnerId: Exclude<RunnerId, "replay">) => {
     setErrorMsg(null);
+    setAuthCodeInput("");
     try {
       const res = await api.setupStartAction(kind, runnerId);
       setActiveJob(res.job);
@@ -165,6 +170,21 @@ export function FirstRunWizard({
       }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSubmitAuthCode = async () => {
+    if (!activeJob || !authCodeInput.trim() || submittingAuthCode) return;
+    setSubmittingAuthCode(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.setupSubmitActionInput(activeJob.id, authCodeInput.trim());
+      setActiveJob(res.job);
+      setAuthCodeInput("");
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSubmittingAuthCode(false);
     }
   };
 
@@ -656,6 +676,59 @@ export function FirstRunWizard({
                       <div key={i}>{line}</div>
                     ))}
                   </div>
+                  {activeJob.status === "running" && activeJob.awaitingInput && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSubmitAuthCode();
+                      }}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        marginTop: 8,
+                        paddingTop: 8,
+                        borderTop: "1px solid rgba(255,255,255,0.14)",
+                      }}
+                    >
+                      <input
+                        type="text"
+                        value={authCodeInput}
+                        onChange={(e) => setAuthCodeInput(e.target.value)}
+                        placeholder="Paste authorization code or callback URL…"
+                        autoFocus
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          padding: "6px 10px",
+                          borderRadius: 8,
+                          border: "1px solid rgba(255,255,255,0.22)",
+                          background: "rgba(255,255,255,0.08)",
+                          color: "#fff",
+                          fontSize: 12,
+                          fontFamily: "inherit",
+                          outline: "none",
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        disabled={!authCodeInput.trim() || submittingAuthCode}
+                        style={{
+                          padding: "6px 12px",
+                          borderRadius: 8,
+                          border: "none",
+                          background: "#B05A3E",
+                          color: "#fff",
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          cursor: !authCodeInput.trim() || submittingAuthCode ? "not-allowed" : "pointer",
+                          opacity: !authCodeInput.trim() || submittingAuthCode ? 0.55 : 1,
+                        }}
+                      >
+                        {submittingAuthCode ? "Sending…" : "Submit Code"}
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
 
