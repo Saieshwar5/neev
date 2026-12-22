@@ -17,8 +17,10 @@ import type { NeevStore } from "../store.ts";
 import {
   classifyStructured,
   DailyTopicSortSchema,
+  TopicHygieneSchema,
   type DailyTopicSortBatch,
   type FastLlmRunner,
+  type TopicHygieneBatch,
 } from "./classifier.ts";
 import type { GeminiDecisionClient } from "./decision-model.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
@@ -192,13 +194,18 @@ function fallbackTopicSort(blocks: ConversationBlock[], candidates: TopicChapter
       });
     } else {
       const seed = userMsgs[0] ?? block.events[0]?.content ?? "Conversation";
-      const cleanTitle = seed
+      const stripped = seed
         .replace(/\s+/g, " ")
         .trim()
+        .replace(/^(?:hey|hi|hello|please|can you|could you|tell me|check|okk|ok)\b[\s,:-]*/i, "")
+        .trim();
+      const rawTitle = (stripped || seed)
         .split(" ")
-        .slice(0, 6)
+        .slice(0, 5)
         .join(" ")
-        .slice(0, 56);
+        .replace(/[?!.,:;]+$/g, "")
+        .slice(0, 52);
+      const cleanTitle = rawTitle.replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
       assignments.push({
         blockIndex: block.index,
         action: "create_new",
@@ -298,6 +305,8 @@ export async function runDailyTopicOrganization(
   }
 
   const remainingForLlm = blocks.filter((b) => !decisionPreAssigned.has(b.index));
+  const deferredBlocks = new Set<number>();
+  let deferredReason: string | null = null;
   let plan: DailyTopicSortBatch = { assignments: [], merges: [] };
   if (remainingForLlm.length > 0) {
     const prompt = [
@@ -306,7 +315,7 @@ export async function runDailyTopicOrganization(
       "RULES:",
       "- Output ONLY valid JSON matching the exact schema below.",
       "- If a block clearly belongs to one of the EXISTING TOPICS, use `attach_existing` with its `topicId` and optionally provide a concise updated 1–2 sentence `summaryUpdate`.",
-      "- If a block is a genuinely new project, feature, or distinct subject, use `create_new` with a crisp 3–6 word `newTitle`, `newKind` (`project|topic|person|ops`), and a 1–2 sentence `summaryUpdate`.",
+      "- If a block is a genuinely new project, feature, or distinct subject, use `create_new` with a crisp 2–5 word Title Case `newTitle` (fix any typos from raw chat!), `newKind` (`project|topic|person|ops`), and a 1–2 sentence `summaryUpdate`.",
       "- If a block is purely greetings/chitchat/short reactions, use `general` (NEVER create a topic called 'Hi' or 'Hello').",
       "- If a block touches a second existing topic, include its ID in `secondaryTopicIds`.",
       "- If two EXISTING TOPICS are obvious duplicates of the same project, add them to `merges` (`sourceId` merged into `targetId`).",
@@ -330,7 +339,18 @@ export async function runDailyTopicOrganization(
       runLlm: opts.runLlm,
       fallback: () => fallbackTopicSort(remainingForLlm, candidates),
     });
-    plan = classified.data;
+
+    if (opts.runLlm && !classified.ok) {
+      // Defer-on-Failure: never stamp permanent typo-filled fallback titles when an LLM is configured.
+      // Leave these messages unsorted (`topic_sorted = 0`) so the next pass or nightly Sleep files them cleanly.
+      for (const b of remainingForLlm) {
+        deferredBlocks.add(b.index);
+      }
+      deferredReason = classified.failureReason ?? "llm_unavailable";
+      plan = { assignments: [], merges: [] };
+    } else {
+      plan = classified.data;
+    }
   }
 
   for (const [blockIndex, choice] of decisionPreAssigned) {
@@ -382,9 +402,9 @@ export async function runDailyTopicOrganization(
     }
   }
 
-  // Ensure any block omitted by the LLM is still cleanly marked sorted (into General)
+  // Ensure any non-deferred block omitted by the LLM is still cleanly marked sorted (into General)
   for (const block of blocks) {
-    if (!assignedBlocks.has(block.index)) {
+    if (!assignedBlocks.has(block.index) && !deferredBlocks.has(block.index)) {
       const gen = ensureGeneralTopic(store);
       messagesSorted += store.assignEventsToTopic(block.fromSeq, block.toSeq, gen.id);
     }
@@ -422,6 +442,9 @@ export async function runDailyTopicOrganization(
   if (topicsCreated > 0) parts.push(`created ${topicsCreated} topic(s)`);
   if (topicsMerged > 0) parts.push(`merged ${topicsMerged} duplicate(s)`);
   if (topicsArchived > 0) parts.push(`archived ${topicsArchived} stale`);
+  if (deferredBlocks.size > 0) {
+    parts.push(`deferred ${deferredBlocks.size} block(s) (${deferredReason ?? "llm_unavailable"})`);
+  }
 
   return {
     messagesSorted,
@@ -430,5 +453,163 @@ export async function runDailyTopicOrganization(
     topicsArchived,
     totalActiveTopics,
     notes: parts.length > 0 ? `Organized conversations: ${parts.join(", ")}.` : "Conversations organized.",
+  };
+}
+
+// ─── Nightly Topic Hygiene Pass ───
+
+const MESSY_TOPIC_PREFIX_RE =
+  /^(?:can you|could you|please|hey|hi|hello|tell me|check|find|ask|show|go|i want|i need|what|why|how|still|okk|ok|looks|let me|next|write|make|give me|help me|do you|create a|search for)\b/i;
+
+/**
+ * Heuristic to spot legacy fallback/raw-prompt topic titles that deserve LLM cleanup
+ * (e.g. "Find Best Wired Hestaste", "Ask Phylosophical Questions Try", long chat snippets).
+ */
+export function isMessyTopicTitle(title: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 44) return true;
+  const words = trimmed.split(/\s+/);
+  if (words.length > 6) return true;
+  if (MESSY_TOPIC_PREFIX_RE.test(trimmed)) return true;
+  if (/[?,]|\.\.\./.test(trimmed)) return true;
+  if (words.length >= 3 && trimmed === trimmed.toLowerCase()) return true;
+  return false;
+}
+
+export interface TopicHygieneSummary {
+  renamed: number;
+  merged: number;
+  skipped: boolean;
+  notes: string;
+}
+
+/**
+ * Nightly Topic Hygiene Pass (runs during Sleep consolidation):
+ * Scans existing topics for typo-filled raw snippets or obvious duplicates and asks the
+ * LLM to cleanly rename them into crisp 2–5 word Title Case titles or merge duplicates.
+ */
+export async function runTopicHygienePass(
+  store: NeevStore,
+  opts: {
+    runLlm?: FastLlmRunner;
+    embeddings?: NeevEmbeddingEngine;
+    force?: boolean;
+  } = {},
+): Promise<TopicHygieneSummary> {
+  if (!opts.runLlm) {
+    return { renamed: 0, merged: 0, skipped: true, notes: "Skipped topic hygiene (no LLM runner)." };
+  }
+
+  const allActive = store.listTopics(MAX_ACTIVE_TOPICS).filter((t) => t.kind !== "general");
+  if (allActive.length === 0) {
+    return { renamed: 0, merged: 0, skipped: true, notes: "No topics to tidy." };
+  }
+
+  const messy = allActive.filter((t) => isMessyTopicTitle(t.title));
+  const lastHygieneAt = Number(store.getKv("last_topic_hygiene_at") ?? "0") || 0;
+  const dueForRoutineAudit = allActive.length >= 6 && Date.now() - lastHygieneAt >= 24 * 60 * 60_000;
+
+  if (!opts.force && messy.length === 0 && !dueForRoutineAudit) {
+    return { renamed: 0, merged: 0, skipped: true, notes: "All topic titles look clean." };
+  }
+
+  // Prioritize messy topics first, then fill up to 45 active topics so duplicates are spotted too
+  const seen = new Set<string>();
+  const shortlist: TopicChapter[] = [];
+  for (const t of [...messy, ...allActive]) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    shortlist.push(t);
+    if (shortlist.length >= 45) break;
+  }
+
+  const byId = new Map(shortlist.map((t) => [t.id, t]));
+  const prompt = [
+    "You are Neev's Nightly Topic Hygiene Editor. Clean up awkward, typo-filled, or raw-chat-snippet topic titles and merge obvious duplicate topics.",
+    "",
+    "STRICT RULES:",
+    "- Output ONLY valid JSON matching the schema below.",
+    "- Only put a topic in `renames` if its current title has typos, reads like a raw user prompt/question, or is unclear. Rewrite it to a crisp 2–5 word Title Case title (fix spelling mistakes!). Leave already-clean titles untouched.",
+    "- Only put a pair in `merges` (`sourceId` merged into `targetId`) if two topics clearly represent the exact same project or subject. Prefer keeping the richer topic as `targetId`.",
+    "- Return empty arrays if all topics are already clean and distinct.",
+    "",
+    "ACTIVE TOPICS:",
+    shortlist
+      .map(
+        (t) =>
+          `- [${t.id}] (${t.kind ?? "topic"}, ${t.eventCount} msgs${isMessyTopicTitle(t.title) ? ", NEEDS_CLEANUP" : ""}) "${t.title}" — ${(t.summary || "(no summary)").slice(0, 140)}`,
+      )
+      .join("\n"),
+    "",
+    "OUTPUT JSON SCHEMA:",
+    `{"renames":[{"topicId":"top_...","newTitle":"Crisp Clean Title","newKind":"project|topic|person|ops","summaryUpdate":"Optional clean 1-sentence summary"}],"merges":[{"sourceId":"top_...","targetId":"top_...","reason":"..."}]}`,
+  ].join("\n");
+
+  const classified = await classifyStructured<TopicHygieneBatch>({
+    name: "nightly_topic_hygiene",
+    schema: TopicHygieneSchema,
+    prompt,
+    runLlm: opts.runLlm,
+    fallback: () => ({ renames: [], merges: [] }),
+  });
+
+  if (!classified.ok) {
+    return {
+      renamed: 0,
+      merged: 0,
+      skipped: true,
+      notes: `Topic hygiene deferred (${classified.failureReason ?? "llm_unavailable"}).`,
+    };
+  }
+
+  let renamed = 0;
+  let merged = 0;
+  const mergedAway = new Set<string>();
+
+  for (const r of classified.data.renames) {
+    const existing = byId.get(r.topicId);
+    if (!existing) continue;
+    const cleanTitle = r.newTitle.trim();
+    if (cleanTitle.length < 3 || cleanTitle === existing.title) continue;
+    const updated = store.updateTopic(r.topicId, {
+      title: cleanTitle,
+      ...(r.newKind ? { kind: r.newKind } : {}),
+      ...(r.summaryUpdate?.trim() ? { summary: r.summaryUpdate.trim() } : {}),
+    });
+    if (updated) renamed += 1;
+  }
+
+  for (const m of classified.data.merges) {
+    if (
+      !m.sourceId ||
+      !m.targetId ||
+      m.sourceId === m.targetId ||
+      mergedAway.has(m.sourceId) ||
+      mergedAway.has(m.targetId) ||
+      !byId.has(m.sourceId) ||
+      !byId.has(m.targetId)
+    ) {
+      continue;
+    }
+    if (store.mergeTopics(m.sourceId, m.targetId)) {
+      mergedAway.add(m.sourceId);
+      merged += 1;
+    }
+  }
+
+  store.setKv("last_topic_hygiene_at", String(Date.now()));
+  if ((renamed > 0 || merged > 0) && opts.embeddings) {
+    await opts.embeddings.syncIndex(store).catch(() => {});
+  }
+
+  const parts: string[] = [];
+  if (renamed > 0) parts.push(`renamed ${renamed} messy topic(s)`);
+  if (merged > 0) parts.push(`merged ${merged} duplicate topic(s)`);
+  return {
+    renamed,
+    merged,
+    skipped: false,
+    notes: parts.length > 0 ? `Topic hygiene: ${parts.join(", ")}.` : "Topic hygiene: all titles clean.",
   };
 }

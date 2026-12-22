@@ -15,15 +15,17 @@ import { computeEffectiveMemoryStrength, type NeevStore } from "../store.ts";
 import { commitBrainSnapshot } from "./brain-git.ts";
 import {
   classifyStructured,
-  DailyConsolidationBatchSchema,
-  type DailyConsolidationBatch,
+  SleepGraphPassSchema,
+  SleepPersonalPassSchema,
   type FastLlmRunner,
+  type SleepGraphPassResult,
+  type SleepPersonalPassResult,
 } from "./classifier.ts";
 import { upsertMemorySmart } from "./contradiction.ts";
 import type { GeminiDecisionClient, DecisionQuestion } from "./decision-model.ts";
 import { addKnowHowEntry, renderKnowHowForPrompt } from "./knowhow.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
-import { runDailyTopicOrganization } from "./topics.ts";
+import { runDailyTopicOrganization, runTopicHygienePass } from "./topics.ts";
 
 const EXPLICIT_MEMORY_RE =
   /\b(remember|always|never|i prefer|my name is|call me|we are building|our company|our price|our supplier|constraint|rule:)\b/i;
@@ -97,7 +99,11 @@ export function syncMemoryMarkdown(paths: NeevPaths, store: NeevStore): void {
 }
 
 /** Deterministic, synchronous consolidation (used offline, in tests, and as LLM fallback). */
-export function runSleepConsolidation(paths: NeevPaths, store: NeevStore): SleepRunSummary {
+export function runSleepConsolidation(
+  paths: NeevPaths,
+  store: NeevStore,
+  opts?: { fallbackReason?: string },
+): SleepRunSummary {
   const ranAt = Date.now();
   const since = ranAt - 24 * 60 * 60_000;
 
@@ -163,16 +169,21 @@ export function runSleepConsolidation(paths: NeevPaths, store: NeevStore): Sleep
     }
   }
 
+  const notes = opts?.fallbackReason
+    ? `LLM consolidation failed (${opts.fallbackReason}); fallback scanned ${recentEvents.length} turn(s)${
+        pendingAdds.length > 0 ? `, added ${pendingAdds.length} fact(s)` : ""
+      }${decayed > 0 ? `, archived ${decayed} stale` : ""}.`
+    : pendingAdds.length > 0 || decayed > 0
+      ? `Consolidated ${pendingAdds.length} high-trust fact(s) and archived ${decayed} stale short-term note(s).`
+      : "No new durable founder facts found; memory is already clean and up to date.";
+
   const run = store.recordSleepRun({
     ranAt,
     turnsScanned: recentEvents.length,
     factsAdded: pendingAdds.length,
     factsDecayed: decayed,
     profileUpdated: pendingAdds.length > 0 || decayed > 0,
-    notes:
-      pendingAdds.length > 0 || decayed > 0
-        ? `Consolidated ${pendingAdds.length} high-trust fact(s) and archived ${decayed} stale short-term note(s).`
-        : "No new durable founder facts found; memory is already clean and up to date.",
+    notes,
   });
 
   for (const item of pendingAdds) {
@@ -390,16 +401,26 @@ export async function runSmartSleepConsolidation(
   store: NeevStore,
   opts: {
     runLlm?: FastLlmRunner;
+    topicRunLlm?: FastLlmRunner;
     embeddings?: NeevEmbeddingEngine;
     decisionClient?: GeminiDecisionClient;
     memoryBudgetTokens?: number;
+    skipTopicHygiene?: boolean;
   } = {},
 ): Promise<SleepRunSummary> {
   const topicSummary = await runDailyTopicOrganization(store, {
-    runLlm: opts.runLlm,
+    runLlm: opts.topicRunLlm ?? opts.runLlm,
     embeddings: opts.embeddings,
     decisionClient: opts.decisionClient,
   }).catch(() => null);
+
+  const hygieneSummary =
+    opts.runLlm && !opts.skipTopicHygiene
+      ? await runTopicHygienePass(store, {
+          runLlm: opts.runLlm,
+          embeddings: opts.embeddings,
+        }).catch(() => null)
+      : null;
 
   if (!opts.runLlm) {
     const run = runSleepConsolidation(paths, store);
@@ -445,15 +466,24 @@ export async function runSmartSleepConsolidation(
       decisionClient: opts.decisionClient,
     });
     const totalDecayed = decayRes.decayed + decayRes.prunedForBudget;
+    const quietParts: string[] = [];
+    if (hygieneSummary && (hygieneSummary.renamed > 0 || hygieneSummary.merged > 0)) {
+      quietParts.push(
+        `cleaned topics (${hygieneSummary.renamed} renamed${hygieneSummary.merged > 0 ? `, ${hygieneSummary.merged} merged` : ""})`,
+      );
+    }
+    if (totalDecayed > 0) quietParts.push(`archived ${totalDecayed} stale memory item(s)`);
+    if (decayRes.promotedByDecision > 0) quietParts.push(`promoted ${decayRes.promotedByDecision}`);
+
     const quietRun = store.recordSleepRun({
       ranAt,
       turnsScanned: 0,
       factsAdded: 0,
       factsDecayed: totalDecayed,
-      profileUpdated: totalDecayed > 0 || decayRes.promotedByDecision > 0,
+      profileUpdated: quietParts.length > 0,
       notes:
-        totalDecayed > 0 || decayRes.promotedByDecision > 0
-          ? `Quiet-day maintenance: archived ${totalDecayed} stale memory item(s)${decayRes.promotedByDecision > 0 ? `, promoted ${decayRes.promotedByDecision}` : ""}.`
+        quietParts.length > 0
+          ? `Quiet-day maintenance: ${quietParts.join(", ")}.`
           : "Quiet-day check complete — all active memories are fresh.",
     });
     syncMemoryMarkdown(paths, store);
@@ -465,66 +495,121 @@ export async function runSmartSleepConsolidation(
     return quietRun;
   }
 
-  const prompt = [
-    "You are Neev's Typesafe Daily Memory Consolidation & Trajectory Reflection Classifier. Distill clean, atomic, durable memories, entity relationships, prospective triggers, and workflow lessons from ONLY the high-trust signals below.",
+  const existingBlock =
+    existing.length > 0
+      ? existing
+          .map(
+            (m) =>
+              `- [${m.id}] (${m.category}/${m.permanence} · str=${Math.round((m.effectiveStrength ?? 0.78) * 100)}%) ${m.content}`,
+          )
+          .join("\n")
+      : "(none)";
+
+  const recentUserBlock =
+    recentEvents.length > 0
+      ? recentEvents.map((e) => `- ${e.content.replace(/\s+/g, " ").trim().slice(0, 260)}`).join("\n")
+      : "(none)";
+
+  const declinedBlock =
+    declined.length > 0
+      ? `\nDECLINED APPROVALS (boundaries):\n${declined.map((d) => `- Declined ${d.toolName}: ${d.summary}`).join("\n")}`
+      : "";
+
+  const recentTasksBlock =
+    recentTasks.length > 0
+      ? `\nRECENT TASK TRAJECTORIES (for episodes & workflow lessons):\n${recentTasks
+          .map((t) => `- [${t.status}] ${t.title}: ${(t.error || t.resultSummary || "").replace(/\s+/g, " ").slice(0, 180)}`)
+          .join("\n")}`
+      : "";
+
+  // ─── Pass A: Focused Personal & Durable Founder Memory ───
+  const personalPrompt = [
+    "You are Neev's Personal Memory Curator (Pass A). Distill clean, atomic, durable personal & founder memories from ONLY the high-trust signals below.",
     "",
     "STRICT RULES:",
-    "- Output ONLY valid JSON matching the exact schema below (no prose).",
-    "- Extract ONLY durable preferences, communication style, standing constraints/rules, active projects, key people, pitfalls/issues faced, or biographical facts.",
-    "- NEVER store greetings, pasted emails, temporary chatter, or noisy quotes.",
+    "- Output ONLY valid JSON matching the exact schema below (no markdown, no prose).",
+    "- Extract durable facts that help a personal co-founder remember the user long-term: personal preferences (sizes, budgets, brands, devices, UI/style tastes), standing rules/constraints, active projects/ideas, key people, locations, and biographical details.",
+    "- NEVER store greetings, pasted emails, temporary one-off chatter, or duplicate facts already listed under EXISTING MEMORIES.",
     "- If a new fact updates or contradicts an EXISTING memory, put its id in `supersede`.",
-    "- Use `lifecycle` to `promote` repeatedly useful short/medium facts to longer permanence, `reinforce` active ones, or `archive` obsolete ones.",
-    "- Extract crisp entity-relationship triplets in `edges` (e.g. `{src:'Q4 Pricing Sheet', relation:'shared_with', dst:'Acme Suppliers'}`).",
-    "- If the user mentioned a future conditional reminder ('next time we talk about X, remind me Y'), add it to `prospective`.",
-    "- From RECENT TASK TRAJECTORIES (especially failures or tricky wins), distill 1-line reusable workflow lessons into `knowhowLessons`.",
-    "- Put concise 1-line user profile/style updates in `profileBullets`, current active project/domain focus in `companyBullets`, major choices in `decisionBullets`.",
+    "- Use `lifecycle` to `promote` repeatedly useful short/medium memories to longer permanence, `reinforce` active ones, or `archive` obsolete ones.",
+    "- Keep each `reason` short (<120 chars). Omit optional fields instead of passing null.",
+    "- Put concise 1-line user profile/style updates in `profileBullets`, current active project/domain focus in `companyBullets`, and major choices in `decisionBullets`.",
     "- Return empty arrays for any section with nothing genuinely new.",
     "",
     "EXISTING MEMORIES:",
-    existing.length > 0
-      ? existing.map((m) => `- [${m.id}] (${m.category}/${m.permanence} · str=${Math.round((m.effectiveStrength ?? 0.78) * 100)}%) ${m.content}`).join("\n")
-      : "(none)",
+    existingBlock,
     "",
     "RECENT USER MESSAGES (last 48h):",
-    recentEvents.length > 0
-      ? recentEvents.map((e) => `- ${e.content.replace(/\s+/g, " ").trim().slice(0, 260)}`).join("\n")
-      : "(none)",
-    declined.length > 0
-      ? `\nDECLINED APPROVALS (boundaries):\n${declined.map((d) => `- Declined ${d.toolName}: ${d.summary}`).join("\n")}`
-      : "",
-    recentTasks.length > 0
-      ? `\nRECENT TASK TRAJECTORIES (for procedural playbook learning):\n${recentTasks
-          .map((t) => `- [${t.status}] ${t.title}: ${(t.error || t.resultSummary || "").replace(/\s+/g, " ").slice(0, 180)}`)
-          .join("\n")}`
-      : "",
+    recentUserBlock,
+    declinedBlock,
     "",
     "OUTPUT JSON SCHEMA:",
-    `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short","entities":["..."]}],"supersede":[{"oldId":"mem_...","reason":"..."}],"lifecycle":[{"id":"mem_...","action":"reinforce|promote|archive","nextPermanence":"immutable|long|medium|short","reason":"..."}],"episodes":[{"title":"...","summary":"...","entities":["..."]}],"edges":[{"src":"...","relation":"...","dst":"..."}],"prospective":[{"triggerText":"...","actionNote":"...","expiresInDays":30}],"profileBullets":["..."],"companyBullets":["..."],"decisionBullets":["..."],"knowhowLessons":["..."]}`,
+    `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short","entities":["..."]}],"supersede":[{"oldId":"mem_...","reason":"..."}],"lifecycle":[{"id":"mem_...","action":"reinforce|promote|archive","nextPermanence":"immutable|long|medium|short","reason":"..."}],"profileBullets":["..."],"companyBullets":["..."],"decisionBullets":["..."]}`,
   ]
     .filter(Boolean)
     .join("\n");
 
-  const classified = await classifyStructured<DailyConsolidationBatch>({
-    name: "daily_memory_consolidation",
-    schema: DailyConsolidationBatchSchema,
-    prompt,
+  const passA = await classifyStructured<SleepPersonalPassResult>({
+    name: "daily_memory_personal",
+    schema: SleepPersonalPassSchema,
+    prompt: personalPrompt,
     runLlm: opts.runLlm,
     fallback: () => ({
       add: [],
       supersede: [],
       lifecycle: [],
-      episodes: [],
-      edges: [],
-      prospective: [],
       profileBullets: [],
       companyBullets: [],
       decisionBullets: [],
+    }),
+  });
+
+  // ─── Pass B: Focused Episodes, Entity Graph, Prospective Triggers & Workflow Lessons ───
+  const graphPrompt = [
+    "You are Neev's Activity Graph & Trajectory Reflection Curator (Pass B). Distill concise work episodes, entity relationships, prospective future triggers, and reusable workflow lessons from the recent high-trust signals below.",
+    "",
+    "STRICT RULES:",
+    "- Output ONLY valid JSON matching the exact schema below (no markdown, no prose).",
+    "- `episodes`: Summarize 1–4 notable accomplishments, research sessions, or problem-solving threads from the last 48h.",
+    "- `edges`: Extract crisp entity-relationship triplets (e.g. `{src:'Vessel 750', relation:'designed_in', dst:'Tvashter'}`).",
+    "- `prospective`: If the user mentioned a conditional future reminder ('next time we talk about X, remind me Y'), capture it here.",
+    "- `knowhowLessons`: From RECENT TASK TRAJECTORIES (especially failures, pitfalls, or tricky wins), distill 1-line reusable operational lessons.",
+    "- Return empty arrays for any section with nothing genuinely new.",
+    "",
+    "RECENT USER MESSAGES (last 48h):",
+    recentUserBlock,
+    recentTasksBlock,
+    "",
+    "OUTPUT JSON SCHEMA:",
+    `{"episodes":[{"title":"...","summary":"...","entities":["..."]}],"edges":[{"src":"...","relation":"...","dst":"..."}],"prospective":[{"triggerText":"...","actionNote":"...","expiresInDays":30}],"knowhowLessons":["..."]}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const passB = await classifyStructured<SleepGraphPassResult>({
+    name: "daily_memory_graph",
+    schema: SleepGraphPassSchema,
+    prompt: graphPrompt,
+    runLlm: opts.runLlm,
+    fallback: () => ({
+      episodes: [],
+      edges: [],
+      prospective: [],
       knowhowLessons: [],
     }),
   });
 
-  if (!classified.ok) {
-    const run = runSleepConsolidation(paths, store);
+  // Fault isolation: only fall back to deterministic consolidation if BOTH passes failed!
+  if (!passA.ok && !passB.ok) {
+    const reasons = [
+      passA.failureReason ? `Pass A: ${passA.failureReason}` : null,
+      passB.failureReason ? `Pass B: ${passB.failureReason}` : null,
+    ]
+      .filter(Boolean)
+      .join("; ");
+    const run = runSleepConsolidation(paths, store, {
+      fallbackReason: reasons || "llm_unavailable",
+    });
     await applyEbbinghausDecayAndBudgetPruning(paths, store, {
       now: ranAt,
       capTokens: opts.memoryBudgetTokens,
@@ -539,7 +624,11 @@ export async function runSmartSleepConsolidation(
     return run;
   }
 
-  const plan = classified.data;
+  const plan = {
+    ...passA.data,
+    ...passB.data,
+  };
+  const totalSalvagedDropped = (passA.salvagedDropped ?? 0) + (passB.salvagedDropped ?? 0);
   const existingMap = new Map(existing.map((m) => [m.id, m]));
   const existingNorm = new Set(existing.map((m) => m.content.toLowerCase().trim()));
   const mutatedIds = new Set<string>();
@@ -654,6 +743,11 @@ export async function runSmartSleepConsolidation(
       `sorted ${topicSummary.messagesSorted} msg(s)${topicSummary.topicsCreated > 0 ? ` (+${topicSummary.topicsCreated} topic)` : ""}${topicSummary.topicsMerged > 0 ? ` (${topicSummary.topicsMerged} merged)` : ""}`,
     );
   }
+  if (hygieneSummary && (hygieneSummary.renamed > 0 || hygieneSummary.merged > 0)) {
+    notesParts.push(
+      `cleaned topics (${hygieneSummary.renamed} renamed${hygieneSummary.merged > 0 ? `, ${hygieneSummary.merged} merged` : ""})`,
+    );
+  }
   if (toAdd.length > 0) notesParts.push(`learned ${toAdd.length} fact(s)`);
   if (promoted > 0) notesParts.push(`promoted ${promoted}`);
   if (superseded > 0) notesParts.push(`updated ${superseded} outdated`);
@@ -666,6 +760,9 @@ export async function runSmartSleepConsolidation(
       `archived ${decayed + archivedByClassifier} stale${decayRes.prunedForBudget > 0 ? ` (${decayRes.prunedForBudget} budget-pruned)` : ""}`,
     );
   }
+  if (!passA.ok) notesParts.push(`Pass A failed (${passA.failureReason ?? "error"})`);
+  if (!passB.ok) notesParts.push(`Pass B failed (${passB.failureReason ?? "error"})`);
+  if (totalSalvagedDropped > 0) notesParts.push(`salvaged (${totalSalvagedDropped} malformed item(s) skipped)`);
 
   const run = store.recordSleepRun({
     ranAt,
