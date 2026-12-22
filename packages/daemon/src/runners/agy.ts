@@ -46,7 +46,7 @@ export class AgyRunner implements RunnerAdapter {
     try {
       const statusOut = execFileSync(bin.path, ["login", "--status"], {
         encoding: "utf8",
-        timeout: 4_000,
+        timeout: 12_000,
         stdio: ["ignore", "pipe", "pipe"],
       }).trim();
       const cleaned = statusOut
@@ -59,9 +59,10 @@ export class AgyRunner implements RunnerAdapter {
         error = "Run `agy login` to authenticate";
       }
     } catch (e) {
-      const errObj = e as { status?: number; stdout?: unknown; stderr?: unknown; message?: string };
+      const errObj = e as { status?: number; code?: string; killed?: boolean; stdout?: unknown; stderr?: unknown; message?: string };
       const combined = `${String(errObj.stdout ?? "")} ${String(errObj.stderr ?? "")} ${errObj.message ?? ""}`;
-      if (errObj.status === 1 || /not (logged|signed) in|please login|unauthorized|expired/i.test(combined)) {
+      const timedOut = errObj.code === "ETIMEDOUT" || errObj.killed === true;
+      if (!timedOut && (errObj.status === 1 || /not (logged|signed) in|please login|unauthorized|expired/i.test(combined))) {
         authenticated = false;
         error = "Run `agy login` to authenticate";
       }
@@ -72,7 +73,7 @@ export class AgyRunner implements RunnerAdapter {
       try {
         const out = execFileSync(bin.path, ["models"], {
           encoding: "utf8",
-          timeout: 8_000,
+          timeout: 12_000,
           stdio: ["ignore", "pipe", "pipe"],
         });
         const parsed: { id: string; label: string }[] = [];

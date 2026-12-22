@@ -154,18 +154,31 @@ export class FrontDeskRuntime {
 
   private frontDeskModel(runnerId: RunnerId, requested: string): string {
     const cfg = this.deps.getConfig();
-    // Always keep the Front Desk on the fast model when the user didn't pick a custom override
+    // Respect explicit frontDeskModel if configured; otherwise run the exact model the user selected
+    // (no silent surprise fallback to a different tier model).
     if (!requested || (runnerId === cfg.activeRunner && requested === cfg.activeModel)) {
-      if (cfg.frontDeskModel && runnerId === cfg.activeRunner) return cfg.frontDeskModel;
-      if (cfg.tiers.fast.runner === runnerId && cfg.tiers.fast.model) return cfg.tiers.fast.model;
+      if (cfg.frontDeskModel && cfg.frontDeskModel.trim() && runnerId === cfg.activeRunner) {
+        return cfg.frontDeskModel.trim();
+      }
+      return runnerId === cfg.activeRunner ? cfg.activeModel : "";
     }
-    if (requested) return requested;
-    return runnerId === cfg.activeRunner ? cfg.activeModel : "";
+    return requested;
+  }
+
+  private buildFrontDeskSystemAppend(runnerId: RunnerId, model: string): string {
+    const cfg = this.deps.getConfig();
+    const chatModelLabel = model || cfg.activeModel || runnerId;
+    const workerModelLabel = cfg.activeModel || cfg.activeRunner;
+    return [
+      FRONT_DESK_PROTOCOL,
+      `ACTIVE MODELS: Quick Chat (Front Desk) is running on ${runnerId}/${chatModelLabel}; Background Workers are running on ${cfg.activeRunner}/${workerModelLabel}. If the founder asks which model you are using, report this accurately.`,
+    ].join("\n");
   }
 
   private async getSession(runnerId: RunnerId, model: string): Promise<AgentSession> {
     const id = this.deps.getIdentity();
-    const key = `${runnerId}|${id.name}|${resolveActiveRoleId(id)}`;
+    const cfg = this.deps.getConfig();
+    const key = `${runnerId}|${model}|${cfg.activeRunner}|${cfg.activeModel}|${id.name}|${resolveActiveRoleId(id)}`;
     const cached = this.sessionsByProvider.get(runnerId);
     if (
       cached &&
@@ -181,7 +194,7 @@ export class FrontDeskRuntime {
       origin: "interactive",
       model,
       noTools: true,
-      systemPromptAppend: FRONT_DESK_PROTOCOL,
+      systemPromptAppend: this.buildFrontDeskSystemAppend(runnerId, model),
     });
     this.sessionsByProvider.set(runnerId, { session, key, createdAt: Date.now() });
     return session;
