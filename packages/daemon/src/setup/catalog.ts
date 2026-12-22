@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { ProviderTestResult, RunnerId } from "@neev/core";
@@ -126,13 +126,90 @@ export interface StreamExecOptions {
   timeoutMs?: number;
   extraArgs?: string[];
   signal?: AbortSignal;
+  envOverride?: NodeJS.ProcessEnv;
   onLine?: (line: string) => void;
   onUrl?: (url: string) => void;
   onDeviceCode?: (code: string) => void;
+  onInputPrompt?: (promptLine: string) => void;
+  onStdinReady?: (sendInput: (value: string) => boolean) => void;
 }
 
 const URL_RE = /https?:\/\/[^\s"'<>()]+/g;
 const DEVICE_CODE_RE = /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/g;
+const INPUT_PROMPT_RE =
+  /(?:paste\s+the\s+authorization\s+code|paste\s+.*(?:code|callback\s+url)|enter\s+(?:the\s+)?(?:authorization|auth|verification)\s+code|and\s+press\s+enter)/i;
+
+const DESKTOP_ENV_KEYS = [
+  "WAYLAND_DISPLAY",
+  "DISPLAY",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "XDG_SESSION_TYPE",
+  "XDG_CURRENT_DESKTOP",
+  "BROWSER",
+] as const;
+
+/**
+ * Resolve live graphical desktop variables (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`,
+ * `DBUS_SESSION_BUS_ADDRESS`) when `neevd` runs as a background `systemd --user` service.
+ * Ensures OAuth CLIs (`agy login`, `claude auth login`, `codex login`) can launch the
+ * 1-click localhost browser callback flow instead of assuming a headless terminal.
+ */
+export function resolveDesktopSessionEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (process.platform !== "linux") return env;
+
+  const hasDisplay = Boolean(env.WAYLAND_DISPLAY || env.DISPLAY);
+  const hasDbus = Boolean(env.DBUS_SESSION_BUS_ADDRESS);
+  if (hasDisplay && hasDbus && env.XDG_RUNTIME_DIR) return env;
+
+  // 1) Query systemd user manager (Hyprland / GNOME / KDE export live display vars here after login)
+  try {
+    const out = execFileSync("systemctl", ["--user", "show-environment"], {
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const wanted = new Set<string>(DESKTOP_ENV_KEYS);
+    for (const line of out.split(/\r?\n/)) {
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq);
+      const val = line.slice(eq + 1);
+      if (wanted.has(key) && val && !env[key]) {
+        env[key] = val;
+      }
+    }
+  } catch {
+    // systemd user bus not available; fall through to socket scan
+  }
+
+  // 2) Zero-subprocess fallback: inspect `/run/user/<uid>` and `/tmp/.X11-unix`
+  try {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null) {
+      const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+      if (existsSync(runtimeDir)) {
+        if (!env.XDG_RUNTIME_DIR) env.XDG_RUNTIME_DIR = runtimeDir;
+        if (!env.DBUS_SESSION_BUS_ADDRESS && existsSync(join(runtimeDir, "bus"))) {
+          env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${join(runtimeDir, "bus")}`;
+        }
+        if (!env.WAYLAND_DISPLAY) {
+          const wl = readdirSync(runtimeDir).find((f) => /^wayland-\d+$/.test(f));
+          if (wl) env.WAYLAND_DISPLAY = wl;
+        }
+      }
+    }
+    if (!env.DISPLAY && existsSync("/tmp/.X11-unix")) {
+      const xSock = readdirSync("/tmp/.X11-unix").find((f) => /^X\d+$/.test(f));
+      if (xSock) env.DISPLAY = `:${xSock.slice(1)}`;
+    }
+  } catch {
+    // ignore filesystem permission errors
+  }
+
+  return env;
+}
 
 function extractAndEmitUrls(
   chunk: string,
@@ -239,11 +316,28 @@ export async function runProviderLogin(
 
   const timeoutMs = opts.timeoutMs ?? 240_000;
   const loginArgs = [...entry.loginArgs, ...(opts.extraArgs ?? [])];
+  const childEnv = opts.envOverride ?? resolveDesktopSessionEnv(process.env);
   return new Promise((resolve) => {
     const child = spawn(binaryPath, loginArgs, {
-      stdio: opts.interactive ? "inherit" : ["ignore", "pipe", "pipe"],
-      env: { ...process.env },
+      // Keep stdin piped in non-interactive Web UI mode so CLIs that fall back to manual
+      // authorization-code entry wait cleanly for user input instead of getting instant EOF!
+      stdio: opts.interactive ? "inherit" : ["pipe", "pipe", "pipe"],
+      env: childEnv,
     });
+
+    if (!opts.interactive && child.stdin && opts.onStdinReady) {
+      opts.onStdinReady((value: string) => {
+        if (child.killed || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+          return false;
+        }
+        try {
+          child.stdin.write(value.endsWith("\n") ? value : `${value}\n`);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    }
 
     const seenUrls = new Set<string>();
     let errTail = "";
@@ -267,7 +361,11 @@ export async function runProviderLogin(
         extractAndEmitUrls(text, seenUrls, opts.onUrl, opts.onDeviceCode);
         for (const line of text.split(/\r?\n/)) {
           const trimmed = line.trim();
-          if (trimmed) opts.onLine?.(trimmed);
+          if (!trimmed) continue;
+          opts.onLine?.(trimmed);
+          if (INPUT_PROMPT_RE.test(trimmed)) {
+            opts.onInputPrompt?.(trimmed);
+          }
         }
       };
       child.stdout?.on("data", (b: Buffer) => handleChunk(b, false));
@@ -282,6 +380,11 @@ export async function runProviderLogin(
     child.once("close", (code) => {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", killChild);
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
       if (opts.signal?.aborted) resolve({ ok: false, error: "Cancelled by user" });
       else if (code === 0) resolve({ ok: true });
       else resolve({ ok: false, error: errTail.trim() || `Login exited with code ${code}` });

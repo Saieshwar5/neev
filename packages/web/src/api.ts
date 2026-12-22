@@ -340,6 +340,8 @@ export const api = {
         logs: string[];
         urls: string[];
         deviceCode?: string;
+        awaitingInput?: boolean;
+        inputPrompt?: string;
         error?: string;
         startedAt: number;
       };
@@ -358,10 +360,32 @@ export const api = {
         logs: string[];
         urls: string[];
         deviceCode?: string;
+        awaitingInput?: boolean;
+        inputPrompt?: string;
         error?: string;
         startedAt: number;
       };
     }>(`/api/setup/action/${encodeURIComponent(id)}`),
+  setupSubmitActionInput: (id: string, input: string) =>
+    req<{
+      ok: boolean;
+      job: {
+        id: string;
+        kind: "install" | "login";
+        runnerId: Exclude<RunnerId, "replay">;
+        status: "running" | "done" | "error";
+        logs: string[];
+        urls: string[];
+        deviceCode?: string;
+        awaitingInput?: boolean;
+        inputPrompt?: string;
+        error?: string;
+        startedAt: number;
+      };
+    }>(`/api/setup/action/${encodeURIComponent(id)}/input`, {
+      method: "POST",
+      body: JSON.stringify({ input }),
+    }),
   setupCancelAction: (id: string) =>
     req<{ ok: boolean }>(`/api/setup/action/${encodeURIComponent(id)}/cancel`, {
       method: "POST",
