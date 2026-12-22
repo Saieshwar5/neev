@@ -816,7 +816,7 @@ export function FirstRunWizard({
 
               <div>
                 <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>Pick a 3D companion avatar</div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 10 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
                   {AGENT_AVATARS.map((a) => {
                     const active = pickedAvatar === a.id;
                     return (
