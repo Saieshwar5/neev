@@ -63,6 +63,78 @@ export interface AssembledPrompt {
 
 const approxTokens = (chars: number) => Math.ceil(chars / 4);
 
+export interface DynamicContextLayers {
+  factsBlock: string;
+  peopleBlock: string;
+  decisionsBlock: string;
+  commitmentsBlock: string;
+  playbooksBlock: string;
+  episodesBlock: string;
+  insightsBlock: string;
+}
+
+/**
+ * Strict 8-Layer Context Planner budget trimmer:
+ * Sheds lowest-priority layers first when dynamic retrieval exceeds `maxDynamicTokens`:
+ *   Drop 1st: Layer 8 (Inferred Insights -> Past Episodes)
+ *   Drop 2nd: Layer 5 lowest-priority (Playbooks -> Commitments -> Decisions -> People -> trim Facts)
+ * Layers 1–4 (System Kernel, Role, Confirmed Rules, Identity, Now Board) are NEVER dropped!
+ */
+export function trimDynamicLayersToBudget(
+  layers: DynamicContextLayers,
+  maxDynamicTokens: number,
+): { rendered: string; droppedLayers: string[] } {
+  const ordered: { key: keyof DynamicContextLayers; label: string; text: string; dropOrder: number }[] = [
+    { key: "factsBlock", label: "recalled_facts", text: layers.factsBlock, dropOrder: 7 },
+    { key: "peopleBlock", label: "people_cards", text: layers.peopleBlock, dropOrder: 6 },
+    { key: "decisionsBlock", label: "decisions", text: layers.decisionsBlock, dropOrder: 5 },
+    { key: "commitmentsBlock", label: "commitments", text: layers.commitmentsBlock, dropOrder: 4 },
+    { key: "playbooksBlock", label: "playbooks", text: layers.playbooksBlock, dropOrder: 3 },
+    { key: "episodesBlock", label: "episodes", text: layers.episodesBlock, dropOrder: 2 },
+    { key: "insightsBlock", label: "inferred_insights", text: layers.insightsBlock, dropOrder: 1 },
+  ];
+
+  const active = new Map(ordered.filter((x) => x.text.trim().length > 0).map((x) => [x.key, x]));
+  const droppedLayers: string[] = [];
+
+  const totalTokens = () => {
+    let chars = 0;
+    for (const v of active.values()) chars += v.text.length + 2;
+    return approxTokens(chars);
+  };
+
+  // Drop strictly in ascending dropOrder (Layer 8 first, then Layer 5 tail)
+  const dropSequence = [...ordered].sort((a, b) => a.dropOrder - b.dropOrder);
+  for (const item of dropSequence) {
+    if (totalTokens() <= maxDynamicTokens) break;
+    if (!active.has(item.key)) continue;
+    if (item.key === "factsBlock") {
+      // Trim facts line-by-line rather than dropping all facts when tight
+      const lines = item.text.split("\n");
+      const kept: string[] = [lines[0] ?? ""];
+      for (let i = 1; i < lines.length; i++) {
+        const nextCandidate = [...kept, lines[i]!].join("\n");
+        if (approxTokens(nextCandidate.length) > maxDynamicTokens && kept.length >= 2) break;
+        kept.push(lines[i]!);
+      }
+      if (kept.length < lines.length) {
+        active.set(item.key, { ...item, text: kept.join("\n") });
+        droppedLayers.push("recalled_facts_trimmed");
+      }
+      break;
+    }
+    active.delete(item.key);
+    droppedLayers.push(item.label);
+  }
+
+  const rendered = ordered
+    .map((x) => active.get(x.key)?.text ?? "")
+    .filter(Boolean)
+    .join("\n\n");
+
+  return { rendered, droppedLayers };
+}
+
 export function assembleContext(opts: {
   paths: NeevPaths;
   identity: AgentIdentity;
@@ -75,6 +147,8 @@ export function assembleContext(opts: {
   recalled?: MemoryRecallResult | null;
   compaction?: ContextCompaction | null;
   maxRawTokens?: number;
+  /** Optional strict token cap for dynamic recalled layers (Layers 5 & 8). */
+  maxDynamicTokens?: number;
   /** Curated memory hard budget in tokens (default 8,000; configurable 6k–10k). */
   memoryBudgetTokens?: number;
   /** Optional live Now Board snapshot (Layer 4: active projects, current states, open commitments). */
@@ -195,7 +269,15 @@ export function assembleContext(opts: {
   }
 
   // Layer 5 (Per-message retrieval) & Layer 8 (Past episodes + Inferred insights — clearly labeled!)
-  const recalledParts: string[] = [];
+  const dynamicLayers: DynamicContextLayers = {
+    factsBlock: "",
+    peopleBlock: "",
+    decisionsBlock: "",
+    commitmentsBlock: "",
+    playbooksBlock: "",
+    episodesBlock: "",
+    insightsBlock: "",
+  };
   if (opts.recalled) {
     const extraFacts = opts.recalled.facts.filter(
       (f) => f.isPrivate || (!liveMemoryIds.has(f.id) && !memoryBlockLower.includes(f.content.toLowerCase().slice(0, 48))),
@@ -204,79 +286,72 @@ export function assembleContext(opts: {
     const insightHits = extraFacts.filter((f) => f.memoryType === "insight" || f.trust === "inferred");
 
     if (factualHits.length > 0) {
-      recalledParts.push(
+      dynamicLayers.factsBlock =
         "Relevant facts:\n" +
-          factualHits
-            .map((f) => {
-              const lock = f.isPrivate ? "🔒 " : "";
-              const tag = f.memoryType ?? f.category;
-              return `- ${lock}[${tag}] ${f.content}`;
-            })
-            .join("\n"),
-      );
+        factualHits
+          .map((f) => {
+            const lock = f.isPrivate ? "🔒 " : "";
+            const tag = f.memoryType ?? f.category;
+            return `- ${lock}[${tag}] ${f.content}`;
+          })
+          .join("\n");
     }
     if ((opts.recalled.people ?? []).length > 0) {
-      recalledParts.push(
+      dynamicLayers.peopleBlock =
         "Relevant people & organizations:\n" +
-          (opts.recalled.people ?? [])
-            .map((p) => {
-              const meta = [p.role, p.company, p.relationship, p.status ? `status: ${p.status}` : "", p.tone ? `tone: ${p.tone}` : ""]
-                .filter(Boolean)
-                .join(" · ");
-              const open = p.openLoop ? ` · open: ${p.openLoop}` : "";
-              return `- ${p.name}${meta ? ` (${meta})` : ""}${open}${p.notes ? ` — ${p.notes.slice(0, 140)}` : ""}`;
-            })
-            .join("\n"),
-      );
+        (opts.recalled.people ?? [])
+          .map((p) => {
+            const meta = [p.role, p.company, p.relationship, p.status ? `status: ${p.status}` : "", p.tone ? `tone: ${p.tone}` : ""]
+              .filter(Boolean)
+              .join(" · ");
+            const open = p.openLoop ? ` · open: ${p.openLoop}` : "";
+            return `- ${p.name}${meta ? ` (${meta})` : ""}${open}${p.notes ? ` — ${p.notes.slice(0, 140)}` : ""}`;
+          })
+          .join("\n");
     }
     if ((opts.recalled.decisions ?? []).length > 0) {
-      recalledParts.push(
+      dynamicLayers.decisionsBlock =
         "Relevant past decisions:\n" +
-          (opts.recalled.decisions ?? [])
-            .map((d) => `- ${d.title}: chose "${d.choice}"${d.rationale ? ` (why: ${d.rationale})` : ""}`)
-            .join("\n"),
-      );
+        (opts.recalled.decisions ?? [])
+          .map((d) => `- ${d.title}: chose "${d.choice}"${d.rationale ? ` (why: ${d.rationale})` : ""}`)
+          .join("\n");
     }
     if ((opts.recalled.commitments ?? []).length > 0) {
-      recalledParts.push(
+      dynamicLayers.commitmentsBlock =
         "Related open commitments:\n" +
-          (opts.recalled.commitments ?? [])
-            .map((c) => `- [${c.owner}] ${c.title}${c.counterparty ? ` (${c.counterparty})` : ""}`)
-            .join("\n"),
-      );
+        (opts.recalled.commitments ?? [])
+          .map((c) => `- [${c.owner}] ${c.title}${c.counterparty ? ` (${c.counterparty})` : ""}`)
+          .join("\n");
     }
     const extraKnowhow = opts.recalled.knowhow.filter(
       (k) => !knowhowBlockLower.includes(k.toLowerCase().slice(0, 48)),
     );
     if (extraKnowhow.length > 0) {
-      recalledParts.push(
-        "Relevant playbooks & lessons:\n" + extraKnowhow.map((k) => `- ${k}`).join("\n"),
-      );
+      dynamicLayers.playbooksBlock = "Relevant playbooks & lessons:\n" + extraKnowhow.map((k) => `- ${k}`).join("\n");
     }
     // Layer 8 (lowest priority: past episodes & explicitly labeled inferred insights)
     if (opts.recalled.episodes.length > 0) {
-      recalledParts.push(
+      dynamicLayers.episodesBlock =
         "Relevant past chapters:\n" +
-          opts.recalled.episodes
-            .map((ep) => `- ${ep.title} (${new Date(ep.createdAt).toISOString().slice(0, 10)}): ${ep.summary}`)
-            .join("\n"),
-      );
+        opts.recalled.episodes
+          .map((ep) => `- ${ep.title} (${new Date(ep.createdAt).toISOString().slice(0, 10)}): ${ep.summary}`)
+          .join("\n");
     }
     if (insightHits.length > 0) {
-      recalledParts.push(
+      dynamicLayers.insightsBlock =
         "Inferred patterns (tentative — never override what the user explicitly states):\n" +
-          insightHits.map((f) => `- [inferred] ${f.content}`).join("\n"),
-      );
+        insightHits.map((f) => `- [inferred] ${f.content}`).join("\n");
     }
   }
-  const recalledBlock = recalledParts.join("\n\n");
+  const maxRawTokens = opts.maxRawTokens ?? 96_000;
+  const maxDynamicTokens = opts.maxDynamicTokens ?? Math.max(1_800, Math.min(Math.floor(maxRawTokens * 0.25), 10_000));
+  const { rendered: recalledBlock } = trimDynamicLayersToBudget(dynamicLayers, maxDynamicTokens);
 
   // Dynamic raw history (after cache breakpoint) — context-length driven!
   // Keeps ALL raw turns since the last compaction checkpoint up to `maxRawTokens` (default 96k).
   const eligibleEvents = opts.recentEvents.filter(
     (e) => (e.role === "user" || e.role === "assistant") && (!e.offRecord || opts.offRecord),
   );
-  const maxRawTokens = opts.maxRawTokens ?? 96_000;
   const historyEvents: { role: "user" | "assistant"; content: string }[] = [];
   let rawTokenSum = 0;
   for (let i = eligibleEvents.length - 1; i >= 0; i--) {

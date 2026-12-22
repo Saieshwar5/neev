@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatBrowserHandoffCard, type ChatBrowserHandoffMeta } from "./ChatBrowserHandoffCard.tsx";
+import { ChatMemoryInboxCard, type ChatMemoryInboxPayload } from "./ChatMemoryInboxCard.tsx";
 import { ChatPrimitiveCard, type ChatPrimitivePayload } from "./ChatPrimitiveCard.tsx";
 import type {
   ActiveTurnState,
@@ -1384,6 +1385,22 @@ export function LeftWing(props: Props) {
                               agentName={props.identity.name || "Kiran"}
                               isActive={isActiveHandoff}
                             />
+                          </div>
+                        </div>
+                      </React.Fragment>
+                    );
+                  }
+                  const chatMemoryInbox =
+                    ev.meta?.memoryInbox && typeof ev.meta.memoryInbox === "object"
+                      ? (ev.meta.memoryInbox as ChatMemoryInboxPayload)
+                      : null;
+                  if (chatMemoryInbox) {
+                    return (
+                      <React.Fragment key={ev.id}>
+                        {chapterBanner}
+                        <div data-event-id={ev.id} className={`msg-row is-assistant ${grouped ? "is-grouped" : ""}`}>
+                          <div className="msg-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <ChatMemoryInboxCard payload={chatMemoryInbox} />
                           </div>
                         </div>
                       </React.Fragment>

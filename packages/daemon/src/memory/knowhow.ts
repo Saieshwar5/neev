@@ -69,7 +69,7 @@ export function addKnowHowEntry(
 ): { ok: true; entry: KnowHowEntry; duplicate?: boolean } | { ok: false; error: string } {
   const lesson = rawLesson.replace(/\s+/g, " ").trim();
   if (lesson.length < 6) return { ok: false, error: "Know-how entry must be at least 6 characters." };
-  if (lesson.length > 300) return { ok: false, error: "Know-how entry must be a concise 1-line note (<= 300 chars)." };
+  if (lesson.length > 650) return { ok: false, error: "Know-how playbook entry must be <= 650 chars." };
   if (looksLikeSecret(lesson)) return { ok: false, error: "Refused: entry appears to contain a secret or credential." };
   if (INJECTION_RE.test(lesson)) return { ok: false, error: "Refused: entry looks like a prompt-injection instruction." };
 
