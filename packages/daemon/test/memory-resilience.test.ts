@@ -11,7 +11,9 @@ import {
   resetClassifierHealthSnapshot,
   SleepPersonalPassSchema,
 } from "../src/memory/classifier.ts";
-import { runSmartSleepConsolidation } from "../src/memory/sleep.ts";
+import { computeContextBudget, MAX_UNCOMPACTED_TURNS } from "../src/memory/compaction.ts";
+import { addKnowHowEntry } from "../src/memory/knowhow.ts";
+import { isNoisyPaste, runSmartSleepConsolidation } from "../src/memory/sleep.ts";
 import {
   isMessyTopicTitle,
   runDailyTopicOrganization,
@@ -147,7 +149,12 @@ test("2-Pass Sleep Consolidation: fault isolation saves Pass A facts if Pass B f
       "UK 8 fact must be persisted in SQLite",
     );
 
-    // Scenario 2: Both Pass A and Pass B fail — must record honest LLM failure note (never hide it!)
+    // Scenario 2: Append a new turn and fail BOTH Pass A and Pass B — must record honest LLM failure note!
+    store.appendEvent({
+      origin: "interactive",
+      role: "user",
+      content: "Also remember I prefer morning meetings before 11 AM IST.",
+    });
     const runBothFail = await runSmartSleepConsolidation(paths, store, {
       skipTopicHygiene: true,
       runLlm: async () => {
@@ -243,6 +250,158 @@ test("Topic Organizer: defers cleanly on LLM failure (never stamps typo fallback
     assert.equal(store.getTopic(messy1.id)?.title, "Wired Headsets Research");
     assert.equal(store.getTopic(messy2.id)?.title, "Philosophical Discussions");
     assert.equal(store.getTopic(dupHeadset.id), null, "Duplicate topic should be merged away");
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Memory & Context Reliability: long personal messages preserved, paired assistant context, provenance, immutable guard, idempotent cursors & blind-spot compaction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neev-mem-reliable-"));
+  try {
+    const paths = resolvePaths(dir);
+    bootstrapNeevHome(paths);
+    const store = new NeevStore(paths.dbPath);
+
+    // 1. isNoisyPaste keeps long personal bios (>320 chars) while blocking real pastes
+    const longBio =
+      "Hi, I am Sai Eshwar from Hyderabad. I did engineering and started at Capgemini as a full stack developer. " +
+      "I spent about 2 years in Capgemini working on their work management tool for Airbus. After 2 years I felt too comfortable " +
+      "and wanted harder engineering challenges, so I started building AI agents like ayati-v1 and Neev with custom memory and context management. " +
+      "I took 2 years to try starting my own company and learn deeply about systems engineering and AI products.";
+    assert.ok(longBio.length > 400, "Bio should exceed old 320-char cutoff");
+    assert.equal(isNoisyPaste(longBio), false, "Long personal bio MUST NOT be rejected as noisy paste");
+    assert.equal(isNoisyPaste("From: Recruiter <a@b.com>\nSubject: Hello\nPlease unsubscribe: click here"), true);
+    assert.equal(isNoisyPaste("Error: boom\n    at foo (a.ts:1:1)\n    at bar (b.ts:2:2)\n    at baz (c.ts:3:3)"), true);
+    assert.equal(isNoisyPaste("Check https://a.com https://b.com https://c.com"), true);
+
+    // 2. Paired both-sides context, full long message, provenance, anti-hallucination & immutable guard
+    const bioEvent = store.appendEvent({ origin: "interactive", role: "user", content: longBio });
+    store.appendEvent({
+      origin: "interactive",
+      role: "assistant",
+      content: "Got it — I've incorporated your Capgemini Airbus experience and FillDesk interview prep with Ben Asfaha.",
+    });
+    const ruleEvent = store.appendEvent({
+      origin: "interactive",
+      role: "user",
+      content: "Always keep my interview intro simple and clear because I am not a native speaker.",
+    });
+
+    let capturedPassAPrompt = "";
+    let llmCallCount = 0;
+
+    const run1 = await runSmartSleepConsolidation(paths, store, {
+      skipTopicHygiene: true,
+      runLlm: async (prompt) => {
+        llmCallCount += 1;
+        if (prompt.includes("Personal Memory Curator (Pass A)")) {
+          capturedPassAPrompt = prompt;
+          return JSON.stringify({
+            add: [
+              {
+                // Valid bio fact — LLM tries to mark it immutable without explicit permanent keyword -> must downgrade to `long`!
+                content: "Founder Sai Eshwar is from Hyderabad and worked 2 years at Capgemini on an Airbus work management tool.",
+                category: "fact",
+                permanence: "immutable",
+                entities: ["Sai Eshwar", "Hyderabad", "Capgemini", "Airbus"],
+                sourceSeq: bioEvent.seq,
+              },
+              {
+                // Explicit permanent rule ("Always...") -> allowed to stay `immutable`!
+                content: "Always keep interview introductions simple and clear because founder is not a native speaker.",
+                category: "preference",
+                permanence: "immutable",
+                entities: ["interview"],
+                sourceSeq: ruleEvent.seq,
+              },
+              {
+                // Hallucinated fact with 0 overlap with the conversation -> must be rejected!
+                content: "Founder owns a private yacht docked in Monaco harbor.",
+                category: "fact",
+                permanence: "long",
+                entities: ["Monaco"],
+              },
+            ],
+            supersede: [],
+            lifecycle: [],
+            profileBullets: [],
+            companyBullets: [],
+            decisionBullets: [],
+          });
+        }
+        if (prompt.includes("Activity Graph & Trajectory Reflection Curator (Pass B)")) {
+          return JSON.stringify({
+            episodes: [
+              {
+                title: "FillDesk Interview Intro & Bio Prep",
+                summary: "Crafted a concise introduction covering Capgemini Airbus work and AI agent projects.",
+                entities: ["FillDesk", "Capgemini", "Airbus"],
+              },
+            ],
+            edges: [{ src: "Ben Asfaha", relation: "associated_with", dst: "FillDesk" }],
+            prospective: [],
+            knowhowLessons: ["Keep interview intros crisp and conversational for non-native fluency."],
+          });
+        }
+        return JSON.stringify({ assignments: [], merges: [] });
+      },
+    });
+
+    // Verify full long bio + paired assistant context reached Pass A!
+    assert.match(capturedPassAPrompt, /Airbus work management tool|work management tool for Airbus/i, "Full long bio must reach Pass A");
+    assert.match(capturedPassAPrompt, /Ben Asfaha/, "Paired assistant reply context must reach Pass A");
+
+    assert.equal(run1.factsAdded, 2, "2 grounded facts saved; 1 hallucinated yacht fact rejected");
+    const mems = store.listMemories();
+    const bioMem = mems.find((m) => /Capgemini/.test(m.content));
+    const ruleMem = mems.find((m) => /native speaker/.test(m.content));
+    assert.ok(bioMem, "Long bio fact must be saved");
+    assert.equal(bioMem!.sourceEventId, bioEvent.id, "Memory must carry exact sourceEventId provenance");
+    assert.ok(bioMem!.sourceQuote && bioMem!.sourceQuote.includes("Hyderabad"), "Memory must carry sourceQuote");
+    assert.equal(bioMem!.permanence, "long", "Immutable guard must downgrade non-explicit immutable claim to long");
+    assert.ok(ruleMem, "Explicit standing rule must be saved");
+    assert.equal(ruleMem!.sourceEventId, ruleEvent.id);
+    assert.equal(ruleMem!.permanence, "immutable", "Explicit 'Always...' rule may remain immutable");
+    assert.equal(mems.some((m) => /Monaco|yacht/i.test(m.content)), false, "Hallucinated fact must be rejected");
+
+    // 3. Idempotency: running Sleep a 2nd time on the same data must make 0 consolidation LLM calls & add 0 duplicates!
+    const episodesBefore = store.listEpisodes(20).length;
+    const callsBefore = llmCallCount;
+    const run2 = await runSmartSleepConsolidation(paths, store, {
+      skipTopicHygiene: true,
+      runLlm: async () => {
+        llmCallCount += 1;
+        throw new Error("Should not call consolidation LLM when cursor is already caught up!");
+      },
+    });
+    assert.equal(run2.factsAdded, 0);
+    assert.equal(store.listEpisodes(20).length, episodesBefore, "Repeat Sleep must create 0 duplicate episodes");
+    assert.equal(llmCallCount, callsBefore, "Repeat Sleep with caught-up cursor should make 0 wasted LLM calls");
+
+    // 4. Near-duplicate know-how lesson dedupe
+    const dupLesson = addKnowHowEntry(
+      paths,
+      "playbook",
+      "Keep interview intros crisp and conversational for non-native speakers.",
+      "sleep",
+    );
+    assert.equal(dupLesson.ok, true);
+    if (dupLesson.ok) assert.equal(dupLesson.duplicate, true, "Near-duplicate rephrased lesson must be deduped");
+
+    // 5. Working Context blind-spot fix: >= 48 raw turns triggers shouldCompact even on 1M model (<75% token budget)
+    for (let i = 0; i < MAX_UNCOMPACTED_TURNS; i++) {
+      store.appendEvent({
+        origin: "interactive",
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `Short turn #${i} discussing feature planning.`,
+      });
+    }
+    const budget = computeContextBudget(store, paths, "gemini-4-neon-high", 8_000);
+    assert.ok(budget.pct < 75, "Token pct should still be far below 75% on 1M model");
+    assert.ok(budget.rawTurnsCount >= MAX_UNCOMPACTED_TURNS);
+    assert.equal(budget.shouldCompact, true, "Blind-spot guard must trigger compaction once >= 48 uncompacted turns accumulate");
 
     store.close();
   } finally {
