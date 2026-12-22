@@ -104,11 +104,47 @@ export interface AsyncJob {
 
 export type MemoryPermanence = "immutable" | "long" | "medium" | "short";
 
+/** Neev Memory v6: 11 typed memory categories across 4 groups. */
+export const MEMORY_TYPES = [
+  "identity",
+  "preference",
+  "rule",
+  "current_state",
+  "project",
+  "commitment",
+  "person",
+  "decision",
+  "episode",
+  "playbook",
+  "insight",
+] as const;
+export type MemoryType = (typeof MEMORY_TYPES)[number];
+
+/** Trust provenance level enforcing strict overwrite precedence (pinned > stated > inferred > external). */
+export type MemoryTrust = "pinned" | "stated" | "inferred" | "external";
+
+export type MemoryReviewStatus = "confirmed" | "pending_inbox" | "rejected";
+
 export interface MemoryFact {
   id: string;
   content: string;
   category: string;
+  /** Structured v6 memory type (11 types across 4 groups). */
+  memoryType?: MemoryType;
   permanence: MemoryPermanence;
+  /** Structured triple + scope for deterministic updates (e.g. subject='Sai', key='shoe_size', value='UK 8', scope='shopping'). */
+  subject?: string | null;
+  key?: string | null;
+  value?: string | null;
+  scope?: string | null;
+  /** Trust provenance tier governing overwrite safety. */
+  trust?: MemoryTrust;
+  /** Private PII tier (phone, personal email, address, bank/GSTIN): excluded from default every-turn prompts. */
+  isPrivate?: boolean;
+  /** Optional review timestamp (for current_state / project / commitment check-ins). */
+  reviewAt?: number | null;
+  /** Inbox confirmation status (`pending_inbox` surfaces for 1-tap confirm/reject). */
+  reviewStatus?: MemoryReviewStatus;
   entities: string[];
   sourceEventId: string | null;
   sourceQuote: string | null;
@@ -127,6 +163,92 @@ export interface MemoryFact {
   supersededBy?: string | null;
   createdAt: number;
   lastUsedAt: number;
+}
+
+export interface PersonCard {
+  id: string;
+  name: string;
+  kind: "person" | "org";
+  role: string;
+  company: string;
+  relationship: string;
+  howWeMet: string;
+  status: string;
+  tone: string;
+  openLoop: string;
+  contactInfo: string;
+  notes: string;
+  isPrivate: boolean;
+  lastContactAt: number;
+  sourceEventId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DecisionRecord {
+  id: string;
+  title: string;
+  choice: string;
+  rationale: string;
+  alternatives: string[];
+  status: "active" | "revisited" | "superseded";
+  revisitAt: number | null;
+  entities: string[];
+  sourceEventId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CommitmentRecord {
+  id: string;
+  owner: "user" | "agent" | "waiting_on";
+  title: string;
+  counterparty: string;
+  status: "open" | "done" | "cancelled" | "snoozed";
+  dueAt: number | null;
+  scheduleId: string | null;
+  sourceEventId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NowBoardSnapshot {
+  rendered: string;
+  generatedAt: number;
+  activeProjects: { id: string; content: string; reviewAt?: number | null }[];
+  currentStates: { id: string; content: string; reviewAt?: number | null; dueForReview: boolean }[];
+  openCommitments: CommitmentRecord[];
+  waitingOn: CommitmentRecord[];
+  revisitDecisions: DecisionRecord[];
+  activeTriggersCount: number;
+}
+
+export interface MemoryQuizQuestionResult {
+  memoryId: string;
+  kind: "memory" | "person" | "decision";
+  question: string;
+  expected: string;
+  passed: boolean;
+  matchedSummary?: string | null;
+}
+
+export interface MemoryQuizRun {
+  id: string;
+  ranAt: number;
+  totalQuestions: number;
+  passedCount: number;
+  scorePct: number;
+  details: MemoryQuizQuestionResult[];
+}
+
+export interface WeeklyReflectionRun {
+  id: string;
+  ranAt: number;
+  staleStatesFlagged: number;
+  staleStatesClosed: number;
+  insightsAdded: number;
+  duplicatesMerged: number;
+  summary: string;
 }
 
 export interface SleepRunSummary {
@@ -399,6 +521,9 @@ export interface MemoryRecallResult {
   episodes: MemoryEpisode[];
   knowhow: string[];
   prospective?: ProspectiveMemory[];
+  people?: PersonCard[];
+  decisions?: DecisionRecord[];
+  commitments?: CommitmentRecord[];
   archiveHits?: TimelineEvent[];
   graphEntities?: string[];
   temporalLabel?: string | null;
@@ -497,6 +622,16 @@ export interface MemoryOverviewSnapshot {
   compactions: ContextCompaction[];
   lastSleepRun: SleepRunSummary | null;
   nextAutoSleepAt: number | null;
+  /** Neev Memory v6 telemetry */
+  nowBoard?: NowBoardSnapshot;
+  pendingInboxCount?: number;
+  privateCount?: number;
+  peopleCount?: number;
+  decisionsCount?: number;
+  openCommitmentsCount?: number;
+  latestQuiz?: MemoryQuizRun | null;
+  latestWeeklyReflection?: WeeklyReflectionRun | null;
+  byType?: Record<string, number>;
 }
 
 // ─── Async Agent Engine: Tasks, Front Desk routing ─────────────────────────

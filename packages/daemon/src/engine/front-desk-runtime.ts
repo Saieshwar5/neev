@@ -24,6 +24,7 @@ import {
 import { formatFeedbackChipsForPrompt } from "@neev/browser";
 import { assembleContext, formatRightWingContext } from "../context.ts";
 import { getTargetRawBudget } from "../memory/compaction.ts";
+import { buildNowBoard } from "../memory/now-board.ts";
 import type { GeminiDecisionClient } from "../memory/decision-model.ts";
 import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
 import { detectProspectiveIntent } from "../memory/prospective.ts";
@@ -64,6 +65,7 @@ export interface FrontDeskDeps {
   embeddings?: NeevEmbeddingEngine;
   decisionClient?: GeminiDecisionClient;
   onCheckCompaction?: () => void;
+  onTurnFinished?: (userEvent: TimelineEvent, assistantReply: string) => void;
 }
 
 interface ActiveFrontDeskTurn {
@@ -242,6 +244,7 @@ export class FrontDeskRuntime {
     this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
     if (!msg.offRecord) {
       this.deps.onCheckCompaction?.();
+      this.deps.onTurnFinished?.(msg.userEvent, "");
     }
   }
 
@@ -508,6 +511,7 @@ export class FrontDeskRuntime {
               memories: this.deps.getMemories(),
               recalled,
               compaction: latestCompaction,
+              nowBoard: buildNowBoard(this.deps.store),
               maxRawTokens: warmSeedCap,
               memoryBudgetTokens: cfg.memoryBudgetTokens ?? 8_000,
               frozenSessionKey: msg.offRecord ? null : `frontdesk:${runnerId}`,
@@ -728,6 +732,9 @@ export class FrontDeskRuntime {
     this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
     if (!msg.offRecord) {
       this.deps.onCheckCompaction?.();
+      if (status === "done" && (extra.role ?? "assistant") === "assistant") {
+        this.deps.onTurnFinished?.(msg.userEvent, trimmed);
+      }
     }
   }
 }

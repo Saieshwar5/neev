@@ -5,7 +5,18 @@
  * so LLM prompt caches hit cleanly across turns, and appends dynamic timeline history
  * + active steering notes AFTER the cache breakpoint.
  */
-import type { AgentIdentity, ContextCompaction, ContextSlice, LockedUiElement, MemoryFact, MemoryRecallResult, RightWingContext, TimelineEvent, UiFeedbackChip } from "@neev/core";
+import type {
+  AgentIdentity,
+  ContextCompaction,
+  ContextSlice,
+  LockedUiElement,
+  MemoryFact,
+  MemoryRecallResult,
+  NowBoardSnapshot,
+  RightWingContext,
+  TimelineEvent,
+  UiFeedbackChip,
+} from "@neev/core";
 import { formatFeedbackChipsForPrompt } from "@neev/browser";
 import { formatCompactionForPrompt, formatEventForContext } from "./memory/compaction.ts";
 import { renderKnowHowForPrompt } from "./memory/knowhow.ts";
@@ -66,6 +77,8 @@ export function assembleContext(opts: {
   maxRawTokens?: number;
   /** Curated memory hard budget in tokens (default 8,000; configurable 6k–10k). */
   memoryBudgetTokens?: number;
+  /** Optional live Now Board snapshot (Layer 4: active projects, current states, open commitments). */
+  nowBoard?: NowBoardSnapshot | null;
   /** Optional session key to freeze the cached system prefix across turns (Hermes pattern). */
   frozenSessionKey?: string | null;
   turnNote?: string;
@@ -87,7 +100,7 @@ export function assembleContext(opts: {
   const lessonsBudgetChars = Math.floor(totalMemChars * 0.16);
 
   const cacheKey = opts.frozenSessionKey
-    ? `${opts.frozenSessionKey}|${roleId}|${opts.identity.name}|${opts.compaction?.id ?? "none"}|${opts.toolsGuide ? "tools" : "notools"}|${memBudgetTok}`
+    ? `${opts.frozenSessionKey}|${roleId}|${opts.identity.name}|${opts.compaction?.id ?? "none"}|${opts.toolsGuide ? "tools" : "notools"}|${memBudgetTok}|${opts.nowBoard?.rendered.length ?? 0}`
     : null;
   const cachedPrefix = cacheKey ? frozenPrefixes.get(cacheKey) : undefined;
 
@@ -95,7 +108,16 @@ export function assembleContext(opts: {
   let prefixSlices: ContextSlice[];
   let memoryBlockLower = "";
   let knowhowBlockLower = "";
-  const liveMemoryIds = new Set((opts.memories ?? []).slice(0, 18).map((m) => m.id));
+  const safeMemories = (opts.memories ?? []).filter(
+    (m) => !m.isPrivate && m.reviewStatus !== "pending_inbox" && m.reviewStatus !== "rejected",
+  );
+  // Only mark non-insight memories as already-present in systemPrefix so Layer 8 recalled insights always render!
+  const liveMemoryIds = new Set(
+    safeMemories
+      .filter((m) => m.memoryType !== "insight" && m.trust !== "inferred")
+      .slice(0, 24)
+      .map((m) => m.id),
+  );
 
   if (cachedPrefix && cachedPrefix.epoch === frozenSnapshotEpoch) {
     systemPrefix = cachedPrefix.prefix;
@@ -114,33 +136,55 @@ export function assembleContext(opts: {
     const knowhowBlock = renderKnowHowForPrompt(opts.paths, lessonsBudgetChars).trim();
     memoryBlockLower = memoryBlock.toLowerCase();
     knowhowBlockLower = knowhowBlock.toLowerCase();
-    const liveMemoryList = (opts.memories ?? [])
+
+    // Layer 2 (Never drop): Confirmed Hard Rules
+    const confirmedRules = safeMemories
+      .filter((m) => (m.memoryType === "rule" || m.category === "constraint") && (m.trust === "pinned" || m.trust === "stated"))
+      .filter((m) => !memoryBlockLower.includes(m.content.toLowerCase().slice(0, 48)))
+      .slice(0, 10)
+      .map((m) => `- [RULE${m.trust === "pinned" ? " · pinned" : ""}] ${m.content}`)
+      .join("\n");
+
+    // Layer 3 supplement: fresh non-private, non-insight active memories not yet flushed to MEMORY.md
+    const liveMemoryList = safeMemories
+      .filter((m) => m.memoryType !== "rule" && m.memoryType !== "insight")
       .slice(0, 18)
       .filter((m) => !memoryBlockLower.includes(m.content.toLowerCase().slice(0, 48)));
     const liveMemories = liveMemoryList
-      .map((m) => `- [${m.category}/${m.permanence}] ${m.content}`)
+      .map((m) => {
+        const tag = m.memoryType ?? m.category;
+        const struct = m.subject && m.key && m.value ? ` (${m.key}=${m.value})` : "";
+        return `- [${tag}/${m.permanence}]${struct} ${m.content}`;
+      })
       .join("\n");
+
+    // Layer 4 (Never drop): Live Now Board
+    const nowBoardBlock = opts.nowBoard?.rendered?.trim() ?? "";
+
+    // Layer 6: Rolling Compaction Checkpoint
     const compactionBlock = opts.compaction ? formatCompactionForPrompt(opts.compaction) : "";
 
-    // Stable cache-friendly FROZEN system prefix — per-turn recalled hints & turn notes go AFTER the cache breakpoint!
+    // 8-Layer Context Planner — Stable cache-friendly FROZEN system prefix (Layers 1–4 + 6)
     const systemSections = [
       FIXED_SYSTEM_KERNEL,
       roleBlock,
+      confirmedRules ? `--- STANDING RULES (NEVER VIOLATE) ---\n${confirmedRules}` : "",
       opts.toolsGuide ? `--- AVAILABLE TOOLS ---\n${opts.toolsGuide}` : "",
       userBlock ? `--- USER PROFILE (USER.md) ---\n${userBlock}` : "",
+      nowBoardBlock ? `--- NOW BOARD (WHAT'S HAPPENING RIGHT NOW) ---\n${nowBoardBlock}` : "",
       roleContextBlock ? `--- ${rolePreset.contextLabel.toUpperCase()} ---\n${roleContextBlock}` : "",
       decisionsBlock ? `--- KEY DECISIONS (DECISIONS.md) ---\n${decisionsBlock}` : "",
       knowhowBlock ? `--- LESSONS & OPERATING PLAYBOOK ---\n${knowhowBlock}` : "",
       memoryBlock ? `--- CURATED MEMORY (MEMORY.md) ---\n${memoryBlock}` : "",
-      liveMemories ? `--- ACTIVE SHORT-TERM & RECENT NOTES ---\n${liveMemories}` : "",
+      liveMemories ? `--- ACTIVE STRUCTURED NOTES ---\n${liveMemories}` : "",
       compactionBlock ? `--- ROLLING CONVERSATION CHECKPOINT ---\n${compactionBlock}` : "",
     ].filter(Boolean);
 
     systemPrefix = systemSections.join("\n\n");
     prefixSlices = [
       { label: "SYSTEM KERNEL", chars: FIXED_SYSTEM_KERNEL.length, approxTokens: approxTokens(FIXED_SYSTEM_KERNEL.length), cachedPrefix: true },
-      { label: `ROLE (${rolePreset.name})`, chars: roleBlock.length, approxTokens: approxTokens(roleBlock.length), cachedPrefix: true },
-      { label: "USER.md", chars: userBlock.length, approxTokens: approxTokens(userBlock.length), cachedPrefix: true },
+      { label: `ROLE (${rolePreset.name})`, chars: roleBlock.length + confirmedRules.length, approxTokens: approxTokens(roleBlock.length + confirmedRules.length), cachedPrefix: true },
+      { label: "USER.md + NOW BOARD", chars: userBlock.length + nowBoardBlock.length, approxTokens: approxTokens(userBlock.length + nowBoardBlock.length), cachedPrefix: true },
       { label: rolePreset.contextLabel, chars: roleContextBlock.length + decisionsBlock.length, approxTokens: approxTokens(roleContextBlock.length + decisionsBlock.length), cachedPrefix: true },
       { label: "MEMORY + LESSONS", chars: memoryBlock.length + knowhowBlock.length, approxTokens: approxTokens(memoryBlock.length + knowhowBlock.length), cachedPrefix: true },
     ];
@@ -150,21 +194,54 @@ export function assembleContext(opts: {
     }
   }
 
+  // Layer 5 (Per-message retrieval) & Layer 8 (Past episodes + Inferred insights — clearly labeled!)
   const recalledParts: string[] = [];
   if (opts.recalled) {
     const extraFacts = opts.recalled.facts.filter(
-      (f) => !liveMemoryIds.has(f.id) && !memoryBlockLower.includes(f.content.toLowerCase().slice(0, 48)),
+      (f) => f.isPrivate || (!liveMemoryIds.has(f.id) && !memoryBlockLower.includes(f.content.toLowerCase().slice(0, 48))),
     );
-    if (extraFacts.length > 0) {
+    const factualHits = extraFacts.filter((f) => f.memoryType !== "insight" && f.trust !== "inferred");
+    const insightHits = extraFacts.filter((f) => f.memoryType === "insight" || f.trust === "inferred");
+
+    if (factualHits.length > 0) {
       recalledParts.push(
-        "Relevant facts:\n" + extraFacts.map((f) => `- [${f.category}] ${f.content}`).join("\n"),
+        "Relevant facts:\n" +
+          factualHits
+            .map((f) => {
+              const lock = f.isPrivate ? "🔒 " : "";
+              const tag = f.memoryType ?? f.category;
+              return `- ${lock}[${tag}] ${f.content}`;
+            })
+            .join("\n"),
       );
     }
-    if (opts.recalled.episodes.length > 0) {
+    if ((opts.recalled.people ?? []).length > 0) {
       recalledParts.push(
-        "Relevant past chapters:\n" +
-          opts.recalled.episodes
-            .map((ep) => `- ${ep.title} (${new Date(ep.createdAt).toISOString().slice(0, 10)}): ${ep.summary}`)
+        "Relevant people & organizations:\n" +
+          (opts.recalled.people ?? [])
+            .map((p) => {
+              const meta = [p.role, p.company, p.relationship, p.status ? `status: ${p.status}` : "", p.tone ? `tone: ${p.tone}` : ""]
+                .filter(Boolean)
+                .join(" · ");
+              const open = p.openLoop ? ` · open: ${p.openLoop}` : "";
+              return `- ${p.name}${meta ? ` (${meta})` : ""}${open}${p.notes ? ` — ${p.notes.slice(0, 140)}` : ""}`;
+            })
+            .join("\n"),
+      );
+    }
+    if ((opts.recalled.decisions ?? []).length > 0) {
+      recalledParts.push(
+        "Relevant past decisions:\n" +
+          (opts.recalled.decisions ?? [])
+            .map((d) => `- ${d.title}: chose "${d.choice}"${d.rationale ? ` (why: ${d.rationale})` : ""}`)
+            .join("\n"),
+      );
+    }
+    if ((opts.recalled.commitments ?? []).length > 0) {
+      recalledParts.push(
+        "Related open commitments:\n" +
+          (opts.recalled.commitments ?? [])
+            .map((c) => `- [${c.owner}] ${c.title}${c.counterparty ? ` (${c.counterparty})` : ""}`)
             .join("\n"),
       );
     }
@@ -173,7 +250,22 @@ export function assembleContext(opts: {
     );
     if (extraKnowhow.length > 0) {
       recalledParts.push(
-        "Relevant lessons:\n" + extraKnowhow.map((k) => `- ${k}`).join("\n"),
+        "Relevant playbooks & lessons:\n" + extraKnowhow.map((k) => `- ${k}`).join("\n"),
+      );
+    }
+    // Layer 8 (lowest priority: past episodes & explicitly labeled inferred insights)
+    if (opts.recalled.episodes.length > 0) {
+      recalledParts.push(
+        "Relevant past chapters:\n" +
+          opts.recalled.episodes
+            .map((ep) => `- ${ep.title} (${new Date(ep.createdAt).toISOString().slice(0, 10)}): ${ep.summary}`)
+            .join("\n"),
+      );
+    }
+    if (insightHits.length > 0) {
+      recalledParts.push(
+        "Inferred patterns (tentative — never override what the user explicitly states):\n" +
+          insightHits.map((f) => `- [inferred] ${f.content}`).join("\n"),
       );
     }
   }

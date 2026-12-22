@@ -111,6 +111,10 @@ import {
   runSmartSleepConsolidation,
   syncMemoryMarkdown,
 } from "./memory/sleep.ts";
+import { runInstantTurnCapture } from "./memory/instant-capture.ts";
+import { buildNowBoard } from "./memory/now-board.ts";
+import { runMemoryQuiz } from "./memory/quiz.ts";
+import { runWeeklyReflection } from "./memory/weekly-reflection.ts";
 import { parseTemporalQuery } from "./memory/temporal.ts";
 import { runDailyTopicOrganization } from "./memory/topics.ts";
 import { MemoryWatchdog } from "./memory/watchdog.ts";
@@ -463,6 +467,7 @@ export class NeevDaemon {
           }),
         );
         this.frontDesk?.invalidateSessions();
+        this.publishPostSleepAlerts();
         if (run.notes.startsWith("LLM consolidation failed") && !this.stopping && !this.replayMode) {
           this.scheduleSleepRecoveryRetry();
         }
@@ -586,6 +591,20 @@ export class NeevDaemon {
       embeddings: this.embeddings,
       decisionClient: this.decisionModel,
       onCheckCompaction: () => void this.maybeAutoCompact(),
+      onTurnFinished: (userEvent, assistantReply) => {
+        if (this.stopping || this.replayMode) return;
+        void this.enqueueMemoryJob("instant_capture", async () => {
+          const out = await runInstantTurnCapture(this.store, this.paths, userEvent, assistantReply, {
+            runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 35_000 }),
+            embeddings: this.embeddings,
+            decisionClient: this.decisionModel,
+          });
+          if (out.memoriesSaved > 0 || out.decisionsSaved > 0 || out.commitmentsSaved > 0 || out.peopleUpdated > 0) {
+            this.frontDesk?.invalidateSessions();
+            this.broker.publish({ type: "memory_changed" });
+          }
+        }).catch(() => {});
+      },
     });
     this.autonomy.setTaskSink((schedule) => {
       const prompt = this.buildMissionWakeUpPrompt(schedule);
@@ -1807,6 +1826,49 @@ export class NeevDaemon {
     };
   }
 
+  /** Phase 4: Surface at most 1 daily Memory Inbox check-in and/or low Memory Quiz score alert via Needs Me. */
+  private publishPostSleepAlerts(): void {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    const pending = this.store.listPendingInboxMemories(15);
+    if (pending.length > 0) {
+      const preview = pending
+        .slice(0, 3)
+        .map((m) => `• [${m.memoryType ?? m.category}] ${m.content.slice(0, 80)}`)
+        .join("\n");
+      this.store.createNeedsMeItem({
+        category: "proactive_move",
+        severity: "low",
+        kind: "decision_choice",
+        title: `Memory Inbox: ${pending.length} new memory proposal${pending.length === 1 ? "" : "s"} to check`,
+        impact: preview,
+        recommendation: "Review in Memory Studio to 1-tap Confirm & Pin or Reject.",
+        primaryLabel: "Review Memory Inbox",
+        secondaryLabel: "Dismiss",
+        rightTarget: { app: "home", label: "Memory Studio" },
+        dedupeKey: `memory_inbox:${dayKey}`,
+        expiresAt: Date.now() + 24 * 3_600_000,
+      });
+      this.broker.publish({ type: "needs_me_changed" });
+    }
+    const quiz = this.store.listMemoryQuizRuns(1)[0];
+    if (quiz && quiz.totalQuestions >= 4 && quiz.scorePct < 75) {
+      this.store.createNeedsMeItem({
+        category: "proactive_move",
+        severity: "medium",
+        kind: "alert_escalation",
+        title: `Memory Quiz score dipped to ${quiz.scorePct}% (${quiz.passedCount}/${quiz.totalQuestions})`,
+        impact: "Some confirmed facts or people cards weren't recalled in the nightly self-test.",
+        recommendation: "Open Memory Studio to inspect missed questions or re-sync embeddings.",
+        primaryLabel: "Inspect Memory Quiz",
+        secondaryLabel: "Dismiss",
+        rightTarget: { app: "home", label: "Memory Studio" },
+        dedupeKey: `memory_quiz_low:${dayKey}`,
+        expiresAt: Date.now() + 24 * 3_600_000,
+      });
+      this.broker.publish({ type: "needs_me_changed" });
+    }
+  }
+
   private memoryOverview(): MemoryOverviewSnapshot {
     const sleepRuns = this.store.listSleepRuns(1);
     const lastSleepRun = sleepRuns[0] ?? null;
@@ -1837,6 +1899,15 @@ export class NeevDaemon {
       compactions: this.store.listCompactions(10),
       lastSleepRun,
       nextAutoSleepAt,
+      nowBoard: buildNowBoard(this.store),
+      pendingInboxCount: this.store.listPendingInboxMemories(50).length,
+      privateCount: this.store.countPrivateMemories(),
+      peopleCount: this.store.listPeopleCards(200).length,
+      decisionsCount: this.store.listDecisions({ status: "active", limit: 200 }).length,
+      openCommitmentsCount: this.store.listCommitments({ status: "open", limit: 200 }).length,
+      latestQuiz: this.store.listMemoryQuizRuns(1)[0] ?? null,
+      latestWeeklyReflection: this.store.listWeeklyReflections(1)[0] ?? null,
+      byType: this.store.countMemoriesByType(),
     };
   }
 
@@ -3244,6 +3315,215 @@ export class NeevDaemon {
 
       if (p === "/api/memory/overview" && method === "GET") {
         sendJson(res, 200, this.memoryOverview());
+        return;
+      }
+
+      // ─── Neev Memory v6 REST APIs (Now Board, Inbox, People Cards, Decisions, Commitments, Quiz, Weekly) ───
+
+      if (p === "/api/memory/now-board" && method === "GET") {
+        sendJson(res, 200, { ok: true, nowBoard: buildNowBoard(this.store) });
+        return;
+      }
+
+      if (p === "/api/memory/inbox" && method === "GET") {
+        sendJson(res, 200, { ok: true, items: this.store.listPendingInboxMemories(40) });
+        return;
+      }
+
+      const inboxConfirmMatch = /^\/api\/memory\/inbox\/([^/]+)\/confirm$/.exec(p);
+      if (inboxConfirmMatch && method === "POST") {
+        const confirmed = this.store.confirmInboxMemory(decodeURIComponent(inboxConfirmMatch[1]!));
+        if (!confirmed) {
+          sendJson(res, 404, { error: "Memory not found" });
+          return;
+        }
+        syncMemoryMarkdown(this.paths, this.store);
+        invalidateFrozenSnapshots();
+        this.frontDesk.invalidateSessions();
+        void this.embeddings.indexOne(this.store, "memory", confirmed.id, confirmed.content).catch(() => {});
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, memory: confirmed, overview: this.memoryOverview() });
+        return;
+      }
+
+      const inboxRejectMatch = /^\/api\/memory\/inbox\/([^/]+)\/reject$/.exec(p);
+      if (inboxRejectMatch && method === "POST") {
+        const rejected = this.store.rejectInboxMemory(decodeURIComponent(inboxRejectMatch[1]!));
+        if (!rejected) {
+          sendJson(res, 404, { error: "Memory not found" });
+          return;
+        }
+        syncMemoryMarkdown(this.paths, this.store);
+        invalidateFrozenSnapshots();
+        this.frontDesk.invalidateSessions();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, memory: rejected, overview: this.memoryOverview() });
+        return;
+      }
+
+      if (p === "/api/memory/people" && method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        const people = q ? this.store.searchPeopleCards(q, 50) : this.store.listPeopleCards(100);
+        sendJson(res, 200, { ok: true, people });
+        return;
+      }
+
+      if (p === "/api/memory/people" && method === "POST") {
+        const body = await readJsonBody(req);
+        const name = String(body.name ?? "").trim();
+        if (!name) {
+          sendJson(res, 400, { error: "name is required" });
+          return;
+        }
+        const person = this.store.upsertPersonCard({
+          name,
+          kind: body.kind === "org" ? "org" : "person",
+          role: typeof body.role === "string" ? body.role : undefined,
+          company: typeof body.company === "string" ? body.company : undefined,
+          relationship: typeof body.relationship === "string" ? body.relationship : undefined,
+          howWeMet: typeof body.howWeMet === "string" ? body.howWeMet : undefined,
+          status: typeof body.status === "string" ? body.status : undefined,
+          tone: typeof body.tone === "string" ? body.tone : undefined,
+          openLoop: typeof body.openLoop === "string" ? body.openLoop : undefined,
+          contactInfo: typeof body.contactInfo === "string" ? body.contactInfo : undefined,
+          notes: typeof body.notes === "string" ? body.notes : undefined,
+          isPrivate: Boolean(body.isPrivate),
+        });
+        invalidateFrozenSnapshots();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 201, { ok: true, person });
+        return;
+      }
+
+      const personDelMatch = /^\/api\/memory\/people\/([^/]+)$/.exec(p);
+      if (personDelMatch && method === "DELETE") {
+        const ok = this.store.deletePersonCard(decodeURIComponent(personDelMatch[1]!));
+        invalidateFrozenSnapshots();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok });
+        return;
+      }
+
+      if (p === "/api/memory/decisions" && method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        const decisions = q ? this.store.searchDecisions(q, 40) : this.store.listDecisions({ limit: 60 });
+        sendJson(res, 200, { ok: true, decisions });
+        return;
+      }
+
+      if (p === "/api/memory/decisions" && method === "POST") {
+        const body = await readJsonBody(req);
+        const title = String(body.title ?? "").trim();
+        const choice = String(body.choice ?? "").trim();
+        if (!title || !choice) {
+          sendJson(res, 400, { error: "title and choice are required" });
+          return;
+        }
+        const decision = this.store.addDecisionRecord({
+          title,
+          choice,
+          rationale: typeof body.rationale === "string" ? body.rationale : "",
+          alternatives: Array.isArray(body.alternatives) ? body.alternatives.map(String) : [],
+          revisitAt: typeof body.revisitAt === "number" ? body.revisitAt : null,
+          entities: Array.isArray(body.entities) ? body.entities.map(String) : [],
+        });
+        invalidateFrozenSnapshots();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 201, { ok: true, decision });
+        return;
+      }
+
+      const decPatchMatch = /^\/api\/memory\/decisions\/([^/]+)$/.exec(p);
+      if (decPatchMatch && method === "PATCH") {
+        const body = await readJsonBody(req);
+        const updated = this.store.updateDecisionRecord(decodeURIComponent(decPatchMatch[1]!), {
+          ...(body.status === "active" || body.status === "revisited" || body.status === "superseded" ? { status: body.status } : {}),
+          ...(typeof body.rationale === "string" ? { rationale: body.rationale } : {}),
+          ...(typeof body.revisitAt === "number" || body.revisitAt === null ? { revisitAt: body.revisitAt } : {}),
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: "Decision not found" });
+          return;
+        }
+        invalidateFrozenSnapshots();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, decision: updated });
+        return;
+      }
+
+      if (p === "/api/memory/commitments" && method === "GET") {
+        const status = (url.searchParams.get("status") as "open" | "done" | "cancelled" | "snoozed" | "all") ?? "open";
+        sendJson(res, 200, { ok: true, commitments: this.store.listCommitments({ status, limit: 80 }) });
+        return;
+      }
+
+      if (p === "/api/memory/commitments" && method === "POST") {
+        const body = await readJsonBody(req);
+        const title = String(body.title ?? "").trim();
+        if (!title) {
+          sendJson(res, 400, { error: "title is required" });
+          return;
+        }
+        const commitment = this.store.addCommitment({
+          owner: body.owner === "agent" || body.owner === "waiting_on" ? body.owner : "user",
+          title,
+          counterparty: typeof body.counterparty === "string" ? body.counterparty : "",
+          dueAt: typeof body.dueAt === "number" ? body.dueAt : null,
+          scheduleId: typeof body.scheduleId === "string" ? body.scheduleId : null,
+        });
+        invalidateFrozenSnapshots();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 201, { ok: true, commitment });
+        return;
+      }
+
+      const cmtPatchMatch = /^\/api\/memory\/commitments\/([^/]+)$/.exec(p);
+      if (cmtPatchMatch && method === "PATCH") {
+        const body = await readJsonBody(req);
+        const updated = this.store.updateCommitment(decodeURIComponent(cmtPatchMatch[1]!), {
+          ...(body.status === "open" || body.status === "done" || body.status === "cancelled" || body.status === "snoozed"
+            ? { status: body.status }
+            : {}),
+          ...(typeof body.dueAt === "number" || body.dueAt === null ? { dueAt: body.dueAt } : {}),
+          ...(typeof body.title === "string" ? { title: body.title } : {}),
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: "Commitment not found" });
+          return;
+        }
+        invalidateFrozenSnapshots();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, commitment: updated, overview: this.memoryOverview() });
+        return;
+      }
+
+      if (p === "/api/memory/quiz" && method === "GET") {
+        sendJson(res, 200, { ok: true, runs: this.store.listMemoryQuizRuns(14) });
+        return;
+      }
+
+      if (p === "/api/memory/quiz/run" && method === "POST") {
+        const run = await runMemoryQuiz(this.store, this.paths, { embeddings: this.embeddings });
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, run, overview: this.memoryOverview() });
+        return;
+      }
+
+      if (p === "/api/memory/weekly-reflection" && method === "GET") {
+        sendJson(res, 200, { ok: true, runs: this.store.listWeeklyReflections(8) });
+        return;
+      }
+
+      if (p === "/api/memory/weekly-reflection/run" && method === "POST") {
+        const run = await this.enqueueMemoryJob("manual_weekly_reflection", () =>
+          runWeeklyReflection(this.paths, this.store, {
+            runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
+            embeddings: this.embeddings,
+          }),
+        );
+        this.frontDesk.invalidateSessions();
+        this.broker.publish({ type: "memory_changed" });
+        sendJson(res, 200, { ok: true, run, overview: this.memoryOverview() });
         return;
       }
 

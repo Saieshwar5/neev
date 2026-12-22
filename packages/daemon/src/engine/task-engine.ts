@@ -24,6 +24,7 @@ import { LoopWatch } from "@neev/core";
 import { formatFeedbackChipsForPrompt } from "@neev/browser";
 import { assembleContext, type AssembledPrompt } from "../context.ts";
 import { getTargetRawBudget } from "../memory/compaction.ts";
+import { buildNowBoard } from "../memory/now-board.ts";
 import type { NeevEmbeddingEngine } from "../memory/embeddings.ts";
 import { recallForMessage } from "../memory/recall.ts";
 import { extractEntities } from "../memory/sleep.ts";
@@ -491,6 +492,7 @@ export class TaskEngine {
       memories: this.deps.getMemories(),
       recalled,
       compaction: latestCompaction,
+      nowBoard: buildNowBoard(this.deps.store),
       maxRawTokens: getTargetRawBudget(task.model),
       memoryBudgetTokens: this.deps.getConfig().memoryBudgetTokens ?? 8_000,
       frozenSessionKey: `task:${task.id}`,

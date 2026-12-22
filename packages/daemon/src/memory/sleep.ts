@@ -8,10 +8,18 @@
  * NEVER reads raw web page text or untrusted external tool outputs, making user profile
  * and long-term memory immune to prompt-injection poisoning.
  */
-import type { CuratedMemoryBudgetSnapshot, MemoryPermanence, SleepRunSummary, TimelineEvent } from "@neev/core";
+import type {
+  CuratedMemoryBudgetSnapshot,
+  MemoryPermanence,
+  MemoryReviewStatus,
+  MemoryTrust,
+  MemoryType,
+  SleepRunSummary,
+  TimelineEvent,
+} from "@neev/core";
 import { invalidateFrozenSnapshots } from "../context.ts";
 import { atomicWriteText, readOptionalText, readUserProfileText, writeUserProfileText, type NeevPaths } from "../paths.ts";
-import { computeEffectiveMemoryStrength, type NeevStore } from "../store.ts";
+import { computeEffectiveMemoryStrength, detectPrivateMemory, inferMemoryType, type NeevStore } from "../store.ts";
 import { commitBrainSnapshot } from "./brain-git.ts";
 import {
   classifyStructured,
@@ -25,7 +33,9 @@ import { upsertMemorySmart } from "./contradiction.ts";
 import type { GeminiDecisionClient, DecisionQuestion } from "./decision-model.ts";
 import { addKnowHowEntry, renderKnowHowForPrompt } from "./knowhow.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
+import { runMemoryQuiz } from "./quiz.ts";
 import { runDailyTopicOrganization, runTopicHygienePass } from "./topics.ts";
+import { isWeeklyReflectionDue, runWeeklyReflection } from "./weekly-reflection.ts";
 
 const EXPLICIT_MEMORY_RE =
   /\b(remember|always|never|i prefer|my name is|call me|we are building|our company|our price|our supplier|constraint|rule:)\b/i;
@@ -176,7 +186,12 @@ export function extractEntities(text: string): string[] {
 }
 
 export function syncMemoryMarkdown(paths: NeevPaths, store: NeevStore): void {
-  const active = store.listMemories({ includeArchived: false, limit: 120 });
+  // Neev Memory v6: Exclude `isPrivate` PII (phone, login email, address, bank) and unconfirmed
+  // `pending_inbox` proposals from default MEMORY.md so private data is never sent on every turn!
+  const active = store
+    .listMemories({ includeArchived: false, includePrivate: false, limit: 140 })
+    .filter((m) => m.reviewStatus !== "pending_inbox" && m.reviewStatus !== "rejected");
+  const privateCount = store.countPrivateMemories();
   const grouped = new Map<string, typeof active>();
   for (const m of active) {
     const list = grouped.get(m.permanence) ?? [];
@@ -185,16 +200,16 @@ export function syncMemoryMarkdown(paths: NeevPaths, store: NeevStore): void {
   }
 
   const sections: string[] = [
-    "# Long-Term Memory (Compiled by Neev Memory v2)",
+    "# Long-Term Memory (Compiled by Neev Memory v6)",
     "",
-    `_Last updated: ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC · ${active.length} active memories_`,
+    `_Last updated: ${new Date().toISOString().slice(0, 16).replace("T", " ")} UTC · ${active.length} active memories${privateCount > 0 ? ` · ${privateCount} private (on-demand only)` : ""}_`,
     "",
   ];
 
   const order: { key: MemoryPermanence; title: string }[] = [
-    { key: "immutable", title: "Immutable Truths (∞)" },
-    { key: "long", title: "Long-Term Company & Founder Facts" },
-    { key: "medium", title: "Medium-Term Working Context" },
+    { key: "immutable", title: "Immutable Truths & Pinned Rules (∞)" },
+    { key: "long", title: "Long-Term Identity, Preferences & Projects" },
+    { key: "medium", title: "Medium-Term Active Context & States" },
     { key: "short", title: "Short-Term Active Notes" },
   ];
 
@@ -204,7 +219,10 @@ export function syncMemoryMarkdown(paths: NeevPaths, store: NeevStore): void {
     sections.push(`## ${title}`);
     for (const m of list) {
       const links = m.entities.length ? ` ${m.entities.map((e) => `[[${e}]]`).join(" ")}` : "";
-      sections.push(`- [${m.category}] ${m.content}${links}`);
+      const tag = m.memoryType ?? m.category;
+      const inferredTag = m.trust === "inferred" ? " · inferred" : "";
+      const structTag = m.key && m.value ? ` (${m.key}=${m.value})` : "";
+      sections.push(`- [${tag}${inferredTag}]${structTag} ${m.content}${links}`);
     }
     sections.push("");
   }
@@ -678,6 +696,9 @@ export async function runSmartSleepConsolidation(
     add: [],
     supersede: [],
     lifecycle: [],
+    people: [],
+    decisions: [],
+    commitments: [],
     profileBullets: [],
     companyBullets: [],
     decisionBullets: [],
@@ -687,9 +708,10 @@ export async function runSmartSleepConsolidation(
     edges: [],
     prospective: [],
     knowhowLessons: [],
+    insights: [],
   };
 
-  // ─── Pass A: Focused Personal & Durable Founder Memory ───
+  // ─── Pass A: Focused Personal, Structured Facts, People Cards, Decisions & Commitments ───
   const shouldRunPassA = passAEvents.length > 0 || declined.length > 0;
   let passA: Awaited<ReturnType<typeof classifyStructured<SleepPersonalPassResult>>> = {
     ok: true,
@@ -699,19 +721,22 @@ export async function runSmartSleepConsolidation(
   if (shouldRunPassA) {
     const passATranscript = buildPairedTranscript(passAEvents, passAAssistants);
     const personalPrompt = [
-      "You are Neev's Personal Memory Curator (Pass A). Distill clean, atomic, durable personal & founder memories from the conversation below.",
+      "You are Neev's Personal Memory Curator (Pass A). Distill structured, atomic, durable memories, People/Org cards, Decisions (with reasons), and Commitments from the conversation below.",
       "",
       "STRICT RULES:",
       "- Output ONLY valid JSON matching the exact schema below (no markdown, no prose).",
-      "- Extract durable facts that help a personal co-founder remember the user long-term: biographical details (background, career history, location, goals), personal preferences (sizes, budgets, brands, devices, style tastes), standing rules/constraints, active projects/interviews/ideas, and key people.",
-      "- Assistant replies and task outcomes are included ONLY to resolve references (e.g. who 'he' is or which product/company was discussed). NEVER store unverified third-party claims unless the user stated or explicitly acted on them.",
+      "- In `add`, pick the exact `memoryType`: `identity` (stable bio/facts), `preference` (likes/style with `scope`), `rule` (hard always/never rule), `current_state` (temporary truth like job hunting / interview prep — include `reviewInDays` e.g. 14 or 30), `project` (active goal/project).",
+      "- Provide structured `subject` (e.g. 'user'), `key` (snake_case e.g. 'shoe_size', 'shopping_budget'), `value`, and `scope` whenever a fact is an attribute — this enables exact updates later!",
+      "- Set `isPrivate: true` for phone numbers, personal login emails, addresses, bank/GST/ID numbers.",
+      "- In `people`, create/update rich cards for real people or organizations discussed (role, company, relationship, howWeMet, status, tone, openLoop).",
+      "- In `decisions`, record real choices made along with their `rationale` (WHY) and `alternatives` considered.",
+      "- In `commitments`, record open promises/follow-ups (`owner`: 'user' | 'agent' | 'waiting_on', `counterparty`, optional `dueInDays`).",
+      "- Assistant replies and task outcomes are included ONLY to resolve references (e.g. who 'he' is or which company/product was discussed). NEVER store unverified third-party claims unless the user stated or explicitly acted on them.",
       "- For every item in `add`, cite the `[#seq]` number of the user message it came from in `sourceSeq`.",
       "- NEVER store greetings, pasted emails, temporary one-off chatter, or duplicate facts already listed under EXISTING MEMORIES.",
       "- Use `permanence: 'immutable'` ONLY for explicit permanent truths or hard standing rules ('my name is', 'always', 'never'). Default durable facts to `long` or `medium`.",
       "- If a new fact updates or contradicts an EXISTING memory, put its id in `supersede`.",
-      "- Use `lifecycle` to `promote` repeatedly useful short/medium memories to longer permanence, `reinforce` active ones, or `archive` obsolete ones.",
-      "- Keep each `reason` short (<120 chars). Omit optional fields instead of passing null.",
-      "- Put concise 1-line user profile/style updates in `profileBullets`, current active project/domain focus in `companyBullets`, and major choices in `decisionBullets`.",
+      "- Use `lifecycle` to `promote`, `reinforce`, or `archive` existing memories.",
       "- Return empty arrays for any section with nothing genuinely new.",
       "",
       "EXISTING MEMORIES:",
@@ -723,7 +748,7 @@ export async function runSmartSleepConsolidation(
       recentTasksBlock,
       "",
       "OUTPUT JSON SCHEMA:",
-      `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short","entities":["..."],"sourceSeq":304}],"supersede":[{"oldId":"mem_...","reason":"..."}],"lifecycle":[{"id":"mem_...","action":"reinforce|promote|archive","nextPermanence":"immutable|long|medium|short","reason":"..."}],"profileBullets":["..."],"companyBullets":["..."],"decisionBullets":["..."]}`,
+      `{"add":[{"content":"...","category":"preference|constraint|project|person|fact","memoryType":"identity|preference|rule|current_state|project","permanence":"immutable|long|medium|short","subject":"user","key":"...","value":"...","scope":"...","isPrivate":false,"reviewInDays":30,"entities":["..."],"sourceSeq":304}],"supersede":[{"oldId":"mem_...","reason":"..."}],"lifecycle":[{"id":"mem_...","action":"reinforce|promote|archive","nextPermanence":"immutable|long|medium|short","reason":"..."}],"people":[{"name":"...","kind":"person|org","role":"...","company":"...","relationship":"...","howWeMet":"...","status":"...","tone":"...","openLoop":"...","notes":"...","sourceSeq":304}],"decisions":[{"title":"...","choice":"...","rationale":"...","alternatives":["..."],"revisitInDays":30,"entities":["..."],"sourceSeq":304}],"commitments":[{"owner":"user|agent|waiting_on","title":"...","counterparty":"...","dueInDays":3,"sourceSeq":304}],"profileBullets":["..."],"companyBullets":["..."],"decisionBullets":["..."]}`,
     ]
       .filter(Boolean)
       .join("\n");
@@ -737,7 +762,7 @@ export async function runSmartSleepConsolidation(
     });
   }
 
-  // ─── Pass B: Focused Episodes, Entity Graph, Prospective Triggers & Workflow Lessons ───
+  // ─── Pass B: Focused Episodes, Entity Graph, Prospective Triggers, Insights & Workflow Lessons ───
   const shouldRunPassB = passBEvents.length > 0 || recentTasks.length > 0;
   let passB: Awaited<ReturnType<typeof classifyStructured<SleepGraphPassResult>>> = {
     ok: true,
@@ -747,7 +772,7 @@ export async function runSmartSleepConsolidation(
   if (shouldRunPassB) {
     const passBTranscript = buildPairedTranscript(passBEvents, passBAssistants);
     const graphPrompt = [
-      "You are Neev's Activity Graph & Trajectory Reflection Curator (Pass B). Distill concise work episodes, entity relationships, prospective future triggers, and reusable workflow lessons from the recent conversation & tasks below.",
+      "You are Neev's Activity Graph & Trajectory Reflection Curator (Pass B). Distill concise work episodes, entity relationships, prospective future triggers, inferred behavioral insights, and reusable workflow lessons from the recent conversation & tasks below.",
       "",
       "STRICT RULES:",
       "- Output ONLY valid JSON matching the exact schema below (no markdown, no prose).",
@@ -755,6 +780,7 @@ export async function runSmartSleepConsolidation(
       "- `edges`: Extract crisp entity-relationship triplets (e.g. `{src:'Sai Eshwar', relation:'worked_at', dst:'Capgemini'}` or `{src:'Ben Asfaha', relation:'founder_of', dst:'FillDesk'}`).",
       "- `prospective`: If the user mentioned a conditional future reminder ('next time we talk about X, remind me Y'), capture it here.",
       "- `knowhowLessons`: From RECENT COMPLETED TASKS (especially failures, pitfalls, or tricky wins), distill 1-line reusable operational lessons.",
+      "- `insights`: 0–2 subtle patterns you inferred about how the user works or decides (these are labeled INFERRED and sent to the Memory Inbox for confirmation — never confuse guesses with stated facts).",
       "- Return empty arrays for any section with nothing genuinely new.",
       "",
       "NEW CONVERSATION TURNS (since last consolidation):",
@@ -762,7 +788,7 @@ export async function runSmartSleepConsolidation(
       recentTasksBlock,
       "",
       "OUTPUT JSON SCHEMA:",
-      `{"episodes":[{"title":"...","summary":"...","entities":["..."]}],"edges":[{"src":"...","relation":"...","dst":"..."}],"prospective":[{"triggerText":"...","actionNote":"...","expiresInDays":30}],"knowhowLessons":["..."]}`,
+      `{"episodes":[{"title":"...","summary":"...","entities":["..."]}],"edges":[{"src":"...","relation":"...","dst":"..."}],"prospective":[{"triggerText":"...","actionNote":"...","expiresInDays":30}],"knowhowLessons":["..."],"insights":["..."]}`,
     ]
       .filter(Boolean)
       .join("\n");
@@ -855,7 +881,16 @@ export async function runSmartSleepConsolidation(
   const toAdd: {
     content: string;
     category: string;
+    memoryType: MemoryType;
     permanence: MemoryPermanence;
+    subject: string | null;
+    key: string | null;
+    value: string | null;
+    scope: string | null;
+    trust: MemoryTrust;
+    isPrivate: boolean;
+    reviewAt: number | null;
+    reviewStatus: MemoryReviewStatus;
     entities: string[];
     sourceEventId: string | null;
     sourceQuote: string | null;
@@ -876,17 +911,118 @@ export async function runSmartSleepConsolidation(
     }
 
     const sourceEvent = findBestSourceEvent(content, item.sourceSeq, passAEvents, passABySeq);
+    const resolvedType: MemoryType = item.memoryType ?? inferMemoryType(item.category, content);
     const guardedPermanence = enforceImmutableGuard(item.permanence, sourceEvent, passAEvents, content);
+    const isAgentRuleProposal = resolvedType === "rule" && guardedPermanence !== "immutable";
+    const trust: MemoryTrust =
+      resolvedType === "insight"
+        ? "inferred"
+        : isAgentRuleProposal
+          ? "inferred"
+          : guardedPermanence === "immutable"
+            ? "stated"
+            : "stated";
+    const reviewStatus: MemoryReviewStatus =
+      resolvedType === "insight" || isAgentRuleProposal ? "pending_inbox" : "confirmed";
+    const isPrivate = Boolean(item.isPrivate) || detectPrivateMemory(content);
+    const reviewAt = item.reviewInDays
+      ? ranAt + item.reviewInDays * 86_400_000
+      : resolvedType === "current_state"
+        ? ranAt + 30 * 86_400_000
+        : null;
 
     existingNorm.add(key);
     toAdd.push({
       content,
       category: item.category,
+      memoryType: resolvedType,
       permanence: guardedPermanence,
+      subject: item.subject ?? null,
+      key: item.key ?? null,
+      value: item.value ?? null,
+      scope: item.scope ?? null,
+      trust,
+      isPrivate,
+      reviewAt,
+      reviewStatus,
       entities: item.entities.length > 0 ? item.entities : extractEntities(content),
       sourceEventId: sourceEvent?.id ?? null,
       sourceQuote: sourceEvent ? sourceEvent.content.replace(/\s+/g, " ").trim().slice(0, 180) : null,
     });
+  }
+
+  // Phase 3: People/Org Cards, Decisions (with rationale) & Commitments
+  let peopleUpdated = 0;
+  for (const p of plan.people ?? []) {
+    const srcEv = p.sourceSeq ? passABySeq.get(p.sourceSeq) : null;
+    store.upsertPersonCard({
+      name: p.name,
+      kind: p.kind,
+      role: p.role,
+      company: p.company,
+      relationship: p.relationship,
+      howWeMet: p.howWeMet,
+      status: p.status,
+      tone: p.tone,
+      openLoop: p.openLoop,
+      notes: p.notes,
+      sourceEventId: srcEv?.id ?? null,
+    });
+    peopleUpdated += 1;
+  }
+
+  let decisionsLogged = 0;
+  for (const d of plan.decisions ?? []) {
+    const srcEv = d.sourceSeq ? passABySeq.get(d.sourceSeq) : null;
+    store.addDecisionRecord({
+      title: d.title,
+      choice: d.choice,
+      rationale: d.rationale ?? "",
+      alternatives: d.alternatives ?? [],
+      revisitAt: d.revisitInDays ? ranAt + d.revisitInDays * 86_400_000 : null,
+      entities: d.entities.length > 0 ? d.entities : extractEntities(`${d.title} ${d.choice}`),
+      sourceEventId: srcEv?.id ?? null,
+    });
+    decisionsLogged += 1;
+  }
+
+  let commitmentsLogged = 0;
+  for (const c of plan.commitments ?? []) {
+    const srcEv = c.sourceSeq ? passABySeq.get(c.sourceSeq) : null;
+    store.addCommitment({
+      owner: c.owner,
+      title: c.title,
+      counterparty: c.counterparty ?? "",
+      dueAt: c.dueInDays ? ranAt + c.dueInDays * 86_400_000 : null,
+      sourceEventId: srcEv?.id ?? null,
+    });
+    commitmentsLogged += 1;
+  }
+
+  // Phase 4: Inferred behavioral insights (always labeled `inferred` -> Memory Inbox!)
+  let insightsProposed = 0;
+  for (const ins of plan.insights ?? []) {
+    const clean = ins.replace(/\s+/g, " ").trim();
+    if (clean.length < 12 || existingNorm.has(clean.toLowerCase())) continue;
+    existingNorm.add(clean.toLowerCase());
+    toAdd.push({
+      content: clean,
+      category: "insight",
+      memoryType: "insight",
+      permanence: "medium",
+      subject: null,
+      key: null,
+      value: null,
+      scope: "patterns",
+      trust: "inferred",
+      isPrivate: false,
+      reviewAt: null,
+      reviewStatus: "pending_inbox",
+      entities: extractEntities(clean),
+      sourceEventId: null,
+      sourceQuote: null,
+    });
+    insightsProposed += 1;
   }
 
   let episodesAdded = 0;
@@ -972,6 +1108,10 @@ export async function runSmartSleepConsolidation(
     );
   }
   if (toAdd.length > 0) notesParts.push(`learned ${toAdd.length} fact(s)`);
+  if (peopleUpdated > 0) notesParts.push(`updated ${peopleUpdated} person/org card(s)`);
+  if (decisionsLogged > 0) notesParts.push(`logged ${decisionsLogged} decision(s)`);
+  if (commitmentsLogged > 0) notesParts.push(`tracked ${commitmentsLogged} commitment(s)`);
+  if (insightsProposed > 0) notesParts.push(`proposed ${insightsProposed} insight(s) to Inbox`);
   if (promoted > 0) notesParts.push(`promoted ${promoted}`);
   if (superseded > 0) notesParts.push(`updated ${superseded} outdated`);
   if (episodesAdded > 0) notesParts.push(`saved ${episodesAdded} episode(s)`);
@@ -1021,6 +1161,23 @@ export async function runSmartSleepConsolidation(
   commitBrainSnapshot(paths, `sleep: ${run.notes.slice(0, 80)}`);
   if (opts.embeddings) {
     await opts.embeddings.syncIndex(store).catch(() => {});
+  }
+  // Phase 4: Nightly real-life Memory Quiz ($0 LLM tokens) + Weekly Reflection (when >= 7d due)
+  try {
+    await runMemoryQuiz(store, paths, { embeddings: opts.embeddings, now: ranAt });
+  } catch {
+    // non-fatal
+  }
+  if (isWeeklyReflectionDue(store, ranAt)) {
+    try {
+      await runWeeklyReflection(paths, store, {
+        now: ranAt,
+        runLlm: opts.runLlm,
+        embeddings: opts.embeddings,
+      });
+    } catch {
+      // non-fatal
+    }
   }
   return run;
 }

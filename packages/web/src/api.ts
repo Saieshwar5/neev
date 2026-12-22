@@ -12,11 +12,13 @@ import type {
   AutonomySnapshot,
   BrainHistoryCommit,
   CalendarData,
+  CommitmentRecord,
   ConnectorId,
   ConnectorPackId,
   ConnectorStatus,
   DailySpendSummary,
   DecisionModelStatus,
+  DecisionRecord,
   DeliverableItem,
   DriveFileEntry,
   EntityDossier,
@@ -41,8 +43,12 @@ import type {
   MemoryFact,
   MemoryOverviewSnapshot,
   MemoryPermanence,
+  MemoryQuizRun,
   NeedsMeCategory,
   NeedsMeItem,
+  NowBoardSnapshot,
+  PersonCard,
+  WeeklyReflectionRun,
   NeedsMeResponsePayload,
   NeevConfig,
   NodeDescriptor,
@@ -669,6 +675,67 @@ export const api = {
   runSleep: () => req<{ ok: boolean; run: SleepRunSummary; overview?: MemoryOverviewSnapshot }>("/api/sleep/run", { method: "POST" }),
   undoSleepRun: (id: string) => req<{ ok: boolean; removed: number }>(`/api/sleep/${encodeURIComponent(id)}/undo`, { method: "POST" }),
   memoryOverview: () => req<MemoryOverviewSnapshot>("/api/memory/overview"),
+  memoryNowBoard: () => req<{ ok: boolean; nowBoard: NowBoardSnapshot }>("/api/memory/now-board"),
+  memoryInbox: () => req<{ ok: boolean; items: MemoryFact[] }>("/api/memory/inbox"),
+  confirmInboxMemory: (id: string) =>
+    req<{ ok: boolean; memory: MemoryFact; overview: MemoryOverviewSnapshot }>(
+      `/api/memory/inbox/${encodeURIComponent(id)}/confirm`,
+      { method: "POST" },
+    ),
+  rejectInboxMemory: (id: string) =>
+    req<{ ok: boolean; memory: MemoryFact; overview: MemoryOverviewSnapshot }>(
+      `/api/memory/inbox/${encodeURIComponent(id)}/reject`,
+      { method: "POST" },
+    ),
+  memoryPeople: (q?: string) =>
+    req<{ ok: boolean; people: PersonCard[] }>(`/api/memory/people${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  upsertPersonCard: (payload: {
+    name: string;
+    kind?: "person" | "org";
+    role?: string;
+    company?: string;
+    relationship?: string;
+    openLoop?: string;
+    notes?: string;
+  }) =>
+    req<{ ok: boolean; person: PersonCard }>("/api/memory/people", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deletePersonCard: (id: string) =>
+    req<{ ok: boolean }>(`/api/memory/people/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  memoryDecisions: (q?: string) =>
+    req<{ ok: boolean; decisions: DecisionRecord[] }>(`/api/memory/decisions${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  addDecisionRecord: (payload: { title: string; choice: string; rationale?: string; alternatives?: string[] }) =>
+    req<{ ok: boolean; decision: DecisionRecord }>("/api/memory/decisions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateDecisionRecord: (id: string, patch: { status?: "active" | "revisited" | "superseded"; rationale?: string }) =>
+    req<{ ok: boolean; decision: DecisionRecord }>(`/api/memory/decisions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  memoryCommitments: (status: "open" | "done" | "all" = "open") =>
+    req<{ ok: boolean; commitments: CommitmentRecord[] }>(`/api/memory/commitments?status=${encodeURIComponent(status)}`),
+  addCommitment: (payload: { owner?: "user" | "agent" | "waiting_on"; title: string; counterparty?: string; dueAt?: number | null }) =>
+    req<{ ok: boolean; commitment: CommitmentRecord }>("/api/memory/commitments", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateCommitment: (id: string, patch: { status?: "open" | "done" | "cancelled" | "snoozed" }) =>
+    req<{ ok: boolean; commitment: CommitmentRecord; overview?: MemoryOverviewSnapshot }>(
+      `/api/memory/commitments/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    ),
+  runMemoryQuiz: () =>
+    req<{ ok: boolean; run: MemoryQuizRun; overview: MemoryOverviewSnapshot }>("/api/memory/quiz/run", {
+      method: "POST",
+    }),
+  runWeeklyReflection: () =>
+    req<{ ok: boolean; run: WeeklyReflectionRun; overview: MemoryOverviewSnapshot }>("/api/memory/weekly-reflection/run", {
+      method: "POST",
+    }),
   compactContext: () =>
     req<{ ok: boolean; compacted: boolean; overview: MemoryOverviewSnapshot }>("/api/memory/compact", { method: "POST" }),
   setupEmbeddings: () =>
