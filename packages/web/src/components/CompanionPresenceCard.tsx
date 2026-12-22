@@ -137,7 +137,10 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
   const isWorking =
     runningTasks.length > 0 ||
     props.activeTurn?.status === "running" ||
-    props.presenceState === "working";
+    props.presenceState === "working" ||
+    props.presenceState === "thinking" ||
+    props.presenceState === "coding" ||
+    props.presenceState === "browsing";
   const topNeed = props.needsMe[0] ?? null;
 
   useEffect(() => {

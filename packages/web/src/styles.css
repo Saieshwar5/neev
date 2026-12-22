@@ -3021,7 +3021,11 @@ html[data-theme="basalt"] {
   justify-content: center;
 }
 
-.agent-3d-lens[data-state="working"] .agent-3d-aura {
+.agent-3d-lens[data-state="working"] .agent-3d-aura,
+.agent-3d-lens[data-state="thinking"] .agent-3d-aura,
+.agent-3d-lens[data-state="coding"] .agent-3d-aura,
+.agent-3d-lens[data-state="browsing"] .agent-3d-aura,
+.agent-3d-lens[data-state="celebrate"] .agent-3d-aura {
   opacity: 0.68;
   animation: lgAuraFlow 2.6s linear infinite;
 }
@@ -6279,7 +6283,7 @@ html.theme-switching *::after {
 
 .studio-avatar-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 

@@ -935,8 +935,15 @@ export function App() {
   const isRunning =
     data.activeTurn?.status === "running" ||
     (data.agentTasks ?? []).some((t) => t.status === "running");
+  const hasRunningTools =
+    (data.agentTasks ?? []).some((t) => t.status === "running") ||
+    (data.activeTurn?.rawLines?.length ?? 0) > 1;
   const presenceState: AgentPresenceState = isRunning
-    ? "working"
+    ? quietBrowsing
+      ? "browsing"
+      : hasRunningTools
+        ? "coding"
+        : "thinking"
     : voiceListening
       ? "listening"
       : data.needsMe.length > 0
@@ -944,13 +951,17 @@ export function App() {
         : "idle";
 
   const presenceLabel =
-    presenceState === "working"
-      ? "Working…"
-      : presenceState === "listening"
-        ? "Listening…"
-        : presenceState === "away"
-          ? `${data.needsMe.length} Away`
-          : "Ready";
+    presenceState === "browsing"
+      ? "Browsing…"
+      : presenceState === "coding"
+        ? "Running tools…"
+        : presenceState === "thinking"
+          ? "Thinking…"
+          : presenceState === "listening"
+            ? "Listening…"
+            : presenceState === "away"
+              ? `${data.needsMe.length} Away`
+              : "Ready";
 
   const tabCount = Math.max(stageTabCount, data.browser.tabs.length);
   const autoOpenMode: BrowserAutoOpenMode = data.config.browserAutoOpen ?? "smart";

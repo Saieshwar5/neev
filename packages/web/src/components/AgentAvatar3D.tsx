@@ -1,149 +1,55 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { VRM, VRMLoaderPlugin } from "@pixiv/three-vrm";
-import { AGENT_AVATARS, getAvatarPreset, type AgentAvatarId, type AgentAvatarPreset } from "../avatars/catalog.ts";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { AGENT_AVATARS, getAvatarPreset, type AgentAvatarId } from "../avatars/catalog.ts";
+import { createCompanionRig, type CompanionMood, type CompanionRig } from "../avatars/companions3d.ts";
 
-export type AgentPresenceState = "idle" | "working" | "listening" | "away";
+export type AgentPresenceState = CompanionMood;
 
 export interface AgentAvatar3DProps {
   avatarId: AgentAvatarId;
   state?: AgentPresenceState;
   size?: number;
-  /** When true, runs a live 60 FPS Three.js VRM WebGL scene; when false, uses cached 3D snapshot (safe for lists/messages). */
+  /** When true, runs a live Three.js WebGL scene; when false, uses cached 3D snapshot (safe for lists/messages). */
   live3d?: boolean;
-  /** When true while live3d is mounted, pauses the rAF loop without destroying or re-parsing the WebGL/VRM scene. */
+  /** When true while live3d is mounted, pauses the rAF loop without destroying the WebGL scene. */
   paused?: boolean;
-  /** Rounded studio bust card (for Avatar Studio) vs circular Liquid Glass medallion (for top-left portal / pills). */
+  /** Rounded studio bust card (for Companion Card / Studio) vs circular Liquid Glass medallion. */
   shape?: "circle" | "stage";
-  /** Wider bust framing for large Avatar Studio showcase. */
+  /** Wider framing for large Companion Card / Avatar Studio showcase. */
   bust?: boolean;
-  /** Allows user to drag horizontally/vertically to orbit the 3D companion. */
+  /** Allows user to drag horizontally/vertically to orbit & click to poke the 3D companion. */
   interactiveOrbit?: boolean;
   className?: string;
 }
 
-const vrmBufferCache = new Map<string, Promise<ArrayBuffer>>();
 const snapshotCache = new Map<AgentAvatarId, string>();
 const snapshotListeners = new Set<() => void>();
 let warmingPromise: Promise<void> | null = null;
 
-function computeAvatarCameraTarget(
-  vrm: VRM,
-  preset: AgentAvatarPreset,
-  bust: boolean,
-): { camY: number; camZ: number; baseModelY: number } {
-  vrm.scene.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(vrm.scene);
-  const modelSize = new THREE.Vector3();
-  const center = new THREE.Vector3();
-  box.getSize(modelSize);
-  box.getCenter(center);
-
-  vrm.scene.position.x -= center.x;
-  vrm.scene.position.z -= center.z;
-  const baseModelY = vrm.scene.position.y;
-  vrm.scene.updateMatrixWorld(true);
-
-  const headBone = vrm.humanoid?.getNormalizedBoneNode("head");
-  const headPos = new THREE.Vector3(0, box.max.y - modelSize.y * 0.14, 0);
-  if (headBone) {
-    headBone.getWorldPosition(headPos);
-  }
-
-  // Keep full head + ears/hair framed cleanly (handles both human VRoid & stylized big-headed creatures like Kibo/Noa)
-  const headSpan = Math.max(0.14, box.max.y - headPos.y);
-  const visualFaceCenterY = headPos.y + headSpan * 0.44 + preset.cameraYOffset * 0.35;
-  const scaleFactor = clamp(modelSize.y / 1.55, 0.72, 1.25);
-  const headScale = clamp(headSpan / 0.24, 0.95, 2.2);
-
-  const camY = visualFaceCenterY - (bust ? 0.045 * scaleFactor : 0.01 * scaleFactor);
-  const camZ = Math.max(
-    preset.cameraDistance * (bust ? 1.28 : 1.0) * scaleFactor,
-    headSpan * (bust ? 4.4 : 3.7) * (headScale > 1.25 ? 1.05 : 1.0),
-  );
-  return { camY, camZ, baseModelY };
+interface Spring {
+  x: number;
+  v: number;
+  target: number;
 }
 
-/** Sequentially renders clean 3D portrait thumbnails for all 5 avatars using ONE disposable offscreen WebGL context. */
-export function warmAllAvatarSnapshots(): Promise<void> {
-  if (AGENT_AVATARS.every((a) => snapshotCache.has(a.id))) return Promise.resolve();
-  if (warmingPromise) return warmingPromise;
-
-  warmingPromise = (async () => {
-    let renderer: THREE.WebGLRenderer | null = null;
-    try {
-      renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
-      renderer.setPixelRatio(1);
-      renderer.setSize(160, 160, false);
-      renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.02;
-
-      const loader = new GLTFLoader();
-      loader.register((parser) => new VRMLoaderPlugin(parser));
-
-      for (const preset of AGENT_AVATARS) {
-        if (snapshotCache.has(preset.id)) continue;
-        try {
-          const buf = await loadVrmArrayBuffer(preset.vrmUrl);
-          const gltf = await new Promise<{ userData: { vrm?: VRM } }>((resolve, reject) => {
-            loader.parse(buf.slice(0), "", (g) => resolve(g as unknown as { userData: { vrm?: VRM } }), reject);
-          });
-          const vrm = gltf.userData.vrm;
-          if (!vrm) continue;
-          if (vrm.meta?.metaVersion === "0") {
-            vrm.scene.rotation.y = Math.PI;
-          }
-          setNormalizedBoneRot(vrm, "leftUpperArm", 0.05, 0.08, 1.12);
-          setNormalizedBoneRot(vrm, "rightUpperArm", 0.05, -0.08, -1.12);
-          vrm.expressionManager?.setValue("happy", 0.22);
-          vrm.update(0.016);
-
-          const scene = new THREE.Scene();
-          scene.add(new THREE.HemisphereLight(0xfff7ee, 0x7b6d62, 1.15));
-          const key = new THREE.DirectionalLight(0xfff4e8, 1.25);
-          key.position.set(1.2, 1.8, 2.2);
-          scene.add(key);
-          const rim = new THREE.DirectionalLight(0xd99b82, 0.55);
-          rim.position.set(-1.6, 1.2, -1.4);
-          scene.add(rim);
-          scene.add(vrm.scene);
-
-          const camera = new THREE.PerspectiveCamera(24, 1, 0.05, 30);
-          const framed = computeAvatarCameraTarget(vrm, preset, false);
-          camera.position.set(0, framed.camY + 0.015, framed.camZ);
-          camera.lookAt(0, framed.camY, 0);
-
-          renderer.clear();
-          renderer.render(scene, camera);
-          storeSnapshot(preset.id, renderer.domElement.toDataURL("image/png"));
-          scene.remove(vrm.scene);
-          disposeObject3D(vrm.scene);
-        } catch {
-          // continue to next avatar
-        }
-      }
-    } catch {
-      // WebGL unavailable
-    } finally {
-      renderer?.dispose();
-      warmingPromise = null;
-    }
-  })();
-
-  return warmingPromise;
+function makeSpring(val = 0): Spring {
+  return { x: val, v: 0, target: val };
 }
 
-function loadVrmArrayBuffer(url: string): Promise<ArrayBuffer> {
-  const existing = vrmBufferCache.get(url);
-  if (existing) return existing;
-  const p = fetch(url).then((res) => {
-    if (!res.ok) throw new Error(`Failed to fetch ${url} (${res.status})`);
-    return res.arrayBuffer();
-  });
-  vrmBufferCache.set(url, p);
-  return p;
+function stepSpring(s: Spring, dt: number, k = 100, d = 14): number {
+  const a = (s.target - s.x) * k - s.v * d;
+  s.v += a * dt;
+  s.x += s.v * dt;
+  return s.x;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function isActiveWorkState(st: AgentPresenceState): boolean {
+  return st === "working" || st === "thinking" || st === "coding" || st === "browsing";
 }
 
 function storeSnapshot(id: AgentAvatarId, dataUrl: string) {
@@ -152,20 +58,27 @@ function storeSnapshot(id: AgentAvatarId, dataUrl: string) {
   for (const fn of snapshotListeners) fn();
 }
 
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
-
-function setNormalizedBoneRot(
-  vrm: VRM,
-  boneName: Parameters<NonNullable<VRM["humanoid"]>["getNormalizedBoneNode"]>[0],
-  x: number,
-  y: number,
-  z: number,
-) {
-  const node = vrm.humanoid?.getNormalizedBoneNode(boneName);
-  if (!node) return;
-  node.rotation.set(x, y, z);
+function createContactShadowDisc(): { mesh: THREE.Mesh; texture: THREE.CanvasTexture } {
+  const c = document.createElement("canvas");
+  c.width = 128;
+  c.height = 128;
+  const g = c.getContext("2d");
+  if (g) {
+    const grad = g.createRadialGradient(64, 64, 6, 64, 64, 60);
+    grad.addColorStop(0, "rgba(32, 24, 18, 0.34)");
+    grad.addColorStop(0.55, "rgba(32, 24, 18, 0.12)");
+    grad.addColorStop(1, "rgba(32, 24, 18, 0)");
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 128, 128);
+  }
+  const texture = new THREE.CanvasTexture(c);
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.5, 1.5),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false }),
+  );
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.position.y = -0.84;
+  return { mesh, texture };
 }
 
 function disposeObject3D(root: THREE.Object3D) {
@@ -185,6 +98,88 @@ function disposeObject3D(root: THREE.Object3D) {
   });
 }
 
+function addStudioLights(scene: THREE.Scene) {
+  const hemi = new THREE.HemisphereLight(0xfff9f0, 0x76685d, 1.05);
+  scene.add(hemi);
+
+  const key = new THREE.DirectionalLight(0xfff4e4, 1.35);
+  key.position.set(1.8, 2.4, 2.8);
+  scene.add(key);
+
+  const rim = new THREE.DirectionalLight(0xe4a782, 0.72);
+  rim.position.set(-2.0, 1.4, -1.8);
+  scene.add(rim);
+}
+
+/** Sequentially renders clean 3D studio portraits for all 6 companions using ONE disposable offscreen WebGL context. */
+export function warmAllAvatarSnapshots(): Promise<void> {
+  if (AGENT_AVATARS.every((a) => snapshotCache.has(a.id))) return Promise.resolve();
+  if (warmingPromise) return warmingPromise;
+
+  warmingPromise = (async () => {
+    let renderer: THREE.WebGLRenderer | null = null;
+    let pmrem: THREE.PMREMGenerator | null = null;
+    let envRT: THREE.WebGLRenderTarget | null = null;
+    try {
+      renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
+      renderer.setPixelRatio(1);
+      renderer.setSize(160, 160, false);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.06;
+
+      pmrem = new THREE.PMREMGenerator(renderer);
+      const roomEnv = new RoomEnvironment();
+      envRT = pmrem.fromScene(roomEnv, 0.04);
+      roomEnv.dispose();
+
+      for (const preset of AGENT_AVATARS) {
+        if (snapshotCache.has(preset.id)) continue;
+        const scene = new THREE.Scene();
+        scene.environment = envRT.texture;
+        addStudioLights(scene);
+
+        const rig = createCompanionRig(preset.id);
+        rig.update({
+          dt: 0.016,
+          elapsed: 0.6,
+          mood: "idle",
+          gazeX: 0,
+          gazeY: 0,
+          blink: 0,
+          hopY: 0,
+          squash: 1,
+          headYaw: 0.14,
+          headPitch: 0.04,
+          headRoll: 0.03,
+        });
+        scene.add(rig.root);
+
+        const camera = new THREE.PerspectiveCamera(28, 1, 0.1, 20);
+        camera.position.set(0, preset.cameraYOffset + 0.12, preset.cameraDistance * 0.94);
+        camera.lookAt(0, preset.cameraYOffset, 0);
+
+        renderer.clear();
+        renderer.render(scene, camera);
+        storeSnapshot(preset.id, renderer.domElement.toDataURL("image/png"));
+
+        scene.remove(rig.root);
+        rig.dispose();
+        disposeObject3D(rig.root);
+      }
+    } catch {
+      // WebGL unavailable
+    } finally {
+      envRT?.dispose();
+      pmrem?.dispose();
+      renderer?.dispose();
+      warmingPromise = null;
+    }
+  })();
+
+  return warmingPromise;
+}
+
 export function AgentAvatar3D(props: AgentAvatar3DProps) {
   const {
     avatarId,
@@ -201,20 +196,39 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
   const preset = getAvatarPreset(avatarId);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<AgentPresenceState>(state);
+  const prevStateRef = useRef<AgentPresenceState>(state);
   const pausedRef = useRef<boolean>(paused);
   const resumeLoopRef = useRef<(() => void) | null>(null);
+  const pokeTriggerRef = useRef<(() => void) | null>(null);
+  const celebrateTriggerRef = useRef<(() => void) | null>(null);
+
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [thumbTick, setThumbTick] = useState(0);
 
-  // Orbit drag refs for interactive Avatar Studio
-  const orbitRef = useRef({ yaw: 0, pitch: 0, dragging: false, lastX: 0, lastY: 0 });
+  const orbitRef = useRef({
+    yaw: makeSpring(0),
+    pitch: makeSpring(0.05),
+    dragging: false,
+    lastX: 0,
+    lastY: 0,
+    downX: 0,
+    downY: 0,
+  });
   const pointerRef = useRef({ nx: 0, ny: 0, lastMoveAt: 0 });
   const hiddenRef = useRef(typeof document !== "undefined" ? document.hidden : false);
   const focusedRef = useRef(typeof document !== "undefined" ? document.hasFocus() : true);
 
   useEffect(() => {
+    const prev = prevStateRef.current;
     stateRef.current = state;
+    prevStateRef.current = state;
+    // Automatically play a brief joyful celebration beat when finishing active work!
+    if (isActiveWorkState(prev) && state === "idle") {
+      celebrateTriggerRef.current?.();
+    } else if (state === "celebrate") {
+      celebrateTriggerRef.current?.();
+    }
   }, [state]);
 
   useEffect(() => {
@@ -229,12 +243,15 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     if (live3d) return;
     const listener = () => setThumbTick((t) => t + 1);
     snapshotListeners.add(listener);
+    if (!snapshotCache.has(avatarId)) {
+      void warmAllAvatarSnapshots();
+    }
     return () => {
       snapshotListeners.delete(listener);
     };
-  }, [live3d]);
+  }, [live3d, avatarId]);
 
-  // Global gentle pointer look-at tracking + window focus/visibility power saving for live 3D avatars
+  // Global gentle pointer look-at tracking + window focus/visibility power saving for live 3D companions
   useEffect(() => {
     if (!live3d || paused) return;
     const onMove = (e: PointerEvent) => {
@@ -271,7 +288,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     };
   }, [live3d, paused]);
 
-  // Real-time 60 FPS Three.js + @pixiv/three-vrm Renderer
+  // Real-time Three.js PBR Studio Renderer for our 6 soulful companions
   useEffect(() => {
     if (!live3d) return;
     const container = hostRef.current;
@@ -280,12 +297,14 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     let disposed = false;
     let rafId = 0;
     let renderer: THREE.WebGLRenderer | null = null;
-    let currentVrm: VRM | null = null;
+    let pmrem: THREE.PMREMGenerator | null = null;
+    let envRT: THREE.WebGLRenderTarget | null = null;
+    let rig: CompanionRig | null = null;
 
     setLoaded(false);
     setLoadFailed(false);
-    orbitRef.current.yaw = 0;
-    orbitRef.current.pitch = 0;
+    orbitRef.current.yaw = makeSpring(0);
+    orbitRef.current.pitch = makeSpring(0.05);
 
     try {
       renderer = new THREE.WebGLRenderer({
@@ -307,7 +326,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     renderer.setSize(width, height, false);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.02;
+    renderer.toneMappingExposure = 1.06;
 
     const canvas = renderer.domElement;
     canvas.style.width = "100%";
@@ -317,89 +336,102 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     container.appendChild(canvas);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(bust ? 26 : 23, width / height, 0.05, 30);
+    pmrem = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    envRT = pmrem.fromScene(roomEnv, 0.04);
+    roomEnv.dispose();
+    scene.environment = envRT.texture;
+    addStudioLights(scene);
 
-    // Calm Warm Soft Studio 3-Point Lighting (never harsh/glaring)
-    const hemi = new THREE.HemisphereLight(0xfff7ee, 0x7b6d62, 1.15);
-    scene.add(hemi);
-
-    const keyLight = new THREE.DirectionalLight(0xfff4e8, 1.25);
-    keyLight.position.set(1.2, 1.8, 2.2);
-    scene.add(keyLight);
-
-    const rimLight = new THREE.DirectionalLight(0xd99b82, 0.55);
-    rimLight.position.set(-1.6, 1.2, -1.4);
-    scene.add(rimLight);
+    const camera = new THREE.PerspectiveCamera(bust ? 30 : 28, width / height, 0.1, 24);
+    const camZ = preset.cameraDistance * (bust ? 1.12 : 0.94);
+    camera.position.set(0, preset.cameraYOffset + 0.12, camZ);
+    camera.lookAt(0, preset.cameraYOffset, 0);
 
     const rootGroup = new THREE.Group();
     scene.add(rootGroup);
 
-    const loader = new GLTFLoader();
-    loader.register((parser) => new VRMLoaderPlugin(parser));
+    rig = createCompanionRig(avatarId);
+    rootGroup.add(rig.root);
 
-    let baseCamY = 1.38;
-    let baseCamZ = preset.cameraDistance * (bust ? 1.36 : 1.0);
-    let snapshotCaptured = false;
+    const shadow = createContactShadowDisc();
+    scene.add(shadow.mesh);
 
-    const clock = new THREE.Clock();
-    let elapsed = 0;
-    let nextBlinkAt = 1.8 + Math.random() * 2.2;
-    let blinkProgress = -1;
-    let smoothYaw = 0;
-    let smoothPitch = 0;
-    let baseModelY = 0;
-
-    function frameVrmCamera(vrm: VRM) {
-      const framed = computeAvatarCameraTarget(vrm, preset, bust);
-      baseModelY = framed.baseModelY;
-      baseCamY = framed.camY;
-      baseCamZ = framed.camZ;
-      camera.position.set(0, baseCamY + 0.018, baseCamZ);
-      camera.lookAt(0, baseCamY, 0);
+    // 3D Sparkle burst pool for poke & task-completion celebration
+    interface Spark {
+      mesh: THREE.Mesh;
+      vx: number;
+      vy: number;
+      vz: number;
+      life: number;
+    }
+    const sparkPalette = [0xe07a4b, 0xf4c15d, 0x4eb892, 0xfaf6ee, 0x7dd3fc];
+    const sparkGeo = new THREE.OctahedronGeometry(0.055, 0);
+    const sparks: Spark[] = [];
+    for (let i = 0; i < 14; i += 1) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: sparkPalette[i % sparkPalette.length],
+        emissive: sparkPalette[i % sparkPalette.length],
+        emissiveIntensity: 1.5,
+        roughness: 0.25,
+      });
+      const m = new THREE.Mesh(sparkGeo, mat);
+      m.visible = false;
+      scene.add(m);
+      sparks.push({ mesh: m, vx: 0, vy: 0, vz: 0, life: 0 });
     }
 
-    loadVrmArrayBuffer(preset.vrmUrl)
-      .then((buf) => {
-        if (disposed) return;
-        // Clone buffer so GLTFLoader never detaches our cached copy
-        const copy = buf.slice(0);
-        loader.parse(
-          copy,
-          "",
-          (gltf) => {
-            if (disposed) return;
-            const vrm = gltf.userData.vrm as VRM | undefined;
-            if (!vrm) {
-              setLoadFailed(true);
-              return;
-            }
-            if (vrm.meta?.metaVersion === "0") {
-              vrm.scene.rotation.y = Math.PI;
-            }
+    function spawnSparkBurst() {
+      for (let i = 0; i < sparks.length; i += 1) {
+        const s = sparks[i]!;
+        const ang = (Math.PI * 2 * i) / sparks.length + (Math.random() - 0.5) * 0.3;
+        const spd = 1.2 + Math.random() * 1.4;
+        s.mesh.position.set(0, 0.15, 0.1);
+        s.vx = Math.cos(ang) * spd;
+        s.vy = 1.4 + Math.random() * 1.4;
+        s.vz = Math.sin(ang) * spd * 0.7;
+        s.life = 1.0;
+        s.mesh.visible = true;
+      }
+    }
 
-            // Natural relaxed resting arm pose (eliminates stiff T-pose!)
-            setNormalizedBoneRot(vrm, "leftUpperArm", 0.05, 0.08, 1.12);
-            setNormalizedBoneRot(vrm, "rightUpperArm", 0.05, -0.08, -1.12);
-            setNormalizedBoneRot(vrm, "leftLowerArm", 0.0, 0.12, 0.14);
-            setNormalizedBoneRot(vrm, "rightLowerArm", 0.0, -0.12, -0.14);
+    // Spring-physics pose state
+    const headYaw = makeSpring(0);
+    const headPitch = makeSpring(0);
+    const headRoll = makeSpring(0);
+    const hopY = makeSpring(0);
+    const squash = makeSpring(1);
+    const spin = makeSpring(0);
 
-            rootGroup.add(vrm.scene);
-            currentVrm = vrm;
-            frameVrmCamera(vrm);
-            vrm.update(0.016);
-            renderer?.render(scene, camera);
-            setLoaded(true);
-            startLoop();
-          },
-          () => {
-            if (!disposed) setLoadFailed(true);
-          },
-        );
-      })
-      .catch(() => {
-        if (!disposed) setLoadFailed(true);
-      });
+    let celebrateRemaining = 0;
+    let quirkTimer = 5.0 + Math.random() * 4.5;
+    let activeQuirk: "lookLeft" | "lookRight" | "stretch" | "wiggle" | null = null;
+    let quirkRemaining = 0;
+    let nextBlinkAt = 1.8 + Math.random() * 2.2;
+    let blinkProgress = -1;
+    let elapsed = 0;
+    let snapshotCaptured = false;
 
+    pokeTriggerRef.current = () => {
+      squash.v -= 6.5;
+      hopY.v += 2.6;
+      spin.target += Math.PI * 2;
+      activeQuirk = "wiggle";
+      quirkRemaining = 0.85;
+      spawnSparkBurst();
+      resumeLoopRef.current?.();
+    };
+
+    celebrateTriggerRef.current = () => {
+      celebrateRemaining = 1.85;
+      squash.v -= 4.8;
+      hopY.v += 2.4;
+      spin.target += Math.PI * 2;
+      spawnSparkBurst();
+      resumeLoopRef.current?.();
+    };
+
+    const clock = new THREE.Clock();
     const ro = new ResizeObserver(() => {
       if (!renderer || disposed || !container) return;
       const w = Math.max(container.clientWidth || size, 32);
@@ -414,7 +446,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
     let lastRenderAt = 0;
 
     function animate(now = performance.now()) {
-      if (disposed || !renderer) {
+      if (disposed || !renderer || !rig) {
         loopRunning = false;
         return;
       }
@@ -424,111 +456,159 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
       }
       rafId = requestAnimationFrame(animate);
 
-      // Power-aware frame pacing:
-      // - 60 FPS when working, listening, dragging orbit, or actively moving cursor (<1.2s)
-      // - ~18 FPS (55ms) when calm & idle in foreground (cuts GPU/CPU by ~70% with smooth breathing!)
-      // - ~6 FPS (170ms) when Electron/browser window is unfocused in background
       const st = stateRef.current;
       const highMotion =
-        st === "working" ||
-        st === "listening" ||
+        st !== "idle" ||
+        celebrateRemaining > 0 ||
         orbitRef.current.dragging ||
         now - pointerRef.current.lastMoveAt < 1200;
-      const minFrameMs = !focusedRef.current ? 170 : highMotion ? 0 : 55;
+      const minFrameMs = !focusedRef.current ? 170 : highMotion ? 0 : 48;
       if (minFrameMs > 0 && lastRenderAt > 0 && now - lastRenderAt < minFrameMs) {
         return;
       }
       lastRenderAt = now;
 
-      const dt = Math.min(clock.getDelta(), 0.08);
+      const dt = Math.min(clock.getDelta(), 0.06);
       elapsed += dt;
 
-      if (currentVrm) {
-        const st = stateRef.current;
-        const speed = st === "working" ? 2.3 : st === "listening" ? 1.55 : st === "away" ? 1.35 : 0.9;
+      if (celebrateRemaining > 0) {
+        celebrateRemaining = Math.max(0, celebrateRemaining - dt);
+      }
+      const effectiveMood: CompanionMood = celebrateRemaining > 0 ? "celebrate" : st;
 
-        // 1. Natural breathing + gentle floating vitality
-        const breath = Math.sin(elapsed * 1.8 * speed);
-        const sway = Math.sin(elapsed * 0.72 * speed);
-        currentVrm.scene.position.y = baseModelY + breath * (st === "working" ? 0.008 : 0.004);
-
-        const chest = currentVrm.humanoid?.getNormalizedBoneNode("chest") ?? currentVrm.humanoid?.getNormalizedBoneNode("spine");
-        if (chest) {
-          chest.rotation.x = breath * 0.025 + (st === "listening" ? 0.05 : 0);
-          chest.rotation.z = sway * 0.018;
+      // Natural blinking
+      if (elapsed >= nextBlinkAt && blinkProgress < 0) {
+        blinkProgress = 0;
+      }
+      let blinkVal = 0;
+      if (blinkProgress >= 0) {
+        blinkProgress += dt / 0.16;
+        if (blinkProgress >= 1) {
+          blinkProgress = -1;
+          nextBlinkAt = elapsed + 2.4 + Math.random() * 2.8;
+          blinkVal = 0;
+        } else {
+          blinkVal = Math.sin(blinkProgress * Math.PI);
         }
+      }
 
-        // 2. Smooth natural pointer head-tracking + state choreography
-        const targetYaw = interactiveOrbit
-          ? orbitRef.current.yaw * 0.35 + pointerRef.current.nx * 0.16
-          : pointerRef.current.nx * 0.24 + (st === "working" ? Math.sin(elapsed * 2.1) * 0.12 : sway * 0.06);
-        const targetPitch =
-          -pointerRef.current.ny * 0.13 +
-          (st === "working" ? Math.sin(elapsed * 3.4) * 0.055 - 0.04 : st === "listening" ? 0.04 : 0);
-
-        smoothYaw += (targetYaw - smoothYaw) * Math.min(1, dt * 6);
-        smoothPitch += (targetPitch - smoothPitch) * Math.min(1, dt * 6);
-
-        const head = currentVrm.humanoid?.getNormalizedBoneNode("head");
-        const neck = currentVrm.humanoid?.getNormalizedBoneNode("neck");
-        if (head) {
-          head.rotation.y = clamp(smoothYaw * 0.72, -0.34, 0.34);
-          head.rotation.x = clamp(smoothPitch * 0.75, -0.22, 0.22);
-          head.rotation.z = st === "working" ? Math.sin(elapsed * 1.7) * 0.06 : sway * 0.035;
-        }
-        if (neck) {
-          neck.rotation.y = clamp(smoothYaw * 0.28, -0.16, 0.16);
-          neck.rotation.x = clamp(smoothPitch * 0.25, -0.1, 0.1);
-        }
-
-        // Subtle animated arm expressiveness when working/listening
-        const armLift = st === "working" ? Math.sin(elapsed * 2.8) * 0.07 : st === "listening" ? 0.05 : 0;
-        setNormalizedBoneRot(currentVrm, "leftUpperArm", 0.05 + armLift, 0.08, 1.12 - armLift * 0.4);
-        setNormalizedBoneRot(currentVrm, "rightUpperArm", 0.05 - armLift * 0.7, -0.08, -1.12 + armLift * 0.4);
-
-        // 3. Orbit rotation for Avatar Studio interactive spin
-        rootGroup.rotation.y = interactiveOrbit ? orbitRef.current.yaw : 0;
-        rootGroup.rotation.x = interactiveOrbit ? clamp(orbitRef.current.pitch, -0.28, 0.28) : 0;
-
-        // 4. Natural eye blinking + facial expressions via VRM ExpressionManager
-        const expr = currentVrm.expressionManager;
-        if (expr) {
-          if (elapsed >= nextBlinkAt && blinkProgress < 0) {
-            blinkProgress = 0;
-          }
-          let blinkVal = 0;
-          if (blinkProgress >= 0) {
-            blinkProgress += dt / 0.16;
-            if (blinkProgress >= 1) {
-              blinkProgress = -1;
-              nextBlinkAt = elapsed + 2.6 + Math.random() * 2.8;
-              blinkVal = 0;
-            } else {
-              blinkVal = Math.sin(blinkProgress * Math.PI);
-            }
-          }
-          expr.setValue("blink", blinkVal);
-          expr.setValue("happy", st === "listening" ? 0.42 : st === "working" ? 0.26 : 0.18);
-          expr.setValue("relaxed", st === "idle" ? 0.22 : 0.06);
-          expr.setValue("surprised", st === "away" ? 0.18 : 0);
-          // Subtle lively mouth resonance while actively working/speaking
-          expr.setValue("aa", st === "working" ? Math.max(0, Math.sin(elapsed * 7.5)) * 0.14 : 0);
-        }
-
-        currentVrm.update(dt);
-        renderer.render(scene, camera);
-
-        // Capture a clean 3D snapshot once right after initial framing (before any user orbit)
-        if (!snapshotCaptured && elapsed > 0.16 && !orbitRef.current.dragging && Math.abs(orbitRef.current.yaw) < 0.05) {
-          snapshotCaptured = true;
-          try {
-            storeSnapshot(avatarId, canvas.toDataURL("image/png"));
-          } catch {
-            // ignore tainted canvas edge cases
+      // Living idle micro-quirks
+      if (effectiveMood === "idle") {
+        if (quirkRemaining > 0) {
+          quirkRemaining -= dt;
+          if (quirkRemaining <= 0) activeQuirk = null;
+        } else {
+          quirkTimer -= dt;
+          if (quirkTimer <= 0) {
+            const choices: Array<"lookLeft" | "lookRight" | "stretch"> = ["lookLeft", "lookRight", "stretch"];
+            activeQuirk = choices[Math.floor(Math.random() * choices.length)]!;
+            quirkRemaining = 1.65;
+            quirkTimer = 5.5 + Math.random() * 5.5;
+            if (activeQuirk === "stretch") squash.v += 2.8;
           }
         }
-      } else {
-        renderer.render(scene, camera);
+      } else if (activeQuirk !== "wiggle") {
+        activeQuirk = null;
+      } else if (quirkRemaining > 0) {
+        quirkRemaining -= dt;
+        if (quirkRemaining <= 0) activeQuirk = null;
+      }
+
+      // Compute pose targets
+      headYaw.target =
+        pointerRef.current.nx * 0.28 +
+        (activeQuirk === "lookLeft" ? -0.32 : activeQuirk === "lookRight" ? 0.32 : 0) +
+        (effectiveMood === "browsing" ? Math.sin(elapsed * 2.4) * 0.16 : 0);
+
+      headPitch.target =
+        pointerRef.current.ny * 0.16 +
+        (effectiveMood === "thinking"
+          ? -0.18
+          : effectiveMood === "coding" || effectiveMood === "working"
+            ? 0.14
+            : effectiveMood === "listening"
+              ? 0.08
+              : 0);
+
+      headRoll.target =
+        effectiveMood === "thinking"
+          ? 0.2
+          : effectiveMood === "away"
+            ? -0.15
+            : activeQuirk === "wiggle"
+              ? Math.sin(elapsed * 22) * 0.22
+              : Math.sin(elapsed * 0.85) * 0.04;
+
+      hopY.target = 0;
+      squash.target = 1;
+
+      stepSpring(orbitRef.current.yaw, dt, 90, 14);
+      stepSpring(orbitRef.current.pitch, dt, 90, 14);
+      stepSpring(headYaw, dt, 85, 13);
+      stepSpring(headPitch, dt, 85, 13);
+      stepSpring(headRoll, dt, 80, 12);
+      stepSpring(hopY, dt, 140, 11);
+      stepSpring(squash, dt, 165, 10);
+      stepSpring(spin, dt, 65, 11);
+
+      rootGroup.rotation.y = (interactiveOrbit ? orbitRef.current.yaw.x : 0) + spin.x;
+      rootGroup.rotation.x = interactiveOrbit ? clamp(orbitRef.current.pitch.x, -0.34, 0.38) : 0;
+
+      const gazeX = clamp(
+        pointerRef.current.nx * 0.85 + (activeQuirk === "lookLeft" ? -0.65 : activeQuirk === "lookRight" ? 0.65 : 0),
+        -1,
+        1,
+      );
+      const gazeY = clamp(
+        pointerRef.current.ny * 0.65 + (effectiveMood === "thinking" ? -0.45 : effectiveMood === "coding" ? 0.25 : 0),
+        -1,
+        1,
+      );
+
+      rig.update({
+        dt,
+        elapsed,
+        mood: effectiveMood,
+        gazeX,
+        gazeY,
+        blink: blinkVal,
+        hopY: Math.max(-0.08, hopY.x),
+        squash: squash.x,
+        headYaw: headYaw.x,
+        headPitch: headPitch.x,
+        headRoll: headRoll.x,
+      });
+
+      // Contact shadow breathes inversely with hover height
+      const shadowScale = clamp(1 - Math.max(0, hopY.x) * 0.45, 0.55, 1.05);
+      shadow.mesh.scale.setScalar(shadowScale);
+
+      // Update sparkle particles
+      for (const s of sparks) {
+        if (s.life <= 0) continue;
+        s.life -= dt * 1.15;
+        if (s.life <= 0) {
+          s.mesh.visible = false;
+          continue;
+        }
+        s.mesh.position.x += s.vx * dt;
+        s.mesh.position.y += s.vy * dt;
+        s.mesh.position.z += s.vz * dt;
+        s.vy -= 4.2 * dt;
+        s.mesh.rotation.x += dt * 5;
+        s.mesh.rotation.y += dt * 4;
+        s.mesh.scale.setScalar(Math.max(0.01, s.life));
+      }
+
+      renderer.render(scene, camera);
+
+      if (!snapshotCaptured && elapsed > 0.1 && !orbitRef.current.dragging && Math.abs(orbitRef.current.yaw.x) < 0.05) {
+        snapshotCaptured = true;
+        try {
+          storeSnapshot(avatarId, canvas.toDataURL("image/png"));
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -540,6 +620,23 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
       rafId = requestAnimationFrame(animate);
     }
 
+    // Render first frame immediately so there's zero blank flash
+    rig.update({
+      dt: 0.016,
+      elapsed: 0.2,
+      mood: stateRef.current,
+      gazeX: 0,
+      gazeY: 0,
+      blink: 0,
+      hopY: 0,
+      squash: 1,
+      headYaw: 0.1,
+      headPitch: 0.04,
+      headRoll: 0.02,
+    });
+    renderer.render(scene, camera);
+    setLoaded(true);
+
     resumeLoopRef.current = startLoop;
     startLoop();
 
@@ -547,20 +644,31 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
       disposed = true;
       loopRunning = false;
       resumeLoopRef.current = null;
+      pokeTriggerRef.current = null;
+      celebrateTriggerRef.current = null;
       cancelAnimationFrame(rafId);
       ro.disconnect();
-      if (currentVrm) {
-        rootGroup.remove(currentVrm.scene);
-        disposeObject3D(currentVrm.scene);
-        currentVrm = null;
+      if (rig) {
+        rootGroup.remove(rig.root);
+        rig.dispose();
+        disposeObject3D(rig.root);
+        rig = null;
       }
+      shadow.texture.dispose();
+      disposeObject3D(shadow.mesh);
+      sparkGeo.dispose();
+      for (const s of sparks) {
+        (s.mesh.material as THREE.Material).dispose();
+      }
+      envRT?.dispose();
+      pmrem?.dispose();
       if (renderer) {
         renderer.dispose();
         renderer = null;
       }
       if (container) container.innerHTML = "";
     };
-  }, [avatarId, live3d, bust, interactiveOrbit, preset.vrmUrl, preset.cameraDistance, preset.cameraYOffset, size]);
+  }, [avatarId, live3d, bust, interactiveOrbit, preset.cameraDistance, preset.cameraYOffset, size]);
 
   const cachedThumb = snapshotCache.get(avatarId);
   void thumbTick;
@@ -579,8 +687,8 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
         interactiveOrbit
           ? (e) => {
               orbitRef.current.dragging = true;
-              orbitRef.current.lastX = e.clientX;
-              orbitRef.current.lastY = e.clientY;
+              orbitRef.current.lastX = orbitRef.current.downX = e.clientX;
+              orbitRef.current.lastY = orbitRef.current.downY = e.clientY;
               (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
             }
           : undefined
@@ -593,19 +701,23 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
               const dy = e.clientY - orbitRef.current.lastY;
               orbitRef.current.lastX = e.clientX;
               orbitRef.current.lastY = e.clientY;
-              orbitRef.current.yaw += dx * 0.012;
-              orbitRef.current.pitch = clamp(orbitRef.current.pitch + dy * 0.008, -0.32, 0.32);
+              orbitRef.current.yaw.target += dx * 0.014;
+              orbitRef.current.pitch.target = clamp(orbitRef.current.pitch.target + dy * 0.01, -0.34, 0.38);
             }
           : undefined
       }
       onPointerUp={
         interactiveOrbit
           ? (e) => {
+              const moved = Math.hypot(e.clientX - orbitRef.current.downX, e.clientY - orbitRef.current.downY);
               orbitRef.current.dragging = false;
               try {
                 (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
               } catch {
                 // ignore
+              }
+              if (moved < 6) {
+                pokeTriggerRef.current?.();
               }
             }
           : undefined
@@ -628,7 +740,7 @@ export function AgentAvatar3D(props: AgentAvatar3DProps) {
                 position: "absolute",
                 inset: 0,
                 opacity: loaded ? 1 : 0,
-                transition: "opacity 240ms ease",
+                transition: "opacity 220ms ease",
               }}
             />
             {!loaded && (

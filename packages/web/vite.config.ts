@@ -18,7 +18,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          "vendor-three": ["three", "@pixiv/three-vrm"],
+          "vendor-three": ["three"],
           "vendor-markdown": ["react-markdown", "remark-gfm"],
         },
       },
