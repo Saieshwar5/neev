@@ -7,6 +7,7 @@ import { assembleContext, invalidateFrozenSnapshots, trimDynamicLayersToBudget }
 import { atomicWriteText, bootstrapNeevHome, DEFAULT_IDENTITY, resolvePaths } from "../src/paths.ts";
 import { NeevStore } from "../src/store.ts";
 import { backfillV6StructuredCards } from "../src/memory/backfill-v6.ts";
+import { runContextCompaction } from "../src/memory/compaction.ts";
 import { upsertMemorySmart } from "../src/memory/contradiction.ts";
 import { NeevEmbeddingEngine } from "../src/memory/embeddings.ts";
 import { detectHighValueTurnSignals, runInstantTurnCapture } from "../src/memory/instant-capture.ts";
@@ -14,7 +15,7 @@ import { addKnowHowEntry } from "../src/memory/knowhow.ts";
 import { buildNowBoard } from "../src/memory/now-board.ts";
 import { runMemoryQuiz } from "../src/memory/quiz.ts";
 import { recallForMessageHybrid } from "../src/memory/recall.ts";
-import { syncMemoryMarkdown } from "../src/memory/sleep.ts";
+import { runSmartSleepConsolidation, syncMemoryMarkdown } from "../src/memory/sleep.ts";
 import { runWeeklyReflection } from "../src/memory/weekly-reflection.ts";
 import { NeevDaemon } from "../src/server.ts";
 
@@ -577,6 +578,184 @@ test("Neev Memory v6 Final Polish: overdue commitment nudges, recurring schedule
     } finally {
       await daemon.stop();
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Quiet-day Sleep still executes Nightly Memory Quiz & Weekly Reflection when due", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neev-quiet-sleep-quiz-"));
+  try {
+    const paths = resolvePaths(dir);
+    bootstrapNeevHome(paths);
+    const store = new NeevStore(paths.dbPath);
+    const embeddings = new NeevEmbeddingEngine(paths.embeddingModelsDir);
+    const rawDb = (store as unknown as { db: RawDb }).db;
+    const now = Date.now();
+    const DAY = 24 * 60 * 60_000;
+
+    // Seed 5 confirmed memories backdated 6 days so Weekly Reflection is due, with 0 recent events!
+    const seeds = [
+      { content: "Founder's shoe size is UK 8.", key: "shoe_size", value: "UK 8", subject: "user", memoryType: "preference" as const },
+      { content: "Founder's name is Sai Eshwar Gandrath.", key: "full_name", value: "Sai Eshwar Gandrath", subject: "user", memoryType: "identity" as const },
+      { content: "Founder is building Neev personal AI agent.", memoryType: "project" as const },
+      { content: "Founder targets AI Engineer roles in Bengaluru.", memoryType: "current_state" as const },
+      { content: "Never send external emails without explicit approval.", memoryType: "rule" as const },
+    ];
+    for (const s of seeds) {
+      const m = store.addMemory({ ...s, reviewStatus: "confirmed", trust: "stated" });
+      rawDb.prepare("UPDATE memories SET created_at = ? WHERE id = ?").run(now - 6 * DAY, m.id);
+    }
+    store.upsertPersonCard({
+      name: "Ben Asfaha",
+      kind: "person",
+      role: "CEO",
+      company: "FillDesk",
+    });
+
+    let weeklyLlmCalled = false;
+    const run = await runSmartSleepConsolidation(paths, store, {
+      embeddings,
+      skipTopicHygiene: true,
+      runLlm: async (prompt) => {
+        if (prompt.includes("Weekly Reflection Strategist")) {
+          weeklyLlmCalled = true;
+          return JSON.stringify({
+            insights: ["User systematically validates hardware & software ideas before building."],
+            staleStateIds: [],
+            personMerges: [],
+            summary: "Quiet week review: active memories healthy and verified.",
+          });
+        }
+        throw new Error(`Quiet-day sleep must not invoke Pass A/B LLM; got prompt: ${prompt.slice(0, 80)}`);
+      },
+    });
+
+    assert.equal(run.turnsScanned, 0, "Quiet-day path must be taken");
+    const quizzes = store.listMemoryQuizRuns(5);
+    assert.equal(quizzes.length, 1, "Quiet-day Sleep must still run Nightly Memory Quiz");
+    assert.ok(quizzes[0]!.totalQuestions >= 4, `Expected >=4 quiz questions, got ${quizzes[0]!.totalQuestions}`);
+    assert.ok(quizzes[0]!.scorePct >= 80, `Expected high quiz score, got ${quizzes[0]!.scorePct}%`);
+
+    assert.equal(weeklyLlmCalled, true, "Quiet-day Sleep must trigger Weekly Reflection when >= 5d history is due");
+    const reflections = store.listWeeklyReflections(5);
+    assert.equal(reflections.length, 1, "Weekly reflection run must be persisted on quiet-day Sleep");
+    assert.match(reflections[0]!.summary, /Quiet week review/);
+
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Pre-Compaction Memory Flush deduplicates overlapping durableFactsToFlush, userPreferences & existing subset facts", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neev-compaction-dedupe-"));
+  try {
+    const paths = resolvePaths(dir);
+    bootstrapNeevHome(paths);
+    const store = new NeevStore(paths.dbPath);
+    const embeddings = new NeevEmbeddingEngine(paths.embeddingModelsDir);
+
+    // Pre-existing memory that compaction should see in prompt & never duplicate via subset phrasing
+    store.addMemory({
+      content: "Founder's LinkedIn login email is saieshwargandrath5@gmail.com (credentials stored in vault).",
+      category: "fact",
+      memoryType: "identity",
+      permanence: "immutable",
+    });
+
+    for (let i = 1; i <= 8; i++) {
+      store.appendEvent({
+        origin: "interactive",
+        role: i % 2 === 1 ? "user" : "assistant",
+        content:
+          i === 1
+            ? "Please explain my latest emails clearly and thoroughly. I am also exploring a sub-5000 INR D2C consumer brand in India across Amazon, Flipkart, and Meesho."
+            : `Discussion turn ${i} on D2C product evaluation and inbox clarity.`,
+      });
+    }
+
+    let capturedPrompt = "";
+    const cmp = await runContextCompaction(store, paths, "gemini-4-neon-high", {
+      force: true,
+      embeddings,
+      runLlm: async (prompt) => {
+        capturedPrompt = prompt;
+        return JSON.stringify({
+          activeGoals: ["Review latest emails clearly", "Explore sub-5000 INR D2C consumer brand"],
+          decisionsAndConstraints: [],
+          hardConstraints: [],
+          filesAndIds: [],
+          openQuestions: [],
+          // Overlapping userPreferences (the exact real-world pattern that previously created 4 duplicate rows!)
+          userPreferences: [
+            "Full name: Sai Eshwar Gandrath; email: saieshwargandrath5@gmail.com",
+            "Interested in sub-5000 INR D2C brand product opportunities in India researched across Amazon India, Flipkart, and Meesho",
+            "Prefers clear, well-structured, and easy-to-understand explanations when reviewing latest emails",
+          ],
+          durableFactsToFlush: [
+            {
+              content: "User's full name is Sai Eshwar Gandrath (email: saieshwargandrath5@gmail.com), an AI Engineer targeting Bengaluru.",
+              category: "person",
+              permanence: "long",
+            },
+            {
+              content: "User is exploring launching a sub-5000 INR D2C consumer product brand in India across Amazon India, Flipkart, and Meesho.",
+              category: "project",
+              permanence: "medium",
+            },
+            {
+              content: "User prefers email summaries to be explained clearly, thoroughly, and in an accessible format.",
+              category: "preference",
+              permanence: "long",
+            },
+            // Near-duplicate inside durableFactsToFlush itself (subset of item #1)
+            {
+              content: "Full name: Sai Eshwar Gandrath; email: saieshwargandrath5@gmail.com",
+              category: "preference",
+              permanence: "medium",
+            },
+          ],
+          narrativeSummary: "Reviewed emails and explored D2C brand ideas.",
+        });
+      },
+    });
+
+    assert.equal(cmp.compacted, true);
+    assert.match(capturedPrompt, /ALREADY STORED MEMORIES/, "Compaction prompt must show existing memories to prevent re-flushing");
+    assert.equal(cmp.flushedMemories, 3, "Must save ONLY the 3 unique durable facts — zero duplicate userPreferences or intra-batch copies");
+
+    const active = store.listMemories({ includeArchived: false, limit: 50 });
+    // 1 pre-existing + 3 newly flushed = 4 total
+    assert.equal(active.length, 4, `Expected 4 active memories total, got ${active.length}: ${active.map((m) => m.content).join(" | ")}`);
+
+    // Subset containment gate directly in upsertMemorySmart:
+    // 1. Shorter subset of existing rich memory -> NOOP
+    const subsetRes = await upsertMemorySmart(
+      store,
+      paths,
+      { content: "Full name: Sai Eshwar Gandrath; email: saieshwargandrath5@gmail.com", category: "preference" },
+      { embeddings },
+    );
+    assert.equal(subsetRes.action, "noop", "Subset stub already contained in rich memory must NOOP");
+
+    // 2. Opposite polarity must NEVER be noop'd!
+    const rulePos = await upsertMemorySmart(
+      store,
+      paths,
+      { content: "Always send Slack status alerts after deployment.", category: "constraint", memoryType: "rule" },
+      { embeddings },
+    );
+    assert.equal(rulePos.action, "add");
+    const ruleNeg = await upsertMemorySmart(
+      store,
+      paths,
+      { content: "Never send Slack status alerts after deployment.", category: "constraint", memoryType: "rule" },
+      { embeddings },
+    );
+    assert.notEqual(ruleNeg.action, "noop", "Opposite polarity rule must never be dropped as a duplicate NOOP");
+
+    store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

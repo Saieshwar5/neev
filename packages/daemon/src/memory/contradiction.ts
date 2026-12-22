@@ -62,6 +62,23 @@ function jaccard(a: Set<string>, b: Set<string>): number {
   return inter / (a.size + b.size - inter);
 }
 
+/**
+ * Fraction of `incoming` tokens already covered by `existing`.
+ * Asymmetric by design: a short stub that is a subset of a rich existing memory
+ * scores ~1.0 (NOOP), whereas a richer new fact expanding a tiny stub scores low
+ * and is NOT dropped.
+ */
+function incomingCoverage(existing: Set<string>, incoming: Set<string>): number {
+  if (incoming.size === 0) return 0;
+  let shared = 0;
+  for (const x of incoming) if (existing.has(x)) shared += 1;
+  return shared / incoming.size;
+}
+
+function hasNegativePolarity(s: string): boolean {
+  return /\b(never|don't|dont|do not|must not|avoid|no longer|stopped|not |without)\b/i.test(s);
+}
+
 function extractValues(s: string): string[] {
   const vals: string[] = [];
   for (const m of s.matchAll(/\b\d+(?:\.\d+)?(?:\s*(?:lpa|k|m|usd|inr|days?|weeks?|months?|years?|%|px|gb|mb))?\b/gi)) {
@@ -191,15 +208,30 @@ export async function upsertMemorySmart(
   const ranked = [...candMap.values()].sort((a, b) => b.sim - a.sim);
   const top = ranked[0];
 
-  // 2. Exact / near-duplicate -> NOOP + reinforce existing memory!
-  if (top) {
-    const topNorm = normText(top.mem.content);
-    const lexJac = jaccard(contentTokens(top.mem.content), nextToks);
-    const sameNumbers =
-      extractValues(top.mem.content).join("|") === extractValues(clean).join("|");
-    if (topNorm === cleanNorm || (sameNumbers && (lexJac >= 0.85 || top.sim >= 0.91))) {
-      store.touchMemories([top.mem.id]);
-      return { action: "noop", memory: store.getMemory(top.mem.id) ?? top.mem };
+  // 2. Exact / near-duplicate / subset-containment -> NOOP + reinforce existing memory!
+  const incomingVals = extractValues(clean);
+  const incomingNeg = hasNegativePolarity(clean);
+  for (const cand of ranked.slice(0, 5)) {
+    const candNorm = normText(cand.mem.content);
+    const candToks = contentTokens(cand.mem.content);
+    const lexJac = jaccard(candToks, nextToks);
+    const coverage = incomingCoverage(candToks, nextToks);
+    const candVals = extractValues(cand.mem.content);
+    const candValSet = new Set(candVals);
+    const sameNumbers = candVals.join("|") === incomingVals.join("|");
+    const incomingHasNewNumber = incomingVals.some((v) => !candValSet.has(v));
+    const samePolarity = hasNegativePolarity(cand.mem.content) === incomingNeg;
+
+    const isExactOrHighSim = candNorm === cleanNorm || (sameNumbers && samePolarity && (lexJac >= 0.85 || cand.sim >= 0.91));
+    const isCoveredSubset =
+      samePolarity &&
+      !incomingHasNewNumber &&
+      nextToks.size >= 4 &&
+      (coverage >= 0.80 || (sameNumbers && cand.sim >= 0.78 && coverage >= 0.70));
+
+    if (isExactOrHighSim || isCoveredSubset) {
+      store.touchMemories([cand.mem.id]);
+      return { action: "noop", memory: store.getMemory(cand.mem.id) ?? cand.mem };
     }
   }
 
