@@ -13,10 +13,13 @@
  * strictly above a real relevance floor (so unrelated or abstention queries never inflate strength).
  */
 import type {
+  CommitmentRecord,
+  DecisionRecord,
   MemoryAttribution,
   MemoryEpisode,
   MemoryFact,
   MemoryRecallResult,
+  PersonCard,
   ProspectiveMemory,
   TimelineEvent,
 } from "@neev/core";
@@ -32,6 +35,17 @@ const GREETING_RE =
 
 const PAST_REF_RE =
   /\b(last week|yesterday|earlier|remember when|what did we|previously|days? ago|weeks? ago|months? ago|last month|before we|earlier today|we decided|we discussed|we talked|in (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec))\b/i;
+
+/**
+ * Private Tier Gate (Phase 1): Only retrieve `isPrivate` memories (phone numbers, login emails,
+ * home addresses, bank/GSTIN) when the user's query genuinely requires personal/contact/account details.
+ */
+const PRIVATE_QUERY_RE =
+  /\b(phone|mobile|number|email|mail|login|address|contact|fill|form|application|bank|gstin|pan|aadhaar|passport|credential|my\s+details|my\s+info|personal\s+info|account)\b/i;
+
+export function queryNeedsPrivateTier(query: string): boolean {
+  return PRIVATE_QUERY_RE.test(query);
+}
 
 const STOP_WORDS = new Set([
   "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "from",
@@ -84,6 +98,9 @@ function emptyRecall(): MemoryRecallResult {
     episodes: [],
     knowhow: [],
     prospective: [],
+    people: [],
+    decisions: [],
+    commitments: [],
     archiveHits: [],
     graphEntities: [],
     temporalLabel: null,
@@ -113,6 +130,8 @@ export interface RecallOptions {
   excludeEventId?: string | null;
   /** Internal flag so `recallForMessageHybrid` touches matched memories at most ONCE. */
   touch?: boolean;
+  /** Explicitly allow/deny private PII tier (defaults to automatic query-based gate). */
+  includePrivate?: boolean;
   /** Optional `now` override for deterministic temporal benchmarks/tests. */
   now?: number;
 }
@@ -150,12 +169,15 @@ export function recallForMessage(
   const maxKnowhow = opts.maxKnowhow ?? 3;
   const maxArchiveHits = opts.maxArchiveHits ?? 2;
 
-  // 1. Semantic Facts via BM25 FTS5 + 2-Hop Entity Graph + Ebbinghaus Strength RRF
-  const bm25Facts = ftsQuery ? store.searchMemories(ftsQuery, 20) : [];
+  // 1. Semantic Facts via BM25 FTS5 + 2-Hop Entity Graph + Ebbinghaus Strength RRF (with Private Tier Gate!)
+  const allowPrivate = opts.includePrivate ?? queryNeedsPrivateTier(trimmed);
+  const bm25Facts = ftsQuery ? store.searchMemories(ftsQuery, 20, { includePrivate: allowPrivate }) : [];
   const factCandidates = new Map<string, { fact: MemoryFact; bm25Rank?: number; entityHits: number; lexHits: number }>();
 
   bm25Facts.forEach((fact, idx) => {
-    const hay = `${fact.content} ${fact.category} ${fact.entities.join(" ")}`.toLowerCase();
+    if (fact.reviewStatus === "pending_inbox" || fact.reviewStatus === "rejected") return;
+    if (!allowPrivate && fact.isPrivate) return;
+    const hay = `${fact.content} ${fact.category} ${fact.memoryType ?? ""} ${fact.key ?? ""} ${fact.value ?? ""} ${fact.entities.join(" ")}`.toLowerCase();
     const entLow = fact.entities.map((e) => e.toLowerCase());
     let entityHits = 0;
     for (const kw of expandedKeywords) {
@@ -171,9 +193,11 @@ export function recallForMessage(
 
   // Also pull graph-neighbor entity memories directly if not yet in BM25 top 20
   for (const gEnt of graph.entities.slice(0, 4)) {
-    for (const fact of store.searchMemories(gEnt, 4)) {
+    for (const fact of store.searchMemories(gEnt, 4, { includePrivate: allowPrivate })) {
+      if (fact.reviewStatus === "pending_inbox" || fact.reviewStatus === "rejected") continue;
+      if (!allowPrivate && fact.isPrivate) continue;
       if (!factCandidates.has(fact.id)) {
-        const hay = `${fact.content} ${fact.category} ${fact.entities.join(" ")}`.toLowerCase();
+        const hay = `${fact.content} ${fact.category} ${fact.memoryType ?? ""} ${fact.key ?? ""} ${fact.value ?? ""} ${fact.entities.join(" ")}`.toLowerCase();
         factCandidates.set(fact.id, {
           fact,
           entityHits: 1,
@@ -255,11 +279,43 @@ export function recallForMessage(
       .slice(0, maxArchiveHits);
   }
 
+  // 5. Neev Memory v6: Structured People/Org Cards, Decisions (with rationale) & Open Commitments
+  const matchedPeople: PersonCard[] = ftsQuery
+    ? store
+        .searchPeopleCards(ftsQuery, 4)
+        .filter((p) => {
+          const hay = `${p.name} ${p.company} ${p.role} ${p.relationship} ${p.notes}`.toLowerCase();
+          return lexicalOverlapCount(hay, expandedKeywords) > 0;
+        })
+        .slice(0, 3)
+    : [];
+
+  const matchedDecisions: DecisionRecord[] = ftsQuery
+    ? store
+        .searchDecisions(ftsQuery, 4)
+        .filter((d) => {
+          const hay = `${d.title} ${d.choice} ${d.rationale} ${d.entities.join(" ")}`.toLowerCase();
+          return lexicalOverlapCount(hay, expandedKeywords) > 0;
+        })
+        .slice(0, 3)
+    : [];
+
+  const matchedCommitments: CommitmentRecord[] = store
+    .listCommitments({ status: "open", limit: 12 })
+    .filter((c) => {
+      const hay = `${c.title} ${c.counterparty}`.toLowerCase();
+      return lexicalOverlapCount(hay, expandedKeywords) > 0;
+    })
+    .slice(0, 3);
+
   return {
     facts: rankedFacts,
     episodes: rankedEpisodes,
     knowhow: knowhowHits,
     prospective: [],
+    people: matchedPeople,
+    decisions: matchedDecisions,
+    commitments: matchedCommitments,
     archiveHits,
     graphEntities: graph.entities,
     temporalLabel: temporal.label ?? null,
@@ -268,16 +324,16 @@ export function recallForMessage(
 }
 
 /**
- * True Unified Hybrid Recall (v5):
+ * True Unified Hybrid Recall (v5/v6):
  * Fuses BM25 FTS5 + Local ONNX Dense Vectors + 2-Hop Entity Graph + Temporal Expansion +
- * Dialogue-Round Semantic Archive + Prospective Memory Trigger Gates via Reciprocal Rank Fusion (RRF).
+ * Dialogue-Round Semantic Archive + Prospective Memory Trigger Gates + People/Decisions/Commitments.
  *
  * Reinforces matched facts AT MOST ONCE (strictly fixing v4's double-touch bug).
  */
 export async function recallForMessageHybrid(
   store: NeevStore,
   paths: NeevPaths,
-  embeddings: NeevEmbeddingEngine,
+  embeddings: NeevEmbeddingEngine | undefined,
   query: string,
   opts: RecallOptions = {},
 ): Promise<MemoryRecallResult> {
@@ -290,17 +346,18 @@ export async function recallForMessageHybrid(
   const temporal = parseTemporalQuery(trimmed, now);
   const searchBase = temporal.cleanedQuery || trimmed;
   const keywords = extractQueryKeywords(searchBase);
+  const allowPrivate = opts.includePrivate ?? queryNeedsPrivateTier(trimmed);
 
   // Run sync lexical/graph/temporal pass WITHOUT touching memories yet (`touch: false`)!
-  const base = recallForMessage(store, paths, trimmed, { ...opts, touch: false, now });
+  const base = recallForMessage(store, paths, trimmed, { ...opts, touch: false, includePrivate: allowPrivate, now });
   const maxFacts = opts.maxFacts ?? 6;
   const maxEpisodes = opts.maxEpisodes ?? 3;
   const maxArchiveHits = opts.maxArchiveHits ?? 2;
 
   const [memVecs, epVecs, roundVecs, prospectiveHits] = await Promise.all([
-    embeddings.searchVectorsAsync(store, "memory", searchBase, 12),
-    embeddings.searchVectorsAsync(store, "episode", searchBase, 8),
-    embeddings.searchVectorsAsync(store, "round", searchBase, 6),
+    embeddings ? embeddings.searchVectorsAsync(store, "memory", searchBase, 12) : Promise.resolve(new Map<string, number>()),
+    embeddings ? embeddings.searchVectorsAsync(store, "episode", searchBase, 8) : Promise.resolve(new Map<string, number>()),
+    embeddings ? embeddings.searchVectorsAsync(store, "round", searchBase, 6) : Promise.resolve(new Map<string, number>()),
     matchProspectiveMemories(store, trimmed, {
       embeddings,
       excludeEventId: opts.excludeEventId,
@@ -323,7 +380,8 @@ export async function recallForMessageHybrid(
     // Abstention precision floor: require genuine semantic similarity (>= 0.34) for vector-only candidates
     if (sim >= 0.34 && !factMap.has(id)) {
       const m = store.getMemory(id);
-      if (m && !m.archived && m.validUntil === null) {
+      if (m && !m.archived && m.validUntil === null && m.reviewStatus !== "pending_inbox" && m.reviewStatus !== "rejected") {
+        if (!allowPrivate && m.isPrivate) return;
         if (typeof temporal.dateTo === "number" && (m.validFrom ?? m.createdAt) > temporal.dateTo) {
           return;
         }
@@ -414,6 +472,9 @@ export async function recallForMessageHybrid(
     episodes: mergedEpisodes,
     knowhow: base.knowhow,
     prospective: prospectiveHits,
+    people: base.people ?? [],
+    decisions: base.decisions ?? [],
+    commitments: base.commitments ?? [],
     archiveHits,
     graphEntities: base.graphEntities ?? [],
     temporalLabel: temporal.label ?? null,

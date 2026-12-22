@@ -10,9 +10,20 @@
  * Uses `$0`-output `gemini-decision-2` when configured for borderline semantic conflicts,
  * with a clean deterministic numeric/attribute fallback so it works 100% offline too.
  */
-import type { MemoryFact, MemoryPermanence } from "@neev/core";
+import type {
+  MemoryFact,
+  MemoryPermanence,
+  MemoryReviewStatus,
+  MemoryTrust,
+  MemoryType,
+} from "@neev/core";
 import type { NeevPaths } from "../paths.ts";
-import type { NeevStore } from "../store.ts";
+import {
+  extractStructuredTriple,
+  MEMORY_TRUST_RANK,
+  normalizeStructKey,
+  type NeevStore,
+} from "../store.ts";
 import type { GeminiDecisionClient } from "./decision-model.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
 import { extractHistoricalValidFrom } from "./temporal.ts";
@@ -89,7 +100,16 @@ export async function upsertMemorySmart(
   input: {
     content: string;
     category?: string;
+    memoryType?: MemoryType;
     permanence?: MemoryPermanence;
+    subject?: string | null;
+    key?: string | null;
+    value?: string | null;
+    scope?: string | null;
+    trust?: MemoryTrust;
+    isPrivate?: boolean;
+    reviewAt?: number | null;
+    reviewStatus?: MemoryReviewStatus;
     entities?: string[];
     sourceEventId?: string | null;
     sourceQuote?: string | null;
@@ -104,6 +124,53 @@ export async function upsertMemorySmart(
   const clean = input.content.replace(/\s+/g, " ").trim();
   const cleanNorm = normText(clean);
   const nextToks = contentTokens(clean);
+  const incomingTrust: MemoryTrust = input.trust ?? (input.permanence === "immutable" ? "pinned" : "stated");
+  const incomingTrustRank = MEMORY_TRUST_RANK[incomingTrust] ?? 3;
+
+  // 0. Neev Memory v6: Deterministic `(subject, key)` exact lookup BEFORE fuzzy guessing!
+  const autoTriple = extractStructuredTriple(clean);
+  const structSubject = normalizeStructKey(input.subject) ?? autoTriple.subject;
+  const structKey = normalizeStructKey(input.key) ?? autoTriple.key;
+  const structVal = (input.value?.trim() || autoTriple.value) ?? null;
+
+  if (structSubject && structKey) {
+    const exactKeyMatch = store.findMemoryBySubjectKey(structSubject, structKey);
+    if (exactKeyMatch) {
+      const existingTrustRank = MEMORY_TRUST_RANK[exactKeyMatch.trust ?? "stated"] ?? 3;
+      const oldValNorm = normText(exactKeyMatch.value ?? exactKeyMatch.content);
+      const newValNorm = normText(structVal ?? clean);
+      // Same value -> reinforce cleanly (NOOP)
+      if (oldValNorm && newValNorm && (oldValNorm === newValNorm || normText(exactKeyMatch.content) === cleanNorm)) {
+        store.touchMemories([exactKeyMatch.id]);
+        return { action: "noop", memory: store.getMemory(exactKeyMatch.id) ?? exactKeyMatch };
+      }
+      // Strict Trust Precedence: lower trust (e.g. inferred/external) can NEVER overwrite higher trust (stated/pinned)!
+      if (incomingTrustRank < existingTrustRank) {
+        return { action: "noop", memory: exactKeyMatch };
+      }
+      // Deterministic exact-key replacement with bi-temporal history preserved!
+      const validFrom =
+        typeof input.validFrom === "number" && Number.isFinite(input.validFrom)
+          ? input.validFrom
+          : extractHistoricalValidFrom(clean);
+      const created = store.addMemory({
+        ...input,
+        content: clean,
+        subject: structSubject,
+        key: structKey,
+        value: structVal,
+        trust: incomingTrust,
+        validFrom,
+      });
+      store.supersedeMemory(exactKeyMatch.id, created.id);
+      if (opts.embeddings) {
+        void opts.embeddings
+          .indexOne(store, "memory", created.id, `${created.category}: ${created.content} ${created.entities.join(" ")}`)
+          .catch(() => {});
+      }
+      return { action: "supersede", memory: created, supersededId: exactKeyMatch.id };
+    }
+  }
 
   // 1. Gather top active candidate memories via FTS5 + local vectors
   const candMap = new Map<string, { mem: MemoryFact; sim: number }>();
@@ -180,6 +247,12 @@ export async function upsertMemorySmart(
   });
 
   if (supersedeTarget) {
+    // Enforce Trust Precedence on fuzzy supersede too: never let inferred/external overwrite stated/pinned!
+    const existingTrustRank = MEMORY_TRUST_RANK[supersedeTarget.trust ?? "stated"] ?? 3;
+    if (incomingTrustRank < existingTrustRank) {
+      store.deleteMemory(created.id);
+      return { action: "noop", memory: supersedeTarget };
+    }
     store.supersedeMemory(supersedeTarget.id, created.id);
     if (opts.embeddings) {
       void opts.embeddings

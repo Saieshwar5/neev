@@ -10,10 +10,12 @@ import {
   type SessionTransport,
   type ApprovalCard,
   type AsyncJob,
+  type CommitmentRecord,
   type CompactionStructuredData,
   type ContextCompaction,
   type ContextSlice,
   type DailySpendSummary,
+  type DecisionRecord,
   type DeliverableItem,
   type EntityDossier,
   type EntityEdge,
@@ -30,6 +32,11 @@ import {
   type MemoryEpisodeKind,
   type MemoryFact,
   type MemoryPermanence,
+  type MemoryQuizQuestionResult,
+  type MemoryQuizRun,
+  type MemoryReviewStatus,
+  type MemoryTrust,
+  type MemoryType,
   type NeedsMeCallbackSpec,
   type NeedsMeCategory,
   type NeedsMeItem,
@@ -37,6 +44,7 @@ import {
   type NeedsMePayload,
   type NeedsMeResponsePayload,
   type NeedsMeUrgency,
+  type PersonCard,
   type ProspectiveMemory,
   type ProspectiveMemoryStatus,
   type RunnerId,
@@ -58,6 +66,7 @@ import {
   type TriggerSource,
   type UndoSnapshot,
   type WebhookAuthMode,
+  type WeeklyReflectionRun,
   type WebhookEndpointRule,
 } from "@neev/core";
 
@@ -115,6 +124,108 @@ export const MEMORY_HALF_LIFE_DAYS: Record<MemoryPermanence, number> = {
   long: 180,
   immutable: Number.POSITIVE_INFINITY,
 };
+
+export const MEMORY_TRUST_RANK: Record<MemoryTrust, number> = {
+  external: 1,
+  inferred: 2,
+  stated: 3,
+  pinned: 4,
+};
+
+const PRIVATE_PII_RE =
+  /\b(phone\s+number|mobile\s+number|login\s+email|email\s+address|home\s+address|residential\s+address|gstin|pan\s+card|aadhaar|bank\s+account|ifsc|credit\s+card|passport\s+number|credentials\s+stored)\b|\b\+?\d{10,13}\b|\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/i;
+
+const CURRENT_STATE_RE =
+  /\b(actively\s+applying|job\s+hunting|preparing\s+for|currently\s+traveling|traveling\s+to|exploring\s+startup|interview\s+with|looking\s+for\s+a\s+job|currently\s+living|in\s+progress)\b/i;
+
+export function detectPrivateMemory(content: string): boolean {
+  return PRIVATE_PII_RE.test(content);
+}
+
+export function inferMemoryType(category: string, content: string): MemoryType {
+  const c = (category || "").trim().toLowerCase();
+  if (
+    c === "identity" ||
+    c === "preference" ||
+    c === "rule" ||
+    c === "current_state" ||
+    c === "project" ||
+    c === "commitment" ||
+    c === "person" ||
+    c === "decision" ||
+    c === "episode" ||
+    c === "playbook" ||
+    c === "insight"
+  ) {
+    return c;
+  }
+  if (c === "constraint") return "rule";
+  if (CURRENT_STATE_RE.test(content) && (c === "project" || c === "fact" || c === "")) {
+    return "current_state";
+  }
+  if (c === "project") return "project";
+  if (c === "person") return "person";
+  if (c === "preference") return "preference";
+  return "identity";
+}
+
+export function normalizeStructKey(val: string | null | undefined): string | null {
+  if (!val) return null;
+  const clean = val
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "")
+    .slice(0, 64);
+  return clean || null;
+}
+
+/**
+ * Deterministically extract structured `(subject, key, value, scope)` for common factual statements
+ * so both migrated legacy memories and simple statements support exact key replacement.
+ */
+export function extractStructuredTriple(content: string): {
+  subject: string | null;
+  key: string | null;
+  value: string | null;
+  scope: string | null;
+} {
+  const s = content.replace(/\s+/g, " ").trim();
+  const shoeMatch = /\bshoe\s+size\s+(?:is\s+)?([A-Z]{0,3}\s*\d+(?:\.\d+)?)/i.exec(s);
+  if (shoeMatch?.[1]) {
+    return { subject: "user", key: "shoe_size", value: shoeMatch[1].trim(), scope: "shopping" };
+  }
+  const phoneMatch = /\bphone\s+number\s+(?:is\s+)?(\+?\d[\d\s-]{8,14}\d)/i.exec(s);
+  if (phoneMatch?.[1]) {
+    return { subject: "user", key: "phone_number", value: phoneMatch[1].trim(), scope: "contact" };
+  }
+  const ctcMatch = /\bexpected\s+ctc\s+(?:is|of)\s+([0-9.]+\s*(?:lpa|lakhs?|usd|inr)?)/i.exec(s);
+  if (ctcMatch?.[1]) {
+    return { subject: "user", key: "expected_ctc", value: ctcMatch[1].trim(), scope: "career" };
+  }
+  const noticeMatch = /\bnotice\s+period\s+(?:is\s+)?(\d+\s*(?:days?|weeks?|months?))/i.exec(s);
+  if (noticeMatch?.[1]) {
+    return { subject: "user", key: "notice_period", value: noticeMatch[1].trim(), scope: "career" };
+  }
+  const budgetMatch = /\b(?:typical\s+)?budget\s+(?:is\s+)?(under\s+[\d,]+\s*(?:inr|usd|rs|₹)?|[\d,]+\s*(?:inr|usd|rs|₹))/i.exec(s);
+  if (budgetMatch?.[1]) {
+    return { subject: "user", key: "shopping_budget", value: budgetMatch[1].trim(), scope: "shopping" };
+  }
+  const emailMatch = /\b(\w+)\s+login\s+email\s+(?:is\s+)?([^\s,()]+@[^\s,()]+)/i.exec(s);
+  if (emailMatch?.[1] && emailMatch?.[2]) {
+    return {
+      subject: "user",
+      key: `${emailMatch[1].toLowerCase()}_login_email`,
+      value: emailMatch[2].trim(),
+      scope: "accounts",
+    };
+  }
+  const nameMatch = /\b(?:founder's|user's|my)\s+name\s+is\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/.exec(s);
+  if (nameMatch?.[1]) {
+    return { subject: "user", key: "full_name", value: nameMatch[1].trim(), scope: "identity" };
+  }
+  return { subject: null, key: null, value: null, scope: null };
+}
 
 /**
  * Ebbinghaus exponential half-life decay curve.
@@ -863,6 +974,202 @@ export class NeevStore {
       this.db
         .prepare("INSERT OR REPLACE INTO kv_state (key, value, updated_at) VALUES ('fts_au_rebuilt_v1', '1', ?)")
         .run(Date.now());
+    }
+    this.migrateMemoryV6();
+  }
+
+  /**
+   * Neev Memory v6: Structured records (11 types, subject/key/value/scope, trust levels,
+   * private PII tier, review dates, Memory Inbox), People/Org cards, Decisions with rationale,
+   * Commitments, Nightly Memory Quiz runs, and Weekly Reflections.
+   */
+  private migrateMemoryV6(): void {
+    if (!this.hasColumn("memories", "memory_type")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN memory_type TEXT NOT NULL DEFAULT 'identity'");
+    }
+    if (!this.hasColumn("memories", "subject")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN subject TEXT");
+    }
+    if (!this.hasColumn("memories", "mem_key")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN mem_key TEXT");
+    }
+    if (!this.hasColumn("memories", "mem_value")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN mem_value TEXT");
+    }
+    if (!this.hasColumn("memories", "scope")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN scope TEXT");
+    }
+    if (!this.hasColumn("memories", "trust")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN trust TEXT NOT NULL DEFAULT 'stated'");
+    }
+    if (!this.hasColumn("memories", "is_private")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.hasColumn("memories", "review_at")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN review_at INTEGER");
+    }
+    if (!this.hasColumn("memories", "review_status")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN review_status TEXT NOT NULL DEFAULT 'confirmed'");
+    }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_memories_subject_key ON memories(subject, mem_key) WHERE archived = 0 AND valid_until IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type, archived, valid_until);
+      CREATE INDEX IF NOT EXISTS idx_memories_inbox ON memories(review_status, archived);
+
+      CREATE TABLE IF NOT EXISTS people_cards (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        name_norm TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL DEFAULT 'person',
+        role TEXT NOT NULL DEFAULT '',
+        company TEXT NOT NULL DEFAULT '',
+        relationship TEXT NOT NULL DEFAULT '',
+        how_we_met TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        tone TEXT NOT NULL DEFAULT '',
+        open_loop TEXT NOT NULL DEFAULT '',
+        contact_info TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        is_private INTEGER NOT NULL DEFAULT 0,
+        last_contact_at INTEGER NOT NULL,
+        source_event_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS people_cards_fts USING fts5(
+        name,
+        role,
+        company,
+        relationship,
+        open_loop,
+        notes,
+        content='people_cards',
+        content_rowid='rowid'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS people_cards_ai AFTER INSERT ON people_cards BEGIN
+        INSERT INTO people_cards_fts(rowid, name, role, company, relationship, open_loop, notes)
+        VALUES (new.rowid, new.name, new.role, new.company, new.relationship, new.open_loop, new.notes);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS people_cards_ad AFTER DELETE ON people_cards BEGIN
+        INSERT INTO people_cards_fts(people_cards_fts, rowid, name, role, company, relationship, open_loop, notes)
+        VALUES ('delete', old.rowid, old.name, old.role, old.company, old.relationship, old.open_loop, old.notes);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS people_cards_au AFTER UPDATE OF name, role, company, relationship, open_loop, notes ON people_cards BEGIN
+        INSERT INTO people_cards_fts(people_cards_fts, rowid, name, role, company, relationship, open_loop, notes)
+        VALUES ('delete', old.rowid, old.name, old.role, old.company, old.relationship, old.open_loop, old.notes);
+        INSERT INTO people_cards_fts(rowid, name, role, company, relationship, open_loop, notes)
+        VALUES (new.rowid, new.name, new.role, new.company, new.relationship, new.open_loop, new.notes);
+      END;
+
+      CREATE TABLE IF NOT EXISTS decisions_log (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        choice TEXT NOT NULL,
+        rationale TEXT NOT NULL DEFAULT '',
+        alternatives_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'active',
+        revisit_at INTEGER,
+        entities_json TEXT NOT NULL DEFAULT '[]',
+        source_event_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions_log(status, updated_at DESC);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS decisions_log_fts USING fts5(
+        title,
+        choice,
+        rationale,
+        entities_json,
+        content='decisions_log',
+        content_rowid='rowid'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS decisions_log_ai AFTER INSERT ON decisions_log BEGIN
+        INSERT INTO decisions_log_fts(rowid, title, choice, rationale, entities_json)
+        VALUES (new.rowid, new.title, new.choice, new.rationale, new.entities_json);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS decisions_log_ad AFTER DELETE ON decisions_log BEGIN
+        INSERT INTO decisions_log_fts(decisions_log_fts, rowid, title, choice, rationale, entities_json)
+        VALUES ('delete', old.rowid, old.title, old.choice, old.rationale, old.entities_json);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS decisions_log_au AFTER UPDATE OF title, choice, rationale, entities_json ON decisions_log BEGIN
+        INSERT INTO decisions_log_fts(decisions_log_fts, rowid, title, choice, rationale, entities_json)
+        VALUES ('delete', old.rowid, old.title, old.choice, old.rationale, old.entities_json);
+        INSERT INTO decisions_log_fts(rowid, title, choice, rationale, entities_json)
+        VALUES (new.rowid, new.title, new.choice, new.rationale, new.entities_json);
+      END;
+
+      CREATE TABLE IF NOT EXISTS commitments (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL DEFAULT 'user',
+        title TEXT NOT NULL,
+        counterparty TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        due_at INTEGER,
+        schedule_id TEXT,
+        source_event_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_commitments_status ON commitments(status, due_at);
+
+      CREATE TABLE IF NOT EXISTS memory_quiz_runs (
+        id TEXT PRIMARY KEY,
+        ran_at INTEGER NOT NULL,
+        total_questions INTEGER NOT NULL DEFAULT 0,
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        score_pct INTEGER NOT NULL DEFAULT 100,
+        details_json TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE INDEX IF NOT EXISTS idx_quiz_runs_at ON memory_quiz_runs(ran_at DESC);
+
+      CREATE TABLE IF NOT EXISTS weekly_reflections (
+        id TEXT PRIMARY KEY,
+        ran_at INTEGER NOT NULL,
+        stale_states_flagged INTEGER NOT NULL DEFAULT 0,
+        stale_states_closed INTEGER NOT NULL DEFAULT 0,
+        insights_added INTEGER NOT NULL DEFAULT 0,
+        duplicates_merged INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_weekly_reflections_at ON weekly_reflections(ran_at DESC);
+    `);
+
+    // One-time zero-loss upgrade of existing legacy memories to v6 typed/structured/private records
+    const migrated = this.db.prepare("SELECT value FROM kv_state WHERE key = 'memory_v6_migrated'").get() as
+      | { value: string }
+      | undefined;
+    if (!migrated) {
+      const rows = this.db
+        .prepare("SELECT id, content, category, permanence, created_at FROM memories")
+        .all() as { id: string; content: string; category: string; permanence: string; created_at: number }[];
+      const upd = this.db.prepare(
+        `UPDATE memories
+         SET memory_type = ?, subject = COALESCE(subject, ?), mem_key = COALESCE(mem_key, ?),
+             mem_value = COALESCE(mem_value, ?), scope = COALESCE(scope, ?),
+             is_private = ?, review_at = COALESCE(review_at, ?), trust = ?
+         WHERE id = ?`,
+      );
+      const now = Date.now();
+      for (const r of rows) {
+        const mType = inferMemoryType(r.category, r.content);
+        const isPriv = detectPrivateMemory(r.content) ? 1 : 0;
+        const triple = extractStructuredTriple(r.content);
+        const reviewAt = mType === "current_state" ? Math.max(now + 14 * 86_400_000, r.created_at + 30 * 86_400_000) : null;
+        const trust: MemoryTrust = r.permanence === "immutable" ? "pinned" : "stated";
+        upd.run(mType, triple.subject, triple.key, triple.value, triple.scope, isPriv, reviewAt, trust, r.id);
+      }
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_state (key, value, updated_at) VALUES ('memory_v6_migrated', '1', ?)")
+        .run(now);
     }
   }
 
@@ -2029,7 +2336,16 @@ export class NeevStore {
   addMemory(input: {
     content: string;
     category?: string;
+    memoryType?: MemoryType;
     permanence?: MemoryPermanence;
+    subject?: string | null;
+    key?: string | null;
+    value?: string | null;
+    scope?: string | null;
+    trust?: MemoryTrust;
+    isPrivate?: boolean;
+    reviewAt?: number | null;
+    reviewStatus?: MemoryReviewStatus;
     entities?: string[];
     sourceEventId?: string | null;
     sourceQuote?: string | null;
@@ -2039,17 +2355,57 @@ export class NeevStore {
     const id = `mem_${randomBytes(5).toString("hex")}`;
     const now = Date.now();
     const content = redactSecrets(input.content.trim().slice(0, 600));
-    const category = input.category ?? "fact";
-    const permanence = input.permanence ?? "long";
+    const category = input.category ?? (input.memoryType === "rule" ? "constraint" : input.memoryType ?? "fact");
+    const memoryType = input.memoryType ?? inferMemoryType(category, content);
+    const permanence = input.permanence ?? (memoryType === "identity" ? "long" : memoryType === "current_state" ? "medium" : "long");
+    const autoTriple = extractStructuredTriple(content);
+    const subject = normalizeStructKey(input.subject) ?? autoTriple.subject;
+    const key = normalizeStructKey(input.key) ?? autoTriple.key;
+    const value = (input.value?.trim().slice(0, 240) || autoTriple.value) ?? null;
+    const scope = normalizeStructKey(input.scope) ?? autoTriple.scope;
+    const trust: MemoryTrust = input.trust ?? (permanence === "immutable" ? "pinned" : "stated");
+    const isPrivate = input.isPrivate ?? detectPrivateMemory(content) ? 1 : 0;
+    const reviewAt =
+      typeof input.reviewAt === "number" && Number.isFinite(input.reviewAt)
+        ? input.reviewAt
+        : memoryType === "current_state"
+          ? now + 30 * 24 * 60 * 60_000
+          : null;
+    const reviewStatus: MemoryReviewStatus = input.reviewStatus ?? "confirmed";
     const entities = input.entities ?? [];
     const quote = input.sourceQuote ? redactSecrets(input.sourceQuote.slice(0, 220)) : null;
     const validFrom = typeof input.validFrom === "number" && Number.isFinite(input.validFrom) ? input.validFrom : now;
     this.db
       .prepare(
-        `INSERT INTO memories (id, content, category, permanence, entities_json, source_event_id, source_quote, archived, sleep_run_id, valid_from, created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+        `INSERT INTO memories (
+           id, content, category, memory_type, permanence, subject, mem_key, mem_value, scope,
+           trust, is_private, review_at, review_status, entities_json, source_event_id, source_quote,
+           archived, sleep_run_id, valid_from, created_at, last_used_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
       )
-      .run(id, content, category, permanence, JSON.stringify(entities), input.sourceEventId ?? null, quote, input.sleepRunId ?? null, validFrom, now, now);
+      .run(
+        id,
+        content,
+        category,
+        memoryType,
+        permanence,
+        subject,
+        key,
+        value,
+        scope,
+        trust,
+        isPrivate,
+        reviewAt,
+        reviewStatus,
+        JSON.stringify(entities),
+        input.sourceEventId ?? null,
+        quote,
+        input.sleepRunId ?? null,
+        validFrom,
+        now,
+        now,
+      );
     return this.getMemory(id)!;
   }
 
@@ -2064,11 +2420,23 @@ export class NeevStore {
     const baseStrength =
       r.strength !== undefined && r.strength !== null ? Number(r.strength) : permanence === "immutable" ? 1.0 : 0.78;
     const lastUsedAt = Number(r.last_used_at);
+    const category = String(r.category);
+    const content = String(r.content);
+    const memoryType = (r.memory_type ? String(r.memory_type) : inferMemoryType(category, content)) as MemoryType;
     return {
       id: String(r.id),
-      content: String(r.content),
-      category: String(r.category),
+      content,
+      category,
+      memoryType,
       permanence,
+      subject: r.subject ? String(r.subject) : null,
+      key: r.mem_key ? String(r.mem_key) : null,
+      value: r.mem_value ? String(r.mem_value) : null,
+      scope: r.scope ? String(r.scope) : null,
+      trust: (r.trust ? String(r.trust) : permanence === "immutable" ? "pinned" : "stated") as MemoryTrust,
+      isPrivate: Number(r.is_private ?? 0) === 1,
+      reviewAt: r.review_at ? Number(r.review_at) : null,
+      reviewStatus: (r.review_status ? String(r.review_status) : "confirmed") as MemoryReviewStatus,
       entities,
       sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
       sourceQuote: r.source_quote ? String(r.source_quote) : null,
@@ -2090,23 +2458,113 @@ export class NeevStore {
     return r ? this.hydrateMemory(r) : null;
   }
 
-  listMemories(opts: { includeArchived?: boolean; limit?: number } = {}): MemoryFact[] {
-    const where = opts.includeArchived ? "" : "WHERE archived = 0 AND valid_until IS NULL";
+  findMemoryBySubjectKey(subject: string, key: string): MemoryFact | null {
+    const s = normalizeStructKey(subject);
+    const k = normalizeStructKey(key);
+    if (!s || !k) return null;
+    const r = this.db
+      .prepare(
+        "SELECT * FROM memories WHERE subject = ? AND mem_key = ? AND archived = 0 AND valid_until IS NULL ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(s, k) as Record<string, unknown> | undefined;
+    return r ? this.hydrateMemory(r) : null;
+  }
+
+  listMemories(
+    opts: {
+      includeArchived?: boolean;
+      limit?: number;
+      memoryType?: MemoryType;
+      includePrivate?: boolean;
+      reviewStatus?: MemoryReviewStatus;
+      trust?: MemoryTrust;
+    } = {},
+  ): MemoryFact[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (!opts.includeArchived) {
+      clauses.push("archived = 0 AND valid_until IS NULL");
+    }
+    if (opts.memoryType) {
+      clauses.push("memory_type = ?");
+      params.push(opts.memoryType);
+    }
+    if (opts.includePrivate === false) {
+      clauses.push("is_private = 0");
+    }
+    if (opts.reviewStatus) {
+      clauses.push("review_status = ?");
+      params.push(opts.reviewStatus);
+    }
+    if (opts.trust) {
+      clauses.push("trust = ?");
+      params.push(opts.trust);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .prepare(`SELECT * FROM memories ${where} ORDER BY created_at DESC LIMIT ?`)
-      .all(opts.limit ?? 100) as Record<string, unknown>[];
+      .all(...params, opts.limit ?? 100) as Record<string, unknown>[];
     return rows.map((r) => this.hydrateMemory(r));
   }
 
-  searchMemories(query: string, limit = 20): MemoryFact[] {
+  listPendingInboxMemories(limit = 30): MemoryFact[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM memories WHERE archived = 0 AND valid_until IS NULL AND review_status = 'pending_inbox' ORDER BY created_at DESC LIMIT ?",
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateMemory(r));
+  }
+
+  confirmInboxMemory(id: string): MemoryFact | null {
+    const existing = this.getMemory(id);
+    if (!existing) return null;
+    const nextPerm: MemoryPermanence = existing.memoryType === "rule" ? "immutable" : existing.permanence;
+    this.db
+      .prepare(
+        "UPDATE memories SET review_status = 'confirmed', trust = 'pinned', permanence = ?, strength = 1.0, last_used_at = ? WHERE id = ?",
+      )
+      .run(nextPerm, Date.now(), id);
+    return this.getMemory(id);
+  }
+
+  rejectInboxMemory(id: string): MemoryFact | null {
+    const existing = this.getMemory(id);
+    if (!existing) return null;
+    this.db
+      .prepare("UPDATE memories SET review_status = 'rejected', archived = 1, valid_until = ?, last_used_at = ? WHERE id = ?")
+      .run(Date.now(), Date.now(), id);
+    this.deleteEmbedding("memory", id);
+    return this.getMemory(id);
+  }
+
+  countPrivateMemories(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS c FROM memories WHERE archived = 0 AND valid_until IS NULL AND is_private = 1")
+      .get() as { c: number } | undefined;
+    return Number(row?.c ?? 0);
+  }
+
+  countMemoriesByType(): Record<string, number> {
+    const rows = this.db
+      .prepare("SELECT memory_type, COUNT(*) AS c FROM memories WHERE archived = 0 AND valid_until IS NULL GROUP BY memory_type")
+      .all() as { memory_type: string; c: number }[];
+    const out: Record<string, number> = {};
+    for (const r of rows) out[r.memory_type] = Number(r.c);
+    return out;
+  }
+
+  searchMemories(query: string, limit = 20, opts: { includePrivate?: boolean } = {}): MemoryFact[] {
     const clean = query.trim().replace(/['"]/g, " ");
-    if (!clean) return this.listMemories({ limit });
+    const privClause = opts.includePrivate === false ? " AND m.is_private = 0" : "";
+    const privClauseBare = opts.includePrivate === false ? " AND is_private = 0" : "";
+    if (!clean) return this.listMemories({ limit, includePrivate: opts.includePrivate });
     const ftsQuery = clean.split(/\s+/).filter(Boolean).map((w) => `"${w}"*`).join(" OR ");
     try {
       const rows = this.db
         .prepare(
           `SELECT m.* FROM memories_fts f JOIN memories m ON m.rowid = f.rowid
-           WHERE memories_fts MATCH ? AND m.archived = 0 AND m.valid_until IS NULL
+           WHERE memories_fts MATCH ? AND m.archived = 0 AND m.valid_until IS NULL${privClause}
            ORDER BY bm25(memories_fts), m.last_used_at DESC LIMIT ?`,
         )
         .all(ftsQuery, limit) as Record<string, unknown>[];
@@ -2114,7 +2572,7 @@ export class NeevStore {
     } catch {
       const like = `%${clean}%`;
       const rows = this.db
-        .prepare("SELECT * FROM memories WHERE content LIKE ? AND archived = 0 AND valid_until IS NULL ORDER BY last_used_at DESC LIMIT ?")
+        .prepare(`SELECT * FROM memories WHERE content LIKE ? AND archived = 0 AND valid_until IS NULL${privClauseBare} ORDER BY last_used_at DESC LIMIT ?`)
         .all(like, limit) as Record<string, unknown>[];
       return rows.map((r) => this.hydrateMemory(r));
     }
@@ -2129,14 +2587,38 @@ export class NeevStore {
 
   updateMemory(
     id: string,
-    patch: { content?: string; category?: string; permanence?: MemoryPermanence; entities?: string[]; strength?: number },
+    patch: {
+      content?: string;
+      category?: string;
+      memoryType?: MemoryType;
+      permanence?: MemoryPermanence;
+      subject?: string | null;
+      key?: string | null;
+      value?: string | null;
+      scope?: string | null;
+      trust?: MemoryTrust;
+      isPrivate?: boolean;
+      reviewAt?: number | null;
+      reviewStatus?: MemoryReviewStatus;
+      entities?: string[];
+      strength?: number;
+    },
   ): MemoryFact | null {
     const existing = this.getMemory(id);
     if (!existing) return null;
     const nextContent =
       patch.content !== undefined ? redactSecrets(patch.content.trim().slice(0, 600)) : existing.content;
     const nextCategory = patch.category !== undefined ? patch.category.trim() || existing.category : existing.category;
+    const nextType = patch.memoryType ?? existing.memoryType ?? inferMemoryType(nextCategory, nextContent);
     const nextPerm = patch.permanence !== undefined ? patch.permanence : existing.permanence;
+    const nextSubject = patch.subject !== undefined ? normalizeStructKey(patch.subject) : existing.subject ?? null;
+    const nextKey = patch.key !== undefined ? normalizeStructKey(patch.key) : existing.key ?? null;
+    const nextValue = patch.value !== undefined ? (patch.value?.trim().slice(0, 240) ?? null) : existing.value ?? null;
+    const nextScope = patch.scope !== undefined ? normalizeStructKey(patch.scope) : existing.scope ?? null;
+    const nextTrust = patch.trust ?? existing.trust ?? "stated";
+    const nextPriv = patch.isPrivate !== undefined ? (patch.isPrivate ? 1 : 0) : existing.isPrivate ? 1 : 0;
+    const nextReviewAt = patch.reviewAt !== undefined ? patch.reviewAt : existing.reviewAt ?? null;
+    const nextReviewStatus = patch.reviewStatus ?? existing.reviewStatus ?? "confirmed";
     const nextEntities = patch.entities !== undefined ? patch.entities : existing.entities;
     const nextStrength =
       patch.strength !== undefined
@@ -2146,9 +2628,30 @@ export class NeevStore {
           : existing.strength ?? 0.78;
     this.db
       .prepare(
-        "UPDATE memories SET content = ?, category = ?, permanence = ?, entities_json = ?, strength = ?, last_used_at = ? WHERE id = ?",
+        `UPDATE memories
+         SET content = ?, category = ?, memory_type = ?, permanence = ?, subject = ?, mem_key = ?,
+             mem_value = ?, scope = ?, trust = ?, is_private = ?, review_at = ?, review_status = ?,
+             entities_json = ?, strength = ?, last_used_at = ?
+         WHERE id = ?`,
       )
-      .run(nextContent, nextCategory, nextPerm, JSON.stringify(nextEntities), nextStrength, Date.now(), id);
+      .run(
+        nextContent,
+        nextCategory,
+        nextType,
+        nextPerm,
+        nextSubject,
+        nextKey,
+        nextValue,
+        nextScope,
+        nextTrust,
+        nextPriv,
+        nextReviewAt,
+        nextReviewStatus,
+        JSON.stringify(nextEntities),
+        nextStrength,
+        Date.now(),
+        id,
+      );
     return this.getMemory(id);
   }
 
@@ -2182,9 +2685,511 @@ export class NeevStore {
     const existing = this.getMemory(id);
     if (!existing) return null;
     this.db
-      .prepare("UPDATE memories SET permanence = 'immutable', strength = 1.0, archived = 0, valid_until = NULL, last_used_at = ? WHERE id = ?")
+      .prepare(
+        "UPDATE memories SET permanence = 'immutable', trust = 'pinned', review_status = 'confirmed', strength = 1.0, archived = 0, valid_until = NULL, last_used_at = ? WHERE id = ?",
+      )
       .run(Date.now(), id);
     return this.getMemory(id);
+  }
+
+  // ─── Neev Memory v6: People/Org Cards, Decisions, Commitments, Quiz & Weekly Reflections ───
+
+  private hydratePersonCard(r: Record<string, unknown>): PersonCard {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      kind: r.kind === "org" ? "org" : "person",
+      role: String(r.role ?? ""),
+      company: String(r.company ?? ""),
+      relationship: String(r.relationship ?? ""),
+      howWeMet: String(r.how_we_met ?? ""),
+      status: String(r.status ?? "active"),
+      tone: String(r.tone ?? ""),
+      openLoop: String(r.open_loop ?? ""),
+      contactInfo: String(r.contact_info ?? ""),
+      notes: String(r.notes ?? ""),
+      isPrivate: Number(r.is_private ?? 0) === 1,
+      lastContactAt: Number(r.last_contact_at ?? r.updated_at),
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  upsertPersonCard(input: {
+    name: string;
+    kind?: "person" | "org";
+    role?: string;
+    company?: string;
+    relationship?: string;
+    howWeMet?: string;
+    status?: string;
+    tone?: string;
+    openLoop?: string;
+    contactInfo?: string;
+    notes?: string;
+    isPrivate?: boolean;
+    lastContactAt?: number;
+    sourceEventId?: string | null;
+  }): PersonCard {
+    const name = redactSecrets(input.name.trim().slice(0, 120));
+    const nameNorm = name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const now = Date.now();
+    const existing = this.db
+      .prepare("SELECT * FROM people_cards WHERE name_norm = ? LIMIT 1")
+      .get(nameNorm) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const cur = this.hydratePersonCard(existing);
+      const nextRole = input.role?.trim() ? redactSecrets(input.role.trim().slice(0, 140)) : cur.role;
+      const nextCompany = input.company?.trim() ? redactSecrets(input.company.trim().slice(0, 140)) : cur.company;
+      const nextRel = input.relationship?.trim() ? redactSecrets(input.relationship.trim().slice(0, 160)) : cur.relationship;
+      const nextMet = input.howWeMet?.trim() ? redactSecrets(input.howWeMet.trim().slice(0, 160)) : cur.howWeMet;
+      const nextStatus = input.status?.trim() ? input.status.trim().slice(0, 60) : cur.status;
+      const nextTone = input.tone?.trim() ? input.tone.trim().slice(0, 80) : cur.tone;
+      const nextOpen = input.openLoop !== undefined ? redactSecrets(input.openLoop.trim().slice(0, 220)) : cur.openLoop;
+      const nextContact = input.contactInfo?.trim() ? redactSecrets(input.contactInfo.trim().slice(0, 200)) : cur.contactInfo;
+      const nextNotes = input.notes?.trim()
+        ? cur.notes && !cur.notes.toLowerCase().includes(input.notes.trim().toLowerCase().slice(0, 40))
+          ? `${cur.notes}; ${redactSecrets(input.notes.trim())}`.slice(0, 600)
+          : redactSecrets(input.notes.trim().slice(0, 600))
+        : cur.notes;
+      const nextPriv = input.isPrivate !== undefined ? (input.isPrivate ? 1 : 0) : cur.isPrivate ? 1 : 0;
+      const nextLast = input.lastContactAt ?? now;
+      this.db
+        .prepare(
+          `UPDATE people_cards
+           SET kind = ?, role = ?, company = ?, relationship = ?, how_we_met = ?, status = ?,
+               tone = ?, open_loop = ?, contact_info = ?, notes = ?, is_private = ?,
+               last_contact_at = ?, source_event_id = COALESCE(?, source_event_id), updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.kind ?? cur.kind,
+          nextRole,
+          nextCompany,
+          nextRel,
+          nextMet,
+          nextStatus,
+          nextTone,
+          nextOpen,
+          nextContact,
+          nextNotes,
+          nextPriv,
+          nextLast,
+          input.sourceEventId ?? null,
+          now,
+          cur.id,
+        );
+      return this.getPersonCard(cur.id)!;
+    }
+
+    const id = `ppl_${randomBytes(5).toString("hex")}`;
+    this.db
+      .prepare(
+        `INSERT INTO people_cards (
+           id, name, name_norm, kind, role, company, relationship, how_we_met, status, tone,
+           open_loop, contact_info, notes, is_private, last_contact_at, source_event_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        name,
+        nameNorm,
+        input.kind ?? "person",
+        redactSecrets((input.role ?? "").trim().slice(0, 140)),
+        redactSecrets((input.company ?? "").trim().slice(0, 140)),
+        redactSecrets((input.relationship ?? "").trim().slice(0, 160)),
+        redactSecrets((input.howWeMet ?? "").trim().slice(0, 160)),
+        (input.status ?? "active").trim().slice(0, 60),
+        (input.tone ?? "").trim().slice(0, 80),
+        redactSecrets((input.openLoop ?? "").trim().slice(0, 220)),
+        redactSecrets((input.contactInfo ?? "").trim().slice(0, 200)),
+        redactSecrets((input.notes ?? "").trim().slice(0, 600)),
+        input.isPrivate ? 1 : 0,
+        input.lastContactAt ?? now,
+        input.sourceEventId ?? null,
+        now,
+        now,
+      );
+    return this.getPersonCard(id)!;
+  }
+
+  getPersonCard(id: string): PersonCard | null {
+    const r = this.db.prepare("SELECT * FROM people_cards WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return r ? this.hydratePersonCard(r) : null;
+  }
+
+  listPeopleCards(limit = 100): PersonCard[] {
+    const rows = this.db
+      .prepare("SELECT * FROM people_cards ORDER BY updated_at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydratePersonCard(r));
+  }
+
+  searchPeopleCards(query: string, limit = 6): PersonCard[] {
+    const clean = query.trim().replace(/['"]/g, " ");
+    if (!clean) return this.listPeopleCards(limit);
+    const terms = clean.split(/\s+/).filter((w) => w.length >= 2);
+    if (terms.length === 0) return [];
+    const ftsQuery = terms.map((w) => `"${w}"*`).join(" OR ");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT p.* FROM people_cards_fts f JOIN people_cards p ON p.rowid = f.rowid
+           WHERE people_cards_fts MATCH ?
+           ORDER BY bm25(people_cards_fts), p.updated_at DESC LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydratePersonCard(r));
+    } catch {
+      const like = `%${clean}%`;
+      const rows = this.db
+        .prepare("SELECT * FROM people_cards WHERE name LIKE ? OR company LIKE ? OR notes LIKE ? ORDER BY updated_at DESC LIMIT ?")
+        .all(like, like, like, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydratePersonCard(r));
+    }
+  }
+
+  deletePersonCard(id: string): boolean {
+    const res = this.db.prepare("DELETE FROM people_cards WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  mergePersonCards(sourceId: string, targetId: string): boolean {
+    if (sourceId === targetId) return false;
+    const src = this.getPersonCard(sourceId);
+    const dst = this.getPersonCard(targetId);
+    if (!src || !dst) return false;
+    this.upsertPersonCard({
+      name: dst.name,
+      kind: dst.kind,
+      role: dst.role || src.role,
+      company: dst.company || src.company,
+      relationship: dst.relationship || src.relationship,
+      howWeMet: dst.howWeMet || src.howWeMet,
+      status: dst.status || src.status,
+      tone: dst.tone || src.tone,
+      openLoop: dst.openLoop || src.openLoop,
+      contactInfo: dst.contactInfo || src.contactInfo,
+      notes: src.notes || dst.notes,
+      lastContactAt: Math.max(dst.lastContactAt, src.lastContactAt),
+    });
+    this.deletePersonCard(sourceId);
+    return true;
+  }
+
+  private hydrateDecision(r: Record<string, unknown>): DecisionRecord {
+    let alternatives: string[] = [];
+    let entities: string[] = [];
+    try {
+      alternatives = JSON.parse(String(r.alternatives_json ?? "[]")) as string[];
+    } catch {
+      alternatives = [];
+    }
+    try {
+      entities = JSON.parse(String(r.entities_json ?? "[]")) as string[];
+    } catch {
+      entities = [];
+    }
+    const status = r.status === "revisited" || r.status === "superseded" ? r.status : "active";
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      choice: String(r.choice),
+      rationale: String(r.rationale ?? ""),
+      alternatives,
+      status,
+      revisitAt: r.revisit_at ? Number(r.revisit_at) : null,
+      entities,
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  addDecisionRecord(input: {
+    title: string;
+    choice: string;
+    rationale?: string;
+    alternatives?: string[];
+    revisitAt?: number | null;
+    entities?: string[];
+    sourceEventId?: string | null;
+  }): DecisionRecord {
+    const title = redactSecrets(input.title.trim().slice(0, 140));
+    const choice = redactSecrets(input.choice.trim().slice(0, 260));
+    const now = Date.now();
+    // Deduplicate identical active decision by title OR exact choice (prevents Instant Capture + Sleep double-logging)
+    const dup = this.db
+      .prepare("SELECT * FROM decisions_log WHERE (lower(title) = lower(?) OR lower(choice) = lower(?)) AND status = 'active' LIMIT 1")
+      .get(title, choice) as Record<string, unknown> | undefined;
+    if (dup) {
+      this.db
+        .prepare(
+          "UPDATE decisions_log SET choice = ?, rationale = ?, alternatives_json = ?, revisit_at = COALESCE(?, revisit_at), updated_at = ? WHERE id = ?",
+        )
+        .run(
+          choice,
+          redactSecrets((input.rationale ?? String(dup.rationale ?? "")).trim().slice(0, 360)),
+          JSON.stringify(input.alternatives ?? []),
+          input.revisitAt ?? null,
+          now,
+          String(dup.id),
+        );
+      return this.hydrateDecision(
+        this.db.prepare("SELECT * FROM decisions_log WHERE id = ?").get(String(dup.id)) as Record<string, unknown>,
+      );
+    }
+    const id = `dec_${randomBytes(5).toString("hex")}`;
+    this.db
+      .prepare(
+        `INSERT INTO decisions_log (id, title, choice, rationale, alternatives_json, status, revisit_at, entities_json, source_event_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        title,
+        choice,
+        redactSecrets((input.rationale ?? "").trim().slice(0, 360)),
+        JSON.stringify((input.alternatives ?? []).slice(0, 6)),
+        input.revisitAt ?? null,
+        JSON.stringify((input.entities ?? []).slice(0, 8)),
+        input.sourceEventId ?? null,
+        now,
+        now,
+      );
+    return this.hydrateDecision(
+      this.db.prepare("SELECT * FROM decisions_log WHERE id = ?").get(id) as Record<string, unknown>,
+    );
+  }
+
+  listDecisions(opts: { status?: "active" | "revisited" | "superseded"; limit?: number } = {}): DecisionRecord[] {
+    const where = opts.status ? "WHERE status = ?" : "";
+    const params: (string | number)[] = opts.status ? [opts.status, opts.limit ?? 60] : [opts.limit ?? 60];
+    const rows = this.db
+      .prepare(`SELECT * FROM decisions_log ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateDecision(r));
+  }
+
+  searchDecisions(query: string, limit = 5): DecisionRecord[] {
+    const clean = query.trim().replace(/['"]/g, " ");
+    if (!clean) return this.listDecisions({ status: "active", limit });
+    const terms = clean.split(/\s+/).filter((w) => w.length >= 2);
+    if (terms.length === 0) return [];
+    const ftsQuery = terms.map((w) => `"${w}"*`).join(" OR ");
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT d.* FROM decisions_log_fts f JOIN decisions_log d ON d.rowid = f.rowid
+           WHERE decisions_log_fts MATCH ? AND d.status = 'active'
+           ORDER BY bm25(decisions_log_fts), d.updated_at DESC LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateDecision(r));
+    } catch {
+      const like = `%${clean}%`;
+      const rows = this.db
+        .prepare("SELECT * FROM decisions_log WHERE (title LIKE ? OR choice LIKE ? OR rationale LIKE ?) AND status = 'active' ORDER BY updated_at DESC LIMIT ?")
+        .all(like, like, like, limit) as Record<string, unknown>[];
+      return rows.map((r) => this.hydrateDecision(r));
+    }
+  }
+
+  updateDecisionRecord(
+    id: string,
+    patch: { status?: "active" | "revisited" | "superseded"; rationale?: string; revisitAt?: number | null },
+  ): DecisionRecord | null {
+    const curRow = this.db.prepare("SELECT * FROM decisions_log WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!curRow) return null;
+    const cur = this.hydrateDecision(curRow);
+    this.db
+      .prepare("UPDATE decisions_log SET status = ?, rationale = ?, revisit_at = ?, updated_at = ? WHERE id = ?")
+      .run(
+        patch.status ?? cur.status,
+        patch.rationale !== undefined ? redactSecrets(patch.rationale.trim().slice(0, 360)) : cur.rationale,
+        patch.revisitAt !== undefined ? patch.revisitAt : cur.revisitAt,
+        Date.now(),
+        id,
+      );
+    return this.hydrateDecision(this.db.prepare("SELECT * FROM decisions_log WHERE id = ?").get(id) as Record<string, unknown>);
+  }
+
+  private hydrateCommitment(r: Record<string, unknown>): CommitmentRecord {
+    const owner = r.owner === "agent" || r.owner === "waiting_on" ? r.owner : "user";
+    const status = r.status === "done" || r.status === "cancelled" || r.status === "snoozed" ? r.status : "open";
+    return {
+      id: String(r.id),
+      owner,
+      title: String(r.title),
+      counterparty: String(r.counterparty ?? ""),
+      status,
+      dueAt: r.due_at ? Number(r.due_at) : null,
+      scheduleId: r.schedule_id ? String(r.schedule_id) : null,
+      sourceEventId: r.source_event_id ? String(r.source_event_id) : null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
+  addCommitment(input: {
+    owner?: "user" | "agent" | "waiting_on";
+    title: string;
+    counterparty?: string;
+    dueAt?: number | null;
+    scheduleId?: string | null;
+    sourceEventId?: string | null;
+  }): CommitmentRecord {
+    const title = redactSecrets(input.title.trim().slice(0, 220));
+    const owner = input.owner ?? "user";
+    const now = Date.now();
+    // Deduplicate identical open commitment
+    const existing = this.db
+      .prepare("SELECT * FROM commitments WHERE status = 'open' AND owner = ? AND lower(title) = lower(?) LIMIT 1")
+      .get(owner, title) as Record<string, unknown> | undefined;
+    if (existing) {
+      return this.hydrateCommitment(existing);
+    }
+    const id = `cmt_${randomBytes(5).toString("hex")}`;
+    this.db
+      .prepare(
+        `INSERT INTO commitments (id, owner, title, counterparty, status, due_at, schedule_id, source_event_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        owner,
+        title,
+        redactSecrets((input.counterparty ?? "").trim().slice(0, 120)),
+        input.dueAt ?? null,
+        input.scheduleId ?? null,
+        input.sourceEventId ?? null,
+        now,
+        now,
+      );
+    return this.hydrateCommitment(
+      this.db.prepare("SELECT * FROM commitments WHERE id = ?").get(id) as Record<string, unknown>,
+    );
+  }
+
+  listCommitments(opts: { status?: "open" | "done" | "cancelled" | "snoozed" | "all"; limit?: number } = {}): CommitmentRecord[] {
+    const st = opts.status ?? "open";
+    const where = st === "all" ? "" : "WHERE status = ?";
+    const params: (string | number)[] = st === "all" ? [opts.limit ?? 60] : [st, opts.limit ?? 60];
+    const rows = this.db
+      .prepare(`SELECT * FROM commitments ${where} ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at ASC, updated_at DESC LIMIT ?`)
+      .all(...params) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateCommitment(r));
+  }
+
+  updateCommitment(
+    id: string,
+    patch: { status?: "open" | "done" | "cancelled" | "snoozed"; dueAt?: number | null; title?: string; scheduleId?: string | null },
+  ): CommitmentRecord | null {
+    const row = this.db.prepare("SELECT * FROM commitments WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const cur = this.hydrateCommitment(row);
+    this.db
+      .prepare("UPDATE commitments SET status = ?, due_at = ?, title = ?, schedule_id = ?, updated_at = ? WHERE id = ?")
+      .run(
+        patch.status ?? cur.status,
+        patch.dueAt !== undefined ? patch.dueAt : cur.dueAt,
+        patch.title !== undefined ? redactSecrets(patch.title.trim().slice(0, 220)) : cur.title,
+        patch.scheduleId !== undefined ? patch.scheduleId : cur.scheduleId,
+        Date.now(),
+        id,
+      );
+    return this.hydrateCommitment(
+      this.db.prepare("SELECT * FROM commitments WHERE id = ?").get(id) as Record<string, unknown>,
+    );
+  }
+
+  recordMemoryQuizRun(input: {
+    ranAt?: number;
+    totalQuestions: number;
+    passedCount: number;
+    scorePct: number;
+    details: MemoryQuizQuestionResult[];
+  }): MemoryQuizRun {
+    const id = `quiz_${randomBytes(4).toString("hex")}`;
+    const ranAt = input.ranAt ?? Date.now();
+    this.db
+      .prepare(
+        "INSERT INTO memory_quiz_runs (id, ran_at, total_questions, passed_count, score_pct, details_json) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(id, ranAt, input.totalQuestions, input.passedCount, input.scorePct, JSON.stringify(input.details));
+    return {
+      id,
+      ranAt,
+      totalQuestions: input.totalQuestions,
+      passedCount: input.passedCount,
+      scorePct: input.scorePct,
+      details: input.details,
+    };
+  }
+
+  listMemoryQuizRuns(limit = 14): MemoryQuizRun[] {
+    const rows = this.db
+      .prepare("SELECT * FROM memory_quiz_runs ORDER BY ran_at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => {
+      let details: MemoryQuizQuestionResult[] = [];
+      try {
+        details = JSON.parse(String(r.details_json ?? "[]")) as MemoryQuizQuestionResult[];
+      } catch {
+        details = [];
+      }
+      return {
+        id: String(r.id),
+        ranAt: Number(r.ran_at),
+        totalQuestions: Number(r.total_questions),
+        passedCount: Number(r.passed_count),
+        scorePct: Number(r.score_pct),
+        details,
+      };
+    });
+  }
+
+  recordWeeklyReflection(input: {
+    ranAt?: number;
+    staleStatesFlagged: number;
+    staleStatesClosed: number;
+    insightsAdded: number;
+    duplicatesMerged: number;
+    summary: string;
+  }): WeeklyReflectionRun {
+    const id = `wref_${randomBytes(4).toString("hex")}`;
+    const ranAt = input.ranAt ?? Date.now();
+    this.db
+      .prepare(
+        "INSERT INTO weekly_reflections (id, ran_at, stale_states_flagged, stale_states_closed, insights_added, duplicates_merged, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        id,
+        ranAt,
+        input.staleStatesFlagged,
+        input.staleStatesClosed,
+        input.insightsAdded,
+        input.duplicatesMerged,
+        input.summary.slice(0, 1200),
+      );
+    return { id, ranAt, ...input };
+  }
+
+  listWeeklyReflections(limit = 8): WeeklyReflectionRun[] {
+    const rows = this.db
+      .prepare("SELECT * FROM weekly_reflections ORDER BY ran_at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      ranAt: Number(r.ran_at),
+      staleStatesFlagged: Number(r.stale_states_flagged),
+      staleStatesClosed: Number(r.stale_states_closed),
+      insightsAdded: Number(r.insights_added),
+      duplicatesMerged: Number(r.duplicates_merged),
+      summary: String(r.summary),
+    }));
   }
 
   listArchivedMemories(limit = 80): MemoryFact[] {

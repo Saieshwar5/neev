@@ -8,8 +8,10 @@ import type {
   AutonomySnapshot,
   BrainHistoryCommit,
   BrowserAutoOpenMode,
+  CommitmentRecord,
   DailySpendSummary,
   DecisionModelStatus,
+  DecisionRecord,
   DriveFileEntry,
   EntityDossier,
   FolderMount,
@@ -21,6 +23,7 @@ import type {
   NeedsMeItem,
   NeevConfig,
   NodeDescriptor,
+  PersonCard,
   ProspectiveMemory,
   RunnerHealth,
   RunnerId,
@@ -175,10 +178,18 @@ export function AgentOsModal(props: AgentOsModalProps) {
   // Memory state
   const [memInput, setMemInput] = useState("");
   const [memCategory, setMemCategory] = useState<"preference" | "constraint" | "project" | "fact">("preference");
-  const [memFilter, setMemFilter] = useState<"all" | "rules" | "projects" | "episodes" | "triggers" | "entities" | "archive">("all");
+  const [memFilter, setMemFilter] = useState<
+    "all" | "rules" | "projects" | "people" | "decisions" | "commitments" | "episodes" | "triggers" | "entities" | "archive"
+  >("all");
   const [memSearch, setMemSearch] = useState("");
   const [archivedMemories, setArchivedMemories] = useState<MemoryFact[]>([]);
   const [prospectiveList, setProspectiveList] = useState<ProspectiveMemory[]>([]);
+  const [inboxItems, setInboxItems] = useState<MemoryFact[]>([]);
+  const [peopleList, setPeopleList] = useState<PersonCard[]>([]);
+  const [decisionList, setDecisionList] = useState<DecisionRecord[]>([]);
+  const [commitmentList, setCommitmentList] = useState<CommitmentRecord[]>([]);
+  const [runningQuiz, setRunningQuiz] = useState(false);
+  const [runningWeekly, setRunningWeekly] = useState(false);
   const [pmTriggerInput, setPmTriggerInput] = useState("");
   const [pmActionInput, setPmActionInput] = useState("");
   const [entityList, setEntityList] = useState<{ entity: string; entityNorm: string; mentionCount: number; edgeCount: number; lastSeenAt: number }[]>([]);
@@ -370,12 +381,20 @@ export function AgentOsModal(props: AgentOsModalProps) {
       api.prospectiveMemories().catch(() => ({ prospective: [] })),
       api.memoryEntities().catch(() => ({ entities: [], edges: [] })),
       api.memoryHistory().catch(() => ({ commits: [] })),
-    ]).then(([arch, pm, ent, hist]) => {
+      api.memoryInbox().catch(() => ({ ok: true, items: [] })),
+      api.memoryPeople().catch(() => ({ ok: true, people: [] })),
+      api.memoryDecisions().catch(() => ({ ok: true, decisions: [] })),
+      api.memoryCommitments("open").catch(() => ({ ok: true, commitments: [] })),
+    ]).then(([arch, pm, ent, hist, inbox, ppl, decs, cmts]) => {
       if (!alive) return;
       setArchivedMemories(arch.memories ?? []);
       setProspectiveList(pm.prospective ?? []);
       setEntityList(ent.entities ?? []);
       setBrainCommits(hist.commits ?? []);
+      setInboxItems(inbox.items ?? []);
+      setPeopleList(ppl.people ?? []);
+      setDecisionList(decs.decisions ?? []);
+      setCommitmentList(cmts.commitments ?? []);
     });
     return () => {
       alive = false;
@@ -388,6 +407,10 @@ export function AgentOsModal(props: AgentOsModalProps) {
     props.memoryOverview?.archiveStats?.prospectiveActiveCount,
     props.memoryOverview?.archiveStats?.totalEntities,
     props.memoryOverview?.gitHistoryCount,
+    props.memoryOverview?.pendingInboxCount,
+    props.memoryOverview?.peopleCount,
+    props.memoryOverview?.decisionsCount,
+    props.memoryOverview?.openCommitmentsCount,
   ]);
 
   // Load files & content search cleanly when the Files view is open
@@ -1113,13 +1136,111 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     </button>
                   </form>
 
+                  {/* ─── Neev Memory v6: Memory Inbox ("Did I get this right?") ─── */}
+                  {inboxItems.length > 0 && (
+                    <div
+                      className="os-card"
+                      style={{
+                        borderColor: "color-mix(in srgb, var(--accent) 40%, var(--border-subtle))",
+                        background: "color-mix(in srgb, var(--accent) 6%, var(--bg-surface))",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                        padding: "11px 14px",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <strong style={{ fontSize: 12.5 }}>
+                          ✨ Memory Inbox ({inboxItems.length}) — look right?
+                        </strong>
+                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          1-tap Confirm pins it; Reject removes it
+                        </span>
+                      </div>
+                      {inboxItems.slice(0, 5).map((item) => (
+                        <div
+                          key={item.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            padding: "6px 9px",
+                            borderRadius: 8,
+                            background: "var(--bg-surface)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span className={`os-mem-cat is-${item.category}`}>{item.memoryType ?? item.category}</span>
+                              {item.trust === "inferred" && (
+                                <span className="os-mem-tier" style={{ fontSize: 10 }}>inferred</span>
+                              )}
+                              <span style={{ fontSize: 12.5, lineHeight: 1.4 }}>{item.content}</span>
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="neev-btn neev-btn-accent"
+                              style={{ padding: "4px 9px", fontSize: 11 }}
+                              onClick={async () => {
+                                await api.confirmInboxMemory(item.id);
+                                setInboxItems((prev) => prev.filter((x) => x.id !== item.id));
+                                props.onRefresh();
+                                await flash("Confirmed & pinned to memory.");
+                              }}
+                            >
+                              ✓ Confirm
+                            </button>
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 8px", fontSize: 11 }}
+                              onClick={async () => {
+                                await api.rejectInboxMemory(item.id);
+                                setInboxItems((prev) => prev.filter((x) => x.id !== item.id));
+                                props.onRefresh();
+                              }}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* ─── Neev Memory v6: Live Now Board (always in context) ─── */}
+                  {props.memoryOverview?.nowBoard && props.memoryOverview.nowBoard.rendered && (
+                    <div className="os-card" style={{ padding: "11px 14px", display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <strong style={{ fontSize: 12, letterSpacing: "0.03em", textTransform: "uppercase", color: "var(--ink-secondary)" }}>
+                          🧭 Now Board · Always in Context
+                        </strong>
+                        <span className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          {props.memoryOverview.nowBoard.activeProjects.length} projects ·{" "}
+                          {props.memoryOverview.nowBoard.currentStates.length} active states ·{" "}
+                          {props.memoryOverview.nowBoard.openCommitments.length + props.memoryOverview.nowBoard.waitingOn.length} open
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5, whiteSpace: "pre-line" }}>
+                        {props.memoryOverview.nowBoard.rendered.split("\n").slice(1).join("\n")}
+                      </div>
+                    </div>
+                  )}
+
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                     <div className="studio-pill-bar">
                       {(
                         [
                           { id: "all", label: `Everything (${props.memories.length})` },
                           { id: "rules", label: "Rules" },
-                          { id: "projects", label: "Projects" },
+                          { id: "projects", label: "Projects & State" },
+                          { id: "people", label: `People (${props.memoryOverview?.peopleCount ?? peopleList.length})` },
+                          { id: "decisions", label: `Decisions (${props.memoryOverview?.decisionsCount ?? decisionList.length})` },
+                          { id: "commitments", label: `Commitments (${props.memoryOverview?.openCommitmentsCount ?? commitmentList.length})` },
                           {
                             id: "triggers",
                             label: `🔔 Triggers (${props.memoryOverview?.archiveStats?.prospectiveActiveCount ?? prospectiveList.filter((x) => x.status === "active").length})`,
@@ -1154,7 +1275,137 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     />
                   </div>
 
-                  {memFilter === "triggers" ? (
+                  {memFilter === "people" ? (
+                    <div className="os-section">
+                      {peopleList
+                        .filter((p) => {
+                          const q = memSearch.trim().toLowerCase();
+                          return !q || `${p.name} ${p.company} ${p.role} ${p.notes}`.toLowerCase().includes(q);
+                        })
+                        .map((p) => (
+                          <div key={p.id} className="os-card os-mem-row">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <span className="os-mem-cat is-person">{p.kind === "org" ? "org" : "person"}</span>
+                                <strong style={{ fontSize: 13 }}>{p.name}</strong>
+                                {(p.role || p.company) && (
+                                  <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                                    {[p.role, p.company].filter(Boolean).join(" · ")}
+                                  </span>
+                                )}
+                                {p.tone && <span className="os-mem-tier">tone: {p.tone}</span>}
+                              </div>
+                              {p.openLoop && (
+                                <div style={{ fontSize: 12, color: "var(--accent)", marginTop: 4 }}>
+                                  Open: {p.openLoop}
+                                </div>
+                              )}
+                              {(p.howWeMet || p.notes) && (
+                                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 3, lineHeight: 1.45 }}>
+                                  {[p.howWeMet ? `Met: ${p.howWeMet}` : "", p.notes].filter(Boolean).join(" · ")}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              className="micro-action-btn"
+                              title="Remove card"
+                              onClick={async () => {
+                                await api.deletePersonCard(p.id);
+                                setPeopleList((prev) => prev.filter((x) => x.id !== p.id));
+                                props.onRefresh();
+                              }}
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ))}
+                      {peopleList.length === 0 && (
+                        <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          No People or Organization cards yet. As you talk about contacts, recruiters, clients, or companies, Neev builds living cards automatically.
+                        </div>
+                      )}
+                    </div>
+                  ) : memFilter === "decisions" ? (
+                    <div className="os-section">
+                      {decisionList
+                        .filter((d) => {
+                          const q = memSearch.trim().toLowerCase();
+                          return !q || `${d.title} ${d.choice} ${d.rationale}`.toLowerCase().includes(q);
+                        })
+                        .map((d) => (
+                          <div key={d.id} className="os-card os-mem-row">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <span className="os-mem-cat is-project">decision</span>
+                                <strong style={{ fontSize: 13 }}>{d.title}</strong>
+                                <span className="os-mem-tier">{d.status}</span>
+                              </div>
+                              <div style={{ fontSize: 12.5, marginTop: 4, lineHeight: 1.45 }}>
+                                <strong>Chose:</strong> {d.choice}
+                              </div>
+                              {d.rationale && (
+                                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                                  <strong>Why:</strong> {d.rationale}
+                                </div>
+                              )}
+                              {d.alternatives.length > 0 && (
+                                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                                  Alternatives: {d.alternatives.join(", ")}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      {decisionList.length === 0 && (
+                        <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          No recorded decisions yet. Whenever you make a choice with a reason, Neev captures what you picked and why.
+                        </div>
+                      )}
+                    </div>
+                  ) : memFilter === "commitments" ? (
+                    <div className="os-section">
+                      {commitmentList
+                        .filter((c) => {
+                          const q = memSearch.trim().toLowerCase();
+                          return !q || `${c.title} ${c.counterparty}`.toLowerCase().includes(q);
+                        })
+                        .map((c) => (
+                          <div key={c.id} className="os-card os-mem-row">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <span className={`os-mem-tier ${c.owner === "waiting_on" ? "" : "is-immutable"}`}>
+                                  {c.owner === "agent" ? "Agent owes" : c.owner === "waiting_on" ? "Waiting on" : "You owe"}
+                                </span>
+                                <span style={{ fontSize: 13 }}>{c.title}</span>
+                              </div>
+                              <div className="os-mem-meta tabular">
+                                {c.counterparty && <span>With: {c.counterparty}</span>}
+                                {c.dueAt && <span>· Due {new Date(c.dueAt).toLocaleDateString()}</span>}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="neev-btn"
+                              style={{ padding: "4px 9px", fontSize: 11, flexShrink: 0 }}
+                              onClick={async () => {
+                                await api.updateCommitment(c.id, { status: "done" });
+                                setCommitmentList((prev) => prev.filter((x) => x.id !== c.id));
+                                props.onRefresh();
+                                await flash(`Marked commitment done.`);
+                              }}
+                            >
+                              ✓ Done
+                            </button>
+                          </div>
+                        ))}
+                      {commitmentList.length === 0 && (
+                        <div className="os-card studio-calm-empty" style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                          No open commitments right now. Promises, follow-ups, and things you're waiting on show up here and on the Now Board.
+                        </div>
+                      )}
+                    </div>
+                  ) : memFilter === "triggers" ? (
                     <div className="os-section">
                       <form
                         className="os-card"
@@ -1416,14 +1667,15 @@ export function AgentOsModal(props: AgentOsModalProps) {
                     <div className="os-section">
                       {props.memories
                         .filter((m) => {
-                          if (memFilter === "rules" && !["preference", "constraint", "boundary", "correction"].includes(m.category)) return false;
-                          if (memFilter === "projects" && !["project", "person", "fact", "founder_fact"].includes(m.category)) return false;
+                          const mType = m.memoryType ?? m.category;
+                          if (memFilter === "rules" && !["rule", "preference", "constraint", "boundary", "correction"].includes(mType) && !["preference", "constraint"].includes(m.category)) return false;
+                          if (memFilter === "projects" && !["project", "current_state", "identity", "person", "fact", "founder_fact"].includes(mType)) return false;
                           const q = memSearch.trim().toLowerCase();
-                          return !q || m.content.toLowerCase().includes(q) || m.category.toLowerCase().includes(q);
+                          return !q || m.content.toLowerCase().includes(q) || mType.toLowerCase().includes(q) || (m.key ?? "").toLowerCase().includes(q);
                         })
-                        .slice(0, 24)
+                        .slice(0, 30)
                         .map((m) => {
-                          const pinned = m.permanence === "immutable";
+                          const pinned = m.permanence === "immutable" || m.trust === "pinned";
                           const strengthPct = pinned
                             ? 100
                             : Math.max(5, Math.min(100, Math.round((m.effectiveStrength ?? m.strength ?? 1) * 100)));
@@ -1436,15 +1688,31 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                   ? "45d med"
                                   : "10d short";
                           const fillTone = strengthPct >= 65 ? "" : strengthPct >= 35 ? "is-mid" : "is-low";
+                          const typeBadge = (m.memoryType ?? m.category).replace(/_/g, " ");
                           return (
                             <div key={m.id} className="os-card os-mem-row">
                               <div style={{ minWidth: 0, flex: 1 }}>
-                                <div style={{ display: "flex", alignItems: "flex-start", gap: 9 }}>
-                                  <span className={`os-mem-cat is-${m.category}`}>{m.category}</span>
-                                  <span style={{ fontSize: 13, lineHeight: 1.5 }}>{m.content}</span>
+                                <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                                  <span className={`os-mem-cat is-${m.category}`}>{typeBadge}</span>
+                                  <span style={{ fontSize: 13, lineHeight: 1.5 }}>
+                                    {m.isPrivate && (
+                                      <span title="Private tier: never included in default prompts; pulled only when needed" style={{ marginRight: 5 }}>
+                                        🔒
+                                      </span>
+                                    )}
+                                    {m.content}
+                                  </span>
                                 </div>
                                 <div className="os-mem-meta tabular">
                                   <span className={`os-mem-tier ${pinned ? "is-immutable" : ""}`}>{tierLabel}</span>
+                                  {m.trust && m.trust !== "stated" && (
+                                    <span className="os-mem-tier">{m.trust}</span>
+                                  )}
+                                  {m.key && m.value && (
+                                    <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                                      <code>{m.key}={m.value}</code>
+                                    </span>
+                                  )}
                                   <span className="os-mem-strength" title={`Memory strength: ${strengthPct}% (recalled ${m.recallCount ?? 0} times)`}>
                                     <span className="os-mem-strength-track">
                                       <span className={`os-mem-strength-fill ${fillTone}`} style={{ width: `${strengthPct}%` }} />
@@ -1453,6 +1721,11 @@ export function AgentOsModal(props: AgentOsModalProps) {
                                   </span>
                                   {(m.recallCount ?? 0) > 0 && <span>recalled {m.recallCount}×</span>}
                                 </div>
+                                {m.sourceQuote && (
+                                  <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3, fontStyle: "italic" }}>
+                                    Source: “{m.sourceQuote.slice(0, 110)}{m.sourceQuote.length > 110 ? "…" : ""}”
+                                  </div>
+                                )}
                               </div>
                               <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                                 <button
@@ -1692,6 +1965,68 @@ export function AgentOsModal(props: AgentOsModalProps) {
                               : ""}
                           </div>
                         )}
+
+                        {/* Neev Memory v6: Nightly Memory Quiz & Weekly Reflection Controls */}
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6, borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 11.5 }}>
+                            <span className="tabular">
+                              <strong>Memory Quiz Score:</strong>{" "}
+                              {props.memoryOverview.latestQuiz ? (
+                                <span style={{ color: props.memoryOverview.latestQuiz.scorePct >= 75 ? "var(--pigment-emerald)" : "#d9822b", fontWeight: 600 }}>
+                                  {props.memoryOverview.latestQuiz.scorePct}% ({props.memoryOverview.latestQuiz.passedCount}/{props.memoryOverview.latestQuiz.totalQuestions})
+                                </span>
+                              ) : (
+                                <span style={{ color: "var(--ink-muted)" }}>Not run yet</span>
+                              )}
+                              {typeof props.memoryOverview.privateCount === "number" && props.memoryOverview.privateCount > 0 && (
+                                <span style={{ color: "var(--ink-muted)" }}> · 🔒 {props.memoryOverview.privateCount} private</span>
+                              )}
+                            </span>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="neev-btn"
+                                style={{ padding: "3px 9px", fontSize: 11 }}
+                                disabled={runningQuiz}
+                                onClick={async () => {
+                                  setRunningQuiz(true);
+                                  try {
+                                    const res = await api.runMemoryQuiz();
+                                    props.onRefresh();
+                                    await flash(`Memory Quiz: ${res.run.scorePct}% (${res.run.passedCount}/${res.run.totalQuestions} recalled).`);
+                                  } finally {
+                                    setRunningQuiz(false);
+                                  }
+                                }}
+                              >
+                                {runningQuiz ? "Testing…" : "Run Quiz"}
+                              </button>
+                              <button
+                                type="button"
+                                className="neev-btn"
+                                style={{ padding: "3px 9px", fontSize: 11 }}
+                                disabled={runningWeekly}
+                                onClick={async () => {
+                                  setRunningWeekly(true);
+                                  try {
+                                    const res = await api.runWeeklyReflection();
+                                    props.onRefresh();
+                                    await flash(res.run.summary.slice(0, 120));
+                                  } finally {
+                                    setRunningWeekly(false);
+                                  }
+                                }}
+                              >
+                                {runningWeekly ? "Reflecting…" : "Weekly Review"}
+                              </button>
+                            </div>
+                          </div>
+                          {props.memoryOverview.latestWeeklyReflection && (
+                            <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                              <strong>Last weekly reflection:</strong> {props.memoryOverview.latestWeeklyReflection.summary}
+                            </div>
+                          )}
+                        </div>
 
                         {brainCommits.length > 0 && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 5, borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>

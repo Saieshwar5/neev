@@ -136,8 +136,30 @@ function safeArray<T>(itemSchema: z.ZodType<T, z.ZodTypeDef, unknown>, maxItems:
 // ─── Shared Item Schemas ───
 
 const MemoryCategoryEnum = ["preference", "constraint", "project", "person", "fact"] as const;
+const MemoryTypeEnum = [
+  "identity",
+  "preference",
+  "rule",
+  "current_state",
+  "project",
+  "commitment",
+  "person",
+  "decision",
+  "episode",
+  "playbook",
+  "insight",
+] as const;
 const PermanenceEnum = ["immutable", "long", "medium", "short"] as const;
 const TopicKindEnum = ["project", "topic", "person", "ops"] as const;
+
+function safeOptBool() {
+  return z.preprocess((raw) => {
+    if (typeof raw === "boolean") return raw;
+    if (raw === "true" || raw === 1) return true;
+    if (raw === "false" || raw === 0) return false;
+    return undefined;
+  }, z.boolean().optional());
+}
 
 const FlushFactItemSchema = z.object({
   content: safeString(260, 6),
@@ -148,8 +170,47 @@ const FlushFactItemSchema = z.object({
 const SleepAddItemSchema = z.object({
   content: safeString(400, 6),
   category: safeEnum(MemoryCategoryEnum, "fact"),
+  memoryType: safeOptEnum(MemoryTypeEnum),
   permanence: safeEnum(PermanenceEnum, "long"),
+  subject: safeOptString(64),
+  key: safeOptString(64),
+  value: safeOptString(200),
+  scope: safeOptString(48),
+  isPrivate: safeOptBool(),
+  reviewInDays: safeOptInt(1, 365),
   entities: safeArray(safeString(60, 1), 6),
+  sourceSeq: safeOptInt(1, 10_000_000),
+});
+
+const PersonCardItemSchema = z.object({
+  name: safeString(100, 2),
+  kind: safeEnum(["person", "org"] as const, "person"),
+  role: safeOptString(120),
+  company: safeOptString(120),
+  relationship: safeOptString(140),
+  howWeMet: safeOptString(140),
+  status: safeOptString(60),
+  tone: safeOptString(60),
+  openLoop: safeOptString(200),
+  notes: safeOptString(300),
+  sourceSeq: safeOptInt(1, 10_000_000),
+});
+
+const DecisionItemSchema = z.object({
+  title: safeString(120, 3),
+  choice: safeString(240, 3),
+  rationale: safeOptString(320),
+  alternatives: safeArray(safeString(120, 2), 5),
+  revisitInDays: safeOptInt(1, 365),
+  entities: safeArray(safeString(60, 1), 6),
+  sourceSeq: safeOptInt(1, 10_000_000),
+});
+
+const CommitmentItemSchema = z.object({
+  owner: safeEnum(["user", "agent", "waiting_on"] as const, "user"),
+  title: safeString(200, 4),
+  counterparty: safeOptString(100),
+  dueInDays: safeOptInt(1, 365),
   sourceSeq: safeOptInt(1, 10_000_000),
 });
 
@@ -199,25 +260,68 @@ export const CompactionCheckpointSchema = z.object({
 });
 export type CompactionCheckpointResult = z.infer<typeof CompactionCheckpointSchema>;
 
-// 2A. Focused Sleep Pass A — Durable Personal & Founder Memory
+// 2A. Focused Sleep Pass A — Durable Personal, Structured Facts, People Cards & Decisions
 export const SleepPersonalPassSchema = z.object({
   add: safeArray(SleepAddItemSchema, 15),
   supersede: safeArray(SleepSupersedeItemSchema, 12),
   lifecycle: safeArray(SleepLifecycleItemSchema, 15),
+  people: safeArray(PersonCardItemSchema, 8),
+  decisions: safeArray(DecisionItemSchema, 6),
+  commitments: safeArray(CommitmentItemSchema, 8),
   profileBullets: safeArray(safeString(200, 4), 5),
   companyBullets: safeArray(safeString(200, 4), 5),
   decisionBullets: safeArray(safeString(220, 4), 5),
 });
 export type SleepPersonalPassResult = z.infer<typeof SleepPersonalPassSchema>;
 
-// 2B. Focused Sleep Pass B — Episodes, Entity Graph, Prospective Triggers & Workflow Lessons
+// 2B. Focused Sleep Pass B — Episodes, Entity Graph, Prospective Triggers, Insights & Workflow Lessons
 export const SleepGraphPassSchema = z.object({
   episodes: safeArray(SleepEpisodeItemSchema, 8),
   edges: safeArray(SleepEdgeItemSchema, 15),
   prospective: safeArray(SleepProspectiveItemSchema, 6),
   knowhowLessons: safeArray(safeString(240, 6), 6),
+  insights: safeArray(safeString(240, 10), 4),
 });
 export type SleepGraphPassResult = z.infer<typeof SleepGraphPassSchema>;
+
+// 2C. Instant Post-Turn Capture Schema (high-value moments only: corrections, rules, decisions, promises, states)
+export const InstantCaptureSchema = z.object({
+  facts: safeArray(
+    z.object({
+      content: safeString(360, 6),
+      memoryType: safeEnum(["identity", "preference", "rule", "current_state", "project"] as const, "preference"),
+      permanence: safeEnum(["long", "medium", "short"] as const, "long"),
+      subject: safeOptString(64),
+      key: safeOptString(64),
+      value: safeOptString(200),
+      scope: safeOptString(48),
+      isPrivate: safeOptBool(),
+      reviewInDays: safeOptInt(1, 365),
+      entities: safeArray(safeString(60, 1), 6),
+    }),
+    5,
+  ),
+  decisions: safeArray(DecisionItemSchema, 3),
+  commitments: safeArray(CommitmentItemSchema, 4),
+  people: safeArray(PersonCardItemSchema, 3),
+});
+export type InstantCaptureResult = z.infer<typeof InstantCaptureSchema>;
+
+// 2D. Weekly Reflection Schema
+export const WeeklyReflectionSchema = z.object({
+  insights: safeArray(safeString(240, 10), 4),
+  staleStateIds: safeArray(safeString(80, 3), 10),
+  personMerges: safeArray(
+    z.object({
+      sourceId: safeString(80, 2),
+      targetId: safeString(80, 2),
+      reason: safeOptString(160),
+    }),
+    8,
+  ),
+  summary: safeDefaultString(900, ""),
+});
+export type WeeklyReflectionBatch = z.infer<typeof WeeklyReflectionSchema>;
 
 // 3. Combined Daily Memory Consolidation & Lifecycle Schema (preserved for compatibility)
 export const DailyConsolidationBatchSchema = SleepPersonalPassSchema.merge(SleepGraphPassSchema);

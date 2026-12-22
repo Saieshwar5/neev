@@ -30,6 +30,7 @@ import { invalidateFrozenSnapshots } from "../context.ts";
 import { commitBrainSnapshot } from "../memory/brain-git.ts";
 import { upsertMemorySmart } from "../memory/contradiction.ts";
 import { addKnowHowEntry } from "../memory/knowhow.ts";
+import { buildNowBoard } from "../memory/now-board.ts";
 import { extractEntities, syncMemoryMarkdown } from "../memory/sleep.ts";
 import { parseTemporalQuery } from "../memory/temporal.ts";
 import { atomicWriteText, type NeevPaths } from "../paths.ts";
@@ -922,11 +923,11 @@ export class ToolRegistry {
       },
     });
 
-    // 11i. memory_manage — Unified Curated Memory, Prospective Trigger, Playbook & Entity Graph Manager
+    // 11i. memory_manage — Unified Curated Memory v6 (11 Types, People Cards, Decisions, Commitments, Private Tier, Triggers & Graph)
     this.register({
       name: "memory_manage",
       description:
-        "Manage long-term memory: `remember` (write-time contradiction-checked fact), `update`, `pin` (immutable ∞), `forget` (Cold Archive), `restore`, `inspect`, `lesson` (add procedural playbook rule), `prospective_add` / `prospective_list` / `prospective_dismiss` (future conditional reminders like 'next time we talk about X, remind me Y'), or `link_entities` (add knowledge graph triplet).",
+        "Manage Neev Memory v6: `remember` (typed structured fact with subject/key/value/scope/isPrivate), `update`, `pin` (immutable ∞), `forget` (Cold Archive), `restore`, `inspect`, `private_recall` (on-demand lookup of private phone/email/account facts), `now_board` (live situational board), `person_upsert` / `person_list` (People & Org cards), `decision_log` / `decision_list` (decisions with rationale & alternatives), `commitment_add` / `commitment_done` / `commitment_list` (who owes what by when), `lesson` (procedural playbook), `prospective_add` / `prospective_list` / `prospective_dismiss` (future conditional reminders), or `link_entities` (graph triplet).",
       actionKind: "write",
       schema: z.object({
         action: z.enum([
@@ -936,6 +937,15 @@ export class ToolRegistry {
           "restore",
           "pin",
           "inspect",
+          "private_recall",
+          "now_board",
+          "person_upsert",
+          "person_list",
+          "decision_log",
+          "decision_list",
+          "commitment_add",
+          "commitment_done",
+          "commitment_list",
           "lesson",
           "prospective_add",
           "prospective_list",
@@ -945,7 +955,47 @@ export class ToolRegistry {
         id: z.string().optional(),
         content: z.string().max(600).optional(),
         category: z.string().optional(),
+        memoryType: z
+          .enum([
+            "identity",
+            "preference",
+            "rule",
+            "current_state",
+            "project",
+            "commitment",
+            "person",
+            "decision",
+            "episode",
+            "playbook",
+            "insight",
+          ])
+          .optional(),
         permanence: z.enum(["immutable", "long", "medium", "short"]).optional(),
+        subject: z.string().max(64).optional(),
+        key: z.string().max(64).optional(),
+        value: z.string().max(240).optional(),
+        scope: z.string().max(48).optional(),
+        isPrivate: z.boolean().optional(),
+        reviewInDays: z.number().int().min(1).max(365).optional(),
+        name: z.string().max(120).optional(),
+        kind: z.enum(["person", "org"]).optional(),
+        role: z.string().max(140).optional(),
+        company: z.string().max(140).optional(),
+        relationship: z.string().max(160).optional(),
+        howWeMet: z.string().max(160).optional(),
+        status: z.string().max(60).optional(),
+        tone: z.string().max(80).optional(),
+        openLoop: z.string().max(220).optional(),
+        contactInfo: z.string().max(200).optional(),
+        notes: z.string().max(600).optional(),
+        title: z.string().max(220).optional(),
+        choice: z.string().max(260).optional(),
+        rationale: z.string().max(360).optional(),
+        alternatives: z.array(z.string().max(120)).max(6).optional(),
+        revisitInDays: z.number().int().min(1).max(365).optional(),
+        owner: z.enum(["user", "agent", "waiting_on"]).optional(),
+        counterparty: z.string().max(120).optional(),
+        dueInDays: z.number().int().min(0).max(365).optional(),
         query: z.string().optional(),
         target: z.string().optional(),
         triggerText: z.string().max(220).optional(),
@@ -968,6 +1018,15 @@ export class ToolRegistry {
               "restore",
               "pin",
               "inspect",
+              "private_recall",
+              "now_board",
+              "person_upsert",
+              "person_list",
+              "decision_log",
+              "decision_list",
+              "commitment_add",
+              "commitment_done",
+              "commitment_list",
               "lesson",
               "prospective_add",
               "prospective_list",
@@ -978,7 +1037,36 @@ export class ToolRegistry {
           id: { type: "string" },
           content: { type: "string" },
           category: { type: "string" },
+          memoryType: {
+            type: "string",
+            enum: ["identity", "preference", "rule", "current_state", "project", "commitment", "person", "decision", "episode", "playbook", "insight"],
+          },
           permanence: { type: "string", enum: ["immutable", "long", "medium", "short"] },
+          subject: { type: "string" },
+          key: { type: "string" },
+          value: { type: "string" },
+          scope: { type: "string" },
+          isPrivate: { type: "boolean" },
+          reviewInDays: { type: "number" },
+          name: { type: "string" },
+          kind: { type: "string", enum: ["person", "org"] },
+          role: { type: "string" },
+          company: { type: "string" },
+          relationship: { type: "string" },
+          howWeMet: { type: "string" },
+          status: { type: "string" },
+          tone: { type: "string" },
+          openLoop: { type: "string" },
+          contactInfo: { type: "string" },
+          notes: { type: "string" },
+          title: { type: "string" },
+          choice: { type: "string" },
+          rationale: { type: "string" },
+          alternatives: { type: "array", items: { type: "string" } },
+          revisitInDays: { type: "number" },
+          owner: { type: "string", enum: ["user", "agent", "waiting_on"] },
+          counterparty: { type: "string" },
+          dueInDays: { type: "number" },
           query: { type: "string" },
           target: { type: "string", description: "For action=lesson: rules | apis | pitfalls | playbook | site:<domain>" },
           triggerText: { type: "string", description: "For action=prospective_add: topic/person/event trigger" },
@@ -990,16 +1078,99 @@ export class ToolRegistry {
         },
       },
       summarize: (a) =>
-        `Memory ${a.action}${a.content ? `: ${a.content.slice(0, 60)}` : a.triggerText ? `: "${a.triggerText.slice(0, 40)}"` : a.id ? ` (${a.id})` : ""}`,
+        `Memory ${a.action}${a.content ? `: ${a.content.slice(0, 60)}` : a.name ? `: ${a.name}` : a.title ? `: ${a.title.slice(0, 50)}` : a.triggerText ? `: "${a.triggerText.slice(0, 40)}"` : a.id ? ` (${a.id})` : ""}`,
       execute: async (args, ctx) => {
+        if (args.action === "now_board") {
+          const board = buildNowBoard(ctx.store);
+          return { data: { nowBoard: board }, summary: board.rendered || "Now board is clear." };
+        }
+        if (args.action === "private_recall") {
+          const items = args.query
+            ? ctx.store.searchMemories(args.query, 15, { includePrivate: true }).filter((m) => m.isPrivate)
+            : ctx.store.listMemories({ includePrivate: true, limit: 40 }).filter((m) => m.isPrivate);
+          return {
+            data: { privateMemories: items },
+            summary: `Retrieved ${items.length} private memory item(s).`,
+          };
+        }
+        if (args.action === "person_list") {
+          const people = args.query ? ctx.store.searchPeopleCards(args.query, 20) : ctx.store.listPeopleCards(30);
+          return { data: { people }, summary: `Listed ${people.length} person/org card(s).` };
+        }
+        if (args.action === "person_upsert") {
+          if (!args.name?.trim()) return { data: { ok: false }, summary: "name is required for person_upsert." };
+          const card = ctx.store.upsertPersonCard({
+            name: args.name,
+            kind: args.kind,
+            role: args.role,
+            company: args.company,
+            relationship: args.relationship,
+            howWeMet: args.howWeMet,
+            status: args.status,
+            tone: args.tone,
+            openLoop: args.openLoop,
+            contactInfo: args.contactInfo,
+            notes: args.notes,
+            isPrivate: args.isPrivate,
+          });
+          invalidateFrozenSnapshots();
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { person: card }, summary: `Saved ${card.kind} card (${card.id}): ${card.name}${card.company ? ` (${card.company})` : ""}` };
+        }
+        if (args.action === "decision_list") {
+          const decisions = args.query ? ctx.store.searchDecisions(args.query, 20) : ctx.store.listDecisions({ limit: 30 });
+          return { data: { decisions }, summary: `Listed ${decisions.length} decision record(s).` };
+        }
+        if (args.action === "decision_log") {
+          if (!args.title?.trim() || !args.choice?.trim()) {
+            return { data: { ok: false }, summary: "title and choice are required for decision_log." };
+          }
+          const dec = ctx.store.addDecisionRecord({
+            title: args.title,
+            choice: args.choice,
+            rationale: args.rationale,
+            alternatives: args.alternatives,
+            revisitAt: args.revisitInDays ? Date.now() + args.revisitInDays * 86_400_000 : null,
+            entities: extractEntities(`${args.title} ${args.choice}`),
+          });
+          invalidateFrozenSnapshots();
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { decision: dec }, summary: `Logged decision (${dec.id}): ${dec.title} → ${dec.choice}` };
+        }
+        if (args.action === "commitment_list") {
+          const commitments = ctx.store.listCommitments({ status: "open", limit: 30 });
+          return { data: { commitments }, summary: `Listed ${commitments.length} open commitment(s).` };
+        }
+        if (args.action === "commitment_add") {
+          if (!args.title?.trim()) return { data: { ok: false }, summary: "title is required for commitment_add." };
+          const c = ctx.store.addCommitment({
+            owner: args.owner ?? "user",
+            title: args.title,
+            counterparty: args.counterparty,
+            dueAt: typeof args.dueInDays === "number" ? Date.now() + args.dueInDays * 86_400_000 : null,
+          });
+          invalidateFrozenSnapshots();
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { commitment: c }, summary: `Tracked commitment (${c.id}, ${c.owner}): ${c.title}` };
+        }
+        if (args.action === "commitment_done") {
+          if (!args.id) return { data: { ok: false }, summary: "id is required for commitment_done." };
+          const c = ctx.store.updateCommitment(args.id, { status: "done" });
+          invalidateFrozenSnapshots();
+          ctx.broker.publish({ type: "memory_changed" });
+          return { data: { commitment: c }, summary: c ? `Completed commitment ${c.id}: ${c.title}` : `Commitment ${args.id} not found.` };
+        }
         if (args.action === "inspect") {
           const items = args.query
             ? ctx.store.searchMemories(args.query, 20)
             : ctx.store.listMemories({ limit: 30 });
           const prospective = ctx.store.listProspectiveMemories({ status: "active", limit: 15 });
+          const people = ctx.store.listPeopleCards(15);
+          const decisions = ctx.store.listDecisions({ status: "active", limit: 15 });
+          const commitments = ctx.store.listCommitments({ status: "open", limit: 15 });
           return {
-            data: { memories: items, prospective },
-            summary: `Listed ${items.length} curated memory item(s) and ${prospective.length} active prospective trigger(s).`,
+            data: { memories: items, prospective, people, decisions, commitments },
+            summary: `Listed ${items.length} memory item(s), ${people.length} people card(s), ${decisions.length} decision(s), ${commitments.length} open commitment(s), and ${prospective.length} trigger(s).`,
           };
         }
         if (args.action === "prospective_list") {
@@ -1057,8 +1228,17 @@ export class ToolRegistry {
           if (!args.content?.trim()) return { data: { ok: false }, summary: "content is required for remember." };
           const res = await upsertMemorySmart(ctx.store, ctx.paths, {
             content: args.content.trim(),
-            category: args.category ?? "fact",
+            category: args.category ?? (args.memoryType === "rule" ? "constraint" : args.memoryType ?? "fact"),
+            memoryType: args.memoryType,
             permanence: args.permanence ?? "long",
+            subject: args.subject ?? null,
+            key: args.key ?? null,
+            value: args.value ?? null,
+            scope: args.scope ?? null,
+            isPrivate: args.isPrivate,
+            reviewAt: args.reviewInDays ? Date.now() + args.reviewInDays * 86_400_000 : null,
+            trust: args.permanence === "immutable" ? "pinned" : "stated",
+            reviewStatus: "confirmed",
             entities: extractEntities(args.content),
           });
           syncMemoryMarkdown(ctx.paths, ctx.store);
@@ -1072,7 +1252,7 @@ export class ToolRegistry {
                 ? `Already remembered & reinforced (${res.memory.id}): ${res.memory.content}`
                 : res.action === "supersede"
                   ? `Updated memory (${res.memory.id}, superseded ${res.supersededId}): ${res.memory.content}`
-                  : `Saved memory (${res.memory.permanence}): ${res.memory.content}`,
+                  : `Saved memory (${res.memory.memoryType ?? res.memory.category}/${res.memory.permanence}): ${res.memory.content}`,
           };
         }
         if (!args.id) return { data: { ok: false }, summary: `id is required for action=${args.action}.` };
