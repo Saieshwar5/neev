@@ -519,6 +519,45 @@ export async function applyEbbinghausDecayAndBudgetPruning(
 }
 
 /**
+ * Post-Sleep maintenance tail shared across normal, quiet-day, and fallback Sleep runs:
+ *   1. Runs the `$0` Nightly Real-Life Memory Quiz (`touch: false`) whenever at least
+ *      one confirmed memory, person card, or active decision exists to test.
+ *   2. Runs Weekly Reflection when due (>= 7d since last run, or >= 5d of history on first run).
+ */
+async function runPostSleepMaintenance(
+  paths: NeevPaths,
+  store: NeevStore,
+  opts: {
+    ranAt: number;
+    runLlm?: FastLlmRunner;
+    embeddings?: NeevEmbeddingEngine;
+  },
+): Promise<void> {
+  const hasQuizMaterial =
+    store.listMemories({ limit: 1 }).length > 0 ||
+    store.listPeopleCards(1).length > 0 ||
+    store.listDecisions({ status: "active", limit: 1 }).length > 0;
+  if (hasQuizMaterial) {
+    try {
+      await runMemoryQuiz(store, paths, { embeddings: opts.embeddings, now: opts.ranAt });
+    } catch {
+      // non-fatal
+    }
+  }
+  if (isWeeklyReflectionDue(store, opts.ranAt)) {
+    try {
+      await runWeeklyReflection(paths, store, {
+        now: opts.ranAt,
+        runLlm: opts.runLlm,
+        embeddings: opts.embeddings,
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+}
+
+/**
  * Typesafe Classifier-Driven Daily Consolidation (Neev Memory v4).
  *
  * Combines:
@@ -555,8 +594,10 @@ export async function runSmartSleepConsolidation(
       : null;
 
   if (!opts.runLlm) {
+    const ranAt = Date.now();
     const run = runSleepConsolidation(paths, store);
     await applyEbbinghausDecayAndBudgetPruning(paths, store, {
+      now: ranAt,
       capTokens: opts.memoryBudgetTokens,
       decisionClient: opts.decisionClient,
     });
@@ -566,6 +607,10 @@ export async function runSmartSleepConsolidation(
     if (opts.embeddings) {
       await opts.embeddings.syncIndex(store).catch(() => {});
     }
+    await runPostSleepMaintenance(paths, store, {
+      ranAt,
+      embeddings: opts.embeddings,
+    });
     return run;
   }
 
@@ -652,6 +697,11 @@ export async function runSmartSleepConsolidation(
     if (opts.embeddings) {
       await opts.embeddings.syncIndex(store).catch(() => {});
     }
+    await runPostSleepMaintenance(paths, store, {
+      ranAt,
+      runLlm: opts.runLlm,
+      embeddings: opts.embeddings,
+    });
     return quietRun;
   }
 
@@ -826,6 +876,10 @@ export async function runSmartSleepConsolidation(
     if (opts.embeddings) {
       await opts.embeddings.syncIndex(store).catch(() => {});
     }
+    await runPostSleepMaintenance(paths, store, {
+      ranAt,
+      embeddings: opts.embeddings,
+    });
     return run;
   }
 
@@ -1162,22 +1216,10 @@ export async function runSmartSleepConsolidation(
   if (opts.embeddings) {
     await opts.embeddings.syncIndex(store).catch(() => {});
   }
-  // Phase 4: Nightly real-life Memory Quiz ($0 LLM tokens) + Weekly Reflection (when >= 7d due)
-  try {
-    await runMemoryQuiz(store, paths, { embeddings: opts.embeddings, now: ranAt });
-  } catch {
-    // non-fatal
-  }
-  if (isWeeklyReflectionDue(store, ranAt)) {
-    try {
-      await runWeeklyReflection(paths, store, {
-        now: ranAt,
-        runLlm: opts.runLlm,
-        embeddings: opts.embeddings,
-      });
-    } catch {
-      // non-fatal
-    }
-  }
+  await runPostSleepMaintenance(paths, store, {
+    ranAt,
+    runLlm: opts.runLlm,
+    embeddings: opts.embeddings,
+  });
   return run;
 }

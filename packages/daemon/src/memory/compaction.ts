@@ -203,11 +203,55 @@ function deterministicCompactionFallback(
 const FLUSH_DURABLE_RE =
   /\b(remember|always|never|i prefer|prefer |don't |dont |do not |my name is|call me|i am building|we are building|constraint|rule:|important:|from now on)\b/i;
 
+const FLUSH_STOP = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "has", "have",
+  "user", "founder", "prefers", "prefer", "always", "never", "about", "into", "their", "your",
+  "also", "very", "just", "when", "where", "wants", "want", "interested", "exploring", "using",
+]);
+
+function flushContentTokens(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !FLUSH_STOP.has(w)),
+  );
+}
+
+function flushNumbers(text: string): string[] {
+  return Array.from(text.matchAll(/\b\d+(?:\.\d+)?\b/g), (m) => m[0]);
+}
+
+function flushNegativePolarity(text: string): boolean {
+  return /\b(never|don't|dont|do not|must not|avoid|no longer|stopped|not |without)\b/i.test(text);
+}
+
+function isBatchDuplicate(
+  clean: string,
+  seen: { tokens: Set<string>; numbers: Set<string>; neg: boolean }[],
+): boolean {
+  const toks = flushContentTokens(clean);
+  if (toks.size < 3) return false;
+  const nums = flushNumbers(clean);
+  const neg = flushNegativePolarity(clean);
+  for (const prev of seen) {
+    if (prev.neg !== neg) continue;
+    if (nums.some((n) => !prev.numbers.has(n))) continue;
+    let shared = 0;
+    for (const t of toks) if (prev.tokens.has(t)) shared += 1;
+    const coverage = shared / toks.size;
+    if (coverage >= 0.72) return true;
+  }
+  return false;
+}
+
 /**
  * OpenClaw-style Pre-Compaction Memory Flush (v5):
- * Uses LLM-cleaned `durableFactsToFlush` first (clean prose, zero typos!) plus high-trust
- * user statements & structured preferences — routed through the Write-Time Contradiction Gate
- * so compaction never creates duplicates or loses rules.
+ * Uses LLM-cleaned `durableFactsToFlush` first (clean prose, zero typos!) and falls back
+ * to explicit user statements / structured preferences ONLY when `durableFactsToFlush` is
+ * empty — preventing duplicate differently-worded copies from the same compaction slice.
+ * All writes route through the Write-Time Contradiction Gate.
  */
 export async function flushMemoriesBeforeCompaction(
   store: NeevStore,
@@ -222,12 +266,15 @@ export async function flushMemoriesBeforeCompaction(
 ): Promise<number> {
   let added = 0;
   const sourceEventId = slice[slice.length - 1]?.id ?? null;
+  const seenInBatch: { tokens: Set<string>; numbers: Set<string>; neg: boolean }[] = [];
+  const llmFacts = (opts.llmFacts ?? []).slice(0, 6);
 
   // 1) LLM-distilled clean durable facts from the compaction pass
   const userSlice = slice.filter((e) => e.role === "user" && !e.offRecord);
-  for (const f of (opts.llmFacts ?? []).slice(0, 6)) {
+  for (const f of llmFacts) {
     const clean = f.content.replace(/\s+/g, " ").trim();
     if (clean.length < 10 || isNoisyPaste(clean)) continue;
+    if (isBatchDuplicate(clean, seenInBatch)) continue;
     const guardedPerm = enforceImmutableGuard(f.permanence || "medium", null, userSlice, clean);
     const res = await upsertMemorySmart(
       store,
@@ -242,15 +289,21 @@ export async function flushMemoriesBeforeCompaction(
       },
       { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
     );
+    seenInBatch.push({
+      tokens: flushContentTokens(clean),
+      numbers: new Set(flushNumbers(clean)),
+      neg: flushNegativePolarity(clean),
+    });
     if (res.action !== "noop") added += 1;
   }
 
   // 2) Fallback: explicit high-trust user statements if LLM flush returned nothing
-  if (added === 0) {
+  if (llmFacts.length === 0 && added === 0) {
     for (const ev of slice) {
       if (ev.role !== "user" || ev.offRecord) continue;
       const text = ev.content.replace(/\s+/g, " ").trim();
       if (text.length < 18 || isNoisyPaste(text) || !FLUSH_DURABLE_RE.test(text)) continue;
+      if (isBatchDuplicate(text, seenInBatch)) continue;
       const isImmutable = /\b(my name is|call me|always|never|legal|bank|gstin)\b/i.test(text);
       const res = await upsertMemorySmart(
         store,
@@ -265,29 +318,45 @@ export async function flushMemoriesBeforeCompaction(
         },
         { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
       );
+      seenInBatch.push({
+        tokens: flushContentTokens(text),
+        numbers: new Set(flushNumbers(text)),
+        neg: flushNegativePolarity(text),
+      });
       if (res.action !== "noop") added += 1;
       if (added >= 5) break;
     }
   }
 
-  // 3) Structured user preferences surfaced by compaction
-  for (const pref of structuredPrefs.slice(0, 4)) {
-    const clean = pref.replace(/\s+/g, " ").trim();
-    if (clean.length < 12 || isNoisyPaste(clean)) continue;
-    const res = await upsertMemorySmart(
-      store,
-      paths,
-      {
-        content: clean.slice(0, 240),
-        category: "preference",
-        permanence: "medium",
-        entities: extractEntities(clean),
-        sourceEventId,
-        sourceQuote: clean.slice(0, 180),
-      },
-      { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
-    );
-    if (res.action !== "noop") added += 1;
+  // 3) Structured user preferences fallback: ONLY run when `durableFactsToFlush` was empty
+  //    (e.g. deterministic fallback or older schema). When the compaction LLM already returned
+  //    `durableFactsToFlush`, flushing `userPreferences` again duplicates the same facts under
+  //    different phrasing and mislabels identity/project items as `preference`.
+  if (llmFacts.length === 0) {
+    for (const pref of structuredPrefs.slice(0, 4)) {
+      const clean = pref.replace(/\s+/g, " ").trim();
+      if (clean.length < 12 || isNoisyPaste(clean)) continue;
+      if (isBatchDuplicate(clean, seenInBatch)) continue;
+      const res = await upsertMemorySmart(
+        store,
+        paths,
+        {
+          content: clean.slice(0, 240),
+          category: "preference",
+          permanence: "medium",
+          entities: extractEntities(clean),
+          sourceEventId,
+          sourceQuote: clean.slice(0, 180),
+        },
+        { embeddings: opts.embeddings, decisionClient: opts.decisionClient },
+      );
+      seenInBatch.push({
+        tokens: flushContentTokens(clean),
+        numbers: new Set(flushNumbers(clean)),
+        neg: flushNegativePolarity(clean),
+      });
+      if (res.action !== "noop") added += 1;
+    }
   }
 
   if (added > 0) {
@@ -364,14 +433,22 @@ export async function runContextCompaction(
     ? `PREVIOUS CHECKPOINT (merge & preserve still-relevant facts):\n${formatCompactionForPrompt(before.latestCompaction)}\n\n`
     : "";
 
+  const existingMemories = store.listMemories({ includeArchived: false, limit: 40 });
+  const existingMemoriesBlock =
+    existingMemories.length > 0
+      ? `ALREADY STORED MEMORIES (DO NOT repeat these in durableFactsToFlush):\n${existingMemories
+          .map((m) => `- (${m.memoryType ?? m.category}) ${m.content.slice(0, 180)}`)
+          .join("\n")}\n\n`
+      : "";
+
   const prompt = [
     "You are Neev's Engineered Context Compaction Engine. Compress the conversation slice below into a lossless structured JSON checkpoint.",
     "CRITICAL: Preserve ALL standing rules and negative constraints ('never do X', 'don't send Y', 'always quote in Z') verbatim inside `hardConstraints` so compaction NEVER drops guardrails.",
-    "Also distill any clean durable user preferences/facts/rules from user messages into `durableFactsToFlush` (clean prose, fixing user typos).",
+    "In `durableFactsToFlush`, include ONLY genuinely NEW durable user preferences/facts/rules/projects stated in TURNS TO COMPACT (clean prose, fixing typos) that are NOT already covered by ALREADY STORED MEMORIES or PREVIOUS CHECKPOINT. Never emit duplicate entries for the same fact.",
     "Return ONLY valid JSON matching this schema:",
     `{"activeGoals":["..."],"decisionsAndConstraints":["..."],"hardConstraints":["..."],"filesAndIds":["..."],"openQuestions":["..."],"userPreferences":["..."],"durableFactsToFlush":[{"content":"...","category":"preference|constraint|project|person|fact","permanence":"immutable|long|medium|short"}],"narrativeSummary":"..."}`,
     "",
-    priorBlock + "TURNS TO COMPACT:",
+    existingMemoriesBlock + priorBlock + "TURNS TO COMPACT:",
     transcript,
   ].join("\n");
 
