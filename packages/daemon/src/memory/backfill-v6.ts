@@ -64,15 +64,15 @@ export function backfillV6StructuredCards(
     const body = trimmed.slice(2).replace(/‹[^›]*›/g, "").trim();
     if (body.length < 14 || existingDecs.has(body.toLowerCase())) continue;
 
-    // Split "Title: Choice (reason)" or "Choice because/instead of Rationale"
-    const colonIdx = body.indexOf(":");
+    // Split "Title: Choice (reason)" ONLY on `: ` (never on clock times like `10:00 AM`!)
+    const colonIdx = body.indexOf(": ");
     let title = "";
     let choice = body;
     let rationale = "";
 
     if (colonIdx > 3 && colonIdx < 64) {
       title = body.slice(0, colonIdx).trim();
-      choice = body.slice(colonIdx + 1).trim();
+      choice = body.slice(colonIdx + 2).trim();
     } else {
       const words = body.split(/\s+/).slice(0, 6).join(" ");
       title = words.replace(/[.,;:]+$/, "");
