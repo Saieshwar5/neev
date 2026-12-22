@@ -486,17 +486,17 @@ export class FrontDeskRuntime {
         {
           text: forceAnswer ? `${incremental}\n(Answer directly: ROUTE: answer.)` : incremental,
           buildFullPrompt: () => {
-            // Shared Checkpoint + Warm Seed: seed up to 32 recent clean turns (scaled dynamically to model),
-            // then grow turn-by-turn inside the warm persistent session with zero re-upload until compaction!
+            // Shared Checkpoint + Warm Seed: seed up to 56 recent clean turns (strictly above
+            // compaction's 48-turn ceiling) so NO uncompacted turn ever falls into a blind spot!
             const recent = this.deps.store
               .getEventsSinceSeq(latestCompaction?.toSeq ?? 0, {
                 origin: msg.origin,
                 includeOffRecord: msg.offRecord,
-                limit: 32,
+                limit: 56,
               })
               .filter((e) => e.role !== "steer" && e.id !== msg.userEvent.id);
             const dynamicCap = getTargetRawBudget(model);
-            const warmSeedCap = Math.min(Math.max(6_000, Math.floor(dynamicCap * 0.18)), 16_000);
+            const warmSeedCap = Math.min(Math.max(8_000, Math.floor(dynamicCap * 0.25)), 28_000);
             return assembleContext({
               paths: this.deps.paths,
               identity: this.deps.getIdentity(),

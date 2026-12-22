@@ -150,6 +150,7 @@ const SleepAddItemSchema = z.object({
   category: safeEnum(MemoryCategoryEnum, "fact"),
   permanence: safeEnum(PermanenceEnum, "long"),
   entities: safeArray(safeString(60, 1), 6),
+  sourceSeq: safeOptInt(1, 10_000_000),
 });
 
 const SleepSupersedeItemSchema = z.object({

@@ -295,6 +295,7 @@ export class NeevDaemon {
   >();
   private startedAtMs = Date.now();
   private compactingInFlight = false;
+  private memoryJobTail: Promise<void> = Promise.resolve();
   private stopping = false;
   private rightWingContext: RightWingContext = {
     eyeSync: true,
@@ -452,13 +453,15 @@ export class NeevDaemon {
           clearTimeout(this.sleepRetryTimer);
           this.sleepRetryTimer = null;
         }
-        const run = await runSmartSleepConsolidation(this.paths, this.store, {
-          runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
-          topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
-          embeddings: this.embeddings,
-          decisionClient: this.decisionModel,
-          memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
-        });
+        const run = await this.enqueueMemoryJob("nightly_sleep", () =>
+          runSmartSleepConsolidation(this.paths, this.store, {
+            runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
+            topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
+            embeddings: this.embeddings,
+            decisionClient: this.decisionModel,
+            memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
+          }),
+        );
         this.frontDesk?.invalidateSessions();
         if (run.notes.startsWith("LLM consolidation failed") && !this.stopping && !this.replayMode) {
           this.scheduleSleepRecoveryRetry();
@@ -1716,19 +1719,35 @@ export class NeevDaemon {
     };
   }
 
+  /**
+   * Single-flight serialized queue for all background memory/topic/compaction writers.
+   * Prevents the 15-min topic timer, compaction, and nightly Sleep from racing on the
+   * same unsorted events or creating duplicate topics/memories.
+   */
+  private enqueueMemoryJob<T>(_label: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.memoryJobTail;
+    let release!: () => void;
+    this.memoryJobTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn).finally(() => release());
+  }
+
   private scheduleSleepRecoveryRetry(): void {
     if (this.sleepRetryTimer || this.stopping || this.replayMode) return;
     this.sleepRetryTimer = setTimeout(() => {
       this.sleepRetryTimer = null;
       if (this.stopping || this.replayMode) return;
       console.log("[neevd] Running 30-minute automatic Sleep consolidation recovery retry...");
-      void runSmartSleepConsolidation(this.paths, this.store, {
-        runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
-        topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
-        embeddings: this.embeddings,
-        decisionClient: this.decisionModel,
-        memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
-      })
+      void this.enqueueMemoryJob("sleep_recovery_retry", () =>
+        runSmartSleepConsolidation(this.paths, this.store, {
+          runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
+          topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
+          embeddings: this.embeddings,
+          decisionClient: this.decisionModel,
+          memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
+        }),
+      )
         .then(() => {
           invalidateFrozenSnapshots();
           this.frontDesk?.invalidateSessions();
@@ -1791,7 +1810,15 @@ export class NeevDaemon {
   private memoryOverview(): MemoryOverviewSnapshot {
     const sleepRuns = this.store.listSleepRuns(1);
     const lastSleepRun = sleepRuns[0] ?? null;
-    const nextAutoSleepAt = lastSleepRun ? lastSleepRun.ranAt + 24 * 60 * 60_000 : Date.now() + 60 * 60_000;
+    const sleepSchedule = this.store
+      .listSchedules()
+      .find((s) => s.id === "sched_nightly_sleep" || s.builtinAction === "sleep");
+    const nextAutoSleepAt =
+      sleepSchedule?.enabled && typeof sleepSchedule.nextRunAt === "number" && sleepSchedule.nextRunAt > 0
+        ? sleepSchedule.nextRunAt
+        : lastSleepRun
+          ? lastSleepRun.ranAt + 24 * 60 * 60_000
+          : Date.now() + 60 * 60_000;
     const capTokens = this.config.memoryBudgetTokens ?? 8_000;
     return {
       budget: computeContextBudget(this.store, this.paths, this.config.activeModel, capTokens),
@@ -1820,25 +1847,27 @@ export class NeevDaemon {
     if (!budget.shouldCompact) return;
     this.compactingInFlight = true;
     try {
-      const res = await runContextCompaction(this.store, this.paths, this.config.activeModel, {
-        runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 90_000 }),
-        embeddings: this.embeddings,
-        decisionClient: this.decisionModel,
-        memoryBudgetTokens: capTokens,
-      });
-      if (res.compacted) {
-        invalidateFrozenSnapshots();
-        this.frontDesk.invalidateSessions();
-        commitBrainSnapshot(this.paths, `compaction: #${res.compaction?.fromSeq ?? 0}-${res.compaction?.toSeq ?? 0}`);
-        // Fast near-real-time topic filing right alongside compaction so archive stays fresh!
-        void runDailyTopicOrganization(this.store, {
-          runLlm: this.makeFastLlmRunner(),
+      await this.enqueueMemoryJob("auto_compact", async () => {
+        const res = await runContextCompaction(this.store, this.paths, this.config.activeModel, {
+          runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 90_000 }),
           embeddings: this.embeddings,
           decisionClient: this.decisionModel,
-          onlyClosedBlocks: false,
-        }).catch(() => {});
-        this.broker.publish({ type: "memory_changed" });
-      }
+          memoryBudgetTokens: capTokens,
+        });
+        if (res.compacted) {
+          invalidateFrozenSnapshots();
+          this.frontDesk.invalidateSessions();
+          commitBrainSnapshot(this.paths, `compaction: #${res.compaction?.fromSeq ?? 0}-${res.compaction?.toSeq ?? 0}`);
+          // Fast near-real-time topic filing right alongside compaction (inside same serialized job!)
+          await runDailyTopicOrganization(this.store, {
+            runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
+            embeddings: this.embeddings,
+            decisionClient: this.decisionModel,
+            onlyClosedBlocks: false,
+          }).catch(() => {});
+          this.broker.publish({ type: "memory_changed" });
+        }
+      });
     } catch {
       // ignore background compaction errors
     } finally {
@@ -3378,13 +3407,15 @@ export class NeevDaemon {
       }
 
       if (p === "/api/memory/compact" && method === "POST") {
-        const resCmp = await runContextCompaction(this.store, this.paths, this.config.activeModel, {
-          force: true,
-          runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 90_000 }),
-          embeddings: this.embeddings,
-          decisionClient: this.decisionModel,
-          memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
-        });
+        const resCmp = await this.enqueueMemoryJob("manual_compact", () =>
+          runContextCompaction(this.store, this.paths, this.config.activeModel, {
+            force: true,
+            runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 90_000 }),
+            embeddings: this.embeddings,
+            decisionClient: this.decisionModel,
+            memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
+          }),
+        );
         if (resCmp.compacted) {
           invalidateFrozenSnapshots();
           this.frontDesk.invalidateSessions();
@@ -3420,11 +3451,13 @@ export class NeevDaemon {
       }
 
       if (p === "/api/topics/organize" && method === "POST") {
-        const summary = await runDailyTopicOrganization(this.store, {
-          runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
-          embeddings: this.embeddings,
-          decisionClient: this.decisionModel,
-        });
+        const summary = await this.enqueueMemoryJob("manual_topics", () =>
+          runDailyTopicOrganization(this.store, {
+            runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
+            embeddings: this.embeddings,
+            decisionClient: this.decisionModel,
+          }),
+        );
         this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
         this.broker.publish({ type: "memory_changed" });
         sendJson(res, 200, { ok: true, summary, topics: this.store.listTopics(500) });
@@ -3468,13 +3501,15 @@ export class NeevDaemon {
           clearTimeout(this.sleepRetryTimer);
           this.sleepRetryTimer = null;
         }
-        const run = await runSmartSleepConsolidation(this.paths, this.store, {
-          runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
-          topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
-          embeddings: this.embeddings,
-          decisionClient: this.decisionModel,
-          memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
-        });
+        const run = await this.enqueueMemoryJob("manual_sleep", () =>
+          runSmartSleepConsolidation(this.paths, this.store, {
+            runLlm: this.makeFastLlmRunner({ tier: "active", timeoutMs: 90_000 }),
+            topicRunLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
+            embeddings: this.embeddings,
+            decisionClient: this.decisionModel,
+            memoryBudgetTokens: this.config.memoryBudgetTokens ?? 8_000,
+          }),
+        );
         invalidateFrozenSnapshots();
         this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "memory_changed" });
@@ -5835,12 +5870,14 @@ export class NeevDaemon {
         this.fastTopicTimer = setInterval(() => {
           if (this.stopping || this.replayMode) return;
           if (this.store.countUnsortedEvents() === 0) return;
-          void runDailyTopicOrganization(this.store, {
-            runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
-            embeddings: this.embeddings,
-            decisionClient: this.decisionModel,
-            onlyClosedBlocks: true,
-          })
+          void this.enqueueMemoryJob("fast_topic_timer", () =>
+            runDailyTopicOrganization(this.store, {
+              runLlm: this.makeFastLlmRunner({ tier: "fast", timeoutMs: 60_000 }),
+              embeddings: this.embeddings,
+              decisionClient: this.decisionModel,
+              onlyClosedBlocks: true,
+            }),
+          )
             .then((sum) => {
               if (sum.messagesSorted > 0) {
                 this.broker.publish({ type: "memory_changed" });

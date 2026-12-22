@@ -41,6 +41,26 @@ function normalizeForDedup(line: string): string {
     .trim();
 }
 
+function dedupTokens(norm: string): Set<string> {
+  return new Set(norm.split(" ").filter((w) => w.length >= 3));
+}
+
+function isNearDuplicateLesson(normA: string, normB: string): boolean {
+  if (normA === normB) return true;
+  if (!normA || !normB) return false;
+  if (normA.includes(normB) || normB.includes(normA)) {
+    const ratio = Math.min(normA.length, normB.length) / Math.max(normA.length, normB.length);
+    if (ratio >= 0.72) return true;
+  }
+  const a = dedupTokens(normA);
+  const b = dedupTokens(normB);
+  if (a.size < 3 || b.size < 3) return false;
+  let inter = 0;
+  for (const w of a) if (b.has(w)) inter += 1;
+  const jaccard = inter / (a.size + b.size - inter);
+  return jaccard >= 0.72;
+}
+
 export function addKnowHowEntry(
   paths: NeevPaths,
   target: string,
@@ -60,7 +80,7 @@ export function addKnowHowEntry(
 
   const normNew = normalizeForDedup(lesson);
   for (const line of existing.split("\n")) {
-    if (line.trim().startsWith("- ") && normalizeForDedup(line.slice(2)) === normNew) {
+    if (line.trim().startsWith("- ") && isNearDuplicateLesson(normalizeForDedup(line.slice(2)), normNew)) {
       return {
         ok: true,
         duplicate: true,

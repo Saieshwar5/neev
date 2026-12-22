@@ -1188,7 +1188,7 @@ export class NeevStore {
     return rows.map((r) => this.hydrateEvent(r));
   }
 
-  /** Returns all raw verbatim events strictly after `afterSeq`, ordered chronologically. */
+  /** Returns all raw verbatim events strictly after `afterSeq`, ordered chronologically (newest window). */
   getEventsSinceSeq(
     afterSeq: number,
     opts: { origin?: EventOrigin; includeOffRecord?: boolean; limit?: number } = {},
@@ -1205,6 +1205,45 @@ export class NeevStore {
     const limit = Math.min(Math.max(opts.limit ?? 600, 1), 2000);
     const rows = this.db
       .prepare(`SELECT * FROM (SELECT * FROM events WHERE ${clauses.join(" AND ")} ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`)
+      .all(...params, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateEvent(r));
+  }
+
+  /**
+   * Returns raw verbatim events strictly after `afterSeq` in strict oldest-first chronological order,
+   * optionally filtered by roles and timestamp (used by cursor-based incremental Sleep so busy days
+   * never drop morning messages).
+   */
+  getEventsAfterSeqChronological(
+    afterSeq: number,
+    opts: {
+      roles?: string[];
+      includeOffRecord?: boolean;
+      sinceMs?: number;
+      maxSeq?: number;
+      limit?: number;
+    } = {},
+  ): TimelineEvent[] {
+    const clauses: string[] = ["seq > ?"];
+    const params: (string | number)[] = [afterSeq];
+    if (opts.maxSeq !== undefined) {
+      clauses.push("seq <= ?");
+      params.push(opts.maxSeq);
+    }
+    if (!opts.includeOffRecord) {
+      clauses.push("off_record = 0");
+    }
+    if (opts.sinceMs !== undefined) {
+      clauses.push("created_at >= ?");
+      params.push(opts.sinceMs);
+    }
+    if (opts.roles && opts.roles.length > 0) {
+      clauses.push(`role IN (${opts.roles.map(() => "?").join(", ")})`);
+      params.push(...opts.roles);
+    }
+    const limit = Math.min(Math.max(opts.limit ?? 100, 1), 1000);
+    const rows = this.db
+      .prepare(`SELECT * FROM events WHERE ${clauses.join(" AND ")} ORDER BY seq ASC LIMIT ?`)
       .all(...params, limit) as Record<string, unknown>[];
     return rows.map((r) => this.hydrateEvent(r));
   }

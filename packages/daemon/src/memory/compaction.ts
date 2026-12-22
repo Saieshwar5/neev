@@ -28,9 +28,12 @@ import { upsertMemorySmart } from "./contradiction.ts";
 import type { GeminiDecisionClient } from "./decision-model.ts";
 import type { NeevEmbeddingEngine } from "./embeddings.ts";
 import { renderKnowHowForPrompt } from "./knowhow.ts";
-import { extractEntities, isNoisyPaste, syncMemoryMarkdown } from "./sleep.ts";
+import { enforceImmutableGuard, extractEntities, isNoisyPaste, syncMemoryMarkdown } from "./sleep.ts";
 
 export const COMPACT_THRESHOLD_PCT = 75;
+// Close the Front Desk warm-seed blind spot: compact once >= 48 raw interactive turns accumulate
+// (Front Desk seeds up to 56 turns), so NO conversation turn ever falls between raw history & summary!
+export const MAX_UNCOMPACTED_TURNS = 48;
 // Smart model-aware Working Context ceiling: ~35% of the active model's window, capped at 96k tokens
 // (e.g. 128k → 44.8k, 200k → 70k, 1M → 96k) so every model gets generous verbatim runway while staying fast.
 const MAX_ACTIVE_RAW_BUDGET = 96_000;
@@ -143,7 +146,7 @@ export function computeContextBudget(
     usedTokens,
     pct,
     rawTurnsCount: rawEvents.length,
-    shouldCompact: pct >= COMPACT_THRESHOLD_PCT && rawEvents.length >= 12,
+    shouldCompact: (pct >= COMPACT_THRESHOLD_PCT && rawEvents.length >= 12) || rawEvents.length >= MAX_UNCOMPACTED_TURNS,
     latestCompaction,
     totalCompactions: allCompactions.length,
   };
@@ -221,16 +224,18 @@ export async function flushMemoriesBeforeCompaction(
   const sourceEventId = slice[slice.length - 1]?.id ?? null;
 
   // 1) LLM-distilled clean durable facts from the compaction pass
+  const userSlice = slice.filter((e) => e.role === "user" && !e.offRecord);
   for (const f of (opts.llmFacts ?? []).slice(0, 6)) {
     const clean = f.content.replace(/\s+/g, " ").trim();
     if (clean.length < 10 || isNoisyPaste(clean)) continue;
+    const guardedPerm = enforceImmutableGuard(f.permanence || "medium", null, userSlice, clean);
     const res = await upsertMemorySmart(
       store,
       paths,
       {
         content: clean,
         category: f.category || "fact",
-        permanence: f.permanence || "medium",
+        permanence: guardedPerm,
         entities: extractEntities(clean),
         sourceEventId,
         sourceQuote: clean.slice(0, 180),
@@ -338,7 +343,8 @@ export async function runContextCompaction(
   const MAX_COMPACT_CHARS = 28_000;
   const MAX_COMPACT_TURNS = 45;
   for (const e of candidates) {
-    const line = `[#${e.seq} ${e.role}]: ${e.content.replace(/\s+/g, " ").trim().slice(0, 600)}`;
+    const maxLen = e.role === "user" ? 1_000 : 600;
+    const line = `[#${e.seq} ${e.role}]: ${e.content.replace(/\s+/g, " ").trim().slice(0, maxLen)}`;
     if (sliceToCompact.length >= 2 && (sliceToCompact.length >= MAX_COMPACT_TURNS || transcriptChars + line.length + 1 > MAX_COMPACT_CHARS)) {
       break;
     }
