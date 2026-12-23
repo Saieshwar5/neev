@@ -122,6 +122,14 @@ export function NeedsMeCard(props: NeedsMeCardProps) {
       props.onReconnectProvider(rid);
       return;
     }
+    if (
+      item.rightTarget &&
+      (item.rightTarget.pathOrUrl?.startsWith("neev://memory") ||
+        (item.rightTarget.app === "home" && /memory/i.test(`${item.primaryLabel ?? ""} ${item.rightTarget.label ?? ""}`)))
+    ) {
+      props.onOpenRightTarget(item.rightTarget);
+      return;
+    }
     if (/schedule|automation/i.test(`${item.primaryLabel ?? ""} ${item.rightTarget?.label ?? ""}`) && !item.onApprove) {
       await sendResponse({ action: "approve" });
       props.onOpenScheduleDraft(item.title.replace(/^Automate recurring\s+/i, "").replace(/\s+workflow$/i, ""));

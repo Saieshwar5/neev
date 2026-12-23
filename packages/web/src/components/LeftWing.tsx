@@ -1407,7 +1407,7 @@ export function LeftWing(props: Props) {
                         {chapterBanner}
                         <div data-event-id={ev.id} className={`msg-row is-assistant ${grouped ? "is-grouped" : ""}`}>
                           <div className="msg-body" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                            <ChatMemoryInboxCard payload={chatMemoryInbox} />
+                            <ChatMemoryInboxCard payload={chatMemoryInbox} onReviewed={props.onRefresh} />
                           </div>
                         </div>
                       </React.Fragment>

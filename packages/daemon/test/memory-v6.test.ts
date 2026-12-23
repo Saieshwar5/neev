@@ -760,3 +760,84 @@ test("Pre-Compaction Memory Flush deduplicates overlapping durableFactsToFlush, 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Memory Inbox chat card persists confirm/reject status across reload and auto-resolves matching Needs Me notification", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neev-inbox-persist-"));
+  try {
+    const paths = resolvePaths(dir);
+    bootstrapNeevHome(paths);
+    const store = new NeevStore(paths.dbPath);
+
+    const m1 = store.addMemory({
+      content: "INFERRED: Prefers scoped high-signal sweeps over exhaustive scans.",
+      memoryType: "insight",
+      trust: "inferred",
+      reviewStatus: "pending_inbox",
+    });
+    const m2 = store.addMemory({
+      content: "INFERRED: Works late evenings on AI agent architecture.",
+      memoryType: "insight",
+      trust: "inferred",
+      reviewStatus: "pending_inbox",
+    });
+
+    const chatCardEv = store.appendEvent({
+      origin: "interactive",
+      role: "assistant",
+      content: "I learned 2 things today — look right?",
+      meta: {
+        memoryInbox: {
+          items: [
+            { id: m1.id, content: m1.content, memoryType: "insight", trust: "inferred" },
+            { id: m2.id, content: m2.content, memoryType: "insight", trust: "inferred" },
+          ],
+        },
+      },
+    });
+    const nmItem = store.createNeedsMeItem({
+      category: "proactive_move",
+      severity: "low",
+      kind: "decision_choice",
+      title: "Memory Inbox: 2 new memory proposals to check",
+      impact: "Preview",
+      recommendation: "Review in Memory Studio",
+      primaryLabel: "Review Memory Inbox",
+      secondaryLabel: "Dismiss",
+      rightTarget: { app: "home", label: "Memory Studio", pathOrUrl: "neev://memory/inbox" },
+      dedupeKey: "memory_inbox:2026-12-23",
+    });
+    store.close();
+
+    const daemon = new NeevDaemon({ neevHome: dir, replayMode: true });
+    const { url: base } = await daemon.start({ host: "127.0.0.1", port: 0 });
+    try {
+      // Confirm #1: persists status on chat event, but Needs Me stays open while #2 is still pending
+      const c1 = await fetch(`${base}/api/memory/inbox/${m1.id}/confirm`, { method: "POST" }).then((r) => r.json() as Promise<{ ok: boolean }>);
+      assert.equal(c1.ok, true);
+      const bootMid = (await fetch(`${base}/api/bootstrap`).then((r) => r.json())) as {
+        chatEvents: { id: string; meta?: { memoryInbox?: { items: { id: string; status?: string }[] } } }[];
+        needsMe: { id: string; status: string }[];
+      };
+      const evMid = bootMid.chatEvents.find((e) => e.id === chatCardEv.id);
+      assert.equal(evMid?.meta?.memoryInbox?.items.find((i) => i.id === m1.id)?.status, "confirmed");
+      assert.equal(evMid?.meta?.memoryInbox?.items.find((i) => i.id === m2.id)?.status, undefined);
+      assert.equal(bootMid.needsMe.some((n) => n.id === nmItem.id), true, "Needs Me stays open until all inbox items are reviewed");
+
+      // Reject #2: persists rejected status on chat event AND auto-resolves the memory_inbox Needs Me item!
+      const c2 = await fetch(`${base}/api/memory/inbox/${m2.id}/reject`, { method: "POST" }).then((r) => r.json() as Promise<{ ok: boolean }>);
+      assert.equal(c2.ok, true);
+      const bootAfter = (await fetch(`${base}/api/bootstrap`).then((r) => r.json())) as {
+        chatEvents: { id: string; meta?: { memoryInbox?: { items: { id: string; status?: string }[] } } }[];
+        needsMe: { id: string; status: string }[];
+      };
+      const evAfter = bootAfter.chatEvents.find((e) => e.id === chatCardEv.id);
+      assert.equal(evAfter?.meta?.memoryInbox?.items.find((i) => i.id === m1.id)?.status, "confirmed");
+      assert.equal(evAfter?.meta?.memoryInbox?.items.find((i) => i.id === m2.id)?.status, "rejected");
+      assert.equal(bootAfter.needsMe.some((n) => n.id === nmItem.id), false, "Needs Me memory_inbox notification must auto-resolve once 0 pending items remain");
+    } finally {
+      await daemon.stop();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

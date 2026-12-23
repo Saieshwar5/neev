@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { api } from "../api.ts";
 
 export interface ChatMemoryInboxItem {
@@ -6,17 +6,71 @@ export interface ChatMemoryInboxItem {
   content: string;
   memoryType?: string;
   trust?: string;
+  status?: "pending" | "confirmed" | "rejected";
 }
 
 export interface ChatMemoryInboxPayload {
   items: ChatMemoryInboxItem[];
 }
 
-export function ChatMemoryInboxCard({ payload }: { payload: ChatMemoryInboxPayload }) {
-  const [resolved, setResolved] = useState<Record<string, "confirmed" | "rejected">>({});
+export function ChatMemoryInboxCard({
+  payload,
+  onReviewed,
+}: {
+  payload: ChatMemoryInboxPayload;
+  onReviewed?: () => void;
+}) {
+  const items = payload.items ?? [];
+  const [resolved, setResolved] = useState<Record<string, "confirmed" | "rejected">>(() => {
+    const initial: Record<string, "confirmed" | "rejected"> = {};
+    for (const it of items) {
+      if (it.status === "confirmed" || it.status === "rejected") {
+        initial[it.id] = it.status;
+      }
+    }
+    return initial;
+  });
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const items = payload.items ?? [];
+  // Sync persisted statuses if event metadata updates over SSE, and cross-check live pending
+  // Memory Inbox for any legacy items lacking persisted `status` so refreshes never re-prompt!
+  useEffect(() => {
+    const nextFromMeta: Record<string, "confirmed" | "rejected"> = {};
+    let hasUnmarked = false;
+    for (const it of items) {
+      if (it.status === "confirmed" || it.status === "rejected") {
+        nextFromMeta[it.id] = it.status;
+      } else {
+        hasUnmarked = true;
+      }
+    }
+    if (Object.keys(nextFromMeta).length > 0) {
+      setResolved((prev) => ({ ...nextFromMeta, ...prev }));
+    }
+    if (!hasUnmarked || items.length === 0) return;
+
+    let cancelled = false;
+    void api
+      .memoryInbox()
+      .then((res) => {
+        if (cancelled) return;
+        const stillPending = new Set((res.items ?? []).map((m) => m.id));
+        const inferred: Record<string, "confirmed" | "rejected"> = {};
+        for (const it of items) {
+          if (!it.status && !stillPending.has(it.id)) {
+            inferred[it.id] = "confirmed";
+          }
+        }
+        if (Object.keys(inferred).length > 0) {
+          setResolved((prev) => ({ ...inferred, ...prev }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [items]);
+
   if (items.length === 0) return null;
 
   const remaining = items.filter((it) => !resolved[it.id]).length;
@@ -97,6 +151,7 @@ export function ChatMemoryInboxCard({ payload }: { payload: ChatMemoryInboxPaylo
                       try {
                         await api.confirmInboxMemory(item.id);
                         setResolved((prev) => ({ ...prev, [item.id]: "confirmed" }));
+                        onReviewed?.();
                       } finally {
                         setBusyId(null);
                       }
@@ -114,6 +169,7 @@ export function ChatMemoryInboxCard({ payload }: { payload: ChatMemoryInboxPaylo
                       try {
                         await api.rejectInboxMemory(item.id);
                         setResolved((prev) => ({ ...prev, [item.id]: "rejected" }));
+                        onReviewed?.();
                       } finally {
                         setBusyId(null);
                       }

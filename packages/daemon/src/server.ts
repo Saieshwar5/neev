@@ -2043,7 +2043,7 @@ export class NeevDaemon {
         recommendation: "Review in Memory Studio to 1-tap Confirm & Pin or Reject.",
         primaryLabel: "Review Memory Inbox",
         secondaryLabel: "Dismiss",
-        rightTarget: { app: "home", label: "Memory Studio" },
+        rightTarget: { app: "home", label: "Memory Studio", pathOrUrl: "neev://memory/inbox" },
         dedupeKey: `memory_inbox:${dayKey}`,
         expiresAt: Date.now() + 24 * 3_600_000,
       });
@@ -2095,7 +2095,7 @@ export class NeevDaemon {
         recommendation: "Open Memory Studio to inspect missed questions or re-sync embeddings.",
         primaryLabel: "Inspect Memory Quiz",
         secondaryLabel: "Dismiss",
-        rightTarget: { app: "home", label: "Memory Studio" },
+        rightTarget: { app: "home", label: "Memory Studio", pathOrUrl: "neev://memory/quiz" },
         dedupeKey: `memory_quiz_low:${dayKey}`,
         expiresAt: Date.now() + 24 * 3_600_000,
       });
@@ -3587,31 +3587,55 @@ export class NeevDaemon {
 
       const inboxConfirmMatch = /^\/api\/memory\/inbox\/([^/]+)\/confirm$/.exec(p);
       if (inboxConfirmMatch && method === "POST") {
-        const confirmed = this.store.confirmInboxMemory(decodeURIComponent(inboxConfirmMatch[1]!));
+        const memId = decodeURIComponent(inboxConfirmMatch[1]!);
+        const confirmed = this.store.confirmInboxMemory(memId);
         if (!confirmed) {
           sendJson(res, 404, { error: "Memory not found" });
           return;
+        }
+        const eventsUpdated = this.store.syncMemoryInboxEventStatus(memId, "confirmed");
+        let needsResolved = 0;
+        if (this.store.listPendingInboxMemories(1).length === 0) {
+          needsResolved = this.store.resolveNeedsMeByDedupePrefix("memory_inbox:");
         }
         syncMemoryMarkdown(this.paths, this.store);
         invalidateFrozenSnapshots();
         this.frontDesk.invalidateSessions();
         void this.embeddings.indexOne(this.store, "memory", confirmed.id, confirmed.content).catch(() => {});
         this.broker.publish({ type: "memory_changed" });
+        if (eventsUpdated > 0) {
+          this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        }
+        if (needsResolved > 0) {
+          this.broker.publish({ type: "needs_me_changed" });
+        }
         sendJson(res, 200, { ok: true, memory: confirmed, overview: this.memoryOverview() });
         return;
       }
 
       const inboxRejectMatch = /^\/api\/memory\/inbox\/([^/]+)\/reject$/.exec(p);
       if (inboxRejectMatch && method === "POST") {
-        const rejected = this.store.rejectInboxMemory(decodeURIComponent(inboxRejectMatch[1]!));
+        const memId = decodeURIComponent(inboxRejectMatch[1]!);
+        const rejected = this.store.rejectInboxMemory(memId);
         if (!rejected) {
           sendJson(res, 404, { error: "Memory not found" });
           return;
+        }
+        const eventsUpdated = this.store.syncMemoryInboxEventStatus(memId, "rejected");
+        let needsResolved = 0;
+        if (this.store.listPendingInboxMemories(1).length === 0) {
+          needsResolved = this.store.resolveNeedsMeByDedupePrefix("memory_inbox:");
         }
         syncMemoryMarkdown(this.paths, this.store);
         invalidateFrozenSnapshots();
         this.frontDesk.invalidateSessions();
         this.broker.publish({ type: "memory_changed" });
+        if (eventsUpdated > 0) {
+          this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+        }
+        if (needsResolved > 0) {
+          this.broker.publish({ type: "needs_me_changed" });
+        }
         sendJson(res, 200, { ok: true, memory: rejected, overview: this.memoryOverview() });
         return;
       }
