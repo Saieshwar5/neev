@@ -39,6 +39,7 @@ import {
   type MemoryType,
   type NeedsMeCallbackSpec,
   type NeedsMeCategory,
+  type NeedsMeDeliverySurface,
   type NeedsMeItem,
   type NeedsMeKind,
   type NeedsMePayload,
@@ -47,6 +48,7 @@ import {
   type PersonCard,
   type ProspectiveMemory,
   type ProspectiveMemoryStatus,
+  type QuietHandledReceipt,
   type RunnerId,
   type ScheduleDeliveryMode,
   type ScheduleEscalationPolicy,
@@ -842,11 +844,17 @@ export class NeevStore {
     if (!this.hasColumn("needs_me_items", "expires_at")) {
       this.db.exec("ALTER TABLE needs_me_items ADD COLUMN expires_at INTEGER");
     }
+    if (!this.hasColumn("needs_me_items", "surface")) {
+      this.db.exec("ALTER TABLE needs_me_items ADD COLUMN surface TEXT NOT NULL DEFAULT 'away_desk'");
+    }
     if (!this.hasColumn("approvals", "reason")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN reason TEXT");
     }
     if (!this.hasColumn("approvals", "task_title")) {
       this.db.exec("ALTER TABLE approvals ADD COLUMN task_title TEXT");
+    }
+    if (!this.hasColumn("approvals", "surface")) {
+      this.db.exec("ALTER TABLE approvals ADD COLUMN surface TEXT NOT NULL DEFAULT 'chat'");
     }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS trigger_runs (
@@ -2005,6 +2013,7 @@ export class NeevStore {
     summary: string;
     payloadJson: string;
     payloadHash: string;
+    surface?: NeedsMeDeliverySurface;
     reason?: string | null;
     taskTitle?: string | null;
     turnId?: string | null;
@@ -2012,10 +2021,11 @@ export class NeevStore {
   }): ApprovalCard {
     const id = `apr_${randomBytes(5).toString("hex")}`;
     const now = Date.now();
+    const surface: NeedsMeDeliverySurface = input.surface === "away_desk" ? "away_desk" : "chat";
     this.db
       .prepare(
-        `INSERT INTO approvals (id, origin, tool_name, action_kind, summary, payload_json, payload_hash, status, reason, task_title, turn_id, job_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?)`,
+        `INSERT INTO approvals (id, origin, tool_name, action_kind, summary, payload_json, payload_hash, status, surface, reason, task_title, turn_id, job_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2025,6 +2035,7 @@ export class NeevStore {
         redactSecrets(input.summary),
         redactSecrets(input.payloadJson),
         input.payloadHash,
+        surface,
         input.reason ? redactSecrets(input.reason) : null,
         input.taskTitle ? redactSecrets(input.taskTitle) : null,
         input.turnId ?? null,
@@ -2032,6 +2043,13 @@ export class NeevStore {
         now,
       );
     return this.getApproval(id)!;
+  }
+
+  setApprovalSurface(id: string, surface: NeedsMeDeliverySurface): ApprovalCard | null {
+    this.db
+      .prepare("UPDATE approvals SET surface = ? WHERE id = ?")
+      .run(surface === "away_desk" ? "away_desk" : "chat", id);
+    return this.getApproval(id);
   }
 
   findWaitingApprovalByHash(toolName: string, payloadHash: string, maxAgeMs = 5 * 60_000): ApprovalCard | null {
@@ -2048,14 +2066,28 @@ export class NeevStore {
 
   expireStaleApprovals(maxAgeMs = 5 * 60_000, reason = "Approval timed out"): number {
     const now = Date.now();
-    const cutoff = maxAgeMs <= 0 ? now + 1 : now - maxAgeMs;
+    if (maxAgeMs <= 0) {
+      // Startup sweep: expire all orphaned waiting approvals regardless of surface.
+      const info = this.db
+        .prepare(
+          `UPDATE approvals
+           SET status = 'expired', result_summary = COALESCE(result_summary, ?), decided_at = ?
+           WHERE status = 'waiting'`,
+        )
+        .run(reason, now);
+      return Number(info.changes ?? 0);
+    }
+    const chatCutoff = now - maxAgeMs;
+    const awayCutoff = now - Math.max(maxAgeMs, 12 * 60 * 60_000);
     const info = this.db
       .prepare(
         `UPDATE approvals
          SET status = 'expired', result_summary = COALESCE(result_summary, ?), decided_at = ?
-         WHERE status = 'waiting' AND created_at < ?`,
+         WHERE status = 'waiting'
+           AND ((COALESCE(surface, 'chat') != 'away_desk' AND created_at < ?)
+             OR (surface = 'away_desk' AND created_at < ?))`,
       )
-      .run(reason, now, cutoff);
+      .run(reason, now, chatCutoff, awayCutoff);
     return Number(info.changes ?? 0);
   }
 
@@ -2069,6 +2101,7 @@ export class NeevStore {
       payloadJson: String(r.payload_json),
       payloadHash: String(r.payload_hash),
       status: r.status as ApprovalCard["status"],
+      surface: r.surface === "away_desk" ? "away_desk" : "chat",
       resultSummary: r.result_summary ? String(r.result_summary) : null,
       reason: r.reason ? String(r.reason) : null,
       taskTitle: r.task_title ? String(r.task_title) : null,
@@ -4209,6 +4242,7 @@ export class NeevStore {
       secondaryLabel: String(r.secondary_label ?? "Decline"),
       rightTarget: parseJson<NeedsMeItem["rightTarget"]>(r.right_target_json) ?? undefined,
       status: String(r.status) as NeedsMeItem["status"],
+      surface: r.surface === "chat" ? "chat" : "away_desk",
       snoozedUntil: r.snoozed_until ? Number(r.snoozed_until) : null,
       payload: parseJson<NeedsMePayload>(r.payload_json),
       onApprove: parseJson<NeedsMeCallbackSpec>(r.on_approve_json),
@@ -4229,11 +4263,20 @@ export class NeevStore {
     return r ? this.mapNeedsMeRow(r) : null;
   }
 
+  setNeedsMeSurface(id: string, surface: NeedsMeDeliverySurface): NeedsMeItem | null {
+    const next: NeedsMeDeliverySurface = surface === "chat" ? "chat" : "away_desk";
+    this.db
+      .prepare("UPDATE needs_me_items SET surface = ?, updated_at = ? WHERE id = ?")
+      .run(next, Date.now(), id);
+    return this.getNeedsMeItem(id);
+  }
+
   createNeedsMeItem(input: {
     category?: NeedsMeCategory;
     severity?: "high" | "medium" | "low";
     kind?: NeedsMeKind;
     urgency?: NeedsMeUrgency;
+    surface?: NeedsMeDeliverySurface;
     title: string;
     impact?: string;
     recommendation?: string;
@@ -4250,6 +4293,7 @@ export class NeevStore {
     expiresAt?: number | null;
   }): NeedsMeItem {
     const now = Date.now();
+    const surface: NeedsMeDeliverySurface = input.surface === "chat" ? "chat" : "away_desk";
     const kind: NeedsMeKind =
       input.kind ??
       (input.payload?.draft
@@ -4308,7 +4352,7 @@ export class NeevStore {
         this.db
           .prepare(
             `UPDATE needs_me_items SET
-               category = ?, severity = ?, kind = ?, urgency = ?, title = ?, impact = ?, recommendation = ?,
+               category = ?, severity = ?, kind = ?, urgency = ?, surface = ?, title = ?, impact = ?, recommendation = ?,
                primary_label = ?, secondary_label = ?, right_target_json = ?, payload_json = ?, on_approve_json = ?,
                task_id = COALESCE(?, task_id), mission_id = COALESCE(?, mission_id),
                trigger_id = COALESCE(?, trigger_id), trigger_event_id = COALESCE(?, trigger_event_id),
@@ -4320,6 +4364,7 @@ export class NeevStore {
             severity,
             kind,
             urgency,
+            surface,
             input.title,
             input.impact ?? "",
             input.recommendation ?? "",
@@ -4344,11 +4389,11 @@ export class NeevStore {
     this.db
       .prepare(
         `INSERT INTO needs_me_items (
-           id, category, severity, kind, urgency, title, impact, recommendation,
+           id, category, severity, kind, urgency, surface, title, impact, recommendation,
            primary_label, secondary_label, right_target_json, payload_json, on_approve_json,
            task_id, mission_id, trigger_id, trigger_event_id, dedupe_key, expires_at,
            status, snoozed_until, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, ?, ?)`,
       )
       .run(
         id,
@@ -4356,6 +4401,7 @@ export class NeevStore {
         severity,
         kind,
         urgency,
+        surface,
         input.title,
         input.impact ?? "",
         input.recommendation ?? "",
@@ -4452,6 +4498,7 @@ export class NeevStore {
         primaryLabel,
         secondaryLabel: "Decline",
         status: "open",
+        surface: a.surface === "away_desk" ? "away_desk" : "chat",
         snoozedUntil: null,
         approvalId: a.id,
         toolName: a.toolName,
@@ -4467,6 +4514,128 @@ export class NeevStore {
     });
 
     return [...approvalItems, ...customItems];
+  }
+
+  /**
+   * Returns a concise, high-signal list of background work handled quietly since `sinceMs`
+   * (completed autonomous tasks, silent schedule runs, and fresh articles/deliverables)
+   * for the collapsible "Handled silently" drawer inside the While-You-Were-Away Desk.
+   */
+  listQuietHandledSince(sinceMs: number, limit = 12): QuietHandledReceipt[] {
+    const receipts: QuietHandledReceipt[] = [];
+    const cutoff = Math.max(0, sinceMs);
+
+    // 1. Completed autonomous / background agent tasks
+    try {
+      const taskRows = this.db
+        .prepare(
+          `SELECT id, title, result_summary, last_progress, updated_at
+           FROM agent_tasks
+           WHERE status = 'done' AND origin != 'interactive' AND updated_at >= ?
+           ORDER BY updated_at DESC LIMIT 8`,
+        )
+        .all(cutoff) as Record<string, unknown>[];
+      for (const r of taskRows) {
+        const title = String(r.title ?? "").replace(/^\[(?:Proactive|Schedule|Mission|Trigger)\]\s*/i, "").trim();
+        const summary = String(r.result_summary || r.last_progress || "Handled quietly").trim();
+        if (!title) continue;
+        receipts.push({
+          id: `qt_task_${String(r.id)}`,
+          kind: "task_done",
+          icon: "✓",
+          title,
+          summary: summary.slice(0, 140),
+          createdAt: Number(r.updated_at ?? Date.now()),
+        });
+      }
+    } catch {
+      // table may not have rows yet
+    }
+
+    // 2. Recent schedule runs that ran silently or completed cleanly
+    try {
+      const runRows = this.db
+        .prepare(
+          `SELECT sr.id, sr.ran_at, sr.outcome, sr.summary, s.name
+           FROM schedule_runs sr
+           LEFT JOIN schedules s ON s.id = sr.schedule_id
+           WHERE sr.ran_at >= ? AND sr.outcome IN ('silent_no_action', 'completed', 'done')
+           ORDER BY sr.ran_at DESC LIMIT 8`,
+        )
+        .all(cutoff) as Record<string, unknown>[];
+      for (const r of runRows) {
+        const name = String(r.name || "Routine check").trim();
+        const sum = String(r.summary || (r.outcome === "silent_no_action" ? "Checked — all clear" : "Completed quietly")).trim();
+        receipts.push({
+          id: `qt_sched_${String(r.id)}`,
+          kind: "schedule_run",
+          icon: "✓",
+          title: name,
+          summary: sum.slice(0, 140),
+          createdAt: Number(r.ran_at ?? Date.now()),
+        });
+      }
+    } catch {
+      // ignore if schedule_runs empty
+    }
+
+    // 3. Ready deliverables / articles created while away
+    try {
+      const delivRows = this.db
+        .prepare(
+          `SELECT id, name, path, created_at FROM deliverables WHERE created_at >= ? ORDER BY created_at DESC LIMIT 4`,
+        )
+        .all(cutoff) as Record<string, unknown>[];
+      for (const r of delivRows) {
+        const name = String(r.name || "Deliverable");
+        const pathStr = String(r.path || "");
+        receipts.push({
+          id: `qt_deliv_${String(r.id)}`,
+          kind: "deliverable",
+          icon: "📄",
+          title: name,
+          summary: "Ready to open in Viewport",
+          createdAt: Number(r.created_at ?? Date.now()),
+          ...(pathStr ? { rightTarget: { app: "browser", label: name, pathOrUrl: pathStr } } : {}),
+        });
+      }
+    } catch {
+      // ignore
+    }
+
+    try {
+      const artRows = this.db
+        .prepare(
+          `SELECT id, title, summary, created_at FROM articles WHERE created_at >= ? ORDER BY created_at DESC LIMIT 4`,
+        )
+        .all(cutoff) as Record<string, unknown>[];
+      for (const r of artRows) {
+        const title = String(r.title || "Article");
+        receipts.push({
+          id: `qt_art_${String(r.id)}`,
+          kind: "article",
+          icon: "📰",
+          title,
+          summary: String(r.summary || "Visual brief ready to read").slice(0, 140),
+          createdAt: Number(r.created_at ?? Date.now()),
+          articleId: String(r.id),
+        });
+      }
+    } catch {
+      // ignore
+    }
+
+    // Deduplicate by title+kind and sort newest first
+    const seen = new Set<string>();
+    return receipts
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .filter((r) => {
+        const k = `${r.kind}:${r.title.toLowerCase()}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      })
+      .slice(0, limit);
   }
 
   /**

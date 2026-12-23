@@ -374,4 +374,65 @@ export class NeedsMeEngine {
       item,
     };
   }
+
+  /**
+   * Transfers an open item from the "While You Were Away" Left Desk straight into active Chat
+   * so the founder can inspect, revise, or discuss it inline in conversation.
+   */
+  moveToChat(itemId: string): { ok: boolean; error?: string; summary: string; eventId?: string; item?: NeedsMeItem } {
+    const approval = this.deps.store.getApproval(itemId);
+    if (approval) {
+      if (approval.status !== "waiting") {
+        return { ok: false, error: "Approval is no longer waiting", summary: "Approval already decided" };
+      }
+      const updated = this.deps.store.setApprovalSurface(itemId, "chat") ?? approval;
+      const ev = this.deps.store.appendEvent({
+        origin: "interactive",
+        role: "approval",
+        content: updated.summary,
+        meta: {
+          approvalId: updated.id,
+          toolName: updated.toolName,
+          actionKind: updated.actionKind,
+          payloadHash: updated.payloadHash,
+          reason: updated.reason ?? undefined,
+          ...(updated.taskTitle ? { taskTitle: updated.taskTitle } : {}),
+          movedFromAway: true,
+        },
+      });
+      this.deps.broker.publish({ type: "approval_changed", approvalId: updated.id, status: updated.status });
+      this.deps.broker.publish({ type: "needs_me_changed", itemId: updated.id });
+      this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+      return {
+        ok: true,
+        summary: `Moved "${updated.summary}" into active chat.`,
+        eventId: ev.id,
+      };
+    }
+
+    const existing = this.deps.store.getNeedsMeItem(itemId);
+    if (!existing) {
+      return { ok: false, error: "Needs Me item not found", summary: "Needs Me item not found" };
+    }
+    const updated = this.deps.store.setNeedsMeSurface(itemId, "chat") ?? existing;
+    const ev = this.deps.store.appendEvent({
+      origin: "interactive",
+      role: "needs_me",
+      content: updated.title,
+      meta: {
+        needsMeId: updated.id,
+        needsMeKind: updated.kind,
+        title: updated.title,
+        movedFromAway: true,
+      },
+    });
+    this.deps.broker.publish({ type: "needs_me_changed", itemId: updated.id });
+    this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+    return {
+      ok: true,
+      summary: `Moved "${updated.title}" into active chat.`,
+      eventId: ev.id,
+      item: updated,
+    };
+  }
 }

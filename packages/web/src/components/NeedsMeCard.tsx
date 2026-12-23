@@ -5,6 +5,8 @@ import { api } from "../api.ts";
 export interface NeedsMeCardProps {
   item: NeedsMeItem;
   agentName: string;
+  variant?: "studio" | "desk" | "chat";
+  onMoveToChat?: () => Promise<void> | void;
   onResponded: (summary: string) => Promise<void> | void;
   onReconnectProvider: (runnerId: Exclude<RunnerId, "replay">) => void;
   onOpenScheduleDraft: (title: string) => void;
@@ -148,8 +150,16 @@ export function NeedsMeCard(props: NeedsMeCardProps) {
   const handoff = item.payload?.handoff;
   const toolPreview = item.payload?.toolArgsPreview;
 
+  const variant = props.variant ?? "studio";
+  const cardClass =
+    variant === "desk"
+      ? "os-card studio-needs-card is-desk-variant"
+      : variant === "chat"
+        ? "os-card studio-needs-card is-chat-variant"
+        : "os-card studio-needs-card";
+
   return (
-    <div className="os-card studio-needs-card" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+    <div className={cardClass} style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
       {/* Header Row */}
       <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
         <div style={{ minWidth: 0, flex: 1 }}>
@@ -626,7 +636,27 @@ export function NeedsMeCard(props: NeedsMeCardProps) {
               style={{ padding: "5px 10px", fontSize: 11.5 }}
               onClick={() => setShowRevision((v) => !v)}
             >
-              ✏️ Request Changes
+              ✏️ Revise
+            </button>
+          )}
+          {props.onMoveToChat && (
+            <button
+              type="button"
+              className="neev-btn"
+              style={{ padding: "5px 10px", fontSize: 11.5 }}
+              disabled={busy}
+              title={`Pull into active chat to discuss with ${props.agentName}`}
+              onClick={async () => {
+                if (busy) return;
+                setBusy(true);
+                try {
+                  await props.onMoveToChat?.();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              💬 Move to Chat
             </button>
           )}
         </div>

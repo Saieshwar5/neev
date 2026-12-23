@@ -19,6 +19,7 @@ import {
   inferViewportKindFromUrl,
   type AgentIdentity,
   type AgentRoleId,
+  type AwayBriefSnapshot,
   type ViewportKind,
   type BrowserAutoOpenMode,
   type ConnectorPackId,
@@ -26,12 +27,14 @@ import {
   type LockedUiElement,
   type MemoryOverviewSnapshot,
   type NeedsMeCallbackSpec,
+  type NeedsMeDeliverySurface,
   type NeedsMeKind,
   type NeedsMePayload,
   type NeedsMeResponsePayload,
   type NeedsMeUrgency,
   type NeevConfig,
   type NodeCapability,
+  type PresenceClientSurface,
   type RightWingContext,
   type RunnerId,
   type ScheduleDeliveryMode,
@@ -48,6 +51,7 @@ import {
   type WebhookAuthMode,
 } from "@neev/core";
 import { NeevVoiceEngine } from "./voice.ts";
+import { PresenceTracker } from "./presence.ts";
 import {
   BeforeAfterStore,
   buildMoveGhostDescriptor,
@@ -245,6 +249,7 @@ export class NeevDaemon {
   readonly store: NeevStore;
   readonly creds: CredentialStore;
   readonly broker: EventBroker;
+  readonly presence: PresenceTracker;
   readonly connectors: ConnectorHub;
   readonly liveEngine: LiveConnectorEngine;
   readonly gate: ActionGate;
@@ -347,6 +352,24 @@ export class NeevDaemon {
     commitBrainSnapshot(this.paths, "brain init");
     this.creds = new CredentialStore(this.paths.secretsPath);
     this.broker = new EventBroker();
+    const persistedAwayRaw = this.store.getKv("presence_away_since");
+    const persistedAwaySince = persistedAwayRaw ? Number(persistedAwayRaw) : null;
+    this.presence = new PresenceTracker({
+      initialAwaySince:
+        persistedAwaySince && Number.isFinite(persistedAwaySince) ? persistedAwaySince : Date.now(),
+      onChange: (snap) => {
+        try {
+          this.store.setKv("presence_away_since", snap.awaySince !== null ? String(snap.awaySince) : "");
+        } catch {
+          // non-fatal kv update
+        }
+        this.broker.publish({
+          type: "presence_changed",
+          presence: snap.presence,
+          activeClientCount: snap.activeClientCount,
+        });
+      },
+    });
     this.connectors = new ConnectorHub(this.store, this.broker);
     this.liveEngine = new LiveConnectorEngine(this.store, this.broker, this.connectors);
     this.gate = new ActionGate(this.store, this.broker);
@@ -391,6 +414,7 @@ export class NeevDaemon {
       vault: this.vault,
       blindFill: (opts) => blindFillActiveTab(this.buildBlindFillDeps(), opts),
       getListenUrl: () => this.listenUrl,
+      getDeliverySurface: () => this.presence.deliverySurface(),
     });
     this.upstreamMcp = new UpstreamMcpProxy({
       store: this.store,
@@ -454,7 +478,7 @@ export class NeevDaemon {
       jobs: this.jobs,
       getConfig: () => this.config,
       getAgentName: () => this.identity.name,
-      isUserAway: () => this.broker.clientCount === 0 || Date.now() - this.lastInteractiveAt > 20 * 60_000,
+      isUserAway: () => !this.presence.isActive(),
       decisionClient: this.decisionModel,
       embeddings: this.embeddings,
       safeMode: this.safeMode,
@@ -532,10 +556,10 @@ export class NeevDaemon {
       getRightWingContext: () => this.rightWingContext,
       getLockedUi: () => this.lockedUiElements,
       getDoctor: doctor,
-      isUserAway: () => this.broker.clientCount === 0 || Date.now() - this.lastInteractiveAt > 10 * 60_000,
+      isUserAway: () => !this.presence.isActive(),
       raiseNeedsMe: (input) => {
         try {
-          const item = this.store.createNeedsMeItem({
+          const item = this.createPresenceNeedsMe({
             category: "blocked_job",
             severity: "high",
             kind: "alert_escalation",
@@ -549,7 +573,6 @@ export class NeevDaemon {
             dedupeKey: `chat_catchup:${input.taskId}`,
             expiresAt: Date.now() + 6 * 3_600_000,
           });
-          this.broker.publish({ type: "needs_me_changed", itemId: item.id });
           return item.id;
         } catch {
           return null;
@@ -765,6 +788,83 @@ export class NeevDaemon {
     }
   }
 
+  /**
+   * Unified presence-aware NeedsMe creator:
+   * - Active in Neev (web / desktop / mobile) -> `surface: "chat"` + inline `role: "needs_me"` chat card
+   *   (unless `skipChatEvent: true`, e.g. browser handoff which posts its own ChatBrowserHandoffCard).
+   * - Away from Neev -> `surface: "away_desk"` so Chat stays clean and the Left Catch-Up Desk greets the founder on return.
+   */
+  private createPresenceNeedsMe(
+    input: Parameters<NeevStore["createNeedsMeItem"]>[0],
+    opts?: { skipChatEvent?: boolean },
+  ) {
+    const surface: NeedsMeDeliverySurface = input.surface ?? this.presence.deliverySurface();
+    const item = this.store.createNeedsMeItem({ ...input, surface });
+    if (surface === "chat" && !opts?.skipChatEvent) {
+      this.store.appendEvent({
+        origin: "interactive",
+        role: "needs_me",
+        content: item.title,
+        meta: {
+          needsMeId: item.id,
+          needsMeKind: item.kind,
+          title: item.title,
+          ...(item.taskId ? { taskId: item.taskId } : {}),
+        },
+      });
+      this.broker.publish({ type: "timeline_changed", latestSeq: this.store.getLatestSeq() });
+    }
+    this.broker.publish({ type: "needs_me_changed", itemId: item.id });
+    return item;
+  }
+
+  /**
+   * Builds the live "While You Were Away" briefing snapshot served on `/api/bootstrap` and `/api/away-brief`.
+   * Contains ONLY open items created while away (`surface === "away_desk"`), plus quietly handled receipts.
+   */
+  buildAwayBrief(): AwayBriefSnapshot {
+    const snap = this.presence.getSnapshot();
+    const allOpen = this.store.listNeedsMeItems();
+    const awayItems = allOpen.filter((item) => item.surface === "away_desk");
+
+    const dismissedAtRaw = this.store.getKv("away_quiet_dismissed_at");
+    const dismissedAt = dismissedAtRaw ? Number(dismissedAtRaw) : 0;
+    const lookbackStart =
+      snap.awaySince !== null
+        ? snap.awaySince
+        : snap.lastAwayDurationMs > 0
+          ? Date.now() - Math.max(snap.lastAwayDurationMs, 30 * 60_000)
+          : awayItems.length > 0
+            ? Math.min(...awayItems.map((i) => i.createdAt)) - 30 * 60_000
+            : Date.now() - 12 * 3_600_000;
+    const quietSince = Math.max(lookbackStart, Number.isFinite(dismissedAt) ? dismissedAt : 0);
+    const quietHandled = awayItems.length > 0 || snap.lastAwayDurationMs > 0
+      ? this.store.listQuietHandledSince(quietSince, 10)
+      : [];
+
+    const summaryParts: string[] = [];
+    if (quietHandled.length > 0) {
+      summaryParts.push(`Handled ${quietHandled.length} update${quietHandled.length === 1 ? "" : "s"} quietly.`);
+    }
+    if (awayItems.length > 0) {
+      summaryParts.push(
+        `${awayItems.length} ${awayItems.length === 1 ? "item needs" : "items need"} your call.`,
+      );
+    } else if (quietHandled.length === 0) {
+      summaryParts.push("All clear — nothing queued while you were away.");
+    }
+
+    return {
+      presence: snap.presence,
+      activeClientCount: snap.activeClientCount,
+      awaySince: snap.awaySince,
+      lastAwayDurationMs: snap.lastAwayDurationMs,
+      awayItems,
+      quietHandled,
+      summaryLine: summaryParts.join(" "),
+    };
+  }
+
   async handleProviderAuthExpired(runnerId: RunnerId, reason?: string): Promise<void> {
     if (this.stopping || runnerId === "replay") return;
     // 1) Drop any stale warm ACP/CLI process holding expired credentials
@@ -782,7 +882,7 @@ export class NeevDaemon {
         ? PROVIDER_CATALOG[runnerId as SetupBrainId].label
         : runnerId;
     if (!existing) {
-      const item = this.store.createNeedsMeItem({
+      this.createPresenceNeedsMe({
         category: "ops_exception",
         severity: "high",
         title: `Reconnect ${label} session`,
@@ -794,9 +894,8 @@ export class NeevDaemon {
         secondaryLabel: "Dismiss",
         rightTarget: { app: "home", label: `Reconnect ${runnerId}`, pathOrUrl: targetUrl },
       });
-      this.broker.publish({ type: "needs_me_changed", itemId: item.id });
     }
-    if (this.broker.clientCount === 0 && !this.replayMode) {
+    if (!this.presence.isActive() && !this.replayMode) {
       sendDesktopNotification({
         title: `${this.identity.name} · Reconnect ${label}`,
         body: `Your ${label} session expired. Click Reconnect in Neev or run \`neev auth login ${runnerId}\`.`,
@@ -1273,6 +1372,7 @@ export class NeevDaemon {
         category: out.riskyAction.kind === "money" ? "money_commitment" : "blocked_job",
         severity: "high",
         kind: "action_approval",
+        surface: this.presence.deliverySurface(),
         title: `Approve browser action: ${out.riskyAction.label}`,
         impact: out.riskyAction.reason,
         recommendation:
@@ -1343,6 +1443,7 @@ export class NeevDaemon {
         category: "blocked_job",
         severity: "high",
         kind: "human_handoff",
+        surface: this.presence.deliverySurface(),
         title: `Browser needs you (${(out.challenge.wall ?? "verification").toUpperCase()}): ${out.challenge.reason}`,
         impact: "Kiran paused browser automation and switched the tab to You Driving.",
         recommendation:
@@ -1683,6 +1784,7 @@ export class NeevDaemon {
           category: input.category,
           severity: input.severity,
           kind: isAskApproval ? "action_approval" : "human_handoff",
+          surface: this.presence.deliverySurface(),
           title: input.title,
           impact: input.impact,
           recommendation: input.recommendation,
@@ -2659,6 +2761,7 @@ export class NeevDaemon {
           rightWingContext: this.rightWingContext,
           homePanels: this.store.listHomePanels(),
           needsMe: this.store.listNeedsMeItems(),
+          awayBrief: this.buildAwayBrief(),
           autonomy: this.autonomy.getSnapshot(),
           driveRoots: this.drive.listRoots(),
           mounts: this.drive.listMounts(),
@@ -5249,8 +5352,52 @@ export class NeevDaemon {
         }
       }
 
+      // ─── Multi-Device Presence & "While You Were Away" Brief API ───
+      if (p === "/api/presence" && method === "GET") {
+        sendJson(res, 200, { ok: true, ...this.presence.getSnapshot(), awayBrief: this.buildAwayBrief() });
+        return;
+      }
+
+      if (p === "/api/presence" && method === "POST") {
+        const body = await readJsonBody(req);
+        const clientId = typeof body.clientId === "string" && body.clientId.trim() ? body.clientId.trim() : "web-default";
+        const rawSurface = typeof body.surface === "string" ? body.surface : "web";
+        const surface: PresenceClientSurface =
+          rawSurface === "desktop" || rawSurface === "mobile" || rawSurface === "cli" ? rawSurface : "web";
+        const snap = this.presence.reportHeartbeat({
+          clientId,
+          surface,
+          focused: body.focused === true,
+          visible: body.visible !== false,
+          lastInteractionAt: typeof body.lastInteractionAt === "number" ? body.lastInteractionAt : undefined,
+        });
+        sendJson(res, 200, { ok: true, ...snap, awayBrief: this.buildAwayBrief() });
+        return;
+      }
+
+      if (p === "/api/presence/leave" && method === "POST") {
+        const body: Record<string, unknown> = await readJsonBody(req).catch(() => ({}));
+        const clientId = typeof body.clientId === "string" && body.clientId.trim() ? body.clientId.trim() : "web-default";
+        const snap = this.presence.reportLeave(clientId);
+        sendJson(res, 200, { ok: true, ...snap });
+        return;
+      }
+
+      if (p === "/api/away-brief" && method === "GET") {
+        sendJson(res, 200, { ok: true, awayBrief: this.buildAwayBrief() });
+        return;
+      }
+
+      if (p === "/api/away-brief/dismiss" && method === "POST") {
+        this.presence.resetLastAwayDuration();
+        this.store.setKv("away_quiet_dismissed_at", String(Date.now()));
+        this.broker.publish({ type: "needs_me_changed" });
+        sendJson(res, 200, { ok: true, awayBrief: this.buildAwayBrief() });
+        return;
+      }
+
       if (p === "/api/needs-me" && method === "GET") {
-        sendJson(res, 200, { ok: true, items: this.store.listNeedsMeItems() });
+        sendJson(res, 200, { ok: true, items: this.store.listNeedsMeItems(), awayBrief: this.buildAwayBrief() });
         return;
       }
 
@@ -5261,11 +5408,14 @@ export class NeevDaemon {
           sendJson(res, 400, { error: "title is required" });
           return;
         }
-        const item = this.store.createNeedsMeItem({
+        const explicitSurface: NeedsMeDeliverySurface | undefined =
+          body.surface === "chat" || body.surface === "away_desk" ? body.surface : undefined;
+        const item = this.createPresenceNeedsMe({
           category: typeof body.category === "string" ? (body.category as never) : undefined,
           severity: body.severity === "high" || body.severity === "low" ? body.severity : undefined,
           kind: typeof body.kind === "string" ? (body.kind as NeedsMeKind) : undefined,
           urgency: typeof body.urgency === "string" ? (body.urgency as NeedsMeUrgency) : undefined,
+          ...(explicitSurface ? { surface: explicitSurface } : {}),
           title,
           impact: typeof body.impact === "string" ? body.impact : "",
           recommendation: typeof body.recommendation === "string" ? body.recommendation : "",
@@ -5281,8 +5431,19 @@ export class NeevDaemon {
           dedupeKey: typeof body.dedupeKey === "string" ? body.dedupeKey : null,
           expiresAt: typeof body.expiresAt === "number" ? body.expiresAt : null,
         });
-        this.broker.publish({ type: "needs_me_changed", itemId: item.id });
-        sendJson(res, 201, { ok: true, item, items: this.store.listNeedsMeItems() });
+        sendJson(res, 201, { ok: true, item, items: this.store.listNeedsMeItems(), awayBrief: this.buildAwayBrief() });
+        return;
+      }
+
+      const needMoveMatch = /^\/api\/needs-me\/([^/]+)\/move-to-chat$/.exec(p);
+      if (needMoveMatch && method === "POST") {
+        const itemId = decodeURIComponent(needMoveMatch[1]!);
+        const out = this.needsMe.moveToChat(itemId);
+        if (!out.ok) {
+          sendJson(res, 404, { ok: false, error: out.error ?? "Needs Me item not found" });
+          return;
+        }
+        sendJson(res, 200, { ...out, items: this.store.listNeedsMeItems(), awayBrief: this.buildAwayBrief() });
         return;
       }
 
@@ -5316,7 +5477,7 @@ export class NeevDaemon {
           sendJson(res, 404, { ok: false, error: out.error ?? "Needs Me item not found" });
           return;
         }
-        sendJson(res, 200, { ...out, items: this.store.listNeedsMeItems() });
+        sendJson(res, 200, { ...out, items: this.store.listNeedsMeItems(), awayBrief: this.buildAwayBrief() });
         return;
       }
 
@@ -6139,7 +6300,7 @@ export class NeevDaemon {
               .then((hits) => {
                 for (const pm of hits) {
                   this.store.markProspectiveTriggered(pm.id, ev.id);
-                  const nm = this.store.createNeedsMeItem({
+                  this.createPresenceNeedsMe({
                     category: "proactive_move",
                     severity: "medium",
                     title: `Reminder triggered: ${pm.triggerText}`,
@@ -6148,13 +6309,12 @@ export class NeevDaemon {
                     primaryLabel: "Got it",
                     secondaryLabel: "Dismiss",
                   });
-                  this.broker.publish({ type: "needs_me_changed", itemId: nm.id });
                   this.broker.publish({ type: "memory_changed" });
                 }
               })
               .catch(() => {});
           }
-          if (this.broker.clientCount > 0) return;
+          if (this.presence.isActive()) return;
           if (notice.type === "approval_changed" && notice.status === "waiting") {
             const card = this.store.getApproval(notice.approvalId);
             sendDesktopNotification({

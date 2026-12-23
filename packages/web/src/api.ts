@@ -10,6 +10,7 @@ import type {
   ApprovalCard,
   AsyncJob,
   AutonomySnapshot,
+  AwayBriefSnapshot,
   BrainHistoryCommit,
   CalendarData,
   CommitmentRecord,
@@ -266,6 +267,7 @@ export interface BootstrapPayload {
   rightWingContext: RightWingContext;
   homePanels: HomePanel[];
   needsMe: NeedsMeItem[];
+  awayBrief?: AwayBriefSnapshot;
   autonomy: AutonomySnapshot;
   driveRoots?: DriveRootPayload[];
   mounts?: FolderMount[];
@@ -1126,9 +1128,65 @@ export const api = {
       resolvedMissionId?: string;
       learnedMemory?: boolean;
       items: NeedsMeItem[];
+      awayBrief?: AwayBriefSnapshot;
     }>(`/api/needs-me/${encodeURIComponent(id)}/respond`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  needsMeMoveToChat: (id: string) =>
+    req<{
+      ok: boolean;
+      summary: string;
+      eventId?: string;
+      item?: NeedsMeItem;
+      items: NeedsMeItem[];
+      awayBrief?: AwayBriefSnapshot;
+    }>(`/api/needs-me/${encodeURIComponent(id)}/move-to-chat`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  reportPresence: (payload: {
+    clientId: string;
+    surface: "web" | "desktop" | "mobile" | "cli";
+    focused: boolean;
+    visible: boolean;
+    lastInteractionAt?: number;
+  }) =>
+    req<{
+      ok: boolean;
+      presence: "active" | "away";
+      activeClientCount: number;
+      awaySince: number | null;
+      lastAwayDurationMs: number;
+      awayBrief?: AwayBriefSnapshot;
+    }>("/api/presence", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  leavePresence: (clientId: string) => {
+    const body = JSON.stringify({ clientId });
+    if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+      try {
+        navigator.sendBeacon("/api/presence/leave", new Blob([body], { type: "application/json" }));
+        return Promise.resolve({ ok: true });
+      } catch {
+        // fallback to fetch keepalive
+      }
+    }
+    return fetch("/api/presence/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+      keepalive: true,
+    })
+      .then(() => ({ ok: true }))
+      .catch(() => ({ ok: false }));
+  },
+  getAwayBrief: () => req<{ ok: boolean; awayBrief: AwayBriefSnapshot }>("/api/away-brief"),
+  dismissAwayBrief: () =>
+    req<{ ok: boolean; awayBrief: AwayBriefSnapshot }>("/api/away-brief/dismiss", {
+      method: "POST",
+      body: JSON.stringify({}),
     }),
   // v7 Universal Triggers, Inbound Webhooks & $0 MCP Delta Watchers
   createTrigger: (payload: {

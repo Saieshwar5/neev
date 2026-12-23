@@ -16,6 +16,7 @@ import {
   type ActionKind,
   type ConnectorPackId,
   type EventOrigin,
+  type NeedsMeDeliverySurface,
   type NodeTransport,
   type ScheduleIntervalSpec,
   type ViewportKind,
@@ -87,6 +88,8 @@ export interface ToolContext {
   autonomy?: AutonomyEngine;
   blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
   getListenUrl?: () => string;
+  /** Live presence-aware delivery target ("chat" when founder is active, "away_desk" when away). */
+  getDeliverySurface?: () => NeedsMeDeliverySurface;
   origin: EventOrigin;
   turnId?: string | null;
   jobId?: string | null;
@@ -185,6 +188,7 @@ export class ToolRegistry {
     vault?: NeevPasswordVault;
     blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
     getListenUrl?: () => string;
+    getDeliverySurface?: () => NeedsMeDeliverySurface;
   };
 
   constructor(deps: {
@@ -202,6 +206,7 @@ export class ToolRegistry {
     vault?: NeevPasswordVault;
     blindFill?: (opts?: BlindFillOptions) => Promise<BlindFillResult>;
     getListenUrl?: () => string;
+    getDeliverySurface?: () => NeedsMeDeliverySurface;
   }) {
     this.deps = deps;
     this.registerBuiltins();
@@ -2165,11 +2170,17 @@ export class ToolRegistry {
             }
           : null;
         const expiresAt = args.expiresInMinutes ? Date.now() + Math.round(args.expiresInMinutes * 60_000) : null;
+        const surface: NeedsMeDeliverySurface = ctx.getDeliverySurface
+          ? ctx.getDeliverySurface()
+          : ctx.origin === "interactive"
+            ? "chat"
+            : "away_desk";
         const item = ctx.store.createNeedsMeItem({
           kind: args.kind,
           category: args.category,
           severity: args.severity,
           urgency: args.urgency,
+          surface,
           title: args.title,
           impact: args.impact,
           recommendation: args.recommendation,
@@ -2185,6 +2196,20 @@ export class ToolRegistry {
           dedupeKey: args.dedupeKey ?? null,
           expiresAt,
         });
+        if (surface === "chat") {
+          ctx.store.appendEvent({
+            origin: "interactive",
+            role: "needs_me",
+            content: item.title,
+            meta: {
+              needsMeId: item.id,
+              needsMeKind: item.kind,
+              title: item.title,
+              ...(item.taskId ? { taskId: item.taskId } : {}),
+            },
+          });
+          ctx.broker.publish({ type: "timeline_changed", latestSeq: ctx.store.getLatestSeq() });
+        }
         ctx.broker.publish({ type: "needs_me_changed", itemId: item.id });
         return { data: { item }, summary: `Raised Needs Me (${item.kind}): "${item.title}"` };
       },
@@ -4610,12 +4635,18 @@ export class ToolRegistry {
           const linkedTask = this.deps.store.getAgentTask(opts.jobId);
           if (linkedTask?.title) taskTitle = linkedTask.title;
         }
+        const surface: NeedsMeDeliverySurface = this.deps.getDeliverySurface
+          ? this.deps.getDeliverySurface()
+          : opts.origin === "interactive"
+            ? "chat"
+            : "away_desk";
         const card = this.deps.gate.hold({
           origin: opts.origin,
           toolName: name,
           actionKind: def.actionKind,
           summary,
           payload: args,
+          surface,
           reason: check.reason,
           taskTitle,
           turnId: opts.turnId,
@@ -4623,20 +4654,26 @@ export class ToolRegistry {
         });
 
         if (!card.deduplicated) {
-          this.deps.store.appendEvent({
-            origin: opts.origin,
-            role: "approval",
-            content: summary,
-            meta: {
-              approvalId: card.id,
-              toolName: name,
-              actionKind: def.actionKind,
-              payloadHash: card.payloadHash,
-              reason: check.reason,
-              ...(taskTitle ? { taskTitle } : {}),
-            },
-          });
-          this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+          if (surface === "chat") {
+            // Founder is actively present: even parallel/background worker approvals appear inline in Chat!
+            this.deps.store.appendEvent({
+              origin: "interactive",
+              role: "approval",
+              content: summary,
+              meta: {
+                approvalId: card.id,
+                toolName: name,
+                actionKind: def.actionKind,
+                payloadHash: card.payloadHash,
+                reason: check.reason,
+                ...(taskTitle ? { taskTitle } : {}),
+              },
+            });
+            this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+          } else {
+            // Founder is away: keep Chat clean and stage the approval in the While-You-Were-Away Desk.
+            this.deps.broker.publish({ type: "needs_me_changed", itemId: card.id });
+          }
         }
 
         if (!opts.waitForApproval) {

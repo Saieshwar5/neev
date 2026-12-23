@@ -8,6 +8,7 @@ import {
   type LockedUiElement,
   type NeedsMeItem,
   type RightWingContext,
+  type RunnerId,
   type ServerNotice,
   type UiFeedbackChip,
   type ViewportKind,
@@ -18,6 +19,7 @@ import { AgentAvatar3D, type AgentPresenceState } from "./components/AgentAvatar
 import { AgentOsModal, type AgentOsTab } from "./components/AgentOsModal.tsx";
 import { FirstRunWizard } from "./components/FirstRunWizard.tsx";
 import { ArticleReaderModal } from "./components/ArticleReaderModal.tsx";
+import { AwayCatchUpDesk } from "./components/AwayCatchUpDesk.tsx";
 import { CommandSearchModal } from "./components/CommandSearchModal.tsx";
 import { CompanionPresenceCard } from "./components/CompanionPresenceCard.tsx";
 import { LeftWing, type AttachedChatFile } from "./components/LeftWing.tsx";
@@ -129,13 +131,25 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Centered Blurred Liquid Glass Agent OS Modal (opens in the middle when clicking Kiran!)
+  // Centered Blurred Liquid Glass Agent OS Modal (Pull-based Studio: Files, Memory, Automations, Integrations, Preferences)
   const [agentOsOpen, setAgentOsOpen] = useState(false);
   const [agentOsTab, setAgentOsTab] = useState<AgentOsTab>("home");
   const [setupWizardOpen, setSetupWizardOpen] = useState(false);
   const [setupDismissed, setSetupDismissed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [openArticleId, setOpenArticleId] = useState<string | null>(null);
+
+  // Presence-Aware "While You Were Away" Left Desk state
+  const [awayTucked, setAwayTucked] = useState(false);
+  const [awayAllClearFlash, setAwayAllClearFlash] = useState(false);
+  const [splitAwayPopoverOpen, setSplitAwayPopoverOpen] = useState(false);
+  const [narrowAwaySheetOpen, setNarrowAwaySheetOpen] = useState(false);
+  const prevAwayCountRef = useRef<number>(0);
+  const allClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clientIdRef = useRef<string>(
+    `${typeof window !== "undefined" && window.neevDesktop?.isDesktop ? "desktop" : "web"}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+  );
+  const lastInteractionAtRef = useRef<number>(Date.now());
 
   // Dynamic Agent-First Adaptive Viewport (empty at rest & during silent background work!)
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -163,6 +177,76 @@ export function App() {
   const [filesRefreshSeq, setFilesRefreshSeq] = useState(0);
   const [vaultRefreshSeq, setVaultRefreshSeq] = useState(0);
   const [shellToast, setShellToast] = useState<string | null>(null);
+
+  // Multi-device Presence Heartbeat (Desktop / Web / Mobile-ready):
+  // Active -> everything (even parallel agent work) stays in Chat. Away -> curated into Left Catch-Up Desk.
+  useEffect(() => {
+    const surface = window.neevDesktop?.isDesktop ? "desktop" : "web";
+    const clientId = clientIdRef.current;
+    let lastPingAt = 0;
+
+    const sendHeartbeat = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastPingAt < 4_000) return;
+      lastPingAt = now;
+      const visible = document.visibilityState !== "hidden";
+      const focused = typeof document.hasFocus === "function" ? document.hasFocus() : visible;
+      void api
+        .reportPresence({
+          clientId,
+          surface,
+          focused,
+          visible,
+          lastInteractionAt: lastInteractionAtRef.current,
+        })
+        .then((res) => {
+          if (res?.awayBrief) {
+            setData((prev) => (prev ? { ...prev, awayBrief: res.awayBrief } : prev));
+          }
+        })
+        .catch(() => {
+          // non-fatal during transient daemon restarts
+        });
+    };
+
+    const markInteraction = () => {
+      lastInteractionAtRef.current = Date.now();
+    };
+    const onFocusOrVisible = () => {
+      if (document.visibilityState !== "hidden") {
+        lastInteractionAtRef.current = Date.now();
+      }
+      sendHeartbeat(true);
+    };
+    const onBlur = () => sendHeartbeat(true);
+    const onLeave = () => {
+      void api.leavePresence(clientId);
+    };
+
+    sendHeartbeat(true);
+    const interval = window.setInterval(() => sendHeartbeat(true), 20_000);
+    window.addEventListener("focus", onFocusOrVisible);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    window.addEventListener("pointerdown", markInteraction, { passive: true });
+    window.addEventListener("keydown", markInteraction, { passive: true });
+    window.addEventListener("wheel", markInteraction, { passive: true });
+    window.addEventListener("pagehide", onLeave);
+    window.addEventListener("beforeunload", onLeave);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocusOrVisible);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      window.removeEventListener("pointerdown", markInteraction);
+      window.removeEventListener("keydown", markInteraction);
+      window.removeEventListener("wheel", markInteraction);
+      window.removeEventListener("pagehide", onLeave);
+      window.removeEventListener("beforeunload", onLeave);
+      onLeave();
+    };
+  }, []);
 
   // Resizable Split Ratio (persisted in localStorage — defaults strictly to 40% Chat / 60% Viewport!)
   const [splitRatio, setSplitRatio] = useState<number>(() => {
@@ -541,6 +625,7 @@ export function App() {
         notice.type === "mcp_changed" ||
         notice.type === "browser_changed" ||
         notice.type === "needs_me_changed" ||
+        notice.type === "presence_changed" ||
         notice.type === "autonomy_changed"
       ) {
         scheduleReload();
@@ -893,6 +978,89 @@ export function App() {
     }
   }, [data, reload]);
 
+  const awayItems: NeedsMeItem[] = data?.awayBrief?.awayItems ?? (data?.needsMe ?? []).filter((i) => i.surface === "away_desk");
+  const quietHandled = data?.awayBrief?.quietHandled ?? [];
+
+  // Smooth "You're all caught up ✓" beat before gliding the Left Away Desk back into Calm Rest
+  useEffect(() => {
+    const count = awayItems.length;
+    const prev = prevAwayCountRef.current;
+    if (prev > 0 && count === 0 && !browserOpen && !awayTucked) {
+      setAwayAllClearFlash(true);
+      if (allClearTimerRef.current) clearTimeout(allClearTimerRef.current);
+      allClearTimerRef.current = setTimeout(() => {
+        setAwayAllClearFlash(false);
+        allClearTimerRef.current = null;
+      }, 1050);
+    } else if (count > 0) {
+      setAwayAllClearFlash(false);
+      if (allClearTimerRef.current) {
+        clearTimeout(allClearTimerRef.current);
+        allClearTimerRef.current = null;
+      }
+      if (prev === 0) {
+        // Fresh batch arrived while away -> un-tuck cleanly so founder sees it on return
+        setAwayTucked(false);
+      }
+    }
+    prevAwayCountRef.current = count;
+  }, [awayItems.length, browserOpen, awayTucked]);
+
+  useEffect(() => {
+    return () => {
+      if (allClearTimerRef.current) clearTimeout(allClearTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!browserOpen || awayItems.length === 0) {
+      setSplitAwayPopoverOpen(false);
+    }
+  }, [browserOpen, awayItems.length]);
+
+  const handleMoveAwayToChat = useCallback(
+    async (itemId: string) => {
+      try {
+        const res = await api.needsMeMoveToChat(itemId);
+        setSplitAwayPopoverOpen(false);
+        setNarrowAwaySheetOpen(false);
+        setShellToast(res.summary || "Moved into active chat.");
+        setFocusComposerSignal((n) => n + 1);
+        void reload();
+      } catch (err) {
+        setShellToast(err instanceof Error ? err.message : "Could not move item to chat.");
+      }
+    },
+    [reload],
+  );
+
+  const handleDismissQuiet = useCallback(async () => {
+    try {
+      await api.dismissAwayBrief();
+      void reload();
+    } catch {
+      // ignore
+    }
+  }, [reload]);
+
+  const handleReconnectProvider = useCallback(
+    (_rid: Exclude<RunnerId, "replay">) => {
+      setSplitAwayPopoverOpen(false);
+      setNarrowAwaySheetOpen(false);
+      openAgentOs("tony");
+    },
+    [openAgentOs],
+  );
+
+  const handleOpenScheduleDraft = useCallback(
+    (_title: string) => {
+      setSplitAwayPopoverOpen(false);
+      setNarrowAwaySheetOpen(false);
+      openAgentOs("automations");
+    },
+    [openAgentOs],
+  );
+
   if (loadError && !data) {
     return (
       <div
@@ -968,11 +1136,20 @@ export function App() {
   const suspendedForOverlay = agentOsOpen || searchOpen || Boolean(openArticleId) || (browserMaximized && floatingOpen);
   const activeArticle = openArticleId ? (data.articles ?? []).find((a) => a.id === openArticleId) ?? null : null;
 
-  const shellModeClass = !browserOpen
-    ? "living-mode-rest"
-    : browserMaximized
+  const showDesktopAwayRail =
+    !browserOpen &&
+    !browserMaximized &&
+    viewportWidth >= 1040 &&
+    !awayTucked &&
+    (awayItems.length > 0 || awayAllClearFlash);
+
+  const shellModeClass = browserOpen
+    ? browserMaximized
       ? "living-mode-deep"
-      : "living-mode-split";
+      : "living-mode-split"
+    : showDesktopAwayRail
+      ? "living-mode-away"
+      : "living-mode-rest";
 
   const shellStyle =
     browserOpen && !browserMaximized
@@ -998,34 +1175,47 @@ export function App() {
         style={shellStyle}
         className={`living-workspace-shell ${shellModeClass} ${agentOsOpen || Boolean(openArticleId) ? "is-blurred" : ""}`}
       >
-        {/* 1. VERTICAL LIVING LIQUID GLASS COMPANION CARD (Open left margin in Quiet 0% Mode on desktop >= 1080px) */}
-        {!browserMaximized && !browserOpen && viewportWidth >= 1080 && (
-          <div className={`living-agent-portal-anchor ${agentOsOpen ? "is-morphed-away" : ""}`}>
-            <CompanionPresenceCard
-              mode="vertical"
+        {/* 1. FLOATING LIQUID GLASS "WHILE YOU WERE AWAY" DESK (Left Wing — 0px when calm OR when Right Viewport opens!) */}
+        <aside
+          className={`living-away-col ${showDesktopAwayRail ? "is-open" : "is-hidden"}`}
+          aria-hidden={!showDesktopAwayRail}
+        >
+          {(showDesktopAwayRail || awayItems.length > 0) && !browserOpen && viewportWidth >= 1040 && (
+            <AwayCatchUpDesk
+              mode="rail"
               avatarId={avatarId}
               identity={data.identity}
               presenceState={presenceState}
-              activeTurn={data.activeTurn}
-              agentTasks={data.agentTasks ?? []}
-              chatEvents={data.chatEvents}
-              needsMe={data.needsMe}
-              autonomy={data.autonomy}
-              autonomousPaused={data.config.autonomousPaused}
-              quietBrowsing={quietBrowsing}
-              stageTabCount={tabCount}
-              readyReveal={readyRevealChip}
-              onOpenReadyReveal={handleOpenReadyReveal}
-              live3d={!browserMaximized}
-              paused3d={agentOsOpen}
-              onOpenAgentOs={openAgentOs}
-              onWatchStage={handlePeekLive}
+              live3d={showDesktopAwayRail && !agentOsOpen}
+              paused3d={agentOsOpen || !showDesktopAwayRail}
+              awayItems={awayItems}
+              quietHandled={quietHandled}
+              awayDurationMs={data.awayBrief?.lastAwayDurationMs ?? 0}
+              summaryLine={data.awayBrief?.summaryLine}
+              allClearFlash={awayAllClearFlash}
+              onTuck={() => {
+                setAwayTucked(true);
+                setShellToast("Tucked away — click the top-left badge anytime to finish catching up.");
+              }}
+              onOpenStudio={openAgentOs}
+              onResponded={async (summary) => {
+                setShellToast(summary);
+                await reload();
+              }}
+              onMoveToChat={handleMoveAwayToChat}
+              onReconnectProvider={handleReconnectProvider}
+              onOpenScheduleDraft={handleOpenScheduleDraft}
               onOpenRightTarget={handleOpenRightTarget}
+              onOpenArticle={(id) => {
+                setAgentOsOpen(false);
+                setSearchOpen(false);
+                setOpenArticleId(id);
+              }}
+              onDismissQuiet={handleDismissQuiet}
               onRefresh={() => void reload()}
-              onToast={setShellToast}
             />
-          </div>
-        )}
+          )}
+        </aside>
 
         {/* 2. QUIET-MODE TOP-RIGHT WHISPER (Zero permanent browser buttons — only Peek/Ready when relevant + theme!) */}
         {!browserOpen && (
@@ -1075,8 +1265,39 @@ export function App() {
 
         {/* 3. CENTERED (0%) OR LEFT 40% CO-WORK CHAT STREAM */}
         <section className="living-stream-col">
+          {/* Quiet Corner Orb (Desktop Calm Rest — ONLY when Left Away Desk is hidden & Right Viewport is closed!) */}
+          {!browserMaximized && !browserOpen && !showDesktopAwayRail && viewportWidth >= 1040 && (
+            <div className={`living-corner-orb-anchor ${agentOsOpen ? "is-morphed-away" : ""}`}>
+              <CompanionPresenceCard
+                mode="orb"
+                avatarId={avatarId}
+                identity={data.identity}
+                presenceState={presenceState}
+                activeTurn={data.activeTurn}
+                agentTasks={data.agentTasks ?? []}
+                chatEvents={data.chatEvents}
+                needsMe={data.needsMe}
+                awayWaitingCount={awayItems.length}
+                onReopenAwayDesk={() => setAwayTucked(false)}
+                autonomy={data.autonomy}
+                autonomousPaused={data.config.autonomousPaused}
+                quietBrowsing={quietBrowsing}
+                stageTabCount={tabCount}
+                readyReveal={readyRevealChip}
+                onOpenReadyReveal={handleOpenReadyReveal}
+                live3d={!browserMaximized}
+                paused3d={agentOsOpen}
+                onOpenAgentOs={openAgentOs}
+                onWatchStage={handlePeekLive}
+                onOpenRightTarget={handleOpenRightTarget}
+                onRefresh={() => void reload()}
+                onToast={setShellToast}
+              />
+            </div>
+          )}
+
           {/* Silky top gradient mask + Floating Top-of-Chat Companion Pill when Viewport is open (40/60) or narrow screen */}
-          {!browserMaximized && (browserOpen || viewportWidth < 1080) && (
+          {!browserMaximized && (browserOpen || viewportWidth < 1040) && (
             <>
               <div className="living-chat-top-fade" aria-hidden="true" />
               <div className={`living-split-portal-row ${agentOsOpen ? "is-morphed-away" : ""}`}>
@@ -1089,6 +1310,14 @@ export function App() {
                   agentTasks={data.agentTasks ?? []}
                   chatEvents={data.chatEvents}
                   needsMe={data.needsMe}
+                  awayWaitingCount={awayItems.length}
+                  onToggleAwayPopover={() => {
+                    if (browserOpen) {
+                      setSplitAwayPopoverOpen((v) => !v);
+                    } else {
+                      setNarrowAwaySheetOpen((v) => !v);
+                    }
+                  }}
                   autonomy={data.autonomy}
                   autonomousPaused={data.config.autonomousPaused}
                   quietBrowsing={quietBrowsing}
@@ -1106,6 +1335,113 @@ export function App() {
                 />
               </div>
             </>
+          )}
+
+          {/* Non-blocking Floating Away Popover (only when founder peeks at waiting away items while Right Viewport is open) */}
+          {browserOpen && !browserMaximized && splitAwayPopoverOpen && awayItems.length > 0 && (
+            <div className="split-away-popover" role="dialog" aria-label="While you were away">
+              <div className="split-away-popover-head">
+                <span>While you were away ({awayItems.length})</span>
+                <button
+                  type="button"
+                  className="micro-action-btn"
+                  onClick={() => setSplitAwayPopoverOpen(false)}
+                  aria-label="Close"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="split-away-popover-list">
+                {awayItems.slice(0, 6).map((item) => (
+                  <div key={item.id} className="split-away-popover-item">
+                    <div className="split-away-popover-title">{item.title}</div>
+                    {item.impact && <div className="split-away-popover-sub">{item.impact}</div>}
+                    <div className="split-away-popover-actions">
+                      {item.rightTarget ? (
+                        <button
+                          type="button"
+                          className="neev-btn neev-btn-accent"
+                          style={{ padding: "4px 10px", fontSize: 11.5 }}
+                          onClick={() => {
+                            setSplitAwayPopoverOpen(false);
+                            handleOpenRightTarget(item.rightTarget!);
+                          }}
+                        >
+                          ↗ {item.rightTarget.label}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="neev-btn neev-btn-accent"
+                          style={{ padding: "4px 10px", fontSize: 11.5 }}
+                          onClick={async () => {
+                            const res = await api.needsMeRespond(item.id, { action: "approve" });
+                            setShellToast(res.summary || `Handled "${item.title}".`);
+                            void reload();
+                          }}
+                        >
+                          {item.primaryLabel || "Approve"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="neev-btn"
+                        style={{ padding: "4px 9px", fontSize: 11.5 }}
+                        onClick={() => void handleMoveAwayToChat(item.id)}
+                      >
+                        💬 Chat
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="split-away-popover-foot">
+                Close the Right Viewport anytime and the Left Desk glides right back.
+              </div>
+            </div>
+          )}
+
+          {/* Narrow / Mobile Catch-Up Sheet Overlay (< 1040px) */}
+          {!browserOpen && viewportWidth < 1040 && narrowAwaySheetOpen && awayItems.length > 0 && (
+            <div className="narrow-away-sheet-backdrop" onClick={() => setNarrowAwaySheetOpen(false)}>
+              <div className="narrow-away-sheet-wrap" onClick={(e) => e.stopPropagation()}>
+                <AwayCatchUpDesk
+                  mode="sheet"
+                  avatarId={avatarId}
+                  identity={data.identity}
+                  presenceState={presenceState}
+                  live3d={!agentOsOpen}
+                  paused3d={agentOsOpen}
+                  awayItems={awayItems}
+                  quietHandled={quietHandled}
+                  awayDurationMs={data.awayBrief?.lastAwayDurationMs ?? 0}
+                  summaryLine={data.awayBrief?.summaryLine}
+                  allClearFlash={awayAllClearFlash}
+                  onTuck={() => setNarrowAwaySheetOpen(false)}
+                  onOpenStudio={(tab) => {
+                    setNarrowAwaySheetOpen(false);
+                    openAgentOs(tab);
+                  }}
+                  onResponded={async (summary) => {
+                    setShellToast(summary);
+                    await reload();
+                  }}
+                  onMoveToChat={handleMoveAwayToChat}
+                  onReconnectProvider={handleReconnectProvider}
+                  onOpenScheduleDraft={handleOpenScheduleDraft}
+                  onOpenRightTarget={(t) => {
+                    setNarrowAwaySheetOpen(false);
+                    handleOpenRightTarget(t);
+                  }}
+                  onOpenArticle={(id) => {
+                    setNarrowAwaySheetOpen(false);
+                    setOpenArticleId(id);
+                  }}
+                  onDismissQuiet={handleDismissQuiet}
+                  onRefresh={() => void reload()}
+                />
+              </div>
+            </div>
           )}
 
           {reconnecting && (
@@ -1164,6 +1500,10 @@ export function App() {
             }}
             onOpenFile={handleOpenFileInBrowser}
             onOpenLocalPath={handleOpenLocalPath}
+            onOpenRightTarget={handleOpenRightTarget}
+            onReconnectProvider={handleReconnectProvider}
+            onOpenScheduleDraft={handleOpenScheduleDraft}
+            onToast={setShellToast}
             onOpenBrain={() => openAgentOs("tony")}
             chatEvents={data.chatEvents}
             activeTurn={data.activeTurn}
@@ -1173,7 +1513,7 @@ export function App() {
               void reload(null);
             }}
             centeredMode={!browserOpen}
-            topReservePx={browserOpen || viewportWidth < 1080 ? 74 : 68}
+            topReservePx={browserOpen || viewportWidth < 1040 ? 74 : showDesktopAwayRail ? 28 : 68}
             feedbackChips={feedbackChips}
             onRemoveFeedbackChip={(id) =>
               setFeedbackChips((prev) => prev.filter((c) => c.id !== id))
@@ -1268,7 +1608,13 @@ export function App() {
               <div style={{ textAlign: "left" }}>
                 <div style={{ fontWeight: 700, fontSize: 12.5, lineHeight: 1.1 }}>{data.identity.name} · Co-Pilot</div>
                 <div className="tabular" style={{ fontSize: 10.5, color: "var(--agent-accent)" }}>
-                  {floatingOpen ? "Tap to dock" : feedbackChips.length > 0 ? `${feedbackChips.length} pin(s) ready` : presenceLabel}
+                  {floatingOpen
+                    ? "Tap to dock"
+                    : feedbackChips.length > 0
+                      ? `${feedbackChips.length} pin(s) ready`
+                      : awayItems.length > 0
+                        ? `${awayItems.length} while away · ${presenceLabel}`
+                        : presenceLabel}
                 </div>
               </div>
             </button>
@@ -1332,6 +1678,10 @@ export function App() {
                   }}
                   onOpenFile={handleOpenFileInBrowser}
                   onOpenLocalPath={handleOpenLocalPath}
+                  onOpenRightTarget={handleOpenRightTarget}
+                  onReconnectProvider={handleReconnectProvider}
+                  onOpenScheduleDraft={handleOpenScheduleDraft}
+                  onToast={setShellToast}
                   onOpenBrain={() => openAgentOs("tony")}
                   chatEvents={data.chatEvents}
                   activeTurn={data.activeTurn}

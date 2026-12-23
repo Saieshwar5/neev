@@ -23,8 +23,22 @@ export type PigmentId = z.infer<typeof PigmentIdSchema>;
 export const EventOriginSchema = z.enum(["interactive", "autonomous"]);
 export type EventOrigin = z.infer<typeof EventOriginSchema>;
 
-export const EventRoleSchema = z.enum(["user", "assistant", "system", "tool", "approval", "steer", "job", "opinion"]);
+export const EventRoleSchema = z.enum([
+  "user",
+  "assistant",
+  "system",
+  "tool",
+  "approval",
+  "needs_me",
+  "steer",
+  "job",
+  "opinion",
+]);
 export type EventRole = z.infer<typeof EventRoleSchema>;
+
+export type PresenceMode = "active" | "away";
+export type PresenceClientSurface = "web" | "desktop" | "mobile" | "cli";
+export type NeedsMeDeliverySurface = "chat" | "away_desk";
 
 export type ActionKind = "money" | "delete" | "send" | "shell_external" | "write" | "read";
 export type AskMode = "ask" | "told" | "never";
@@ -38,6 +52,7 @@ export interface ApprovalCard {
   payloadJson: string;
   payloadHash: string;
   status: "waiting" | "approved" | "declined" | "expired";
+  surface?: NeedsMeDeliverySurface;
   resultSummary?: string | null;
   reason?: string | null;
   taskTitle?: string | null;
@@ -1031,6 +1046,8 @@ export interface NeedsMeItem {
     pathOrUrl?: string;
   };
   status: "open" | "snoozed" | "approved" | "declined" | "resolved";
+  /** Where this item should surface: inline in active Chat or in the While-You-Were-Away Left Desk */
+  surface?: NeedsMeDeliverySurface;
   snoozedUntil: number | null;
   approvalId?: string;
   toolName?: string;
@@ -1048,6 +1065,30 @@ export interface NeedsMeItem {
   expiresAt?: number | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface QuietHandledReceipt {
+  id: string;
+  kind: "task_done" | "schedule_run" | "trigger_handled" | "deliverable" | "article";
+  icon: string;
+  title: string;
+  summary: string;
+  createdAt: number;
+  rightTarget?: NeedsMeItem["rightTarget"];
+  articleId?: string;
+}
+
+export interface AwayBriefSnapshot {
+  presence: PresenceMode;
+  activeClientCount: number;
+  awaySince: number | null;
+  lastAwayDurationMs: number;
+  /** Open items that occurred while user was away (or explicitly routed to away_desk) */
+  awayItems: NeedsMeItem[];
+  /** Quietly handled receipts & ready deliverables from while user was away */
+  quietHandled: QuietHandledReceipt[];
+  /** Concise 1-line human executive summary */
+  summaryLine: string;
 }
 
 export type ScheduleKind = "recurring" | "until_resolved" | "strategic_monitor" | "once";
@@ -1385,6 +1426,7 @@ export type ServerNotice =
   | { type: "workspace_context_changed"; context: RightWingContext }
   | { type: "panels_changed"; panelId?: string; updatedBy?: "kiran" | "founder" | "system" }
   | { type: "needs_me_changed"; itemId?: string }
+  | { type: "presence_changed"; presence: PresenceMode; activeClientCount: number }
   | { type: "autonomy_changed" }
   | { type: "files_changed"; rootId?: string; relPath?: string; mtimeMs?: number }
   | { type: "vault_changed" }
