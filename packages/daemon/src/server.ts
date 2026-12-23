@@ -323,9 +323,13 @@ export class NeevDaemon {
       startedAt: number;
       expiresAt: number;
       autoWatcher?: ReturnType<typeof setInterval>;
-      waiters: Array<(res: { completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean }) => void>;
+      waiters: Array<
+        (res: { completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean; cancelled?: boolean }) => void
+      >;
     }
   >();
+  /** Per-(taskId, domain) OAuth handoff loop guard: stops runaway re-auth spam when cookies don't stick. */
+  private recentOAuthHandoffs = new Map<string, { count: number; lastAt: number }>();
   readonly sessions: SessionManager;
   readonly tasks: TaskEngine;
   readonly frontDesk: FrontDeskRuntime;
@@ -567,7 +571,11 @@ export class NeevDaemon {
       embeddings: this.embeddings,
       onCheckCompaction: () => void this.maybeAutoCompact(),
       onScheduleTaskFinished: (scheduleId, info) => this.autonomy.recordMissionTaskOutcome(scheduleId, info),
-      onTaskSettled: (taskId) => this.browser.releaseTaskTab?.(taskId),
+      onTaskSettled: (taskId) => {
+        this.cancelBrowserHandoffsForTask(taskId);
+        this.clearOAuthLoopTracker(taskId);
+        this.browser.releaseTaskTab?.(taskId);
+      },
     });
     this.memoryWatchdog = new MemoryWatchdog({
       browser: this.browser,
@@ -1325,11 +1333,13 @@ export class NeevDaemon {
                 : out.challenge.wall === "oauth"
                   ? "google_oauth"
                   : out.challenge.wall ?? "login";
-      const pageUrl = activeTabObj?.url || "";
+      const dataUrl = typeof out.data?.url === "string" && /^https?:\/\//i.test(out.data.url.trim()) ? out.data.url.trim() : "";
+      const activeUrl = activeTabObj?.url && activeTabObj.url !== "about:blank" ? activeTabObj.url : "";
+      const pageUrl = dataUrl || activeUrl || activeTabObj?.url || "";
       const domain = this.extractSafeDomain(pageUrl);
       const appName =
         (typeof out.data?.appName === "string" && out.data.appName.trim()) ||
-        activeTabObj?.title ||
+        (activeTabObj?.title && activeTabObj.title !== "about:blank" ? activeTabObj.title : "") ||
         domain ||
         "Website";
       const canOpenCleanChrome = Boolean(
@@ -1338,6 +1348,23 @@ export class NeevDaemon {
           authMethod === "microsoft_oauth" ||
           authMethod === "apple_oauth",
       );
+      const handoffMode = this.classifyHandoffMode(out.challenge.wall, authMethod, canOpenCleanChrome);
+
+      // OAuth Loop Breaker: if the founder ALREADY completed OAuth handoff on this (taskId, domain)
+      // 2+ times within 3 minutes and the site is STILL showing a login wall, break the loop immediately
+      // instead of spamming endless chat cards & Needs Me prompts!
+      if (handoffMode === "oauth" && domain) {
+        const loopKey = `${taskId || "global"}:${domain}`;
+        const prevLoop = this.recentOAuthHandoffs.get(loopKey);
+        if (prevLoop && prevLoop.count >= 2 && Date.now() - prevLoop.lastAt < 3 * 60_000) {
+          out.ok = false;
+          out.challenge = undefined;
+          out.error = `OAuth loop guard triggered for ${domain} after ${prevLoop.count} sign-in attempts.`;
+          out.data = { ...(out.data ?? {}), oauthLoopBlocked: true, domain, attempts: prevLoop.count };
+          out.text = `[OAUTH LOOP GUARD] Already completed ${prevLoop.count} sign-in handoff(s) for ${domain} in this task, but ${domain} is still showing a login wall (session cookies did not stick). STOP opening ${domain} login pages or calling request-auth again. Use an alternative public source/web search or report clearly to the founder that ${domain} sign-in did not persist.`;
+          return out;
+        }
+      }
 
       const item = this.store.createNeedsMeItem({
         category: "blocked_job",
@@ -1371,7 +1398,6 @@ export class NeevDaemon {
           ...(pageUrl ? { pathOrUrl: pageUrl } : {}),
         },
       });
-      const handoffMode = this.classifyHandoffMode(out.challenge.wall, authMethod, canOpenCleanChrome);
       const waitMs =
         safeArgs.noWait === true
           ? 0
@@ -1453,21 +1479,39 @@ export class NeevDaemon {
       // so the agent cannot fight for control, and resume immediately inside this same turn
       // once the founder clicks "Done — Hand Back" (or closes Clean Chrome Sign-In).
       if (waitMs > 0) {
-        const waited = await new Promise<{ completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean }>(
-          (resolveWait) => {
-            const timer = setTimeout(() => {
-              const idx = handoffEntry.waiters.indexOf(onDone);
-              if (idx >= 0) handoffEntry.waiters.splice(idx, 1);
-              resolveWait({ completed: false, timedOut: true });
-            }, waitMs);
-            timer.unref?.();
-            const onDone = (res: { completed: boolean; note?: string; viaCleanChrome?: boolean; timedOut?: boolean }) => {
-              clearTimeout(timer);
-              resolveWait(res);
-            };
-            handoffEntry.waiters.push(onDone);
-          },
-        );
+        const waited = await new Promise<{
+          completed: boolean;
+          note?: string;
+          viaCleanChrome?: boolean;
+          timedOut?: boolean;
+          cancelled?: boolean;
+        }>((resolveWait) => {
+          const timer = setTimeout(() => {
+            const idx = handoffEntry.waiters.indexOf(onDone);
+            if (idx >= 0) handoffEntry.waiters.splice(idx, 1);
+            resolveWait({ completed: false, timedOut: true });
+          }, waitMs);
+          timer.unref?.();
+          const onDone = (res: {
+            completed: boolean;
+            note?: string;
+            viaCleanChrome?: boolean;
+            timedOut?: boolean;
+            cancelled?: boolean;
+          }) => {
+            clearTimeout(timer);
+            resolveWait(res);
+          };
+          handoffEntry.waiters.push(onDone);
+        });
+        if (waited.cancelled) {
+          out.ok = false;
+          out.challenge = undefined;
+          out.error = "Task cancelled by founder";
+          out.data = { ...(out.data ?? {}), handoffCancelled: true };
+          out.text = "[Browser Handoff Cancelled] Founder cancelled this task — stop all further browser or tool calls immediately.";
+          return out;
+        }
         if (waited.completed) {
           out.ok = true;
           out.challenge = undefined;
@@ -1567,6 +1611,15 @@ export class NeevDaemon {
       const oauthMethods = new Set(["google_oauth", "github_oauth", "microsoft_oauth", "apple_oauth", "passkey"]);
       const effectiveUrl = opts.restoredUrl || entry.url;
       const domain = this.extractSafeDomain(effectiveUrl);
+      if (domain && (opts.viaCleanChrome || entry.handoffMode === "oauth")) {
+        const loopKey = `${entry.taskId || "global"}:${domain}`;
+        const prev = this.recentOAuthHandoffs.get(loopKey);
+        const withinWindow = prev && Date.now() - prev.lastAt < 3 * 60_000;
+        this.recentOAuthHandoffs.set(loopKey, {
+          count: (withinWindow ? prev.count : 0) + 1,
+          lastAt: Date.now(),
+        });
+      }
       if (
         domain &&
         domain !== "accounts.google.com" &&
@@ -1620,6 +1673,44 @@ export class NeevDaemon {
 
     this.broker.publish({ type: "browser_changed" });
     return { resolvedCount, resumedTaskIds };
+  }
+
+  private cancelBrowserHandoffsForTask(taskId: string): number {
+    let cancelled = 0;
+    for (const [key, entry] of [...this.activeBrowserHandoffs.entries()]) {
+      if (entry.taskId !== taskId) continue;
+      this.activeBrowserHandoffs.delete(key);
+      if (entry.autoWatcher) {
+        clearInterval(entry.autoWatcher);
+        entry.autoWatcher = undefined;
+      }
+      while (entry.waiters.length > 0) {
+        const wake = entry.waiters.shift()!;
+        try {
+          wake({ completed: false, cancelled: true });
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        this.store.decideNeedsMeItem(entry.needsMeId, "resolved", 0, { action: "resolve", note: "Task cancelled by founder" });
+        this.broker.publish({ type: "needs_me_changed", itemId: entry.needsMeId });
+      } catch {
+        // already resolved
+      }
+      cancelled += 1;
+    }
+    if (cancelled > 0) {
+      this.broker.publish({ type: "browser_changed" });
+    }
+    return cancelled;
+  }
+
+  private clearOAuthLoopTracker(taskId: string): void {
+    const prefix = `${taskId}:`;
+    for (const k of this.recentOAuthHandoffs.keys()) {
+      if (k.startsWith(prefix)) this.recentOAuthHandoffs.delete(k);
+    }
   }
 
   private handleCleanSignInResumed(info: { restoredUrl?: string; activeTabId: string | null }): void {
@@ -4839,13 +4930,21 @@ export class NeevDaemon {
       if (p === "/api/browser/signin-chrome" && method === "POST") {
         const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
         const targetUrl = typeof body.url === "string" && body.url.trim() ? body.url.trim() : undefined;
-        const browser = await this.browser.openCleanSignInWindow(targetUrl);
-        this.broker.publish({ type: "browser_changed" });
-        sendJson(res, 200, {
-          ok: true,
-          browser,
-          message: "Opened genuine Google Chrome on Neev's shared profile. Close Chrome when finished to resume automatically.",
-        });
+        try {
+          const browser = await this.browser.openCleanSignInWindow(targetUrl);
+          this.broker.publish({ type: "browser_changed" });
+          sendJson(res, 200, {
+            ok: true,
+            browser,
+            message: "Opened genuine Google Chrome on Neev's shared profile. Close Chrome when finished to resume automatically.",
+          });
+        } catch (err) {
+          this.broker.publish({ type: "browser_changed" });
+          sendJson(res, 500, {
+            ok: false,
+            error: err instanceof Error ? err.message : "Could not open visible Chrome sign-in window.",
+          });
+        }
         return;
       }
 

@@ -15,6 +15,7 @@ import {
   findChromium,
   launchCleanSignInChrome,
   launchChromium,
+  resolveDesktopDisplayEnv,
   type LaunchedChromium,
   type LaunchedCleanChrome,
 } from "./chromium.ts";
@@ -47,7 +48,7 @@ import {
 } from "./read/index.ts";
 import { DialogTracker, DownloadTracker } from "./act/index.ts";
 
-export { classifyRiskyClick, findChromium };
+export { classifyRiskyClick, findChromium, launchCleanSignInChrome, resolveDesktopDisplayEnv };
 export type { BrowserCommandActionEvent, BrowserCommandRequest, BrowserCommandResult, RiskyBrowserAction };
 export * from "./codesign.ts";
 export * from "./read/index.ts";
@@ -204,6 +205,7 @@ export interface BrowserDevice {
 interface TabRecord extends DriverTabRuntime {
   screencastActive: boolean;
   lastUsedAt: number;
+  openerId?: string;
   detachNetLog?: () => void;
 }
 
@@ -480,13 +482,20 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       // leaving explicit openTab() calls to attach directly without racing.
       if (!info?.openerId) return;
       const opener = this.tabs.get(info.openerId);
-      const inheritedDriver: "agent" | "user" =
-        isStrictOAuthUrl(rawUrl) || isSensitivePaymentUrl(rawUrl)
-          ? "user"
-          : (opener?.driver ?? "agent");
+      const isAuthPopup =
+        isStrictOAuthUrl(rawUrl) ||
+        isSensitivePaymentUrl(rawUrl) ||
+        /accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|\/oauth|\/signin|\/login/i.test(rawUrl);
+      const inheritedDriver: "agent" | "user" = isAuthPopup ? "user" : (opener?.driver ?? "agent");
+      const shouldFocusPopup = Boolean(opener && opener.targetId === this.activeTabId && (opener.driver === "user" || isAuthPopup));
       this.pendingAttachTargets.add(tid);
-      void this.attachTarget(tid, rawUrl || "about:blank", info?.title || rawUrl || "New Tab", inheritedDriver, false)
+      void this.attachTarget(tid, rawUrl || "about:blank", info?.title || rawUrl || "New Tab", inheritedDriver, false, info.openerId)
         .then(async () => {
+          if (shouldFocusPopup && this.tabs.has(tid) && this.launched && !this.launched.cdp.closed) {
+            this.activeTabId = tid;
+            await this.launched.cdp.send("Target.activateTarget", { targetId: tid }).catch(() => {});
+            await this.syncScreencasts();
+          }
           await this.evictExcessTabs(tid);
           this.emitChange();
         })
@@ -501,13 +510,25 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       if (!info?.targetId) return;
       const tab = this.tabs.get(info.targetId);
       if (tab) {
+        let shouldFocusPopup = false;
         if (info.url) {
           tab.url = info.url;
-          if (tab.driver === "agent" && (isStrictOAuthUrl(info.url) || isSensitivePaymentUrl(info.url))) {
+          const isAuthUrl = isStrictOAuthUrl(info.url) || isSensitivePaymentUrl(info.url);
+          if (tab.driver === "agent" && isAuthUrl) {
             tab.driver = "user";
+          }
+          // Google GSI popups often start at `about:blank` and navigate to `accounts.google.com`
+          // milliseconds later — bring the popup to the foreground so the user can actually see & click it!
+          if (isAuthUrl && tab.openerId && tab.openerId === this.activeTabId && this.activeTabId !== tab.targetId) {
+            shouldFocusPopup = true;
           }
         }
         if (info.title) tab.title = info.title;
+        if (shouldFocusPopup && this.launched && !this.launched.cdp.closed) {
+          this.activeTabId = tab.targetId;
+          void this.launched.cdp.send("Target.activateTarget", { targetId: tab.targetId }).catch(() => {});
+          void this.syncScreencasts();
+        }
         this.emitChange();
       }
     });
@@ -529,7 +550,15 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
           if (leasedId === tid) this.taskTabs.delete(k);
         }
         if (this.activeTabId === tid) {
-          this.activeTabId = this.tabs.keys().next().value ?? null;
+          const nextTabId =
+            (old.openerId && this.tabs.has(old.openerId) ? old.openerId : null) ??
+            this.tabs.keys().next().value ??
+            null;
+          this.activeTabId = nextTabId;
+          if (nextTabId && this.launched && !this.launched.cdp.closed) {
+            void this.launched.cdp.send("Target.activateTarget", { targetId: nextTabId }).catch(() => {});
+            void this.syncScreencasts();
+          }
         }
         this.emitChange();
       }
@@ -570,6 +599,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     title: string,
     driver: "user" | "agent",
     isPrivate: boolean,
+    openerId?: string,
   ): Promise<TabRecord> {
     const cdp = this.launched!.cdp;
     const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", {
@@ -589,6 +619,7 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
       private: isPrivate,
       screencastActive: false,
       lastUsedAt: Date.now(),
+      ...(openerId ? { openerId } : {}),
       memory: createSnapshotMemory(),
       pointer: { x: 140, y: 140 },
       netLog,
@@ -1322,16 +1353,22 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
    * the user closes that Chrome window.
    */
   async openCleanSignInWindow(overrideUrl?: string): Promise<BrowserStatus> {
+    const isRealExternalUrl = (u?: string | null): u is string => {
+      const s = (u ?? "").trim();
+      return (s.startsWith("http://") || s.startsWith("https://")) && !s.startsWith("http://127.0.0.1:");
+    };
     const activeTab = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
-    const rawPrimary = (overrideUrl?.trim() || activeTab?.url || "https://accounts.google.com/").trim();
-    const primaryUrl = rawPrimary.startsWith("http://") || rawPrimary.startsWith("https://")
-      ? rawPrimary
-      : "https://accounts.google.com/";
+    const otherExternalUrls = [...this.tabs.values()]
+      .map((t) => t.url)
+      .filter((u): u is string => isRealExternalUrl(u));
+    const primaryUrl =
+      (isRealExternalUrl(overrideUrl) ? overrideUrl.trim() : null) ??
+      (isRealExternalUrl(activeTab?.url) ? activeTab!.url.trim() : null) ??
+      otherExternalUrls[0] ??
+      "https://accounts.google.com/";
 
     // Preserve up to 3 open external URLs so Neev restores them after sign-in
-    const otherUrls = [...this.tabs.values()]
-      .map((t) => t.url)
-      .filter((u) => u && u !== primaryUrl && (u.startsWith("http://") || u.startsWith("https://")) && !u.startsWith("http://127.0.0.1:"));
+    const otherUrls = otherExternalUrls.filter((u) => u !== primaryUrl);
     this.signInRestoreUrls = [primaryUrl, ...otherUrls].slice(0, 3);
 
     // If a clean Chrome window is already open, just return current status
@@ -1343,21 +1380,87 @@ export class RealChromiumBrowserDevice implements BrowserDevice {
     await this.closeAutomatedOnly();
     await new Promise((r) => setTimeout(r, 250));
 
-    const launched = launchCleanSignInChrome(this.profileDir, [primaryUrl]);
+    const startedAt = Date.now();
+    let launched: LaunchedCleanChrome;
+    try {
+      launched = launchCleanSignInChrome(this.profileDir, [primaryUrl]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastError = msg;
+      await this.ensureStarted().catch(() => {});
+      this.emitChange();
+      throw new Error(msg);
+    }
+
+    // Startup health probe (600ms): if Chrome crashes immediately (e.g. Missing X server or $DISPLAY),
+    // report the real failure instead of pretending the founder finished signing in!
+    const earlyFailure = await new Promise<string | null>((resolveProbe) => {
+      let settled = false;
+      const done = (errText: string | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        launched.proc.off("exit", onEarlyExit);
+        launched.proc.off("error", onEarlyError);
+        resolveProbe(errText);
+      };
+      const onEarlyExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        const stderr = launched.getStderrTail();
+        if (code !== 0) {
+          const detail = stderr ? stderr.split(/\r?\n/).slice(-3).join(" | ") : `exit code=${code ?? signal ?? "unknown"}`;
+          done(`Visible Chrome failed to launch (${detail}).`);
+        } else {
+          // Clean exit within 600ms usually means Chrome delegated to another instance unexpectedly or closed immediately
+          done(
+            stderr
+              ? `Visible Chrome exited immediately (${stderr.split(/\r?\n/).slice(-2).join(" | ")}).`
+              : "Visible Chrome closed immediately before sign-in could begin.",
+          );
+        }
+      };
+      const onEarlyError = (err: Error) => {
+        done(`Visible Chrome failed to start: ${err.message}`);
+      };
+      launched.proc.once("exit", onEarlyExit);
+      launched.proc.once("error", onEarlyError);
+      const timer = setTimeout(() => done(null), 600);
+      timer.unref?.();
+    });
+
+    if (earlyFailure) {
+      this.signInChrome = null;
+      this.signInSession = null;
+      this.lastError = earlyFailure;
+      await this.ensureStarted().catch(() => {});
+      this.emitChange();
+      throw new Error(earlyFailure);
+    }
+
     this.signInChrome = launched;
     this.signInSession = {
       active: true,
       url: primaryUrl,
-      startedAt: Date.now(),
+      startedAt,
       binaryPath: launched.exe,
     };
     this.lastError = undefined;
     this.emitChange();
 
-    // Auto-resume in Neev as soon as the user closes the real Chrome window!
-    launched.proc.once("exit", () => {
+    // Auto-resume in Neev as soon as the user closes the real Chrome window cleanly!
+    launched.proc.once("exit", (code, signal) => {
       if (this.signInChrome !== launched) return;
       this.signInChrome = null;
+      const elapsedMs = Date.now() - startedAt;
+      // Never fake "[Browser Sign-In Complete]" if Chrome crashed abnormally right after startup!
+      if (code !== 0 && code !== null && elapsedMs < 2_500) {
+        const stderr = launched.getStderrTail();
+        this.lastError = `Visible Chrome crashed (${stderr || `code=${code}, signal=${signal}`}).`;
+        this.signInSession = null;
+        void this.ensureStarted()
+          .catch(() => {})
+          .finally(() => this.emitChange());
+        return;
+      }
       if (!this.resumingSignIn && this.signInSession?.active) {
         void this.resumeAfterCleanSignIn().catch(() => {
           this.signInSession = null;
