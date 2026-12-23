@@ -13,7 +13,7 @@ import { AgentAvatar3D, type AgentPresenceState } from "./AgentAvatar3D.tsx";
 import type { AgentOsTab } from "./AgentOsModal.tsx";
 
 export interface CompanionPresenceCardProps {
-  mode: "vertical" | "folded";
+  mode: "orb" | "vertical" | "folded";
   avatarId: AgentAvatarId;
   identity: AgentIdentity;
   presenceState: AgentPresenceState;
@@ -21,6 +21,9 @@ export interface CompanionPresenceCardProps {
   agentTasks: AgentTask[];
   chatEvents: TimelineEvent[];
   needsMe: NeedsMeItem[];
+  awayWaitingCount?: number;
+  onReopenAwayDesk?: () => void;
+  onToggleAwayPopover?: () => void;
   autonomy: AutonomySnapshot;
   autonomousPaused: boolean;
   quietBrowsing: { reason: string; url?: string } | null;
@@ -221,22 +224,85 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
     }
   }
 
+  // ─── QUIET CORNER ORB (Calm Rest Mode: zero left-side clutter when nothing from away needs attention) ───
+  if (props.mode === "orb") {
+    const awayWaiting = props.awayWaitingCount ?? 0;
+    const orbDetail =
+      runningTasks.length > 0
+        ? `${runningTasks.length} working`
+        : cardState === "working"
+          ? workProgress.whisper
+          : cardState === "listening"
+            ? "Listening…"
+            : props.autonomousPaused
+              ? "Routines paused"
+              : totalRoutines > 0
+                ? `${totalRoutines} active`
+                : "Ready";
+
+    return (
+      <div className="companion-orb-group">
+        <button
+          type="button"
+          className={`companion-corner-orb state-${cardState}`}
+          onClick={() => props.onOpenAgentOs("home")}
+          title={`Open ${props.identity.name} Studio (Alt+1 · ⌘K)`}
+        >
+          <div className={`companion-orb-avatar ${isWorking ? "is-working" : ""}`}>
+            <AgentAvatar3D
+              avatarId={props.avatarId}
+              state={props.presenceState}
+              size={34}
+              live3d={props.live3d}
+              paused={props.paused3d}
+            />
+            <span className={`companion-orb-dot state-${cardState}`} aria-hidden="true" />
+          </div>
+          <div className="companion-orb-meta">
+            <div className="companion-orb-name-row">
+              <span className="companion-orb-name">{props.identity.name}</span>
+              <span className="companion-orb-status tabular">· {orbDetail}</span>
+            </div>
+            <div className="companion-orb-sub">Studio ↗</div>
+          </div>
+        </button>
+
+        {awayWaiting > 0 && props.onReopenAwayDesk && (
+          <button
+            type="button"
+            className="companion-away-reopen-pill"
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onReopenAwayDesk?.();
+            }}
+            title="Open While You Were Away catch-up brief"
+          >
+            <span className="companion-away-pulse-dot" aria-hidden="true" />
+            <span>
+              {awayWaiting} while away
+            </span>
+            <span aria-hidden="true">›</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
   // ─── FLOATING TOP-OF-CHAT LIQUID GLASS COMPANION PILL (40/60 Split Mode or narrow viewports) ───
   if (props.mode === "folded") {
+    const awayWaiting = props.awayWaitingCount ?? 0;
     const foldedDetail =
       runningTasks.length > 0
         ? `${runningTasks[0]!.title}${runningTasks.length > 1 ? ` +${runningTasks.length - 1}` : ""}`
         : cardState === "working"
           ? workProgress.whisper
-          : cardState === "needs" && topNeed
-            ? `${props.needsMe.length} needs you · ${topNeed.title}`
-            : props.activeViewportLabel
-              ? props.activeViewportLabel
-              : cardState === "listening"
-                ? "Listening…"
-                : props.autonomousPaused
-                  ? "Routines paused"
-                  : "Ready";
+          : props.activeViewportLabel
+            ? props.activeViewportLabel
+            : cardState === "listening"
+              ? "Listening…"
+              : props.autonomousPaused
+                ? "Routines paused"
+                : "Ready";
 
     return (
       <div className="companion-floating-pill-group">
@@ -267,6 +333,22 @@ export function CompanionPresenceCard(props: CompanionPresenceCardProps) {
             <div className="companion-pill-sub">{foldedDetail}</div>
           </div>
         </button>
+
+        {awayWaiting > 0 && props.onToggleAwayPopover && (
+          <button
+            type="button"
+            className="companion-away-reopen-pill"
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onToggleAwayPopover?.();
+            }}
+            title="Peek at items from while you were away (Left Desk returns when Viewport closes)"
+          >
+            <span className="companion-away-pulse-dot" aria-hidden="true" />
+            <span>{awayWaiting} while away</span>
+            <span aria-hidden="true">▾</span>
+          </button>
+        )}
 
         {props.readyReveal && props.onOpenReadyReveal && (
           <button

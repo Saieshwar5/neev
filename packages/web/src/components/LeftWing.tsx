@@ -9,6 +9,7 @@ import type {
   ApprovalCard,
   AsyncJob,
   MemoryAttribution,
+  NeedsMeItem,
   NeevConfig,
   RunnerHealth,
   RunnerId,
@@ -24,6 +25,7 @@ import type { AgentAvatarId } from "../avatars/catalog.ts";
 import { AgentAvatar3D } from "./AgentAvatar3D.tsx";
 import { InlineAgentWidgetView, parseMessageWithWidgets } from "./InlineAgentWidgets.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
+import { NeedsMeCard } from "./NeedsMeCard.tsx";
 import { VoiceMessageBubble } from "./VoiceMessageBubble.tsx";
 
 function pickRecorderMimeType(): string {
@@ -460,13 +462,17 @@ interface Props {
   runners: RunnerHealth[];
   topics: TopicChapter[];
   approvals: ApprovalCard[];
-  needsMe?: { id: string; status: string }[];
+  needsMe?: NeedsMeItem[];
   jobs: AsyncJob[];
   agentTasks?: AgentTask[];
   voiceStatus?: VoiceEngineStatus;
   onOpenArticle?: (articleId: string) => void;
   onOpenFile?: (rootId: string, relPath: string) => void;
   onOpenLocalPath?: (pathOrUrl: string, label?: string) => void;
+  onOpenRightTarget?: (target: NonNullable<NeedsMeItem["rightTarget"]>) => void;
+  onReconnectProvider?: (runnerId: Exclude<RunnerId, "replay">) => void;
+  onOpenScheduleDraft?: (title: string) => void;
+  onToast?: (msg: string) => void;
   onOpenBrain?: () => void;
   chatEvents: TimelineEvent[];
   activeTurn: ActiveTurnState | null;
@@ -597,6 +603,7 @@ export function LeftWing(props: Props) {
 
   const topicMap = useMemo(() => new Map(props.topics.map((t) => [t.id, t])), [props.topics]);
   const approvalMap = useMemo(() => new Map(props.approvals.map((a) => [a.id, a])), [props.approvals]);
+  const needsMeMap = useMemo(() => new Map((props.needsMe ?? []).map((n) => [n.id, n])), [props.needsMe]);
   const jobMap = useMemo(() => new Map(props.jobs.map((j) => [j.id, j])), [props.jobs]);
 
   // Esc or clicking anywhere outside the Reading Folio Sheet (Right Wing, Sidebar, Spine, blurred area) collapses it
@@ -1685,6 +1692,58 @@ export function LeftWing(props: Props) {
                           {alreadyUndone ? "Undone" : "↶ Undo"}
                         </button>
                       )}
+                    </div>
+                  </React.Fragment>
+                );
+              }
+
+              // Presence-Routed Inline NeedsMe Card (when founder is active, OR moved from Away Desk into Chat!)
+              if (ev.role === "needs_me") {
+                const nmId = typeof ev.meta?.needsMeId === "string" ? ev.meta.needsMeId : "";
+                const liveItem = nmId ? needsMeMap.get(nmId) : undefined;
+                if (!liveItem || liveItem.status !== "open") {
+                  return (
+                    <React.Fragment key={ev.id}>
+                      {chapterBanner}
+                      <div
+                        data-event-id={ev.id}
+                        className="chat-approval-card"
+                        style={{ padding: "8px 13px", opacity: 0.85 }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.2, fontWeight: 600, color: "var(--ink-secondary)" }}>
+                            ✦ {ev.content}
+                          </span>
+                          <span className="tabular" style={{ fontSize: 11, color: "var(--pigment-emerald)", fontWeight: 600 }}>
+                            ✓ Handled
+                          </span>
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+                return (
+                  <React.Fragment key={ev.id}>
+                    {chapterBanner}
+                    <div data-event-id={ev.id} className="chat-inline-needs-wrap">
+                      {ev.meta?.movedFromAway === true && (
+                        <div className="chat-moved-away-tag">
+                          💬 Moved from While You Were Away
+                        </div>
+                      )}
+                      <NeedsMeCard
+                        item={liveItem}
+                        agentName={props.identity.name}
+                        variant="chat"
+                        onResponded={async (summary) => {
+                          props.onToast?.(summary);
+                          props.onRefresh();
+                        }}
+                        onReconnectProvider={(rid) => props.onReconnectProvider?.(rid)}
+                        onOpenScheduleDraft={(title) => props.onOpenScheduleDraft?.(title)}
+                        onOpenRightTarget={(target) => props.onOpenRightTarget?.(target)}
+                        onRefresh={props.onRefresh}
+                      />
                     </div>
                   </React.Fragment>
                 );

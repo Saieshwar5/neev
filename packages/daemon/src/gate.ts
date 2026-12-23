@@ -7,7 +7,7 @@
  * - Event-driven waiters so `neev-tool` / MCP / `pi` pause cleanly until founder clicks Approve or Decline
  */
 import { createHash } from "node:crypto";
-import type { ActionKind, ApprovalCard, AskMode, EventOrigin } from "@neev/core";
+import type { ActionKind, ApprovalCard, AskMode, EventOrigin, NeedsMeDeliverySurface } from "@neev/core";
 import type { EventBroker } from "./events-bus.ts";
 import type { NeevStore } from "./store.ts";
 
@@ -77,6 +77,7 @@ export class ActionGate {
     actionKind: ActionKind;
     summary: string;
     payload: unknown;
+    surface?: NeedsMeDeliverySurface;
     reason?: string | null;
     taskTitle?: string | null;
     turnId?: string | null;
@@ -95,6 +96,7 @@ export class ActionGate {
       summary: input.summary,
       payloadJson,
       payloadHash,
+      surface: input.surface,
       reason: input.reason ?? null,
       taskTitle: input.taskTitle ?? null,
       turnId: input.turnId,

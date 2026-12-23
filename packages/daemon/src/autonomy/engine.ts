@@ -286,12 +286,35 @@ export class AutonomyEngine {
     return null;
   }
 
+  private createPresenceAwareNeedsMe(
+    input: Parameters<NeevStore["createNeedsMeItem"]>[0],
+  ) {
+    const surface = this.deps.isUserAway && !this.deps.isUserAway() ? "chat" : "away_desk";
+    const item = this.deps.store.createNeedsMeItem({ ...input, surface });
+    if (surface === "chat") {
+      this.deps.store.appendEvent({
+        origin: "interactive",
+        role: "needs_me",
+        content: item.title,
+        meta: {
+          needsMeId: item.id,
+          needsMeKind: item.kind,
+          title: item.title,
+          ...(item.taskId ? { taskId: item.taskId } : {}),
+        },
+      });
+      this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+    }
+    this.deps.broker.publish({ type: "needs_me_changed", itemId: item.id });
+    return item;
+  }
+
   private raiseMissionEscalationCard(schedule: ScheduleRule, reason: string, recommendation?: string): void {
     const now = Date.now();
     const title = `Mission needs decision: ${schedule.name}`;
     const existingTitles = this.deps.store.listRecentNeedsMeTitles(now - HEARTBEAT_DEDUP_WINDOW_MS);
     if (existingTitles.has(title.toLowerCase())) return;
-    this.deps.store.createNeedsMeItem({
+    this.createPresenceAwareNeedsMe({
       category: "ops_exception",
       severity: "high",
       title,
@@ -303,7 +326,6 @@ export class AutonomyEngine {
       secondaryLabel: "Dismiss",
       rightTarget: { app: "home", label: schedule.name },
     });
-    this.deps.broker.publish({ type: "needs_me_changed" });
   }
 
   private expireMission(schedule: ScheduleRule, reason: string, now: number): ScheduleRule {
@@ -859,7 +881,7 @@ export class AutonomyEngine {
 
     // $0 notify_only mode: raise a rich Needs Me alert card immediately without burning LLM tokens!
     if (mode === "notify_only") {
-      const card = this.deps.store.createNeedsMeItem({
+      const card = this.createPresenceAwareNeedsMe({
         kind: "alert_escalation",
         category: "ops_exception",
         severity: "medium",
@@ -878,7 +900,6 @@ export class AutonomyEngine {
           promptTemplate: this.buildSafeTriggerPrompt(trigger, ev),
         },
       });
-      this.deps.broker.publish({ type: "needs_me_changed", itemId: card.id });
       const note = `${isTest ? "Test-" : ""}Notified via Needs Me (${card.id}) at $0 on ${ev.source} "${ev.title.slice(0, 64)}".`;
       this.deps.store.updateTrigger(trigger.id, {
         fireCount: trigger.fireCount + 1,
@@ -1184,7 +1205,7 @@ export class AutonomyEngine {
       const overdue = (c.dueAt ?? now) < now;
       const ownerTag = c.owner === "waiting_on" ? "Waiting on" : c.owner === "agent" ? "Agent commitment" : "Due commitment";
       const cardTitle = `${overdue ? "Overdue" : "Due soon"}: ${c.title}`;
-      this.deps.store.createNeedsMeItem({
+      this.createPresenceAwareNeedsMe({
         category: "proactive_move",
         severity: overdue ? "high" : "medium",
         kind: "decision_choice",
@@ -1220,7 +1241,7 @@ export class AutonomyEngine {
           .slice(0, 3)
           .map((t) => `"${t.title}"`)
           .join(", ");
-        this.deps.store.createNeedsMeItem({
+        this.createPresenceAwareNeedsMe({
           category: "proactive_move",
           severity: "high",
           title,
@@ -1240,7 +1261,7 @@ export class AutonomyEngine {
           .slice(0, 3)
           .map((t) => `"${t.title}"`)
           .join(", ");
-        this.deps.store.createNeedsMeItem({
+        this.createPresenceAwareNeedsMe({
           category: "proactive_move",
           severity: "medium",
           title,

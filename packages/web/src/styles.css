@@ -2425,6 +2425,7 @@ html[data-theme="basalt"] {
   will-change: transform, opacity;
   /* Calm, predictable return on close (380ms) */
   transition:
+    grid-template-columns 360ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 380ms cubic-bezier(0.32, 0.08, 0.24, 1),
     opacity 340ms cubic-bezier(0.32, 0.08, 0.24, 1);
 }
@@ -2441,15 +2442,42 @@ html[data-theme="basalt"] {
 }
 
 .living-mode-rest {
-  grid-template-columns: 1fr 0px;
+  grid-template-columns: 0px 1fr 0px;
+}
+
+.living-mode-away {
+  grid-template-columns: 396px 1fr 0px;
 }
 
 .living-mode-split {
-  grid-template-columns: minmax(340px, var(--split-left, 40fr)) minmax(420px, var(--split-right, 60fr));
+  grid-template-columns: 0px minmax(340px, var(--split-left, 40fr)) minmax(420px, var(--split-right, 60fr));
 }
 
 .living-mode-deep {
-  grid-template-columns: 0px 1fr;
+  grid-template-columns: 0px 0px 1fr;
+}
+
+.living-away-col {
+  position: relative;
+  height: 100vh;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 12px 0 12px 12px;
+  transition: opacity 240ms ease, padding 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.living-away-col.is-hidden {
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.living-away-col.is-open {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .living-stream-col {
@@ -7294,3 +7322,768 @@ html.theme-switching *::after {
   font-weight: 600;
   color: var(--ink-primary);
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Neev v8 — Presence-Aware "While You Were Away" Floating Liquid Glass Desk,
+   Quiet Corner Orb, Folded Away Popover & Inline Active-Chat NeedsMe Cards
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 1. Quiet Corner Orb (Calm Rest Mode) */
+.living-corner-orb-anchor {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  z-index: 30;
+  transition:
+    opacity 280ms cubic-bezier(0.22, 0.72, 0.22, 1),
+    transform 320ms cubic-bezier(0.22, 0.72, 0.22, 1);
+}
+
+.living-corner-orb-anchor.is-morphed-away {
+  opacity: 0;
+  transform: scale(0.94) translateX(-6px);
+  pointer-events: none;
+}
+
+.companion-orb-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.companion-corner-orb {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 14px 5px 6px;
+  border-radius: 999px;
+  background: var(--glass-bg);
+  backdrop-filter: blur(24px) saturate(130%);
+  -webkit-backdrop-filter: blur(24px) saturate(130%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow), var(--glass-inner-rim);
+  color: var(--ink-primary);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.companion-corner-orb:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--agent-accent) 36%, var(--glass-border));
+  box-shadow: var(--glass-modal-shadow), var(--glass-inner-rim);
+}
+
+.companion-corner-orb:active {
+  transform: scale(0.98);
+}
+
+.companion-orb-avatar {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.companion-orb-avatar.is-working {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--agent-accent) 26%, transparent);
+}
+
+.companion-orb-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--pigment-emerald);
+  border: 2px solid var(--bg-elevated);
+}
+
+.companion-orb-dot.state-working {
+  background: var(--agent-accent);
+}
+
+.companion-orb-dot.state-needs {
+  background: var(--pigment-vermilion);
+}
+
+.companion-orb-meta {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  min-width: 0;
+  line-height: 1.15;
+}
+
+.companion-orb-name-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+}
+
+.companion-orb-name {
+  font-weight: 740;
+  letter-spacing: -0.01em;
+}
+
+.companion-orb-status {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.companion-orb-sub {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  margin-top: 1px;
+}
+
+.companion-away-reopen-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 680;
+  background: color-mix(in srgb, var(--agent-accent) 13%, var(--glass-strong-bg));
+  backdrop-filter: blur(18px) saturate(125%);
+  -webkit-backdrop-filter: blur(18px) saturate(125%);
+  border: 1px solid color-mix(in srgb, var(--agent-accent) 34%, var(--glass-border));
+  color: var(--agent-accent);
+  box-shadow: var(--glass-shadow);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 160ms ease, background 160ms ease;
+}
+
+.companion-away-reopen-pill:hover {
+  transform: translateY(-1px);
+  background: color-mix(in srgb, var(--agent-accent) 20%, var(--glass-strong-bg));
+}
+
+.companion-away-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--agent-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--agent-accent) 22%, transparent);
+}
+
+/* 2. Floating Liquid Glass "While You Were Away" Desk Island */
+.away-desk-island {
+  height: 100%;
+  width: 100%;
+  border-radius: 26px;
+  background: var(--glass-bg);
+  backdrop-filter: blur(28px) saturate(135%);
+  -webkit-backdrop-filter: blur(28px) saturate(135%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-modal-shadow), var(--glass-inner-rim);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--ink-primary);
+  animation: awayDeskSlideIn 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes awayDeskSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(-16px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.away-desk-head {
+  padding: 15px 15px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  flex-shrink: 0;
+}
+
+.away-desk-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.away-desk-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.away-desk-avatar-wrap {
+  width: 38px;
+  height: 38px;
+  border-radius: 14px;
+  overflow: hidden;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--agent-accent) 24%, transparent);
+}
+
+.away-desk-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.away-desk-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 760;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+}
+
+.away-duration-pill {
+  font-size: 10.5px;
+  font-weight: 640;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+}
+
+.away-desk-subtitle {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 1px;
+}
+
+.away-desk-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.away-head-btn {
+  padding: 4px 8px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.away-head-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink-primary);
+  border-color: var(--border-subtle);
+}
+
+.away-head-btn.is-icon {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+}
+
+.away-pulse-box {
+  padding: 10px 12px;
+  border-radius: 15px;
+  background: color-mix(in srgb, var(--surface-2) 80%, transparent);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.away-pulse-summary {
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--ink-primary);
+}
+
+.away-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.away-progress-rail {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.away-progress-seg {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  transition: background 280ms ease;
+}
+
+.away-progress-seg.is-done {
+  background: var(--pigment-emerald);
+}
+
+.away-progress-seg.is-active {
+  background: var(--agent-accent);
+}
+
+.away-counter-pill {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.away-desk-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.away-focus-shell {
+  border-radius: 20px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  box-shadow: 0 10px 28px -16px rgba(24, 20, 16, 0.24);
+}
+
+.away-focus-accent-bar {
+  height: 3.5px;
+  width: 100%;
+  background: var(--agent-accent);
+}
+
+.away-focus-shell.tone-handoff .away-focus-accent-bar {
+  background: var(--pigment-vermilion);
+}
+
+.away-focus-shell.tone-decision .away-focus-accent-bar {
+  background: var(--pigment-turmeric);
+}
+
+.away-focus-shell.tone-alert .away-focus-accent-bar {
+  background: var(--pigment-emerald);
+}
+
+.away-focus-inner .studio-needs-card.is-desk-variant {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 13px;
+}
+
+.away-upnext-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.away-upnext-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 660;
+  color: var(--ink-muted);
+}
+
+.away-upnext-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.away-upnext-row {
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  border-radius: 15px;
+  background: color-mix(in srgb, var(--bg-elevated) 78%, transparent);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 150ms ease, background 150ms ease, transform 140ms ease;
+}
+
+.away-upnext-row:hover {
+  background: var(--bg-elevated);
+  border-color: color-mix(in srgb, var(--agent-accent) 45%, var(--border-subtle));
+  transform: translateY(-1px);
+}
+
+.away-upnext-content {
+  min-width: 0;
+  flex: 1;
+}
+
+.away-upnext-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.away-upnext-badge {
+  font-weight: 650;
+  color: var(--ink-secondary);
+}
+
+.away-urgent-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pigment-vermilion);
+}
+
+.away-upnext-time {
+  margin-left: auto;
+  font-size: 10.5px;
+}
+
+.away-upnext-title {
+  font-size: 12.4px;
+  font-weight: 660;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.away-upnext-arrow {
+  font-size: 14px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.away-all-clear-card {
+  margin: auto 0;
+  padding: 28px 18px;
+  border-radius: 20px;
+  background: var(--bg-elevated);
+  border: 1px solid color-mix(in srgb, var(--pigment-emerald) 30%, var(--border-subtle));
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+}
+
+.away-all-clear-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 15px;
+  background: color-mix(in srgb, var(--pigment-emerald) 16%, transparent);
+  color: var(--pigment-emerald);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  font-weight: 800;
+}
+
+.away-all-clear-title {
+  font-size: 14.5px;
+  font-weight: 740;
+}
+
+.away-all-clear-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+  max-width: 260px;
+}
+
+/* 3. Collapsible "Handled Silently" Footer Drawer */
+.away-quiet-footer {
+  border-top: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  flex-shrink: 0;
+}
+
+.away-quiet-toggle {
+  width: 100%;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.away-quiet-toggle:hover {
+  background: color-mix(in srgb, var(--surface-2) 95%, transparent);
+}
+
+.away-quiet-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.away-quiet-check {
+  width: 19px;
+  height: 19px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pigment-emerald) 16%, transparent);
+  color: var(--pigment-emerald);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.away-quiet-label {
+  font-weight: 640;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.away-quiet-chevron {
+  font-size: 12px;
+  color: var(--ink-muted);
+  transition: transform 180ms ease;
+}
+
+.away-quiet-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.away-quiet-list {
+  max-height: 185px;
+  overflow-y: auto;
+  padding: 0 12px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.away-quiet-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.away-quiet-item-icon {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.away-quiet-item-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.away-quiet-item-title {
+  font-weight: 630;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.away-quiet-item-sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.away-quiet-open-btn {
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--agent-accent) 32%, transparent);
+  background: color-mix(in srgb, var(--agent-accent) 12%, transparent);
+  color: var(--agent-accent);
+  font-size: 11px;
+  font-weight: 680;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.away-quiet-clear-row {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.away-quiet-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.away-quiet-clear-btn:hover {
+  color: var(--ink-primary);
+}
+
+/* 4. Non-Blocking Split-Mode Away Popover (When Right Viewport Is Open & Left Desk Let Go) */
+.split-away-popover {
+  position: absolute;
+  top: 62px;
+  left: 16px;
+  z-index: 36;
+  width: min(350px, calc(100% - 32px));
+  max-height: 62vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 20px;
+  background: var(--glass-strong-bg);
+  backdrop-filter: blur(26px) saturate(135%);
+  -webkit-backdrop-filter: blur(26px) saturate(135%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-modal-shadow), var(--glass-inner-rim);
+  overflow: hidden;
+}
+
+.split-away-popover-head {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 720;
+}
+
+.split-away-popover-list {
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.split-away-popover-item {
+  padding: 10px 11px;
+  border-radius: 13px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.split-away-popover-title {
+  font-size: 12.5px;
+  font-weight: 680;
+}
+
+.split-away-popover-sub {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.split-away-popover-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.split-away-popover-foot {
+  padding: 8px 13px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+/* 5. Narrow / Mobile Catch-Up Sheet Overlay (< 1040px) */
+.narrow-away-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 48;
+  background: rgba(18, 16, 14, 0.34);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 58px 14px 18px;
+}
+
+.narrow-away-sheet-wrap {
+  width: min(420px, 100%);
+  height: min(640px, calc(100vh - 78px));
+}
+
+/* 6. Inline Active-Chat NeedsMe Card */
+.chat-inline-needs-wrap {
+  width: 100%;
+  max-width: 600px;
+  margin: 6px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chat-moved-away-tag {
+  font-size: 11px;
+  font-weight: 620;
+  color: var(--agent-accent);
+  padding-left: 4px;
+}
+
+.studio-needs-card.is-chat-variant {
+  border-radius: 18px;
+  background: var(--bg-elevated);
+  border: 1px solid color-mix(in srgb, var(--agent-accent) 28%, var(--border-subtle));
+  box-shadow: 0 8px 22px -14px rgba(24, 20, 16, 0.22);
+}
+
