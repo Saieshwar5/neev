@@ -911,17 +911,63 @@ export function App() {
 
   const handleOpenRightTarget = useCallback(
     (target: NonNullable<NeedsMeItem["rightTarget"]>) => {
-      if (target.pathOrUrl) {
-        const url = /^https?:\/\//i.test(target.pathOrUrl)
-          ? target.pathOrUrl
-          : buildDriveViewerUrl("workspace", target.pathOrUrl);
+      const rawUrl = (target.pathOrUrl ?? "").trim();
+      // Internal Neev Studio deep-links (`neev://memory/*`, `neev://automations`, `neev://home`)
+      // and legacy `{ app: "home", label: "Memory Studio" }` targets MUST open the matching Studio tab
+      // instead of sliding open an empty Right-Side Browser Viewport!
+      if (rawUrl.startsWith("neev://")) {
+        const dest = rawUrl.slice("neev://".length).toLowerCase();
+        if (dest.startsWith("memory")) {
+          openAgentOs("memory");
+          return;
+        }
+        if (dest.startsWith("automation") || dest.startsWith("schedule")) {
+          openAgentOs("automations");
+          return;
+        }
+        if (dest.startsWith("integration") || dest.startsWith("connector")) {
+          openAgentOs("integrations");
+          return;
+        }
+        if (dest.startsWith("chat")) {
+          setAgentOsOpen(false);
+          return;
+        }
+        openAgentOs("home");
+        return;
+      }
+      if (target.app === "home" && !rawUrl) {
+        const lbl = (target.label ?? "").toLowerCase();
+        if (lbl.includes("memory")) {
+          openAgentOs("memory");
+          return;
+        }
+        if (lbl.includes("automation") || lbl.includes("schedule") || lbl.includes("routine")) {
+          openAgentOs("automations");
+          return;
+        }
+        if (lbl.includes("integration") || lbl.includes("connector")) {
+          openAgentOs("integrations");
+          return;
+        }
+        if (lbl.includes("chat")) {
+          setAgentOsOpen(false);
+          return;
+        }
+        openAgentOs("home");
+        return;
+      }
+      if (rawUrl) {
+        const url = /^https?:\/\//i.test(rawUrl)
+          ? rawUrl
+          : buildDriveViewerUrl("workspace", rawUrl);
         openViewportAsset({ url, title: target.label, reason: target.label, handoffToUser: target.app === "browser" });
       } else {
         setAgentOsOpen(false);
         setBrowserOpen(true);
       }
     },
-    [openViewportAsset],
+    [openViewportAsset, openAgentOs],
   );
 
   const handlePeekLive = useCallback(() => {

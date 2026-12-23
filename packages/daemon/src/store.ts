@@ -4689,6 +4689,59 @@ export class NeevStore {
   }
 
   /**
+   * Persist confirmed/rejected status back into any chat `meta.memoryInbox` card
+   * snapshot referencing `memoryId`, so page refreshes always show the real state.
+   */
+  syncMemoryInboxEventStatus(memoryId: string, status: "confirmed" | "rejected"): number {
+    const rows = this.db
+      .prepare("SELECT id, meta FROM events WHERE meta LIKE '%memoryInbox%' ORDER BY seq DESC LIMIT 25")
+      .all() as { id: string; meta: string | null }[];
+    let updated = 0;
+    for (const row of rows) {
+      if (!row.meta) continue;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(row.meta) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const inbox = parsed.memoryInbox as { items?: Array<Record<string, unknown>> } | undefined;
+      if (!inbox || !Array.isArray(inbox.items)) continue;
+      let changed = false;
+      const nextItems = inbox.items.map((it) => {
+        if (it && it.id === memoryId && it.status !== status) {
+          changed = true;
+          return { ...it, status };
+        }
+        return it;
+      });
+      if (changed) {
+        parsed.memoryInbox = { ...inbox, items: nextItems };
+        this.db.prepare("UPDATE events SET meta = ? WHERE id = ?").run(JSON.stringify(parsed), row.id);
+        updated += 1;
+      }
+    }
+    return updated;
+  }
+
+  /**
+   * Auto-resolves open/snoozed Needs Me cards whose `dedupe_key` starts with `prefix`
+   * (e.g. `memory_inbox:` once every pending inbox memory has been reviewed).
+   */
+  resolveNeedsMeByDedupePrefix(prefix: string): number {
+    const now = Date.now();
+    const res = this.db
+      .prepare(
+        `UPDATE needs_me_items
+         SET status = 'resolved', snoozed_until = NULL, updated_at = ?
+         WHERE status IN ('open', 'snoozed')
+           AND dedupe_key LIKE ?`,
+      )
+      .run(now, `${prefix}%`);
+    return Number(res.changes ?? 0);
+  }
+
+  /**
    * Auto-resolves any open/snoozed Needs Me cards linked to a specific task once
    * the founder answers, resumes, or cancels that task.
    */
