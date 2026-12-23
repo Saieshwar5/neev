@@ -701,7 +701,7 @@ export interface AgentTaskMessage {
 }
 
 export interface TaskRouteDecision {
-  kind: "answer" | "new_task" | "route_to_task";
+  kind: "answer" | "new_task" | "route_to_task" | "cancel_task";
   taskId?: string;
   title?: string;
   reason: string;

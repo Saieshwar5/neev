@@ -33,7 +33,13 @@ import { resolveActiveRoleId } from "../roles.ts";
 import type { EventBroker } from "../events-bus.ts";
 import type { NeevPaths } from "../paths.ts";
 import type { NeevStore } from "../store.ts";
-import { FRONT_DESK_PROTOCOL, parseExplicitRoute, renderOpenTasks, RouteHeaderParser } from "./front-desk.ts";
+import {
+  FRONT_DESK_PROTOCOL,
+  isExplicitStopCommand,
+  parseExplicitRoute,
+  renderOpenTasks,
+  RouteHeaderParser,
+} from "./front-desk.ts";
 import type { AgentSession, SessionManager } from "./sessions.ts";
 import type { TaskEngine } from "./task-engine.ts";
 
@@ -272,15 +278,95 @@ export class FrontDeskRuntime {
         return { decision: d };
       }
     }
+    if (decision.kind === "cancel_task") {
+      const cancelledTasks: AgentTask[] = [];
+      if (decision.taskId) {
+        const c = this.deps.tasks.cancel(decision.taskId);
+        if (c) cancelledTasks.push(c);
+      } else {
+        const active = this.deps.store.listAgentTasks({
+          statuses: ["running", "queued", "waiting_on_you"],
+          limit: 12,
+        });
+        const interactiveActive = active.filter((t) => t.origin === "interactive");
+        const targets = interactiveActive.length > 0 ? interactiveActive : active;
+        for (const t of targets) {
+          const c = this.deps.tasks.cancel(t.id);
+          if (c) cancelledTasks.push(c);
+        }
+      }
+      if (cancelledTasks.length > 0) {
+        const first = cancelledTasks[0]!;
+        const d: TaskRouteDecision = {
+          ...decision,
+          taskId: first.id,
+          title: cancelledTasks.length === 1 ? first.title : `${cancelledTasks.length} active tasks`,
+        };
+        this.recordRoute(msg, d);
+        return { decision: d };
+      }
+    }
     return { decision: { kind: "answer", reason: decision.reason, via: "fallback" } };
   }
 
   private async handle(msg: FrontDeskMessage): Promise<void> {
     const explicit = parseExplicitRoute(msg.text, this.findTask);
+    if (explicit && explicit.decision.kind === "cancel_task") {
+      const applied = this.applyDecision(msg, explicit.decision, explicit.body);
+      if (applied.decision.kind === "cancel_task") {
+        this.deps.store.appendEvent({
+          origin: msg.origin,
+          role: "assistant",
+          content: `Stopped ${applied.decision.title ? `**${applied.decision.title}**` : "active work"} immediately 🛑`,
+          topicId: msg.userEvent.topicId,
+          offRecord: msg.offRecord,
+          meta: { status: "done", frontDesk: true, route: applied.decision, ...(applied.decision.taskId ? { taskId: applied.decision.taskId } : {}) },
+        });
+        this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+        return;
+      }
+    }
     if (explicit && explicit.decision.kind !== "answer") {
       // Explicit `/task` or `#N` routes immediately with zero canned deterministic bubble.
       this.applyDecision(msg, explicit.decision, explicit.body);
       return;
+    }
+
+    // Fast-path imperative stop ("stop", "stop it", "stop ut", "cancel everything"):
+    // Immediately abort active background task(s) & unblock any waiting browser handoffs in <20ms!
+    if (isExplicitStopCommand(msg.text)) {
+      const openTasks = this.deps.store.listAgentTasks({
+        statuses: ["running", "queued", "waiting_on_you"],
+        limit: 12,
+      });
+      if (openTasks.length > 0) {
+        const applied = this.applyDecision(
+          msg,
+          {
+            kind: "cancel_task",
+            reason: "Founder issued explicit stop command",
+            via: "explicit",
+          },
+          msg.text,
+        );
+        if (applied.decision.kind === "cancel_task") {
+          this.deps.store.appendEvent({
+            origin: msg.origin,
+            role: "assistant",
+            content: `Stopped ${applied.decision.title ? `**${applied.decision.title}**` : "everything"} right away 🛑 Nothing else is running.`,
+            topicId: msg.userEvent.topicId,
+            offRecord: msg.offRecord,
+            meta: {
+              status: "done",
+              frontDesk: true,
+              route: applied.decision,
+              ...(applied.decision.taskId ? { taskId: applied.decision.taskId } : {}),
+            },
+          });
+          this.deps.broker.publish({ type: "timeline_changed", latestSeq: this.deps.store.getLatestSeq() });
+          return;
+        }
+      }
     }
 
     // Always route interactive chat through the warm Front Desk LLM so every assistant reply

@@ -24,6 +24,8 @@ export const FRONT_DESK_PROTOCOL = [
   "                                      Right after the newline, write ONE short, lively, specific reaction tailored to what the founder actually asked (1 sentence, natural emoji where it fits).",
   "  ROUTE: task <number> | <reason>   — the message adds info/answers/direction to one of the OPEN TASKS listed.",
   "                                      Right after the newline, write ONE short, natural line acknowledging their input and what you'll do with it.",
+  "  ROUTE: cancel <number> | <reason> — the user wants to stop, abort, or cancel that open task immediately. Right after the newline, write ONE short confirmation that you stopped it.",
+  "  ROUTE: cancel_all | <reason>      — the user wants to stop/cancel everything currently running. Right after the newline, write ONE short confirmation.",
   "PERSONALITY & VOICE RULES:",
   "- Sound like a sharp, warm, genuinely interesting co-founder texting on Slack/WhatsApp — NEVER a robotic helpdesk.",
   "- Use 1–2 fitting emojis naturally where they add warmth, momentum, or clarity (e.g. 👀 🚀 ✅ 💡 ⚡ 😅 📅) — never spam emojis on every word.",
@@ -48,13 +50,38 @@ export function renderFrontDeskTurn(text: string, openTasks: AgentTask[]): strin
   return `${renderOpenTasks(openTasks)}\n\nFounder: ${text}\n\n(Start with the ROUTE header.)`;
 }
 
+const EXPLICIT_STOP_RE =
+  /^(?:please\s+)?(?:\/?(?:stop|cancel|abort|halt)(?:\s+(?:it|ut|this|that|all|everything|running|working|task|tasks|the\s+task|what\s+you(?:'re|\s+are)\s+doing))?(?:\s+(?:now|right\s+now|please|immediately|on\s+whatever\b.{0,40}))?|kill\s+(?:it|this|all|everything|the\s+task))\s*[.!?]*$/i;
+
+/**
+ * Detect unmistakable imperative stop/cancel commands ("stop", "stop it", "stop ut",
+ * "cancel everything", "/stop") so active background tasks abort in <20ms instead of
+ * queuing a note for the next turn.
+ */
+export function isExplicitStopCommand(text: string): boolean {
+  return EXPLICIT_STOP_RE.test(text.trim());
+}
+
 /** Founder's explicit routing syntax. Returns null when the Front Desk should decide. */
 export function parseExplicitRoute(
   text: string,
   findTask: (ref: string) => AgentTask | null,
 ): { decision: TaskRouteDecision; body: string } | null {
   const t = text.trim();
-  let m = /^\/(?:task|new)\s+([\s\S]+)$/i.exec(t);
+  let m = /^\/(?:stop|cancel)(?:\s+#?(\d+))?(?:\s+([\s\S]*))?$/i.exec(t);
+  if (m) {
+    const task = m[1] ? findTask(m[1]) : null;
+    return {
+      decision: {
+        kind: "cancel_task",
+        ...(task ? { taskId: task.id, title: task.title } : {}),
+        reason: task ? `Founder cancelled Task #${task.number}` : "Founder used /stop",
+        via: "explicit",
+      },
+      body: (m[2] ?? "").trim(),
+    };
+  }
+  m = /^\/(?:task|new)\s+([\s\S]+)$/i.exec(t);
   if (m) {
     return { decision: { kind: "new_task", reason: "Founder used /task", via: "explicit" }, body: m[1]!.trim() };
   }
@@ -128,11 +155,38 @@ export class RouteHeaderParser {
 
   parseHeader(line: string): TaskRouteDecision | null {
     const clean = line.replace(/\*\*/g, "").replace(/`/g, "").trim();
-    const m = /^ROUTE\s*:\s*(answer|new[_ ]task|task|route[_ ]to[_ ]task)\b\s*(.*)$/i.exec(clean);
+    const m = /^ROUTE\s*:\s*(answer|new[_ ]task|task|route[_ ]to[_ ]task|cancel[_ ]all|cancel[_ ]task|cancel)\b\s*(.*)$/i.exec(clean);
     if (!m) return null;
     const kind = m[1]!.toLowerCase().replace(" ", "_");
     const rest = m[2]!.trim();
     if (kind === "answer") return { kind: "answer", reason: "Front Desk answered directly", via: "llm" };
+    if (kind === "cancel_all") {
+      return {
+        kind: "cancel_task",
+        reason: rest.replace(/^\|\s*/, "").trim() || "Founder requested stopping all running tasks",
+        via: "llm",
+      };
+    }
+    if (kind === "cancel" || kind === "cancel_task") {
+      const tm = /^#?(\d+)\s*(?:\|\s*(.*))?$/.exec(rest) ?? /#?(\d+)/.exec(rest);
+      if (tm) {
+        const task = this.resolveTask(tm[1]!);
+        if (task) {
+          return {
+            kind: "cancel_task",
+            taskId: task.id,
+            title: task.title,
+            reason: (tm[2] ?? "").trim() || `Founder cancelled Task #${task.number}`,
+            via: "llm",
+          };
+        }
+      }
+      return {
+        kind: "cancel_task",
+        reason: rest.replace(/^\|\s*/, "").trim() || "Founder requested cancelling running task(s)",
+        via: "llm",
+      };
+    }
     if (kind === "new_task") {
       const rawTitle = rest.replace(/^\|\s*/, "").trim();
       const isVisualArticle = /\[visual[_ ]article\]/i.test(rawTitle);

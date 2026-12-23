@@ -24,6 +24,7 @@ const VALUE_FLAGS = new Set([
   "target",
   "method",
   "app",
+  "url",
 ]);
 const BOOL_FLAGS = new Set([
   "new-tab",
@@ -434,6 +435,7 @@ function buildCommand(rawVerb, pos, flags) {
           ...(reason ? { reason } : {}),
           ...(flags.method ? { authMethod: flags.method } : {}),
           ...(flags.app ? { appName: flags.app } : {}),
+          ...(flags.url ? { url: flags.url } : {}),
         },
       };
     }

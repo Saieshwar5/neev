@@ -391,26 +391,40 @@ const DOM_CHALLENGE_PROBE = String.raw`(() => {
   ].join(" ");
   const isAuthHeading = /\b(sign\s*in|log\s*in|welcome\s+back|create\s+(?:your\s+)?account|continue\s+to\s+your\s+account)\b/i.test(headingText);
 
-  // 2b. Visible OAuth / SSO sign-in buttons ("Continue with Google", etc.) on auth pages, login headings, or modals
+  // 2b. Visible OAuth / SSO sign-in buttons ("Continue with Google", etc.) OR Google GSI iframes
+  // on auth pages, login headings, or modals. Prefer Google > Microsoft > GitHub > Apple so sites
+  // like X (which render Google inside a cross-origin GSI iframe and Apple as a regular <button>)
+  // never misclassify a Google-capable login wall as Apple-only!
+  const googleGsiFrame = [...document.querySelectorAll('iframe[src*="accounts.google.com/gsi"]')].find(visible);
+  const gsiInModal = Boolean(googleGsiFrame && googleGsiFrame.closest('dialog[open], [role="dialog"], [aria-modal="true"]'));
   const buttons = [...document.querySelectorAll('button, a, [role="button"]')].filter(visible);
-  let oauthProvider;
+  const foundProviders = new Set();
+  if (googleGsiFrame && (isAuthPath || gsiInModal || isAuthHeading)) {
+    foundProviders.add("google");
+  }
   for (const btn of buttons) {
     const txt = (btn.innerText || btn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
     const inModal = Boolean(btn.closest('dialog[open], [role="dialog"], [aria-modal="true"]'));
     if (!(isAuthPath || inModal || isAuthHeading)) continue;
     if (/^(continue|sign\s*in|log\s*in|sign\s*up)\s+with\s+google$/i.test(txt)) {
-      oauthProvider = "google";
-      break;
-    }
-    if (/^(continue|sign\s*in|log\s*in)\s+with\s+apple$/i.test(txt)) {
-      oauthProvider = "apple";
-      break;
-    }
-    if (/^(continue|sign\s*in|log\s*in)\s+with\s+microsoft$/i.test(txt)) {
-      oauthProvider = "microsoft";
-      break;
+      foundProviders.add("google");
+    } else if (/^(continue|sign\s*in|log\s*in|sign\s*up)\s+with\s+microsoft$/i.test(txt)) {
+      foundProviders.add("microsoft");
+    } else if (/^(continue|sign\s*in|log\s*in|sign\s*up)\s+with\s+github$/i.test(txt)) {
+      foundProviders.add("github");
+    } else if (/^(continue|sign\s*in|log\s*in|sign\s*up)\s+with\s+apple$/i.test(txt)) {
+      foundProviders.add("apple");
     }
   }
+  const oauthProvider = foundProviders.has("google")
+    ? "google"
+    : foundProviders.has("microsoft")
+      ? "microsoft"
+      : foundProviders.has("github")
+        ? "github"
+        : foundProviders.has("apple")
+          ? "apple"
+          : undefined;
 
   // 3. Dedicated sign-in wall (visible password input on login/signin page or minimal modal)
   const pw = [...document.querySelectorAll('input[type="password"]')].find(visible);

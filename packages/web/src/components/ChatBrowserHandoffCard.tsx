@@ -28,6 +28,7 @@ export function ChatBrowserHandoffCard(props: {
   const [saveToVault, setSaveToVault] = useState(true);
   const [otpCode, setOtpCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [chromeOpened, setChromeOpened] = useState(false);
   const [doneMsg, setDoneMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
@@ -86,8 +87,24 @@ export function ChatBrowserHandoffCard(props: {
     setErrMsg(null);
     try {
       await api.browserSignInChrome(handoff.url || undefined);
+      setChromeOpened(true);
     } catch (err) {
+      setChromeOpened(false);
       setErrMsg(err instanceof Error ? err.message : "Could not open Chrome sign-in");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleManualResumeOAuth = async () => {
+    setBusy(true);
+    setErrMsg(null);
+    try {
+      await api.browserSignInResume();
+      setDoneMsg(`Signed in on ${domain} · ${agentName} continuing in background`);
+      props.onCompleted?.();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : "Could not resume browser");
     } finally {
       setBusy(false);
     }
@@ -272,18 +289,58 @@ export function ChatBrowserHandoffCard(props: {
 
       {handoff.mode === "oauth" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-          <button
-            type="button"
-            className="neev-btn neev-btn-accent"
-            disabled={busy}
-            onClick={() => void handleStartOAuth()}
-            style={{ padding: "9px 14px", fontSize: 13, width: "100%" }}
-          >
-            {busy ? "Opening Chrome…" : `Continue with ${providerLabel} ↗`}
-          </button>
-          <span style={{ fontSize: 11, color: "var(--ink-muted)", textAlign: "center" }}>
-            Opens a minimal real Chrome window — closes &amp; resumes {agentName} automatically.
-          </span>
+          {chromeOpened ? (
+            <>
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 600,
+                  color: "var(--pigment-emerald)",
+                  background: "var(--emerald-soft)",
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  lineHeight: 1.4,
+                }}
+              >
+                ✓ Real Chrome window opened — finish signing in and close Chrome to auto-resume {agentName}.
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="neev-btn neev-btn-accent"
+                  disabled={busy}
+                  onClick={() => void handleManualResumeOAuth()}
+                  style={{ padding: "8px 12px", fontSize: 12.5, flex: 1 }}
+                >
+                  {busy ? "Resuming…" : "I'm Signed In — Resume"}
+                </button>
+                <button
+                  type="button"
+                  className="neev-btn"
+                  disabled={busy}
+                  onClick={() => void handleStartOAuth()}
+                  style={{ padding: "8px 12px", fontSize: 12 }}
+                >
+                  Re-open
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="neev-btn neev-btn-accent"
+                disabled={busy}
+                onClick={() => void handleStartOAuth()}
+                style={{ padding: "9px 14px", fontSize: 13, width: "100%" }}
+              >
+                {busy ? "Opening Chrome…" : `Continue with ${providerLabel} ↗`}
+              </button>
+              <span style={{ fontSize: 11, color: "var(--ink-muted)", textAlign: "center" }}>
+                Opens a real Chrome window — sign in and close it to auto-resume {agentName}.
+              </span>
+            </>
+          )}
         </div>
       )}
 

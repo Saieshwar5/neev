@@ -610,13 +610,22 @@ export async function executeBrowserCommand(
             : authMethodRaw.includes("github")
               ? "github"
               : "oauth";
-    const appName = typeof args.appName === "string" && args.appName.trim() ? args.appName.trim() : tab.title || safeHost(tab.url);
+    const explicitUrl = typeof args.url === "string" && /^https?:\/\//i.test(args.url.trim()) ? args.url.trim() : "";
+    const fallbackExternalTab =
+      !explicitUrl && (!tab.url || tab.url === "about:blank")
+        ? host.listTabs().find((t) => /^https?:\/\//i.test(t.url) && !t.url.startsWith("http://127.0.0.1:"))
+        : undefined;
+    const effectiveUrl = explicitUrl || (tab.url && tab.url !== "about:blank" ? tab.url : fallbackExternalTab?.url || tab.url);
+    const appName =
+      typeof args.appName === "string" && args.appName.trim()
+        ? args.appName.trim()
+        : (tab.title && tab.title !== "about:blank" ? tab.title : fallbackExternalTab?.title) || safeHost(effectiveUrl);
     const reason =
       typeof args.reason === "string" && args.reason.trim()
         ? args.reason.trim()
         : `Sign in to ${appName} to continue`;
     const isOAuth = authMethodRaw.includes("oauth") || authMethodRaw.includes("google") || authMethodRaw.includes("sso");
-    const oauthCtx = parseOAuthContext(tab.url);
+    const oauthCtx = parseOAuthContext(effectiveUrl);
     const scopes = Array.isArray(args.scopes)
       ? args.scopes.map(String).filter(Boolean).slice(0, 12)
       : oauthCtx.scopes;
@@ -630,7 +639,7 @@ export async function executeBrowserCommand(
       ...(scopes.length > 0 ? { scopes } : {}),
       canOpenCleanChrome: isOAuth || authMethodRaw.includes("passkey"),
       reason,
-      handoffPrompt: buildHandoffPrompt(tab.url, isOAuth ? "oauth" : "signin", reason, {
+      handoffPrompt: buildHandoffPrompt(effectiveUrl, isOAuth ? "oauth" : "signin", reason, {
         oauthProvider: isOAuth ? provider : undefined,
         scopes,
       }),
@@ -642,9 +651,9 @@ export async function executeBrowserCommand(
       challenge,
       text: [
         `[HUMAN HANDOFF REQUIRED · ${challenge.wall!.toUpperCase()}] ${challenge.handoffPrompt}`,
-        `Paused for founder authentication on ${appName} (${tab.url}).`,
+        `Paused for founder authentication on ${appName} (${effectiveUrl}).`,
       ].join("\n"),
-      data: { url: tab.url, title: tab.title, appName, challenge },
+      data: { url: effectiveUrl, title: tab.title, appName, challenge },
     };
   }
 

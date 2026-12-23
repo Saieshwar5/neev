@@ -9,7 +9,7 @@
  * - Cleans stale SingletonLock files safely on persistent profile directory
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readlinkSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { delimiter, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -45,7 +45,85 @@ const ENV_KEEP = [
   "DISPLAY",
   "WAYLAND_DISPLAY",
   "XAUTHORITY",
+  "OZONE_PLATFORM",
+  "ELECTRON_OZONE_PLATFORM_HINT",
+  "GDK_BACKEND",
 ];
+
+const DESKTOP_SESSION_KEYS = [
+  "WAYLAND_DISPLAY",
+  "DISPLAY",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "XDG_SESSION_TYPE",
+  "XDG_CURRENT_DESKTOP",
+  "DESKTOP_SESSION",
+  "XAUTHORITY",
+  "OZONE_PLATFORM",
+  "ELECTRON_OZONE_PLATFORM_HINT",
+] as const;
+
+/**
+ * Hydrate live graphical session variables (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`,
+ * `DBUS_SESSION_BUS_ADDRESS`) when `neevd` runs as a `systemd --user` service started before
+ * the desktop compositor exported them. Without these, launching visible Clean Chrome fails
+ * immediately with `Missing X server or $DISPLAY`.
+ */
+export function resolveDesktopDisplayEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (process.platform !== "linux") return env;
+
+  const hasDisplay = Boolean(env.WAYLAND_DISPLAY || env.DISPLAY);
+  const hasDbus = Boolean(env.DBUS_SESSION_BUS_ADDRESS);
+  if (hasDisplay && hasDbus && env.XDG_RUNTIME_DIR) return env;
+
+  // 1) Query systemd --user environment (Hyprland / GNOME / KDE export live display vars here)
+  try {
+    const out = execFileSync("systemctl", ["--user", "show-environment"], {
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const wanted = new Set<string>(DESKTOP_SESSION_KEYS);
+    for (const line of out.split(/\r?\n/)) {
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq);
+      const val = line.slice(eq + 1);
+      if (wanted.has(key) && val && !env[key]) {
+        env[key] = val;
+      }
+    }
+  } catch {
+    // systemd user bus not available; fall through to socket scan
+  }
+
+  // 2) Zero-subprocess fallback: inspect `/run/user/<uid>` and `/tmp/.X11-unix`
+  try {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (uid !== null) {
+      const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+      if (existsSync(runtimeDir)) {
+        if (!env.XDG_RUNTIME_DIR) env.XDG_RUNTIME_DIR = runtimeDir;
+        if (!env.DBUS_SESSION_BUS_ADDRESS && existsSync(join(runtimeDir, "bus"))) {
+          env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${join(runtimeDir, "bus")}`;
+        }
+        if (!env.WAYLAND_DISPLAY) {
+          const wl = readdirSync(runtimeDir).find((f) => /^wayland-\d+$/.test(f));
+          if (wl) env.WAYLAND_DISPLAY = wl;
+        }
+      }
+    }
+    if (!env.DISPLAY && existsSync("/tmp/.X11-unix")) {
+      const xSock = readdirSync("/tmp/.X11-unix").find((f) => /^X\d+$/.test(f));
+      if (xSock) env.DISPLAY = `:${xSock.slice(1)}`;
+    }
+  } catch {
+    // ignore filesystem permission errors
+  }
+
+  return env;
+}
 
 function isExecutable(p: string): boolean {
   try {
@@ -121,9 +199,13 @@ export function authenticUserAgent(major: number, platform: NodeJS.Platform = pr
   return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
-function cleanBrowserEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+function cleanBrowserEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { resolveDesktop?: boolean } = {},
+): NodeJS.ProcessEnv {
+  const source = opts.resolveDesktop ? resolveDesktopDisplayEnv(env) : env;
   const out: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(env)) {
+  for (const [k, v] of Object.entries(source)) {
     if (v !== undefined && (ENV_KEEP.includes(k) || k.startsWith("LC_"))) out[k] = v;
   }
   return out;
@@ -159,6 +241,7 @@ export interface LaunchedCleanChrome {
   proc: ChildProcess;
   exe: string;
   close: () => Promise<void>;
+  getStderrTail: () => string;
 }
 
 /**
@@ -169,10 +252,20 @@ export interface LaunchedCleanChrome {
  * automation flags so Google OAuth (`accounts.google.com`), Apple ID, Microsoft SSO,
  * Passkeys, and 2FA work natively under RFC 8252 with full OS keyring support.
  */
-export function launchCleanSignInChrome(profileDir: string, urls: string[] = []): LaunchedCleanChrome {
-  const exe = findChromium();
+export function launchCleanSignInChrome(
+  profileDir: string,
+  urls: string[] = [],
+  opts: { env?: NodeJS.ProcessEnv } = {},
+): LaunchedCleanChrome {
+  const exe = findChromium(opts.env);
   if (!exe) {
     throw new Error("No Google Chrome or Chromium binary found on PATH. Install Google Chrome or set NEEV_CHROMIUM.");
+  }
+  const browserEnv = cleanBrowserEnv(opts.env ?? process.env, { resolveDesktop: true });
+  if (process.platform === "linux" && !browserEnv.WAYLAND_DISPLAY && !browserEnv.DISPLAY) {
+    throw new Error(
+      "Cannot open visible Chrome window: no graphical display (WAYLAND_DISPLAY or DISPLAY) was found in your desktop session.",
+    );
   }
   mkdirSync(profileDir, { recursive: true });
   cleanStaleProfileLock(profileDir);
@@ -186,6 +279,7 @@ export function launchCleanSignInChrome(profileDir: string, urls: string[] = [])
 
   const args = [
     `--user-data-dir=${profileDir}`,
+    ...(process.platform === "linux" && browserEnv.WAYLAND_DISPLAY ? ["--ozone-platform-hint=auto"] : []),
     "--no-first-run",
     "--no-default-browser-check",
     "--new-window",
@@ -193,8 +287,13 @@ export function launchCleanSignInChrome(profileDir: string, urls: string[] = [])
   ];
 
   const proc = spawn(exe, args, {
-    env: cleanBrowserEnv(),
-    stdio: ["ignore", "ignore", "ignore"],
+    env: browserEnv,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+
+  let stderrTail = "";
+  proc.stderr?.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1200);
   });
 
   const close = async (): Promise<void> => {
@@ -224,7 +323,7 @@ export function launchCleanSignInChrome(profileDir: string, urls: string[] = [])
     });
   };
 
-  return { proc, exe, close };
+  return { proc, exe, close, getStderrTail: () => stderrTail.trim() };
 }
 
 export interface LaunchedChromium {
